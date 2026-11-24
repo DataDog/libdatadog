@@ -9,7 +9,7 @@ use crate::request::{
     HttpHeader, HttpMethod, HttpRequest, bytes_arg, headers_arg, merge_headers, parts_arg, str_arg,
 };
 use crate::response::HttpResponse;
-use libdd_common_ffi::{CharSlice, Slice};
+use libdd_types_ffi::{CharSlice, Slice};
 use libdd_http_client::{
     HttpClient as InnerClient, HttpClientError as UpstreamError, HttpMethod as InnerMethod,
     HttpRequest as InnerRequest, RetryConfig,
@@ -326,7 +326,7 @@ pub unsafe extern "C" fn ddog_http_client_send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libdd_common_ffi::{CharSlice, Slice};
+    use libdd_types_ffi::{CharSlice, Slice};
 
     fn runtime() -> Arc<ForkSafeRuntime> {
         Arc::new(ForkSafeRuntime::with_worker_threads(1).expect("runtime"))

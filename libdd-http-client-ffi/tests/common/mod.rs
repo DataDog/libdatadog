@@ -8,8 +8,8 @@
 
 #![allow(dead_code)]
 
-use libdd_common_ffi::slice::{AsBytes, ByteSlice};
-use libdd_common_ffi::{CharSlice, Slice};
+use libdd_types_ffi::slice::{AsBytes, ByteSlice};
+use libdd_types_ffi::{CharSlice, Slice};
 use libdd_http_client_ffi::*;
 use libdd_shared_runtime::ForkSafeRuntime;
 use std::ffi::CStr;

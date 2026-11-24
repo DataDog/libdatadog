@@ -5,8 +5,8 @@ mod common;
 
 use common::*;
 use httpmock::prelude::*;
-use libdd_common_ffi::CharSlice;
-use libdd_common_ffi::slice::ByteSlice;
+use libdd_types_ffi::CharSlice;
+use libdd_types_ffi::slice::ByteSlice;
 use libdd_http_client_ffi::*;
 use std::ptr::NonNull;
 use std::sync::Arc;
