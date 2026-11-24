@@ -19,7 +19,7 @@ use crate::otlp::exporter::{OTLP_MAX_RETRIES, send_otlp_http_with_observer};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::otlp::{GrpcExportError, OtlpGrpcTransport, send_otlp_traces_grpc};
 use libdd_capabilities::{HttpClientCapability, LogWriterCapability, MaybeSend, SleepCapability};
-use libdd_common::Endpoint;
+use libdd_types::Endpoint;
 #[cfg(not(target_arch = "wasm32"))]
 use libdd_shared_runtime::BlockingRuntime;
 use libdd_shared_runtime::SharedRuntime;

@@ -45,8 +45,6 @@ use http::Uri;
 use http::header::HeaderMap;
 use http::uri::PathAndQuery;
 use libdd_capabilities::{HttpClientCapability, LogWriterCapability, MaybeSend, SleepCapability};
-use libdd_common::Endpoint;
-use libdd_common::tag::Tag;
 use libdd_dogstatsd_client::DogStatsDClient;
 #[cfg(not(target_arch = "wasm32"))]
 use libdd_shared_runtime::BlockingRuntime;
@@ -57,6 +55,8 @@ use libdd_trace_utils::msgpack_decoder;
 use libdd_trace_utils::send_with_retry::{
     CompressionStrategy, RetryStrategy, SendWithRetryError, SendWithRetryResult, send_with_retry,
 };
+use libdd_types::Endpoint;
+use libdd_types::tag::Tag;
 use std::collections::BTreeMap;
 use std::io;
 use std::str::FromStr;
