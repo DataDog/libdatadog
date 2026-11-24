@@ -7,6 +7,90 @@ use std::time::Duration;
 
 use crate::retry::RetryConfig;
 
+/// Explicit proxy configuration for an [`crate::HttpClient`].
+///
+/// Proxies are never derived from the environment: callers that want
+/// environment-derived configuration must read it themselves and populate this
+/// type. Proxy URLs use the `http://` or `https://` scheme and may embed basic
+/// auth credentials (`http://user:pass@proxy:8080`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyConfig {
+    /// Proxy URL applied to every destination.
+    all: Option<String>,
+    /// Proxy URL applied to `http` destinations only.
+    http: Option<String>,
+    /// Proxy URL applied to `https` destinations only.
+    https: Option<String>,
+    /// Entries (domains, IPs, CIDRs, `*`) that bypass the proxy, mirroring the
+    /// `NO_PROXY` syntax.
+    no_proxy: Vec<String>,
+}
+
+impl ProxyConfig {
+    /// Route every destination through the proxy at `url`.
+    pub fn all(url: impl Into<String>) -> Self {
+        Self {
+            all: Some(url.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Route `http` destinations through the proxy at `url`.
+    pub fn http(url: impl Into<String>) -> Self {
+        Self {
+            http: Some(url.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Route `https` destinations through the proxy at `url`.
+    pub fn https(url: impl Into<String>) -> Self {
+        Self {
+            https: Some(url.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Add entries that bypass the proxy (same syntax as `NO_PROXY`).
+    pub fn with_no_proxy(mut self, entries: impl IntoIterator<Item = String>) -> Self {
+        self.no_proxy.extend(entries);
+        self
+    }
+
+    /// Whether any proxy destination is configured (a lone `no_proxy` list
+    /// with no proxy URL has nothing to bypass and counts as empty).
+    pub fn is_empty(&self) -> bool {
+        self.all.is_none() && self.http.is_none() && self.https.is_none()
+    }
+
+    /// The proxy URL for every destination, if set.
+    pub fn all_proxy(&self) -> Option<&str> {
+        self.all.as_deref()
+    }
+
+    /// The proxy URL for `http` destinations, if set.
+    pub fn http_proxy(&self) -> Option<&str> {
+        self.http.as_deref()
+    }
+
+    /// The proxy URL for `https` destinations, if set.
+    pub fn https_proxy(&self) -> Option<&str> {
+        self.https.as_deref()
+    }
+
+    /// The entries bypassing the proxy.
+    pub fn no_proxy(&self) -> &[String] {
+        &self.no_proxy
+    }
+
+    /// The `no_proxy` entries joined as a comma-separated list, the format
+    /// both backends consume natively.
+    #[cfg(any(feature = "reqwest-backend", feature = "hyper-proxy"))]
+    pub(crate) fn no_proxy_joined(&self) -> String {
+        self.no_proxy.join(",")
+    }
+}
+
 /// Transport configuration for the HTTP backend.
 ///
 /// This is a construction-time concern — once the `reqwest::Client` is built,
@@ -48,6 +132,8 @@ pub struct HttpClientConfig {
     /// [`HttpClientBuilder::periodic`].
     periodic: bool,
     follow_redirects: bool,
+    /// Explicit proxy configuration. Empty by default; never env-derived.
+    proxy: ProxyConfig,
 }
 
 impl HttpClientConfig {
@@ -61,6 +147,7 @@ impl HttpClientConfig {
             retry: None,
             periodic: false,
             follow_redirects: false,
+            proxy: ProxyConfig::default(),
         }
     }
 
@@ -93,6 +180,11 @@ impl HttpClientConfig {
     pub fn follow_redirects(&self) -> bool {
         self.follow_redirects
     }
+
+    /// The explicit proxy configuration for this client.
+    pub fn proxy(&self) -> &ProxyConfig {
+        &self.proxy
+    }
 }
 
 /// Builder for [`crate::HttpClient`].
@@ -107,6 +199,7 @@ pub struct HttpClientBuilder {
     transport: TransportConfig,
     periodic: bool,
     follow_redirects: bool,
+    proxy: ProxyConfig,
 }
 
 impl Default for HttpClientBuilder {
@@ -119,6 +212,7 @@ impl Default for HttpClientBuilder {
             transport: Default::default(),
             periodic: false,
             follow_redirects: false,
+            proxy: ProxyConfig::default(),
         }
     }
 }
@@ -210,6 +304,17 @@ impl HttpClientBuilder {
         self
     }
 
+    /// Route connections through the given explicit proxy configuration.
+    ///
+    /// The default is no proxy at all: proxy environment variables are never
+    /// honored implicitly. Building a client with a non-empty
+    /// [`ProxyConfig`] on the hyper backend requires the `hyper-proxy`
+    /// feature.
+    pub fn proxy(mut self, config: ProxyConfig) -> Self {
+        self.proxy = config;
+        self
+    }
+
     /// Build the [`crate::HttpClient`].
     ///
     /// Returns [`crate::HttpClientError::InvalidConfig`] if required fields
@@ -228,6 +333,7 @@ impl HttpClientBuilder {
             retry: self.retry,
             periodic: self.periodic,
             follow_redirects: self.follow_redirects,
+            proxy: self.proxy,
         };
         crate::HttpClient::from_config_and_transport(config, self.transport)
     }
@@ -328,18 +434,6 @@ mod tests {
 
     #[cfg_attr(miri, ignore)] // real TLS/HTTP client construction is prohibitively slow under Miri
     #[test]
-    fn builder_follow_redirects_defaults_false() {
-        ensure_crypto_provider();
-        let client = HttpClientBuilder::new()
-            .base_url("http://localhost".to_owned())
-            .timeout(Duration::from_secs(1))
-            .build()
-            .unwrap();
-        assert!(!client.config().follow_redirects());
-    }
-
-    #[cfg_attr(miri, ignore)] // real TLS/HTTP client construction is prohibitively slow under Miri
-    #[test]
     fn builder_periodic_set_true() {
         ensure_crypto_provider();
         let client = HttpClientBuilder::new()
@@ -349,5 +443,16 @@ mod tests {
             .build()
             .unwrap();
         assert!(client.config().periodic());
+    }
+
+    #[test]
+    fn builder_follow_redirects_defaults_false() {
+        ensure_crypto_provider();
+        let client = HttpClientBuilder::new()
+            .base_url("http://localhost".to_owned())
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        assert!(!client.config().follow_redirects());
     }
 }
