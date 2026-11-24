@@ -20,7 +20,6 @@ use crate::otlp::exporter::{OTLP_MAX_RETRIES, send_otlp_http_with_observer};
 use crate::otlp::{GrpcExportError, OtlpGrpcTransport, send_otlp_traces_grpc};
 use crate::otlp::{OtlpTraceConfig, map_traces_to_otlp};
 use libdd_capabilities::{HttpClientCapability, LogWriterCapability, MaybeSend, SleepCapability};
-use libdd_types::Endpoint;
 #[cfg(not(target_arch = "wasm32"))]
 use libdd_shared_runtime::BlockingRuntime;
 use libdd_shared_runtime::SharedRuntime;
@@ -268,7 +267,7 @@ impl<
             "/v1/traces",
             &config_to_use.headers,
             config_to_use.timeout,
-            self.endpoint.test_token.as_deref(),
+            self.endpoint.test_token(),
             config_to_use.protocol.content_type().ok_or_else(|| {
                 TraceExporterError::Internal(InternalErrorKind::InvalidWorkerState(
                     "OTLP gRPC protocol cannot be sent over the HTTP export path".to_string(),
@@ -300,7 +299,7 @@ impl<
         ));
         #[cfg(feature = "telemetry")]
         let payload_len = request.encoded_len() + 5;
-        let test_token = self.endpoint.test_token.as_deref();
+        let test_token = self.endpoint.test_token();
         let mut attempt: u32 = 1;
         let result = loop {
             match send_otlp_traces_grpc(
@@ -463,10 +462,8 @@ impl<
             ..counts
         };
 
-        let endpoint = Endpoint {
-            url: effective_format.add_path(&self.endpoint.url),
-            ..self.endpoint.clone()
-        };
+        let mut endpoint = self.endpoint.clone();
+        endpoint.set_url(effective_format.add_path(self.endpoint.url()));
 
         let result = self
             .send_traces_with_telemetry(&endpoint, prepared.data, prepared.headers, counts)

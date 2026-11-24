@@ -1068,7 +1068,7 @@ mod tests {
         assert_eq!(
             exporter
                 .effective_output_format()
-                .add_path(&exporter.endpoint.url)
+                .add_path(exporter.endpoint.url())
                 .to_string(),
             "http://127.0.0.1:8126/v1.0/traces"
         );
@@ -2012,7 +2012,7 @@ mod tests {
             .build::<NativeCapabilities>()
             .unwrap();
 
-        assert_eq!(exporter.endpoint.timeout_ms, Endpoint::default().timeout_ms);
+        assert_eq!(exporter.endpoint.timeout_ms(), Endpoint::DEFAULT_TIMEOUT);
 
         let timeout = Some(42);
         let mut builder = TraceExporter::<NativeCapabilities, ForkSafeRuntime>::builder();
@@ -2020,7 +2020,7 @@ mod tests {
 
         let exporter = builder.build::<NativeCapabilities>().unwrap();
 
-        assert_eq!(exporter.endpoint.timeout_ms, 42);
+        assert_eq!(exporter.endpoint.timeout_ms(), 42);
     }
 
     #[test]
