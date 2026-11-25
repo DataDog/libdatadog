@@ -627,6 +627,21 @@ fn test_crash_tracking_bin_keeps_inprocess_symbols_with_saved_context() {
             !crashed_thread_frames(payload)?.is_empty(),
             "remote crashed-thread stack should still be collected"
         );
+        let worker = payload["error"]["threads"]
+            .as_array()
+            .context("missing collected threads")?
+            .iter()
+            .find(|thread| thread["name"] == "ct_worker_0")
+            .context("missing worker thread")?;
+        let worker_frames = worker["stack"]["frames"]
+            .as_array()
+            .context("missing worker frames")?;
+        anyhow::ensure!(
+            worker_frames.iter().any(|frame| frame["function"]
+                .as_str()
+                .is_some_and(|name| name.contains("worker_fn_0"))),
+            "in-process mode should also symbolize the worker stack: {worker_frames:?}"
+        );
         Ok(())
     });
 
@@ -886,6 +901,17 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
         all_threads.len(),
         serde_json::to_string_pretty(&crash_payload).unwrap_or_default()
     );
+
+    let crashed = all_threads
+        .iter()
+        .find(|thread| thread["crashed"] == true)
+        .expect("missing crashing thread");
+    let primary_frames = crash_payload["error"]["stack"]["frames"]
+        .as_array()
+        .expect("missing primary frames");
+    assert!(!primary_frames.is_empty());
+    assert_eq!(crashed["stack"]["frames"].as_array(), Some(primary_frames));
+    assert_eq!(crashed["stack"]["incomplete"], true);
 
     let thread_names: Vec<&str> = all_threads
         .iter()
@@ -2282,6 +2308,62 @@ fn crash_tracking_empty_endpoint() {
     let _ = child.wait();
 }
 
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+fn test_receiver_preserves_stdin_status_flags() -> anyhow::Result<()> {
+    use std::os::fd::{AsRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let receiver = artifacts::crashtracker_receiver(BuildProfile::Debug);
+    let artifacts = fetch_built_artifacts(&[&receiver])?;
+    let fixtures = bin_tests::test_runner::TestFixtures::new()?;
+
+    let (socket_writer, socket_reader) = UnixStream::pair()?;
+    let (pipe_reader, pipe_writer) = std::io::pipe()?;
+    let inputs: [(&str, OwnedFd); 3] = [
+        ("socket", socket_reader.into()),
+        ("pipe", pipe_reader.into()),
+        ("write-only pipe", pipe_writer.into()),
+    ];
+    for (kind, input) in inputs {
+        for nonblocking in [false, true] {
+            let fd = input.as_raw_fd();
+            let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            assert_ne!(flags, -1);
+            let expected = if nonblocking {
+                flags | libc::O_NONBLOCK
+            } else {
+                flags & !libc::O_NONBLOCK
+            };
+            assert_eq!(unsafe { libc::fcntl(fd, libc::F_SETFL, expected) }, 0);
+
+            let mut child = process::Command::new(&artifacts[&receiver])
+                .stdin(process::Stdio::from(input.try_clone()?))
+                .stderr(process::Stdio::null())
+                .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", "100")
+                .env(
+                    "DD_TRACE_AGENT_URL",
+                    format!("unix://{}/unused-agent.sock", fixtures.output_dir.display()),
+                )
+                .env("_DD_DIRECT_SUBMISSION_ENABLED", "false")
+                .spawn()?;
+
+            let status = wait_or_kill(&mut child, Duration::from_secs(5));
+            assert_eq!(
+                unsafe { libc::fcntl(fd, libc::F_GETFL) },
+                expected,
+                "{kind} changed stdin flags (nonblocking: {nonblocking})"
+            );
+            assert_eq!(status.code(), Some(1), "{kind}: {status}");
+        }
+        drop(input);
+    }
+    drop(socket_writer);
+    Ok(())
+}
+
 /// Verifies graceful degradation: when the receiver's timeout fires before the collector
 /// sends all data, the receiver still uploads a partial crash report (incomplete=true)
 /// rather than silently discarding everything collected up to that point.
@@ -2290,6 +2372,7 @@ fn crash_tracking_empty_endpoint() {
 #[cfg(unix)]
 fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     use libdd_crashtracker::ErrorKind;
+    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     let receiver = artifacts::crashtracker_receiver(BuildProfile::Debug);
@@ -2332,8 +2415,13 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         .set_nonblocking(true)
         .context("setting socket nonblocking")?;
 
+    let (stdin_reader, stdin_writer) = std::io::pipe()?;
+    let stdin_fd = stdin_reader.as_raw_fd();
+    let stdin_flags = unsafe { libc::fcntl(stdin_fd, libc::F_GETFL) };
+    assert_ne!(stdin_flags, -1);
+    assert_eq!(stdin_flags & libc::O_NONBLOCK, 0);
     let mut child = process::Command::new(&artifacts[&receiver])
-        .stdin(process::Stdio::piped())
+        .stdin(process::Stdio::from(stdin_reader.try_clone()?))
         .stdout(process::Stdio::null())
         .stderr(process::Stdio::null())
         .env(
@@ -2344,7 +2432,7 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         .spawn()
         .context("spawning receiver")?;
 
-    let mut stdin = std::io::BufWriter::new(child.stdin.take().context("child stdin missing")?);
+    let mut stdin = std::io::BufWriter::new(stdin_writer);
 
     // Two stack frames to include in the partial trace.
     let frame0 = StackFrame {
@@ -2390,7 +2478,7 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     // The accept loop below runs while the receiver is waiting.
 
     // The receiver times out ~500ms after the first line arrives, then uploads what it has.
-    let mut found_incomplete_report = false;
+    let mut report_stdin_flags = None;
     let mut found_timeout_log = false;
     let mut found_crash_frame = false;
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -2405,7 +2493,6 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
                     .set_nonblocking(false)
                     .context("making accepted stream blocking")?;
                 let body = read_http_request_body(&mut stream);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
                 if body.contains("receiver_issue:timeout") {
                     found_timeout_log = true;
                 }
@@ -2415,9 +2502,10 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
                 // The crash report telemetry carries is_crash:true; incomplete:true
                 // indicates the report was cut short by the timeout.
                 if body.contains("is_crash:true") && body.contains("incomplete:true") {
-                    found_incomplete_report = true;
+                    report_stdin_flags = Some(unsafe { libc::fcntl(stdin_fd, libc::F_GETFL) });
                 }
-                if found_incomplete_report && found_timeout_log && found_crash_frame {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                if report_stdin_flags.is_some() && found_timeout_log && found_crash_frame {
                     break;
                 }
             }
@@ -2435,9 +2523,14 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         "receiver should exit cleanly after timeout; got: {status:?}"
     );
     assert!(
-        found_incomplete_report,
+        report_stdin_flags.is_some(),
         "receiver should upload a partial crash report (incomplete=true) on timeout, \
          not silently drop everything it has collected"
+    );
+    assert_eq!(
+        report_stdin_flags,
+        Some(stdin_flags),
+        "stdin flags should be restored before the receiver uploads its report"
     );
     assert!(
         found_crash_frame,
@@ -3152,17 +3245,33 @@ fn extend_path<T: AsRef<Path>>(parent: &Path, path: T) -> PathBuf {
 #[cfg_attr(miri, ignore)]
 #[cfg(target_os = "linux")]
 fn test_crash_tracking_otel_thread_ctx() {
+    assert_otel_thread_contexts(BuildProfile::Release, false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_otel_thread_ctx_after_unwind_retry() {
+    assert_otel_thread_contexts(BuildProfile::Debug, true);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_otel_thread_contexts(profile: BuildProfile, force_unwind_retry: bool) {
     use bin_tests::modes::unix::test_022_otel_thread_ctx::{MAIN_SPAN_ID, MAIN_TRACE_ID};
 
-    let config = CrashTestConfig::new(
-        BuildProfile::Release,
-        TestMode::OtelThreadCtx,
-        CrashType::NullDeref,
-    );
+    let mut config = CrashTestConfig::new(profile, TestMode::OtelThreadCtx, CrashType::NullDeref);
+    if force_unwind_retry {
+        config = config
+            .with_env("DD_TEST_UNWIND_FROM_UCONTEXT", "1")
+            .with_env("DD_TEST_ZERO_UNWIND_IP", "1");
+    }
     let artifacts = StandardArtifacts::new(config.profile);
     let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
 
     let validator: ValidatorFn = Box::new(move |payload, _fixtures| {
+        if force_unwind_retry {
+            assert!(crashed_thread_frames(payload)?.is_empty());
+        }
         let contexts = payload["experimental"]["otel_thread_contexts"]
             .as_array()
             .expect("experimental.otel_thread_contexts should be an array");
@@ -3171,6 +3280,12 @@ fn test_crash_tracking_otel_thread_ctx() {
             "expected at least 3 OTel thread contexts (main + 2 workers), got {}",
             contexts.len()
         );
+        let tids: std::collections::HashSet<_> = contexts
+            .iter()
+            .map(|context| context["tid"].as_i64())
+            .collect();
+        assert!(!tids.contains(&None), "OTel contexts must have a TID");
+        assert_eq!(tids.len(), contexts.len(), "duplicate OTel thread contexts");
 
         // Find the crashing thread's context by trace_id.
         let main_ctx = contexts
@@ -3262,6 +3377,7 @@ fn test_crash_tracking_sidecar_otel_thread_ctx() {
     let crash_payload =
         bin_tests::validation::read_and_parse_crash_payload(&fixtures.crash_profile_path).unwrap();
 
+    assert_eq!(crash_payload["incomplete"], false);
     let contexts = crash_payload["experimental"]["otel_thread_contexts"]
         .as_array()
         .expect("experimental.otel_thread_contexts should be an array");

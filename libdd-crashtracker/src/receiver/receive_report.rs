@@ -609,7 +609,7 @@ pub(crate) async fn receive_report_from_stream(
 
     attach_additional_files(&mut builder, &config, access, &debug_logger)?;
 
-    // Collect threads within the remaining timeout and keep any results gathered before it ends.
+    // Keep any thread contexts gathered before the collection times out.
     // Skip this for restricted reports: libunwind opens mapped ELF/debug files without our path
     // checks, and a worker can replace those paths with aliases to host-held descriptors. The
     // crashing thread's stack supplied by the worker is retained.
@@ -836,17 +836,12 @@ fn collect_and_add_thread_contexts(
 
     let incomplete = match outcome {
         Ok(Ok(incomplete)) => incomplete,
-        Ok(Err(_ptrace_err)) => {
-            // A PtraceError::Stop/Detach propagated; the scoped thread exited,
-            // releasing kernel ptrace state. Treat as incomplete.
-            let _ = builder.with_counter("threads_incomplete".to_string(), 1);
+        Ok(Err(error)) => {
+            let _ = builder
+                .with_log_message(format!("Failed to collect thread contexts: {error}"), true);
             true
         }
-        Err(_panic) => {
-            // The scoped thread panicked. Treat as incomplete.
-            let _ = builder.with_counter("threads_incomplete".to_string(), 1);
-            true
-        }
+        Err(_) => true,
     };
 
     if incomplete {
