@@ -26,6 +26,8 @@ use crate::HttpClientError;
 
 /// Ensures the rustls default CryptoProvider is installed (ring for non-FIPS).
 /// In FIPS mode, the caller must install the FIPS provider before any TLS use.
+/// Installing a provider does not load certificates; it is safe to call for
+/// clients that will never negotiate TLS.
 #[cfg(feature = "https")]
 pub(crate) fn ensure_crypto_provider_initialized() {
     use std::sync::Once;
