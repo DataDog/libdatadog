@@ -9,12 +9,12 @@ use crate::request::{
     HttpHeader, HttpMethod, HttpRequest, bytes_arg, headers_arg, merge_headers, parts_arg, str_arg,
 };
 use crate::response::HttpResponse;
-use libdd_types_ffi::{CharSlice, Slice};
 use libdd_http_client::{
     HttpClient as InnerClient, HttpClientError as UpstreamError, HttpMethod as InnerMethod,
     HttpRequest as InnerRequest, RetryConfig,
 };
 use libdd_shared_runtime::{BlockingRuntime, ForkSafeRuntime};
+use libdd_types_ffi::{CharSlice, Slice};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;

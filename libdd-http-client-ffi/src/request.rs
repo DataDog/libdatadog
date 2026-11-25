@@ -3,9 +3,9 @@
 
 use crate::error::{HttpClientError, HttpClientErrorCode};
 use crate::gen_error;
+use libdd_http_client::MultipartPart as InnerPart;
 use libdd_types_ffi::slice::{AsBytes, ByteSlice};
 use libdd_types_ffi::{CharSlice, Slice};
-use libdd_http_client::MultipartPart as InnerPart;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]

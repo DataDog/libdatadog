@@ -8,10 +8,10 @@
 
 #![allow(dead_code)]
 
-use libdd_types_ffi::slice::{AsBytes, ByteSlice};
-use libdd_types_ffi::{CharSlice, Slice};
 use libdd_http_client_ffi::*;
 use libdd_shared_runtime::ForkSafeRuntime;
+use libdd_types_ffi::slice::{AsBytes, ByteSlice};
+use libdd_types_ffi::{CharSlice, Slice};
 use std::ffi::CStr;
 use std::net::{SocketAddr, TcpListener};
 use std::ptr::{NonNull, null_mut};

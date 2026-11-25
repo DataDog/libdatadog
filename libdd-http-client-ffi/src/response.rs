@@ -3,9 +3,9 @@
 
 use crate::catch_panic;
 use crate::request::{HttpHeader, str_arg};
+use libdd_http_client::HttpResponse as InnerResponse;
 use libdd_types_ffi::slice::ByteSlice;
 use libdd_types_ffi::{CharSlice, Slice};
-use libdd_http_client::HttpResponse as InnerResponse;
 use std::sync::OnceLock;
 
 /// Owns its data and does not depend on the client it came from.
