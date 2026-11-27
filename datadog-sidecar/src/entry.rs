@@ -125,7 +125,6 @@ where
     let connections = Arc::new(ConnectionActivity::default());
     let config = Config::get();
     let max_idle_linger_time = config.idle_linger_time;
-    crate::fd_limits::prepare_diagnostics();
 
     let idle_shutdown = tokio::spawn({
         let cancel = cancel.clone();

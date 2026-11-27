@@ -489,12 +489,28 @@ mod tests {
         "setup::thread_listener::tests::a_flush_cut_short_by_a_stalled_agent_stops_the_watchdog";
     const EARLY_FAILURE_TEST: &str =
         "setup::thread_listener::tests::an_early_startup_failure_clears_registration";
+    const FORKING_TEST: &str =
+        "setup::thread_listener::tests::a_thread_listener_leaves_no_fd_directory_to_forks";
 
     /// Reports to the test from its re-run process.
     fn say(line: &str) {
         let line = format!("{line}\n");
         // SAFETY: writes a live buffer to stdout, which needs no new descriptor.
         unsafe { libc::write(1, line.as_ptr().cast(), line.len()) };
+    }
+
+    /// The descriptor of this process reading /proc/`pid`/fd, if any.
+    fn fd_directory_of(pid: u32) -> Option<RawFd> {
+        // Listed first: the listing's own descriptor, which reads /proc/self/fd too, is closed by
+        // the time the others are probed.
+        let fds: Vec<RawFd> = std::fs::read_dir("/proc/self/fd")
+            .unwrap()
+            .filter_map(|fd| fd.ok()?.file_name().to_str()?.parse().ok())
+            .collect();
+        let directory = std::path::PathBuf::from(format!("/proc/{pid}/fd"));
+        fds.into_iter().find(|fd| {
+            std::fs::read_link(format!("/proc/self/fd/{fd}")).is_ok_and(|t| t == directory)
+        })
     }
 
     /// Re-runs `test` as the host of a listener, which reports READY once it has no descriptor
@@ -543,7 +559,10 @@ mod tests {
         let (result, status) = fail_the_listener_of(TEST, "closed=");
         assert_eq!(
             result.as_deref(),
-            Some("closed=true released=true fd_kept_in_forks=true restarted=true"),
+            Some(
+                "closed=true released=true fd_kept_in_forks=true restarted=true fd_breakdown=true \
+                 fd_directory_held=false"
+            ),
             "host status {status:?}"
         );
         assert_eq!(status.code(), Some(0), "the host process did not stay up");
@@ -552,6 +571,17 @@ mod tests {
     /// The re-run test process: a PHP-FPM master with a listener that runs out of descriptors.
     fn host_a_failing_listener() -> ! {
         let pid = std::process::id();
+        // Read back once the listener failed, for its report.
+        let log = std::env::temp_dir().join(format!("libdatadog-failing-listener.{pid}.log"));
+        // SAFETY: the test harness only waits for this test meanwhile, reading no environment.
+        unsafe {
+            std::env::set_var(
+                "_DD_DEBUG_SIDECAR_LOG_METHOD",
+                format!("file://{}", log.display()),
+            );
+            std::env::set_var("_DD_DEBUG_SIDECAR_LOG_LEVEL", "error");
+        }
+        crate::log::enable_logging().unwrap();
         let config = crate::config::FromEnv::config();
         MasterListener::start(config.clone()).unwrap();
         let listener_fd = MASTER_LISTENER
@@ -603,6 +633,13 @@ mod tests {
         );
 
         let released = !MasterListener::is_active();
+        // No slot was free before the listener closed: the counts come from a directory opened
+        // after, and closed again.
+        let report = std::fs::read_to_string(&log).unwrap_or_default();
+        let _ = std::fs::remove_file(&log);
+        let fd_breakdown =
+            report.contains("Failed to accept worker connection") && report.contains("(memfd=");
+        let fd_directory_held = fd_directory_of(pid).is_some();
         // The number of the closed listener, now another file.
         let file = std::fs::File::open("/dev/null").unwrap();
         // SAFETY: the old number is free; dup2 makes it refer to /dev/null.
@@ -630,9 +667,59 @@ mod tests {
         let restarted = MasterListener::start(config).is_ok();
         say(&format!(
             "closed={closed} released={released} fd_kept_in_forks={fd_kept_in_forks} \
-             restarted={restarted}"
+             restarted={restarted} fd_breakdown={fd_breakdown} \
+             fd_directory_held={fd_directory_held}"
         ));
         // Bypass the test harness, and any listener thread left.
+        unsafe { libc::_exit(0) }
+    }
+
+    /// A PHP-FPM master, often root, forks its workers while its listener serves: they must not
+    /// inherit a descriptor reading its /proc/self/fd.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_thread_listener_leaves_no_fd_directory_to_forks() {
+        if is_rerun(FORKING_TEST) {
+            host_a_forking_listener();
+        }
+        let output = rerun(FORKING_TEST)
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        let output = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(
+            output.lines().find(|line| line.starts_with("held=")),
+            Some("held=None inherited=false"),
+            "host output: {output}"
+        );
+    }
+
+    /// The re-run test process: a PHP-FPM master forking a worker while its listener serves.
+    fn host_a_forking_listener() -> ! {
+        let pid = std::process::id();
+        MasterListener::start(crate::config::FromEnv::config()).unwrap();
+        let mut transport = connect_to_master(pid as i32).unwrap();
+        transport
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        // Served: main_loop is past its startup.
+        crate::service::blocking::ping(&mut transport).unwrap();
+        let held = fd_directory_of(pid);
+        // SAFETY: the forked child only clears the inherited state, probes and leaves.
+        let inherited = match unsafe { libc::fork() } {
+            0 => unsafe {
+                let _ = MasterListener::clear_inherited_state();
+                libc::_exit(i32::from(fd_directory_of(pid).is_some()))
+            },
+            child => {
+                let mut status = 0;
+                // SAFETY: waits for our own child.
+                unsafe { libc::waitpid(child, &mut status, 0) };
+                !(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0)
+            }
+        };
+        say(&format!("held={held:?} inherited={inherited}"));
+        // Bypass the test harness, and the listener thread.
         unsafe { libc::_exit(0) }
     }
 
