@@ -204,6 +204,72 @@ test("keeps a poll result queued when its output does not fit", () => {
   reactor.call("rc_close", client)
 })
 
+test("refreshes the Agent assignment when interests change at a stable version", () => {
+  const reactor = new Reactor()
+  const client = reactor.open()
+  const first = assignment(1n, Buffer.from("{}"))
+  const addedPath = "datadog/2/FFE_FLAGS/flags/config"
+  const targets = JSON.parse(Buffer.from(first.targets, "base64"))
+  targets.signed.targets[addedPath] = targets.signed.targets[path]
+  first.targets = Buffer.from(JSON.stringify(targets)).toString("base64")
+  const { batch } = reactor.poll(client, first)
+  const receipt = reactor.call("rc_view_file", batch, 0, 0)
+  assert.equal(reactor.call("rc_apply", client, receipt, 2, 0), 1)
+  reactor.call("rc_free", receipt)
+  reactor.call("rc_view_release", batch)
+  assert.equal(reactor.poll(client, {}, 204).request.client.state.targets_version, 1)
+
+  const setProducts = products => reactor.withJson({ ...options.interest, products },
+    input => reactor.call("rc_set_interest", client, input))
+  setProducts(["FFE_FLAGS", "APM_TRACING"])
+  const unanswered = reactor.poll(client, {}, 204).request.client.state
+  assert.equal(unanswered.targets_version, 0)
+  assert.equal(unanswered.config_states[0].apply_state, 2)
+
+  const updated = structuredClone(first)
+  updated.client_configs.push(addedPath)
+  updated.target_files = [{ ...updated.target_files[0], path: addedPath }]
+  const delivery = reactor.poll(client, updated)
+  assert.equal(delivery.request.client.state.targets_version, 0)
+  const change = reactor.json("rc_view_describe", delivery.batch)
+  assert.deepEqual(change.records.map(record => record.file.path), [addedPath])
+  reactor.call("rc_view_release", delivery.batch)
+
+  setProducts(["APM_TRACING", "FFE_FLAGS"])
+  assert.equal(reactor.poll(client, {}, 204).request.client.state.targets_version, 1)
+  setProducts([])
+  const withdrawn = reactor.poll(client, { ...first, client_configs: [], target_files: [] })
+  assert.equal(withdrawn.request.client.state.targets_version, 0)
+  const removals = reactor.json("rc_view_describe", withdrawn.batch)
+  assert.deepEqual(removals.records.map(record => record.file.path).sort(), [path, addedPath].sort())
+  assert.ok(removals.records.every(record => record.kind === "remove"))
+  reactor.call("rc_view_release", withdrawn.batch)
+  assert.equal(reactor.poll(client, {}, 204).request.client.state.targets_version, 1)
+  reactor.call("rc_close", client)
+})
+
+test("requests the same targets version again after an expired Agent assignment", () => {
+  const reactor = new Reactor()
+  const client = reactor.open()
+  const current = assignment(1n, Buffer.from("{}"))
+  reactor.call("rc_view_release", reactor.poll(client, current).batch)
+  reactor.withJson({ ...options.interest, products: ["APM_TRACING", "FFE_FLAGS"] },
+    input => reactor.call("rc_set_interest", client, input))
+
+  const expired = reactor.poll(client, { config_status: 1 })
+  assert.equal(expired.request.client.state.targets_version, 0)
+  const withdrawn = reactor.json("rc_view_describe", expired.batch)
+  assert.equal(withdrawn.records[0].kind, "remove")
+  reactor.call("rc_view_release", expired.batch)
+
+  const restored = reactor.poll(client, current)
+  assert.equal(restored.request.client.state.targets_version, 0)
+  assert.deepEqual(reactor.file(restored.batch), Buffer.from("{}"))
+  reactor.call("rc_view_release", restored.batch)
+  assert.equal(reactor.poll(client, {}, 204).request.client.state.targets_version, 1)
+  reactor.call("rc_close", client)
+})
+
 test("maps numeric capability indices to the same request bits as names", () => {
   const reactor = new Reactor()
   const client = reactor.open({

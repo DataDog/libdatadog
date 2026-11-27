@@ -38,6 +38,10 @@ The client sends complete receipt diagnostics when the encoded request fits in t
 
 Set interests when opening a client or with `rc_set_interest`. Use `capabilities` for capability names. If the tracer already has a bitset, pass its set bit positions as `capabilityIndices` instead. Unknown indices or a request with both nonempty lists are errors.
 
+On Agent transport, a changed product set refreshes the assignment at its current targets version. Existing files and receipts remain available while the session waits for the refreshed assignment.
+
+When the Agent reports an expired assignment, the session withdraws it and requests a new assignment on the next poll.
+
 Use `rc_cancel` to stop a pending poll without destroying the session. Drain cancellation events and read the cancelled result before restarting. When closing a client, stop its host work before releasing the guest client with `rc_close`.
 
 ## Target changes

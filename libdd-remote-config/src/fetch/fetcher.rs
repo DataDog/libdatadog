@@ -456,6 +456,7 @@ pub struct ConfigFetcher<S: FileStorage, C: HttpClientCapability + SleepCapabili
 pub struct ConfigClientState {
     opaque_backend_state: Vec<u8>,
     last_config_paths: HashSet<RemoteConfigPath>,
+    confirmed_agent_products: Vec<RemoteConfigProduct>,
     targets_version: u64,
     root_version: u64,
     last_error: Option<String>,
@@ -471,6 +472,7 @@ impl Default for ConfigClientState {
         ConfigClientState {
             opaque_backend_state: vec![],
             last_config_paths: Default::default(),
+            confirmed_agent_products: vec![],
             targets_version: 0,
             root_version: 1,
             last_error: None,
@@ -592,6 +594,7 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         product_capabilities: &ConfigProductCapabilities,
         client_id: &str,
         client_state: &ConfigClientState,
+        targets_version: u64,
     ) -> ClientGetConfigsRequest {
         let Target {
             service,
@@ -624,7 +627,7 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
             client: Some(libdd_trace_protobuf::remoteconfig::Client {
                 state: Some(ClientState {
                     root_version: client_state.root_version,
-                    targets_version: client_state.targets_version,
+                    targets_version,
                     config_states,
                     has_error: client_state.last_error.is_some(),
                     error: client_state.last_error.clone().unwrap_or_default(),
@@ -754,6 +757,7 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
                 self.state.target_files_by_path.lock_or_panic().clear();
             }
             client_state.last_config_paths.clear();
+            client_state.targets_version = 0;
             return Ok(Some(vec![]));
         }
 
@@ -1027,15 +1031,34 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         client_id: &str,
         client_state: &mut ConfigClientState,
     ) -> anyhow::Result<Option<Vec<Arc<S::StoredFile>>>> {
+        let products = &product_capabilities.products;
+        let confirmed = &client_state.confirmed_agent_products;
+        let refresh_agent_assignment = matches!(self.mode, FetcherMode::Agent(_))
+            && products != confirmed
+            && (products.iter().any(|product| !confirmed.contains(product))
+                || confirmed.iter().any(|product| !products.contains(product)));
+        // The Agent checks the advertised version before it computes the matching assignment.
+        let targets_version = if refresh_agent_assignment {
+            0
+        } else {
+            client_state.targets_version
+        };
         let config_req = self.build_config_request(
             runtime_id,
             target,
             product_capabilities,
             client_id,
             &*client_state,
+            targets_version,
         );
         match &mut self.mode {
-            FetcherMode::Agent(_) => self.fetch_agent(config_req, target, client_state).await,
+            FetcherMode::Agent(_) => {
+                let result = self.fetch_agent(config_req, target, client_state).await;
+                if refresh_agent_assignment && matches!(&result, Ok(Some(_))) {
+                    client_state.confirmed_agent_products.clone_from(products);
+                }
+                result
+            }
             #[cfg(feature = "agentless-custom-transport")]
             FetcherMode::Agentless(agentless_fetcher) => {
                 #[allow(clippy::expect_used)]
