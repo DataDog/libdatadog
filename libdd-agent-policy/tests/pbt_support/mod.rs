@@ -3,17 +3,15 @@
 
 //! Shared support for the property-based test files of both PBT phases:
 //!
-//! * the T4 suites (design-doc invariants I-1, I-2, I-4, section 8.2): an
-//!   event-spec model over a small tool/target alphabet, a deterministic
-//!   timestamp layout derived strictly from per-event millisecond deltas
-//!   (zero-delta bursts included), the extra temporal policies beyond the
-//!   demo set, and engine-driving helpers;
-//! * the T5 suites (invariants I-5, I-6, I-7): the differential-Oracle
-//!   policy variants (a single policy combining the trifecta exfiltration
-//!   rule and the approval-bound refund rule, in a permissive and a
-//!   restrictive hot-reload variant), the small identifier universes the
-//!   generators draw from, and a clock-delta generator biased toward the
-//!   temporal-window and idle-TTL boundaries.
+//! * the T4 suites (design-doc invariants I-1, I-2, I-4, section 8.2): an event-spec model over a
+//!   small tool/target alphabet, a deterministic timestamp layout derived strictly from per-event
+//!   millisecond deltas (zero-delta bursts included), the extra temporal policies beyond the demo
+//!   set, and engine-driving helpers;
+//! * the T5 suites (invariants I-5, I-6, I-7): the differential-Oracle policy variants (a single
+//!   policy combining the trifecta exfiltration rule and the approval-bound refund rule, in a
+//!   permissive and a restrictive hot-reload variant), the small identifier universes the
+//!   generators draw from, and a clock-delta generator biased toward the temporal-window and
+//!   idle-TTL boundaries.
 //!
 //! Timestamp model: every generated event carries its own `dt_ms`; a
 //! layout walk accumulates those deltas in feeding order, so each event
