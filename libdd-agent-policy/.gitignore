@@ -1,3 +1,4 @@
 # Ephyra PBT artifacts: per-property counterexample regressions and
-# observation traces (written on failure; never committed).
+# observation traces saved under .ephyra/ on failure — local debugging
+# artifacts, never committed fixtures.
 .ephyra/
