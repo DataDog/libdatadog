@@ -430,32 +430,32 @@ impl Client {
             .cloned())
     }
 
-    pub fn apply(&self, file: &AssignedFile, state: ConfigApplyState) -> Result<bool> {
+    pub fn apply(&self, file: &AssignedFile, state: Option<ConfigApplyState>) -> Result<bool> {
         Ok(self.apply_many([(file, state)])? != 0)
     }
 
     pub fn apply_many<'file>(
         &self,
-        files: impl IntoIterator<Item = (&'file AssignedFile, ConfigApplyState)>,
+        files: impl IntoIterator<Item = (&'file AssignedFile, Option<ConfigApplyState>)>,
     ) -> Result<usize> {
         self.count_applied(|session| {
             files
                 .into_iter()
-                .filter_map(|(file, state)| session.complete(file, state).then_some(()))
+                .filter_map(|(file, state)| session.complete_receipt(file, state).then_some(()))
                 .count()
         })
     }
 
     pub fn apply_receipts(
         &self,
-        receipts: impl IntoIterator<Item = (String, u64, ConfigApplyState)>,
+        receipts: impl IntoIterator<Item = (String, u64, Option<ConfigApplyState>)>,
     ) -> Result<usize> {
         self.count_applied(|session| {
             receipts
                 .into_iter()
                 .filter_map(|(path, generation, state)| {
                     session
-                        .complete_observed(&path, generation, state)
+                        .complete_observed_receipt(&path, generation, state)
                         .then_some(())
                 })
                 .count()

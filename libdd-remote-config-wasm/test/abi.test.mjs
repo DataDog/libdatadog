@@ -336,6 +336,27 @@ test("distinguishes readiness from no change and retains revisions through memor
   }
 })
 
+test("reports an explicit unknown outcome separately from a pending file", () => {
+  const reactor = new Reactor()
+  const client = reactor.open()
+  const { batch } = reactor.poll(client, assignment(1n, Buffer.from("latest")))
+  const receipt = reactor.call("rc_view_file", batch, 0, 0)
+  reactor.call("rc_view_release", batch)
+
+  const status = () => reactor.poll(client, {}).request.client.state.config_states[0]
+  assert.equal(status().apply_state, 1)
+  reactor.withJson("could not apply", message => {
+    assert.equal(reactor.call("rc_apply", client, receipt, 3, message), 1)
+  })
+  assert.equal(status().apply_state, 3)
+  assert.equal(reactor.call("rc_apply", client, receipt, 0, 0), 1)
+  const unknown = status()
+  assert.equal(unknown.apply_state, 0)
+  assert.equal(unknown.apply_error ?? "", "")
+  reactor.call("rc_free", receipt)
+  reactor.call("rc_close", client)
+})
+
 test("completes deferred raw receipts without holding file or view handles", () => {
   const reactor = new Reactor()
   const client = reactor.open()
@@ -374,6 +395,9 @@ test("completes deferred raw receipts without holding file or view handles", () 
   observe(client, combined)
   assert.equal(complete(original, 3), 1)
   assert.equal(status(client).apply_error, "rejected ✕")
+  assert.equal(complete(original, 0), 1)
+  assert.equal(status(client).apply_state, 0)
+  assert.equal(status(client).apply_error ?? "", "")
 
   const replacement = observe(client, second)
   assert.equal(complete(original), 0)

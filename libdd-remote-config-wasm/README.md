@@ -62,9 +62,11 @@ The current payload handle from `rc_view_file` is also the application receipt. 
 
 Call `rc_apply` with the receipt after the product applies the configuration. The export accepts a current receipt and returns `0` for a stale receipt. A removed or previous revision cannot report an outcome. Release the receipt with `rc_free` when application ends.
 
+Raw receipts accept `0` (unknown), `1` (unacknowledged), `2` (acknowledged), and `3` (error). A new assignment starts unacknowledged. Use unknown when the product has no apply result to report.
+
 If the reactor exports `rc_apply_receipts`, raw consumers can report deferred outcomes without keeping a view or payload handle. Keep the raw descriptor’s `receiptOwner` and decimal string `generation` with each observed upsert or snapshot path. Release the payload once the consumer has read it. Keep receipts in the reactor that issued them; watch descriptors do not issue raw receipts.
 
-Between polls, pass a JSON buffer such as `{"receiptOwner":2,"outcomes":[{"path":"...","generation":"1","state":2}]}` to `rc_apply_receipts(client, plan)`. The states are `1` (unacknowledged), `2` (acknowledged), and `3` (error, with an optional `message`). Release the plan buffer after the call. Invalid states or generation encodings reject the plan before any outcome is recorded. The return value counts outcomes recorded for paths still assigned to the same revision and not owned by a watch. Replaced, removed, retargeted, and foreign-client receipts do not count.
+Between polls, pass a JSON buffer such as `{"receiptOwner":2,"outcomes":[{"path":"...","generation":"1","state":2}]}` to `rc_apply_receipts(client, plan)`. The error state accepts an optional `message`. Release the plan buffer after the call. Invalid states or generation encodings reject the plan before any outcome is recorded. The return value counts outcomes recorded for paths still assigned to the same revision and not owned by a watch. Replaced, removed, retargeted, and foreign-client receipts do not count.
 
 Use `rc_apply_plan(client, view, plan)` to complete a group of upserts in one call. The plan starts with one outcome byte: `0` (applied), `1` (retained), or `2` (failed). A failed outcome is followed by a diagnostic. After the outcome, repeat these fields until the end of the buffer:
 

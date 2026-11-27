@@ -122,7 +122,7 @@ impl<S> StoredTargetFile<S> {
         {
             self.handle = handle;
             self.state.version = version;
-            set_apply_state(&mut self.state, ConfigApplyState::Unacknowledged);
+            set_apply_state(&mut self.state, Some(ConfigApplyState::Unacknowledged));
             self.meta.hashes = hashes.into_iter().collect();
         }
     }
@@ -282,7 +282,7 @@ impl<S, C: HttpClientCapability + SleepCapability> ConfigFetcherState<S, C> {
     /// Sets the apply state on a stored file.
     pub fn set_config_state(&self, file: &RemoteConfigPath, state: ConfigApplyState) {
         if let Some(target_file) = self.target_files_by_path.lock_or_panic().get_mut(file) {
-            set_apply_state(&mut target_file.state, state);
+            set_apply_state(&mut target_file.state, Some(state));
         }
     }
 
@@ -300,7 +300,7 @@ impl<S, C: HttpClientCapability + SleepCapability> ConfigFetcherState<S, C> {
             .get_mut(&file.refcount().path)
             && std::ptr::eq(Arc::as_ptr(&target_file.handle), file)
         {
-            set_apply_state(&mut target_file.state, state);
+            set_apply_state(&mut target_file.state, Some(state));
         }
     }
 
@@ -418,17 +418,21 @@ fn encode_agent_request(
     Ok(bytes::Bytes::from(output.bytes))
 }
 
-fn set_apply_state(target: &mut ConfigState, state: ConfigApplyState) {
+fn set_apply_state(target: &mut ConfigState, state: Option<ConfigApplyState>) {
     match state {
-        ConfigApplyState::Unacknowledged => {
+        None => {
+            target.apply_state = 0;
+            target.apply_error = String::new();
+        }
+        Some(ConfigApplyState::Unacknowledged) => {
             target.apply_state = 1;
             target.apply_error = "".to_string();
         }
-        ConfigApplyState::Acknowledged => {
+        Some(ConfigApplyState::Acknowledged) => {
             target.apply_state = 2;
             target.apply_error = "".to_string();
         }
-        ConfigApplyState::Error(error) => {
+        Some(ConfigApplyState::Error(error)) => {
             target.apply_state = 3;
             target.apply_error = error;
         }
@@ -550,7 +554,7 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         &self,
         path: &RemoteConfigPath,
         revision: &Arc<S::StoredFile>,
-        state: ConfigApplyState,
+        state: Option<ConfigApplyState>,
     ) -> bool {
         let mut files = self.state.target_files_by_path.lock_or_panic();
         if let Some(file) = files.get_mut(path)
@@ -572,7 +576,7 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         client_state.opaque_backend_state.clear();
         client_state.last_error = None;
         for file in self.state.target_files_by_path.lock_or_panic().values_mut() {
-            set_apply_state(&mut file.state, ConfigApplyState::Unacknowledged);
+            set_apply_state(&mut file.state, Some(ConfigApplyState::Unacknowledged));
         }
     }
 

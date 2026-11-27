@@ -515,11 +515,15 @@ pub fn rc_view_release(view: i32) -> i32 {
     })
 }
 
-fn apply_state(state: i32, message: impl FnOnce() -> Result<String>) -> Result<ConfigApplyState> {
+fn apply_state(
+    state: i32,
+    message: impl FnOnce() -> Result<String>,
+) -> Result<Option<ConfigApplyState>> {
     Ok(match state {
-        1 => ConfigApplyState::Unacknowledged,
-        2 => ConfigApplyState::Acknowledged,
-        3 => ConfigApplyState::Error(message()?),
+        0 => None,
+        1 => Some(ConfigApplyState::Unacknowledged),
+        2 => Some(ConfigApplyState::Acknowledged),
+        3 => Some(ConfigApplyState::Error(message()?)),
         _ => bail!("invalid apply state"),
     })
 }
@@ -562,7 +566,7 @@ pub fn rc_apply_plan(client: i32, view: i32, plan: i32) -> i32 {
             let state = error.map_or(ConfigApplyState::Acknowledged, |error| {
                 ConfigApplyState::Error(error.to_owned())
             });
-            (file, state)
+            (file, Some(state))
         });
         Ok(i32::try_from(client.apply_many(states)?)?)
     })

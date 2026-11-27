@@ -767,12 +767,28 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
 
     /// Completes the exact assignment that produced `file`. Returns false for stale receipts.
     pub fn complete(&self, file: &AssignedFile, state: ConfigApplyState) -> bool {
+        self.complete_receipt(file, Some(state))
+    }
+
+    /// Completes a raw receipt. Use `None` for an explicit unknown outcome.
+    pub fn complete_receipt(&self, file: &AssignedFile, state: Option<ConfigApplyState>) -> bool {
         self.current_file(file) && self.complete_raw(file, state)
     }
 
     /// Completes a raw revision observed at `generation`, without retaining its payload.
     /// Call this on the session that delivered the observation.
     pub fn complete_observed(&self, path: &str, generation: u64, state: ConfigApplyState) -> bool {
+        self.complete_observed_receipt(path, generation, Some(state))
+    }
+
+    /// Completes a raw receipt on the session that delivered the observation.
+    /// Use `None` for an explicit unknown outcome.
+    pub fn complete_observed_receipt(
+        &self,
+        path: &str,
+        generation: u64,
+        state: Option<ConfigApplyState>,
+    ) -> bool {
         let Some(desired) = self
             .desired
             .as_ref()
@@ -804,7 +820,7 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
     }
 
     fn complete_current(&self, file: &AssignedFile, state: ConfigApplyState) -> bool {
-        self.current_file(file) && self.complete_file(file, state)
+        self.current_file(file) && self.complete_file(file, Some(state))
     }
 
     fn current_file(&self, file: &AssignedFile) -> bool {
@@ -814,12 +830,12 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
             .is_some_and(|current| std::ptr::eq(current.as_ref(), file))
     }
 
-    fn complete_raw(&self, file: &AssignedFile, state: ConfigApplyState) -> bool {
+    fn complete_raw(&self, file: &AssignedFile, state: Option<ConfigApplyState>) -> bool {
         !self.watches.entries.values().any(|watch| watch.owns(file))
             && self.complete_file(file, state)
     }
 
-    fn complete_file(&self, file: &AssignedFile, state: ConfigApplyState) -> bool {
+    fn complete_file(&self, file: &AssignedFile, state: Option<ConfigApplyState>) -> bool {
         self.fetcher
             .fetcher
             .complete_file(file.path(), &file.revision, state)
