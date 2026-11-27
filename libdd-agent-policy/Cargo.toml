@@ -1,0 +1,50 @@
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "libdd-agent-policy"
+version = "1.0.0"
+rust-version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-agent-policy"
+repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-agent-policy"
+description = "Stateful Dogwood policy engine for AI agents: session-scoped temporal authorization over inference and MCP tool traffic"
+
+[lib]
+bench = false
+
+[dependencies]
+dogwood-language = { workspace = true }
+arc-swap = { workspace = true }
+serde = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
+regex = { workspace = true, features = ["std", "unicode"] }
+thiserror = { workspace = true, features = ["std"] }
+sha2 = { workspace = true, features = ["std"] }
+tracing = { workspace = true, optional = true }
+# Async file watcher support (used by `watcher`); enabling the feature pulls
+# in the minimal Tokio surface the poll loop needs.
+tokio = { workspace = true, optional = true, features = [
+    "rt",
+    "time",
+    "sync",
+    "fs",
+    "macros",
+] }
+
+[dev-dependencies]
+# Local-only absolute-path dev-dependency for Ephyra property-based testing.
+# It cannot inherit from [workspace.dependencies] because it lives outside
+# this repository.
+# allow(workspace-deps): local-only absolute-path dev-dependency for Ephyra PBT
+ephyra = { path = "/home/bits/go/src/github.com/DataDog/ephyra/crates/ephyra" }
+tempfile = { workspace = true }
+
+[features]
+default = []
+# Structured `tracing` instrumentation of the engine.
+tracing = ["dep:tracing"]
+# Tokio-based async policy-file watcher (wired up by the watcher task).
+watcher-tokio = ["dep:tokio", "tracing"]

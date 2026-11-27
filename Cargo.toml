@@ -10,6 +10,7 @@ members = [
   "libdd-gotter",
   "libdd-profiling-heap-gotter",
   "libdd-profiling-heap-gotter-ffi",
+  "libdd-agent-policy",
   "libdd-ai-usage",
   "libdd-ai-usage-ffi",
   "libdd-crashtracker",
@@ -103,6 +104,14 @@ ignored = [
   # Self dev-dependencies enable optional features in their own tests.
   "libdd-profiling-protobuf",
   "libdd-tinybytes",
+  # Intentionally pre-wired in libdd-agent-policy for the follow-up tasks
+  # (T2 providers, T3 watcher); they carry no code yet by design.
+  "regex",
+  "serde",
+  "sha2",
+  "tempfile",
+  "tokio",
+  "tracing",
 ]
 
 # These are used by many packages, but not all. For instance, the sidecar and
@@ -180,6 +189,7 @@ cxx = { version = "1.0", default-features = false }
 cxx-build = { version = "1.0", default-features = false }
 derive_more = { version = "2.0.0", default-features = false }
 duplicate = { version = "2.0.1", default-features = false }
+dogwood-language = { version = "=1.1.0", default-features = false }
 either = { version = "1.13.0", default-features = false }
 elf = { version = "0.7", default-features = false }
 embedded-io = { version = "0.6", default-features = false }
