@@ -129,6 +129,14 @@ pub enum PolicyError {
     /// keeps running under its previous state rather than unwinding.
     #[error("session store lock poisoned")]
     LockPoisoned,
+    /// A required configuration value is missing or empty (e.g.
+    /// `DD_AGENT_POLICY_FILE` for
+    /// [`WatcherConfig::from_env`](crate::watcher::WatcherConfig::from_env)).
+    #[error("missing configuration: {detail}")]
+    MissingConfig {
+        /// What was missing.
+        detail: String,
+    },
     /// An I/O failure (policy file read, socket, ...).
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
