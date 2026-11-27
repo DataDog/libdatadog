@@ -1,0 +1,3 @@
+# Ephyra saves failing-input regressions under .ephyra/; they are local
+# debugging artifacts, never committed fixtures.
+.ephyra/
