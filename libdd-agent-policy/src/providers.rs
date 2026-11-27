@@ -31,32 +31,22 @@ use regex::RegexBuilder;
 use serde_json::Value;
 
 use crate::PolicyError;
+use crate::limits::MAX_COMPILED_PATTERN_BYTES;
+use crate::limits::MAX_CUSTOM_PATTERNS;
 use crate::limits::MAX_FIELD_BYTES;
 use crate::limits::MAX_IDENTIFIER_BYTES;
 use crate::limits::MAX_JSON_FIELD_DEPTH;
 use crate::limits::MAX_JSON_NODES_VISITED;
 use crate::limits::MAX_JSON_RPC_BODY_BYTES;
+use crate::limits::MAX_PATTERN_SOURCE_BYTES;
 use crate::limits::MAX_PII_SCAN_BYTES;
+use crate::limits::MAX_TOOL_ARG_ENTRIES;
 use crate::schema::AgentEvent;
 use crate::schema::truncate_utf8;
 
 // ---------------------------------------------------------------------------
 // PII scanner
 // ---------------------------------------------------------------------------
-
-/// Maximum size of one pattern's source text (built-in or user-supplied).
-const MAX_PATTERN_SOURCE_BYTES: usize = 8 * 1024;
-
-/// Maximum compiled-program size of one pattern, in bytes (the regex crate's
-/// own default is the same order of magnitude; made explicit here so the
-/// bound is deliberate rather than inherited).
-const MAX_COMPILED_PATTERN_BYTES: usize = 10 * 1024 * 1024;
-
-/// Maximum number of user-supplied custom patterns per scanner.
-const MAX_CUSTOM_PATTERNS: usize = 32;
-
-/// Maximum number of flattened argument entries retained in [`ToolArgs`].
-const MAX_TOOL_ARG_ENTRIES: usize = 64;
 
 /// One local information provider: a named, bounded, pure computation over
 /// captured text.

@@ -59,6 +59,22 @@ pub const WATCHER_POLL_INTERVAL_MS: u64 = 250;
 /// Maximum number of bytes scanned by local PII heuristics per field.
 pub const MAX_PII_SCAN_BYTES: usize = 64 * 1024;
 
+/// Maximum size of one PII pattern's source text (built-in or
+/// user-supplied).
+pub const MAX_PATTERN_SOURCE_BYTES: usize = 8 * 1024;
+
+/// Maximum compiled-program size of one PII pattern, in bytes (the regex
+/// crate's own default is the same order of magnitude; made explicit here so
+/// the bound is deliberate rather than inherited).
+pub const MAX_COMPILED_PATTERN_BYTES: usize = 10 * 1024 * 1024;
+
+/// Maximum number of user-supplied custom PII patterns per scanner.
+pub const MAX_CUSTOM_PATTERNS: usize = 32;
+
+/// Maximum number of flattened tool-argument entries retained in
+/// [`ToolArgs`](crate::providers::ToolArgs).
+pub const MAX_TOOL_ARG_ENTRIES: usize = 64;
+
 // Compile-time sanity checks: a silent typo in one of the constants above
 // would otherwise only surface as a runtime surprise. These run at every
 // compile of this crate.
@@ -106,6 +122,22 @@ const _: () = assert!(
 const _: () = assert!(
     MAX_PII_SCAN_BYTES > 0,
     "MAX_PII_SCAN_BYTES must be positive"
+);
+const _: () = assert!(
+    MAX_PATTERN_SOURCE_BYTES > 0,
+    "MAX_PATTERN_SOURCE_BYTES must be positive"
+);
+const _: () = assert!(
+    MAX_COMPILED_PATTERN_BYTES >= MAX_PATTERN_SOURCE_BYTES,
+    "a compiled pattern program must be allowed to dwarf its source"
+);
+const _: () = assert!(
+    MAX_CUSTOM_PATTERNS > 0,
+    "MAX_CUSTOM_PATTERNS must be positive"
+);
+const _: () = assert!(
+    MAX_TOOL_ARG_ENTRIES > 0,
+    "MAX_TOOL_ARG_ENTRIES must be positive"
 );
 
 #[cfg(test)]
