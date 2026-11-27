@@ -144,4 +144,41 @@ pub enum PolicyError {
     /// than wrapping.
     #[error("policy version overflow")]
     VersionOverflow,
+    /// A PII scanner pattern (built-in or user-supplied) failed to compile.
+    #[error("regex pattern compile error: {detail}")]
+    PatternCompile {
+        /// The regex crate's rendered error.
+        detail: String,
+    },
+    /// A pattern source exceeded the per-pattern size cap.
+    #[error("regex pattern source is {len} bytes, over the {max}-byte limit")]
+    PatternTooLarge {
+        /// The actual source size.
+        len: usize,
+        /// The enforced bound.
+        max: usize,
+    },
+    /// More user-supplied PII patterns were registered than allowed.
+    #[error("{count} custom patterns given, over the {max}-pattern limit")]
+    TooManyPatterns {
+        /// The actual pattern count.
+        count: usize,
+        /// The enforced bound.
+        max: usize,
+    },
+    /// A JSON-RPC / tool-arguments body exceeded
+    /// [`MAX_JSON_RPC_BODY_BYTES`](limits::MAX_JSON_RPC_BODY_BYTES).
+    #[error("json body is {len} bytes, over the {max}-byte limit")]
+    JsonBodyTooLarge {
+        /// The actual body size.
+        len: usize,
+        /// The enforced bound.
+        max: usize,
+    },
+    /// A JSON body failed to parse.
+    #[error("invalid json: {detail}")]
+    InvalidJson {
+        /// The rendered parse error.
+        detail: String,
+    },
 }
