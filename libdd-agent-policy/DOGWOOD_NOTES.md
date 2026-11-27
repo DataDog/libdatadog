@@ -8,10 +8,11 @@ or writing `.dw` policies.
 
 ## ⚠️ Toolchain requirement
 
-`dogwood-language` 1.1.0 uses `if let` **match guards** (`src/informalize.rs`),
-which do **not** compile on the workspace-pinned Rust 1.91.1 (verified: fails
-on 1.91.1 and 1.92.0, passes on 1.95.0 and 1.97.1). Build/test this crate
-with `cargo +1.97.1 ...` until the workspace toolchain is bumped. Also note:
+The workspace `rust-toolchain.toml` pins Rust **1.97.1** (bumped from 1.91.1
+for this local demo branch): `dogwood-language` 1.1.0 uses `if let`
+**match guards** (`src/informalize.rs`), which do **not** compile on
+1.91.1 (verified: fails on 1.91.1 and 1.92.0, passes on 1.95.0 and 1.97.1).
+Plain `cargo` now uses 1.97.1. Also note:
 Cargo resolves `dogwood-syntax` to the **incompatible** 1.2.0 by default; the
 lock pins it to 1.1.0 (`cargo update -p dogwood-syntax --precise 1.1.0`).
 Do not regenerate the lock without re-pinning.
