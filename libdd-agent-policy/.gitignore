@@ -1,0 +1,3 @@
+# Ephyra PBT artifacts: per-property counterexample regressions and
+# observation traces (written on failure; never committed).
+.ephyra/
