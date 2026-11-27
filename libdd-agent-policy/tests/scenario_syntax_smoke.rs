@@ -9,10 +9,26 @@
 
 mod common;
 
+use std::sync::Arc;
+
 use common::{advance_secs, engine, fake_clock, ids, tool_call, tool_result};
 
-use libdd_agent_policy::engine::{Decision, Outcome};
+use libdd_agent_policy::engine::{Decision, EngineConfig, FakeClock, Outcome, PolicyEngine};
 use libdd_agent_policy::schema::ServerId;
+
+/// An engine over `policy` whose sessions outlive the longest temporal
+/// window under test (1 hour). The default 30-minute idle TTL would evict
+/// the session before a 1h window can expire, so the expiry assertions
+/// below would pass on eviction rather than on the temporal window itself
+/// (T6 report, residual risk 1). Raising the TTL here — never the engine
+/// default — keeps those assertions honest.
+fn engine_long_idle_ttl(policy: &str, clock: Arc<FakeClock>) -> PolicyEngine {
+    let config = EngineConfig {
+        idle_ttl_ms: 10 * 60 * 60 * 1000,
+        ..EngineConfig::default()
+    };
+    PolicyEngine::new(policy, config, clock).expect("policy compiles")
+}
 
 /// Scenario 1 — lethal trifecta: after a sensitive read, outbound
 /// communication is forbidden; without the read it is permitted; and the
@@ -20,7 +36,7 @@ use libdd_agent_policy::schema::ServerId;
 #[test]
 fn scenario_1_trifecta() {
     let clock = fake_clock();
-    let engine = engine(common::TRIFECTA, clock.clone());
+    let engine = engine_long_idle_ttl(common::TRIFECTA, clock.clone());
     let (session, principal, resource) = ids();
     let data_mcp = ServerId::new("internal-data-mcp").expect("valid id");
 
@@ -79,8 +95,24 @@ fn scenario_1_trifecta() {
         .expect("evaluate");
     assert_eq!(v.decision, Decision::Permit);
 
-    // The taint expires after the 1h window (temporal window exactness).
-    advance_secs(&clock, 3600);
+    // The taint still holds at exactly the 1h boundary: the session was
+    // kept alive past the default 30-minute idle TTL, so this is the
+    // temporal window talking (`within W` is inclusive at the boundary,
+    // as T6 measured), not session eviction.
+    advance_secs(&clock, 3598);
+    let v = engine
+        .evaluate(
+            &session,
+            &principal,
+            &resource,
+            tool_call("actions-mcp", "send_email", "42"),
+        )
+        .expect("evaluate");
+    assert_eq!(v.decision, Decision::Forbid);
+
+    // One second past the boundary the 1h window has closed and the taint
+    // expires (temporal window exactness).
+    advance_secs(&clock, 1);
     let v = engine
         .evaluate(
             &session,
@@ -98,7 +130,7 @@ fn scenario_1_trifecta() {
 #[test]
 fn scenario_2_approval_binding() {
     let clock = fake_clock();
-    let engine = engine(common::APPROVAL, clock.clone());
+    let engine = engine_long_idle_ttl(common::APPROVAL, clock.clone());
     let (session, principal, resource) = ids();
     let data_mcp = ServerId::new("internal-data-mcp").expect("valid id");
 
