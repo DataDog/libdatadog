@@ -42,6 +42,8 @@ pub extern "C" fn ddog_daemon_entry_point(trampoline_data: &TrampolineData) {
 
     #[cfg(target_os = "linux")]
     crate::fd_limits::raise_open_files_limit();
+    #[cfg(target_os = "linux")]
+    crate::fd_limits::prepare_diagnostics();
 
     #[cfg(target_os = "linux")]
     let _ = prctl::set_name("dd-ipc-helper");
@@ -717,9 +719,10 @@ mod tests {
             "a fresh sidecar cannot take the name"
         );
         let log = sidecar.log();
+        // With counts: from the directory opened at startup, as none opens at a limit of 0.
         assert!(
             log.contains("IPC accept error:")
-                && log.contains("open_fds=")
+                && log.contains("(memfd=")
                 && log.contains("RLIMIT_NOFILE soft=0 hard="),
             "the exhaustion was not reported: {log}"
         );
@@ -795,8 +798,9 @@ mod tests {
             "a fresh sidecar cannot take the name"
         );
         let log = sidecar.log();
+        // With counts, from the directory opened at startup.
         assert!(
-            log.contains("IPC accept error:") && log.contains("open_fds="),
+            log.contains("IPC accept error:") && log.contains("(memfd="),
             "the exhaustion was not reported: {log}"
         );
     }

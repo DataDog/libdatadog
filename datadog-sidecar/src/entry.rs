@@ -128,7 +128,6 @@ where
     C: Fn() + Sync + Send + 'static,
 {
     let config = Config::get();
-    crate::fd_limits::prepare_diagnostics();
 
     if let Some(shutdown_rx) = loop_config.external_shutdown_rx {
         let cancel = cancel.clone();
