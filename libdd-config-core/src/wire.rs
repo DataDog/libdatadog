@@ -14,12 +14,19 @@ use crate::{
 #[derive(Default)]
 pub struct WireResolver {
     schema: Option<ConfigSchema>,
-    pending: Option<PendingResolution>,
+    pending: Option<PendingReply>,
+}
+
+struct PendingReply {
+    resolution: PendingResolution,
+    resolved_only: bool,
 }
 
 #[derive(Deserialize)]
 struct Request {
     version: u32,
+    #[serde(default)]
+    resolved_only: bool,
     #[serde(flatten)]
     operation: Operation,
 }
@@ -77,14 +84,20 @@ enum Reply<'a> {
     },
 }
 
-struct Settings<'a>(&'a ResolvedConfig);
+struct Settings<'a> {
+    snapshot: &'a ResolvedConfig,
+    resolved_only: bool,
+}
 
 impl Serialize for Settings<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let settings = self.0.settings();
-        let mut sequence = serializer.serialize_seq(Some(settings.len()))?;
+        let settings = self.snapshot.settings();
+        let count = (!self.resolved_only).then(|| settings.len());
+        let mut sequence = serializer.serialize_seq(count)?;
         for setting in settings {
-            sequence.serialize_element(&setting)?;
+            if !self.resolved_only || setting.resolved.is_some() {
+                sequence.serialize_element(&setting)?;
+            }
         }
         sequence.end()
     }
@@ -143,16 +156,21 @@ impl WireResolver {
         }
 
         match request.operation {
-            Operation::Initialize(request) => self.resolve_manifest(request, true),
-            Operation::ResolveOnce(request) => self.resolve_manifest(request, false),
+            Operation::Initialize(manifest) => {
+                self.resolve_manifest(manifest, true, request.resolved_only)
+            }
+            Operation::ResolveOnce(manifest) => {
+                self.resolve_manifest(manifest, false, request.resolved_only)
+            }
             Operation::Resolve { inputs } => {
                 let schema = self.schema.as_ref().ok_or(WireError::MissingSchema)?;
-                self.reply(schema.resolve(inputs)?).map_err(WireError::from)
+                self.reply(schema.resolve(inputs)?, request.resolved_only)
+                    .map_err(WireError::from)
             }
             Operation::Resume { outcomes } => {
                 let pending = self.pending.take().ok_or(WireError::MissingPending)?;
-                let snapshot = pending.resume(outcomes)?;
-                Ok(snapshot_reply(&snapshot)?)
+                let snapshot = pending.resolution.resume(outcomes)?;
+                Ok(snapshot_reply(&snapshot, pending.resolved_only)?)
             }
             Operation::Cancel => {
                 self.pending = None;
@@ -165,6 +183,7 @@ impl WireResolver {
         &mut self,
         request: ManifestRequest,
         retain_schema: bool,
+        resolved_only: bool,
     ) -> Result<String, WireError> {
         let ManifestRequest {
             manifest,
@@ -189,30 +208,43 @@ impl WireResolver {
                 ConfigSchema::compile_bytes(json.as_bytes(), policy, &transforms, active_layers)?
             }
         };
-        let response = self.reply(schema.resolve(inputs)?)?;
+        let response = self.reply(schema.resolve(inputs)?, resolved_only)?;
         if retain_schema {
             self.schema = Some(schema);
         }
         Ok(response)
     }
 
-    fn reply(&mut self, resolution: Resolution) -> Result<String, serde_json::Error> {
+    fn reply(
+        &mut self,
+        resolution: Resolution,
+        resolved_only: bool,
+    ) -> Result<String, serde_json::Error> {
         match resolution {
-            Resolution::Complete(snapshot) => snapshot_reply(&snapshot),
+            Resolution::Complete(snapshot) => snapshot_reply(&snapshot, resolved_only),
             Resolution::Pending(pending) => {
                 let response = serde_json::to_string(&Reply::Pending {
                     requests: pending.requests(),
                 })?;
-                self.pending = Some(pending);
+                self.pending = Some(PendingReply {
+                    resolution: pending,
+                    resolved_only,
+                });
                 Ok(response)
             }
         }
     }
 }
 
-fn snapshot_reply(snapshot: &ResolvedConfig) -> Result<String, serde_json::Error> {
+fn snapshot_reply(
+    snapshot: &ResolvedConfig,
+    resolved_only: bool,
+) -> Result<String, serde_json::Error> {
     serde_json::to_string(&Reply::Complete {
-        settings: Settings(snapshot),
+        settings: Settings {
+            snapshot,
+            resolved_only,
+        },
         diagnostics: snapshot.diagnostics(),
         sources: snapshot.source_events(),
     })

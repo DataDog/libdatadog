@@ -77,6 +77,10 @@ for one snapshot. With `skip_defaults`, it compiles only the rules
 referenced by the supplied names and skips default validation. It does
 not install a schema for later `resolve` requests.
 
+To return only settings with a value, set `resolved_only` to `true` on
+the initial request. The selection also applies to its `resume` reply.
+Diagnostics and source events still report rejected inputs.
+
 Each reactor supports one pending resolution at a time. A `pending` reply
 includes the ordered host requests. Send a `resume`
 request with `outcomes`, or send `cancel` to discard the pending request.

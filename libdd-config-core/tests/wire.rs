@@ -29,6 +29,67 @@ fn invoke(resolver: &mut WireResolver, mut request: Value) -> serde_json::Result
 }
 
 #[test]
+fn retained_schema_projects_resolved_settings_across_host_resume() {
+    let mut resolver = WireResolver::default();
+    let initialized = invoke(
+        &mut resolver,
+        json!({
+            "operation": "initialize",
+            "resolved_only": true,
+            "manifest": {"kind": "json", "value": r#"{"version":"2","supportedConfigurations":{
+                "DD_OTHER":[{"type":"int","default":"1"}],
+                "DD_MODE":[{"type":"string","allowed":"debug","transform":"fixture.mode"}]
+            }}"#},
+            "host_transforms": [{"name": "fixture.mode", "input": "string", "output": "string", "slot": 4}],
+            "inputs": {"skip_defaults": true},
+        }),
+    )
+    .unwrap();
+    assert_eq!(initialized["status"], "complete");
+    assert_eq!(initialized["settings"], json!([]));
+
+    let mut command = json!({
+        "operation": "resolve",
+        "resolved_only": true,
+        "inputs": {"skip_defaults": true, "report_sources": true, "layers": [
+            {"origin": "fleet_stable_config", "entries": [
+                {"name": "DD_MODE", "value": "info", "config_id": "policy-1"}
+            ]}
+        ]},
+    });
+    let rejected = invoke(&mut resolver, command.clone()).unwrap();
+    assert_eq!(rejected["settings"], json!([]));
+    assert_eq!(rejected["sources"][0]["config_id"], "policy-1");
+    assert_eq!(
+        rejected["diagnostics"][0]["problem"]["kind"],
+        "disallowed_value"
+    );
+
+    command["inputs"]["layers"][0]["entries"][0]["value"] = "debug".into();
+    let pending = invoke(&mut resolver, command).unwrap();
+    assert_eq!(pending["status"], "pending");
+    let finished = invoke(
+        &mut resolver,
+        json!({
+            "operation": "resume",
+            "outcomes": [{"status": "accept", "value": {"kind": "string", "value": "DEBUG"}}],
+        }),
+    )
+    .unwrap();
+    let settings = finished["settings"].as_array().expect("resolved settings");
+    assert_eq!(settings.len(), 1);
+    assert_eq!(settings[0]["name"], "DD_MODE");
+    assert_eq!(settings[0]["resolved"]["value"]["value"], "DEBUG");
+    assert_eq!(finished["sources"][0]["config_id"], "policy-1");
+
+    let defaults = invoke(&mut resolver, json!({"operation": "resolve", "inputs": {}})).unwrap();
+    assert_eq!(
+        defaults["settings"].as_array().expect("all settings").len(),
+        2
+    );
+}
+
+#[test]
 fn resolves_a_manifest_once_using_active_rules_and_preserves_the_installed_schema() {
     let mut resolver = WireResolver::default();
     let previous = invoke(
