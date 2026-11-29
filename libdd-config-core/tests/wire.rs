@@ -180,6 +180,88 @@ fn ruby_integer_policy_preserves_ruby_startup_coercion() {
 }
 
 #[test]
+fn python_policy_resolves_raw_scalars() {
+    let mut resolver = WireResolver::default();
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_FLAG":[{"type":"boolean"}],
+        "DD_LIMIT":[{"type":"int"}],
+        "DD_RATIO":[{"type":"decimal"}]
+    }}"#;
+    let initialized = invoke(
+        &mut resolver,
+        json!({
+            "operation": "initialize",
+            "manifest": {"kind": "json", "value": manifest},
+            "policy": {"booleans": "python", "numbers": "python"},
+        }),
+    )
+    .unwrap();
+    assert_eq!(initialized["status"], "complete");
+
+    let accepted_length = "0".repeat(640);
+    let host_length = "0".repeat(641);
+    for (name, raw, expected) in [
+        ("DD_FLAG", "TrUe", json!(true)),
+        ("DD_FLAG", "1", json!(true)),
+        ("DD_FLAG", " true ", json!(false)),
+        ("DD_FLAG", "true\0", json!(false)),
+        ("DD_FLAG", "0", json!(false)),
+        ("DD_FLAG", "something else", json!(false)),
+        ("DD_LIMIT", "\t -1_203\r\u{b}", json!(-1203)),
+        ("DD_LIMIT", "+9223372036854775807", json!(i64::MAX)),
+        ("DD_LIMIT", "-9_223_372_036_854_775_808", json!(i64::MIN)),
+        ("DD_LIMIT", &accepted_length, json!(0)),
+        ("DD_LIMIT", &host_length, Value::Null),
+        ("DD_LIMIT", "9223372036854775808", Value::Null),
+        ("DD_LIMIT", "0d1", Value::Null),
+        ("DD_LIMIT", "1__2", Value::Null),
+        ("DD_LIMIT", "12\0", Value::Null),
+        ("DD_LIMIT", "\u{a0}12", Value::Null),
+        ("DD_LIMIT", "１２", Value::Null),
+        ("DD_RATIO", " +1_2.3_4e-1_0 ", json!(1.234e-9)),
+        ("DD_RATIO", "-0", json!(-0.0)),
+        ("DD_RATIO", "\t.125\u{b}", json!(0.125)),
+        ("DD_RATIO", "2e9999", json!("Infinity")),
+        ("DD_RATIO", "-iNf", json!("-Infinity")),
+        ("DD_RATIO", "NaN", Value::Null),
+        ("DD_RATIO", "1_.2", Value::Null),
+        ("DD_RATIO", "1e_2", Value::Null),
+        ("DD_RATIO", "1_2_", Value::Null),
+        ("DD_RATIO", "0x1p2", Value::Null),
+        ("DD_RATIO", "1\u{a0}", Value::Null),
+    ] {
+        let reply = invoke(
+            &mut resolver,
+            json!({
+                "operation": "resolve",
+                "resolved_only": true,
+                "inputs": {"skip_defaults": true, "layers": [
+                    {"origin": "env_var", "entries": [{"name": name, "value": raw}]}
+                ]},
+            }),
+        )
+        .unwrap();
+        assert_eq!(reply["status"], "complete", "{name} {raw:?}");
+        if expected.is_null() {
+            assert_eq!(reply["settings"], json!([]), "{name} {raw:?}");
+            assert_eq!(
+                reply["diagnostics"][0]["problem"]["kind"], "invalid_value",
+                "{name} {raw:?}"
+            );
+        } else {
+            let setting = &reply["settings"][0]["resolved"];
+            assert_eq!(setting["origin"], "env_var", "{name} {raw:?}");
+            assert_eq!(
+                setting["value"]["value"].to_string(),
+                expected.to_string(),
+                "{name} {raw:?}"
+            );
+            assert_eq!(reply["diagnostics"], json!([]), "{name} {raw:?}");
+        }
+    }
+}
+
+#[test]
 fn retained_schema_projects_resolved_settings_across_host_resume() {
     let mut resolver = WireResolver::default();
     let initialized = invoke(

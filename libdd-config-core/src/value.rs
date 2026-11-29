@@ -131,6 +131,8 @@ pub enum NumberSyntax {
     EcmaScript,
     /// Ruby's base-10 integer syntax within the signed 64-bit range.
     RubyInteger,
+    /// Python's ASCII integer and floating-point syntax within the native value range.
+    Python,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -140,6 +142,7 @@ pub enum BooleanSyntax {
     TrueFalse,
     Go,
     Ruby,
+    Python,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -265,6 +268,7 @@ fn parse_bool(value: &str, syntax: BooleanSyntax) -> Option<bool> {
                 matches!(character, '\0' | '\t'..='\r' | ' ')
             })))
         }
+        BooleanSyntax::Python => Some(is_true(value)),
         BooleanSyntax::TrueFalse => None,
     }
 }
@@ -276,17 +280,27 @@ fn is_true(value: &str) -> bool {
 fn parse_number(value: &str, integer: bool, syntax: NumberSyntax) -> Option<Number> {
     let value = match syntax {
         NumberSyntax::Native if integer => return value.parse().ok().map(Number::Integer),
-        NumberSyntax::RubyInteger if integer => {
-            return parse_ruby_integer(value).map(Number::Integer);
+        NumberSyntax::RubyInteger | NumberSyntax::Python if integer => {
+            return parse_ascii_integer(value, syntax).map(Number::Integer);
         }
         NumberSyntax::Native | NumberSyntax::RubyInteger => value.parse::<f64>().ok()?,
+        NumberSyntax::Python => parse_python_decimal(value)?,
         NumberSyntax::EcmaScript => parse_ecmascript_number(trim(value))?,
     };
     Number::from_float(if integer { value.trunc() } else { value })
 }
 
-fn parse_ruby_integer(value: &str) -> Option<i64> {
-    let value = value.trim_matches(|character| matches!(character, '\t'..='\r' | ' '));
+fn trim_number_whitespace(value: &str) -> &str {
+    value.trim_matches(|character| matches!(character, '\t'..='\r' | ' '))
+}
+
+fn parse_ascii_integer(value: &str, syntax: NumberSyntax) -> Option<i64> {
+    let value = trim_number_whitespace(value);
+    // CPython lets applications set their own digit limit, with a minimum of 640.
+    // Hand long inputs back to the host even if leading zeros keep them within i64.
+    if matches!(syntax, NumberSyntax::Python) && value.len() > 640 {
+        return None;
+    }
     if let Ok(number) = value.parse() {
         return Some(number);
     }
@@ -296,10 +310,14 @@ fn parse_ruby_integer(value: &str) -> Option<i64> {
         Some(b'+') => (false, &value[1..]),
         _ => (false, value),
     };
-    let digits = digits
-        .strip_prefix("0d")
-        .or_else(|| digits.strip_prefix("0D"))
-        .unwrap_or(digits);
+    let digits = if matches!(syntax, NumberSyntax::RubyInteger) {
+        digits
+            .strip_prefix("0d")
+            .or_else(|| digits.strip_prefix("0D"))
+            .unwrap_or(digits)
+    } else {
+        digits
+    };
 
     // Accumulate below zero so i64::MIN is representable throughout.
     let mut number = 0_i64;
@@ -321,6 +339,26 @@ fn parse_ruby_integer(value: &str) -> Option<i64> {
     } else {
         number.checked_neg()
     }
+}
+
+fn parse_python_decimal(value: &str) -> Option<f64> {
+    let value = trim_number_whitespace(value);
+    if let Ok(number) = value.parse() {
+        return Some(number);
+    }
+
+    let (first, rest) = value.split_once('_')?;
+    let mut decimal = String::with_capacity(value.len() - 1);
+    decimal.push_str(first);
+    for group in rest.split('_') {
+        if !decimal.as_bytes().last().is_some_and(u8::is_ascii_digit)
+            || !group.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        {
+            return None;
+        }
+        decimal.push_str(group);
+    }
+    decimal.parse().ok()
 }
 
 fn parse_ecmascript_number(value: &str) -> Option<f64> {

@@ -38,6 +38,15 @@ integers outside the signed 64-bit range as invalid. Ruby callers can pass
 those values to `Integer(input, 10)` for the runtime's handling. Decimal
 settings use the native floating-point parser.
 
+Set `policy.booleans` and `policy.numbers` to `python` for Python's
+standard scalar settings. Booleans accept case-insensitive `true` and
+`1` as true. All other strings resolve to false. Numbers accept ASCII
+whitespace at the edges and underscores between digits. The resolver
+reports Unicode numeric input, NaN, and integers outside the signed 64-bit
+range as invalid. It also reports integer input longer than 640 bytes after
+trimming as invalid so the caller can apply Python's configured digit limit.
+[Python integer conversion limits](https://docs.python.org/3.11/library/stdtypes.html#integer-string-conversion-length-limitation)
+
 `allowed` describes a regexp for the complete parsed scalar value. It accepts
 strings, booleans, and numbers. The object form
 accepts `pattern`, `ignoreCase`, and `validateDefault`. The resolver binds
