@@ -29,6 +29,74 @@ fn invoke(resolver: &mut WireResolver, mut request: Value) -> serde_json::Result
 }
 
 #[test]
+fn ruby_boolean_policy_preserves_ruby_startup_coercion() {
+    let mut resolver = WireResolver::default();
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_SWITCH":[{"type":"boolean","default":"true","configurationNames":["switchOn"]}]
+    }}"#;
+    let initialized = invoke(
+        &mut resolver,
+        json!({
+            "operation": "initialize",
+            "manifest": {"kind": "json", "value": manifest},
+            "policy": {"booleans": "ruby"},
+        }),
+    )
+    .unwrap();
+    assert_eq!(initialized["status"], "complete");
+    assert_eq!(
+        initialized["settings"][0]["resolved"]["value"]["value"],
+        true
+    );
+
+    for (input, expected) in [
+        ("TrUe", true),
+        ("1", true),
+        ("\0\t\n\u{b}\u{c}\r true \r\u{c}\u{b}\n\t\0", true),
+        ("\u{a0}true", false),
+        ("\u{85}true", false),
+        ("\u{7}true", false),
+        ("tr\0ue", false),
+        ("0", false),
+        ("FALSE", false),
+        ("t", false),
+        ("garbage", false),
+        ("", false),
+    ] {
+        let reply = invoke(
+            &mut resolver,
+            json!({
+                "operation": "resolve",
+                "inputs": {"layers": [
+                    {"origin": "env_var", "entries": [{"name": "DD_SWITCH", "value": input}]}
+                ]},
+            }),
+        )
+        .unwrap();
+        let setting = &reply["settings"][0]["resolved"];
+        assert_eq!(setting["origin"], "env_var", "{input:?}");
+        assert_eq!(setting["value"]["value"], expected, "{input:?}");
+        assert_eq!(reply["diagnostics"], json!([]), "{input:?}");
+    }
+
+    let code = invoke(
+        &mut resolver,
+        json!({
+            "operation": "resolve",
+            "inputs": {"layers": [
+                {"origin": "code", "entries": [
+                    {"name": "switchOn", "value": {"kind": "boolean", "value": false}}
+                ]}
+            ]},
+        }),
+    )
+    .unwrap();
+    let setting = &code["settings"][0]["resolved"];
+    assert_eq!(setting["origin"], "code");
+    assert_eq!(setting["value"]["value"], false);
+}
+
+#[test]
 fn retained_schema_projects_resolved_settings_across_host_resume() {
     let mut resolver = WireResolver::default();
     let initialized = invoke(

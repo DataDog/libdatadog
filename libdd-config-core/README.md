@@ -27,6 +27,10 @@ can apply cross-setting fallbacks after resolution. If the selected value
 fails parsing, regexp validation, or transformation, the previous accepted
 value stays in the snapshot.
 
+For Ruby's standard boolean settings, set `policy.booleans` to `ruby`.
+The parser trims ASCII whitespace and NUL bytes from both ends and accepts
+`true` (case insensitive) and `1` as true. All other strings resolve to false.
+
 `allowed` describes a regexp for the complete parsed scalar value. It accepts
 strings, booleans, and numbers. The object form
 accepts `pattern`, `ignoreCase`, and `validateDefault`. The resolver binds

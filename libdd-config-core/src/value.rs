@@ -137,6 +137,7 @@ pub enum BooleanSyntax {
     #[default]
     TrueFalse,
     Go,
+    Ruby,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -248,9 +249,7 @@ fn valid_json(value: &str) -> bool {
 
 fn parse_bool(value: &str, syntax: BooleanSyntax) -> Option<bool> {
     match syntax {
-        BooleanSyntax::TrueFalse if value == "1" || value.eq_ignore_ascii_case("true") => {
-            Some(true)
-        }
+        BooleanSyntax::TrueFalse if is_true(value) => Some(true),
         BooleanSyntax::TrueFalse if value == "0" || value.eq_ignore_ascii_case("false") => {
             Some(false)
         }
@@ -259,8 +258,17 @@ fn parse_bool(value: &str, syntax: BooleanSyntax) -> Option<bool> {
             "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
             _ => None,
         },
+        BooleanSyntax::Ruby => {
+            Some(is_true(value.trim_matches(|character| {
+                matches!(character, '\0' | '\t'..='\r' | ' ')
+            })))
+        }
         BooleanSyntax::TrueFalse => None,
     }
+}
+
+fn is_true(value: &str) -> bool {
+    value == "1" || value.eq_ignore_ascii_case("true")
 }
 
 fn parse_number(value: &str, integer: bool, syntax: NumberSyntax) -> Option<Number> {
