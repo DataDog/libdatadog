@@ -129,6 +129,8 @@ pub enum NumberSyntax {
     #[default]
     Native,
     EcmaScript,
+    /// Ruby's base-10 integer syntax within the signed 64-bit range.
+    RubyInteger,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -274,10 +276,51 @@ fn is_true(value: &str) -> bool {
 fn parse_number(value: &str, integer: bool, syntax: NumberSyntax) -> Option<Number> {
     let value = match syntax {
         NumberSyntax::Native if integer => return value.parse().ok().map(Number::Integer),
-        NumberSyntax::Native => value.parse::<f64>().ok()?,
+        NumberSyntax::RubyInteger if integer => {
+            return parse_ruby_integer(value).map(Number::Integer);
+        }
+        NumberSyntax::Native | NumberSyntax::RubyInteger => value.parse::<f64>().ok()?,
         NumberSyntax::EcmaScript => parse_ecmascript_number(trim(value))?,
     };
     Number::from_float(if integer { value.trunc() } else { value })
+}
+
+fn parse_ruby_integer(value: &str) -> Option<i64> {
+    let value = value.trim_matches(|character| matches!(character, '\t'..='\r' | ' '));
+    if let Ok(number) = value.parse() {
+        return Some(number);
+    }
+
+    let (negative, digits) = match value.as_bytes().first() {
+        Some(b'-') => (true, &value[1..]),
+        Some(b'+') => (false, &value[1..]),
+        _ => (false, value),
+    };
+    let digits = digits
+        .strip_prefix("0d")
+        .or_else(|| digits.strip_prefix("0D"))
+        .unwrap_or(digits);
+
+    // Accumulate below zero so i64::MIN is representable throughout.
+    let mut number = 0_i64;
+    for group in digits.split('_') {
+        if group.is_empty() {
+            return None;
+        }
+        for digit in group.bytes() {
+            if !digit.is_ascii_digit() {
+                return None;
+            }
+            number = number
+                .checked_mul(10)?
+                .checked_sub(i64::from(digit - b'0'))?;
+        }
+    }
+    if negative {
+        Some(number)
+    } else {
+        number.checked_neg()
+    }
 }
 
 fn parse_ecmascript_number(value: &str) -> Option<f64> {

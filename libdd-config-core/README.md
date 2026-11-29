@@ -31,6 +31,13 @@ For Ruby's standard boolean settings, set `policy.booleans` to `ruby`.
 The parser trims ASCII whitespace and NUL bytes from both ends and accepts
 `true` (case insensitive) and `1` as true. All other strings resolve to false.
 
+Set `policy.numbers` to `ruby_integer` for Ruby base-10 integer settings. It
+accepts ASCII whitespace at the edges, the optional `0d` prefix, and
+underscores between digits. The resolver reports inputs containing a NUL and
+integers outside the signed 64-bit range as invalid. Ruby callers can pass
+those values to `Integer(input, 10)` for the runtime's handling. Decimal
+settings use the native floating-point parser.
+
 `allowed` describes a regexp for the complete parsed scalar value. It accepts
 strings, booleans, and numbers. The object form
 accepts `pattern`, `ignoreCase`, and `validateDefault`. The resolver binds

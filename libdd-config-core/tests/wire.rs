@@ -97,6 +97,89 @@ fn ruby_boolean_policy_preserves_ruby_startup_coercion() {
 }
 
 #[test]
+fn ruby_integer_policy_preserves_ruby_startup_coercion() {
+    let mut resolver = WireResolver::default();
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_LIMIT":[{"type":"int","default":"3","configurationNames":["limit"]}]
+    }}"#;
+    let initialized = invoke(
+        &mut resolver,
+        json!({
+            "operation": "initialize",
+            "manifest": {"kind": "json", "value": manifest},
+            "policy": {"numbers": "ruby_integer"},
+        }),
+    )
+    .unwrap();
+    assert_eq!(initialized["status"], "complete");
+    assert_eq!(initialized["settings"][0]["resolved"]["value"]["value"], 3);
+
+    for (input, expected) in [
+        ("+17", Some(17)),
+        ("010", Some(10)),
+        ("\t -0D1_203\n\u{b}\u{c}\r ", Some(-1203)),
+        ("0d1_2_3", Some(123)),
+        ("-0", Some(0)),
+        ("9223372036854775807", Some(i64::MAX)),
+        ("-9_223_372_036_854_775_808", Some(i64::MIN)),
+        ("", None),
+        ("+", None),
+        ("-0d", None),
+        ("0x10", None),
+        ("0b10", None),
+        ("\u{a0}12", None),
+        ("12\0", None),
+        ("1_2\0trailing", None),
+        ("0d_1", None),
+        ("1__2", None),
+        ("1_", None),
+        ("1.2", None),
+        ("9223372036854775808", None),
+        ("-9_223_372_036_854_775_809", None),
+    ] {
+        let reply = invoke(
+            &mut resolver,
+            json!({
+                "operation": "resolve",
+                "inputs": {"layers": [
+                    {"origin": "env_var", "entries": [{"name": "DD_LIMIT", "value": input}]}
+                ]},
+            }),
+        )
+        .unwrap();
+        let setting = &reply["settings"][0]["resolved"];
+        if let Some(expected) = expected {
+            assert_eq!(setting["origin"], "env_var", "{input:?}");
+            assert_eq!(setting["value"]["value"], expected, "{input:?}");
+            assert_eq!(reply["diagnostics"], json!([]), "{input:?}");
+        } else {
+            assert_eq!(setting["origin"], "default", "{input:?}");
+            assert_eq!(setting["value"]["value"], 3, "{input:?}");
+            assert_eq!(
+                reply["diagnostics"][0]["problem"]["kind"], "invalid_value",
+                "{input:?}"
+            );
+        }
+    }
+
+    let code = invoke(
+        &mut resolver,
+        json!({
+            "operation": "resolve",
+            "inputs": {"layers": [
+                {"origin": "code", "entries": [
+                    {"name": "limit", "value": {"kind": "number", "value": i64::MAX}}
+                ]}
+            ]},
+        }),
+    )
+    .unwrap();
+    let setting = &code["settings"][0]["resolved"];
+    assert_eq!(setting["origin"], "code");
+    assert_eq!(setting["value"]["value"], i64::MAX);
+}
+
+#[test]
 fn retained_schema_projects_resolved_settings_across_host_resume() {
     let mut resolver = WireResolver::default();
     let initialized = invoke(
