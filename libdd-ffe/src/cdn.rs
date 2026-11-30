@@ -26,7 +26,8 @@ use transport::HyperTransport;
 #[derive(Clone, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct CdnProxy {
     /// Proxy URL (`http://` or `https://` with a host); credentials allowed
-    /// (`http://user:pass@proxy:8080`).
+    /// (`http://user:pass@proxy:8080`). Rejected if the transport cannot
+    /// route through it, e.g. username-only credentials.
     #[serde(default)]
     pub url: Option<String>,
     /// Comma-separated entries that bypass the proxy, `NO_PROXY` syntax.
@@ -110,6 +111,9 @@ impl CdnConfig {
                 return Err(InvalidConfig::Proxy);
             };
             if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                return Err(InvalidConfig::Proxy);
+            }
+            if !libdd_networking::connector::proxy_url_representable(proxy_url) {
                 return Err(InvalidConfig::Proxy);
             }
         }
@@ -293,6 +297,38 @@ mod tests {
             let error = invalid.validate().unwrap_err();
             assert_eq!(error.to_string(), expected);
             assert!(!format!("{error:?}").contains("secret"));
+        }
+    }
+
+    #[test]
+    fn proxy_urls_the_transport_cannot_route_through_are_rejected() {
+        let mut config = CdnConfig {
+            endpoint: CdnEndpoint::custom("http://localhost/config").unwrap(),
+            poll_interval: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(5),
+            language: "php".into(),
+            version: "1.27.0".into(),
+            service: None,
+            proxy: CdnProxy::default(),
+        };
+        // `url::Url::parse` accepts these; the transport's matcher silently
+        // drops them, which would fetch directly instead of through the proxy.
+        for url in [
+            "http://user@proxy.example:8080",
+            "http://@proxy.example:8080",
+            "http://café.example:8080",
+        ] {
+            config.proxy.url = Some(url.into());
+            assert_eq!(config.validate(), Err(InvalidConfig::Proxy), "{url}");
+        }
+        for url in [
+            "http://user:pass@proxy.example:8080",
+            "http://user:@proxy.example:8080",
+            "http://proxy.example:8080",
+            "https://[::1]:8443",
+        ] {
+            config.proxy.url = Some(url.into());
+            assert!(config.validate().is_ok(), "{url}");
         }
     }
 
