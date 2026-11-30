@@ -8,6 +8,11 @@
 //!
 //! The environment is mutated here, so these tests must run in a dedicated
 //! process — `cargo nextest` does this per test; plain `cargo test` does not.
+//!
+//! The tests are backend-agnostic and run under every backend feature
+//! combination CI exercises (see `.github/workflows/test.yml`); the
+//! reqwest-backend run is the meaningful one, since hyper itself has no
+//! environment proxy support to regress.
 use httpmock::prelude::*;
 use libdd_http_client::{HttpClient, HttpMethod, HttpRequest};
 use std::time::Duration;

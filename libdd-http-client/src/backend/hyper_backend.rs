@@ -28,14 +28,14 @@ fn build_connector(config: &HttpClientConfig) -> Result<Connector, HttpClientErr
 
     #[cfg(feature = "hyper-proxy")]
     {
-        use libdd_networking::connector::{Matcher, proxy_url_representable};
+        use libdd_networking::connector::{Matcher, proxy_url_routable};
 
         // URLs the matcher would silently drop would connect directly instead
         // of through the proxy. The error never echoes the URL, which may
         // carry credentials.
         let validate = |url: Option<&str>| -> Result<(), HttpClientError> {
             let Some(url) = url else { return Ok(()) };
-            if !proxy_url_representable(url) {
+            if !proxy_url_routable(url) {
                 return Err(HttpClientError::InvalidConfig(
                     "invalid proxy URL: the transport cannot route through it".to_owned(),
                 ));

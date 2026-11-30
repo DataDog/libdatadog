@@ -19,7 +19,7 @@ use super::https;
 /// (username-only or empty userinfo, raw non-ASCII hosts) and accepts socks
 /// schemes it cannot dial; a matcher built from those connects directly,
 /// so callers must reject them.
-pub fn proxy_url_representable(url: &str) -> bool {
+pub fn proxy_url_routable(url: &str) -> bool {
     let Ok(uri) = url.parse::<http::Uri>() else {
         return false;
     };
@@ -27,7 +27,7 @@ pub fn proxy_url_representable(url: &str) -> bool {
         return false;
     }
 
-    // `NO_PROXY` is the caller's concern, not part of representability.
+    // `NO_PROXY` is the caller's concern, not part of routability.
     let probe = http::Uri::from_static("http://proxy-validation.invalid/");
     Matcher::builder()
         .all(url)
@@ -135,7 +135,7 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn proxy_url_representable_pins_the_matcher_quirks() {
+    fn proxy_url_routable_pins_the_matcher_quirks() {
         // `http::Uri` accepts these, but the matcher silently drops or
         // mis-dials them, which would connect directly.
         for url in [
@@ -150,7 +150,7 @@ mod tests {
             "not a url",
             "",
         ] {
-            assert!(!proxy_url_representable(url), "accepted {url}");
+            assert!(!proxy_url_routable(url), "accepted {url}");
         }
 
         for url in [
@@ -162,7 +162,7 @@ mod tests {
             "https://[::1]:8443",
             "http://xn--caf-dma.example:8080",
         ] {
-            assert!(proxy_url_representable(url), "rejected {url}");
+            assert!(proxy_url_routable(url), "rejected {url}");
         }
     }
 

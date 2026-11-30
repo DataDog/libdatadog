@@ -23,14 +23,6 @@ impl super::Backend for ReqwestBackend {
         client_config: &HttpClientConfig,
         transport: TransportConfig,
     ) -> Result<Self, HttpClientError> {
-        // reqwest builds its TLS configuration eagerly in `Client::builder().build()`,
-        // even for clients that will only ever speak plain HTTP, and panics when no
-        // process-wide crypto provider is installed (it is built with
-        // rustls-no-provider). Install one up front — this does not load
-        // certificates, so plain-HTTP clients still work in minimal environments.
-        #[cfg(any(feature = "https", feature = "fips"))]
-        crate::tls::ensure_crypto_provider_initialized();
-
         let mut builder = reqwest::Client::builder().timeout(client_config.timeout());
         if !client_config.follow_redirects() {
             builder = builder.redirect(reqwest::redirect::Policy::none());
@@ -47,22 +39,14 @@ impl super::Backend for ReqwestBackend {
             builder = builder.no_proxy();
         } else {
             let no_proxy = reqwest::NoProxy::from_string(&proxy_config.no_proxy_joined());
-            let add = |builder: reqwest::ClientBuilder,
-                       result: reqwest::Result<reqwest::Proxy>|
-             -> Result<reqwest::ClientBuilder, HttpClientError> {
-                let mut proxy =
-                    result.map_err(|e| HttpClientError::InvalidConfig(error_chain(&e)))?;
-                proxy = proxy.no_proxy(no_proxy.clone());
-                Ok(builder.proxy(proxy))
-            };
             if let Some(url) = proxy_config.all_proxy() {
-                builder = add(builder, reqwest::Proxy::all(url))?;
+                builder = add_proxy(builder, reqwest::Proxy::all(url), &no_proxy)?;
             }
             if let Some(url) = proxy_config.http_proxy() {
-                builder = add(builder, reqwest::Proxy::http(url))?;
+                builder = add_proxy(builder, reqwest::Proxy::http(url), &no_proxy)?;
             }
             if let Some(url) = proxy_config.https_proxy() {
-                builder = add(builder, reqwest::Proxy::https(url))?;
+                builder = add_proxy(builder, reqwest::Proxy::https(url), &no_proxy)?;
             }
         }
 
@@ -207,6 +191,17 @@ impl super::Backend for ReqwestBackend {
             body: body_bytes,
         })
     }
+}
+
+/// Adds `result`'s proxy to `builder`, honoring the `no_proxy` bypass entries.
+fn add_proxy(
+    builder: reqwest::ClientBuilder,
+    result: reqwest::Result<reqwest::Proxy>,
+    no_proxy: &Option<reqwest::NoProxy>,
+) -> Result<reqwest::ClientBuilder, HttpClientError> {
+    let mut proxy = result.map_err(|e| HttpClientError::InvalidConfig(error_chain(&e)))?;
+    proxy = proxy.no_proxy(no_proxy.clone());
+    Ok(builder.proxy(proxy))
 }
 
 /// Convert our `MultipartPart` list into a `reqwest::multipart::Form`.

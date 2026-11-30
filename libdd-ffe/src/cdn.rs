@@ -5,7 +5,7 @@
 //!
 //! Run the fetcher on the caller's Tokio runtime and cancel it before disposing
 //! of its sink. CDN requests are proxied only when the subscription explicitly
-//! configures one (see [`CdnProxy`]); the fetcher never reads the environment.
+//! configures one (see [`CdnProxy`]).
 
 mod endpoint;
 mod poller;
@@ -20,8 +20,6 @@ use transport::HyperTransport;
 
 /// Explicit proxy routing for CDN requests.
 ///
-/// The fetcher never reads the environment; the caller decides how to source
-/// this — including proxy environment variables — and passes it explicitly.
 /// Debug redacts the URL, which may carry credentials.
 #[derive(Clone, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct CdnProxy {
@@ -113,7 +111,7 @@ impl CdnConfig {
             if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
                 return Err(InvalidConfig::Proxy);
             }
-            if !libdd_networking::connector::proxy_url_representable(proxy_url) {
+            if !libdd_networking::connector::proxy_url_routable(proxy_url) {
                 return Err(InvalidConfig::Proxy);
             }
         }
@@ -138,6 +136,9 @@ pub struct CdnFetcher<S: ConfigurationSink> {
 }
 
 impl<S: ConfigurationSink> CdnFetcher<S> {
+    /// The fetcher never reads the environment for proxy settings: the caller
+    /// decides how to source the routing — including from proxy environment
+    /// variables — and passes it explicitly in the subscription.
     pub fn new(config: CdnConfig, sink: S) -> Result<Self, InvalidConfig> {
         config.validate()?;
         Ok(Self {

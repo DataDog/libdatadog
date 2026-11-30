@@ -342,7 +342,7 @@ impl TelemetryCrashUploader {
 
     /// Helper to perform actual HTTP submission via the native HTTP capability.
     async fn send_telemetry_payload(&self, payload: &data::Telemetry<'_>) -> anyhow::Result<()> {
-        let client = crate::crash_info::upload_http::capabilities();
+        let client = crate::crash_info::http::capabilities();
         let req = request_builder(&self.cfg)?
             .method(http::Method::POST)
             .header(

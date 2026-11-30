@@ -574,7 +574,7 @@ impl ErrorsIntakeUploader {
 
         // Create HTTP client and send request
         let client = libdd_networking::http_common::new_client_periodic_with(
-            crate::crash_info::upload_http::connector(),
+            crate::crash_info::http::connector(),
         );
 
         tokio::time::timeout(

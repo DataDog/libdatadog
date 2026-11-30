@@ -47,7 +47,7 @@ mod proxy;
 pub use hyper_util::client::proxy::matcher::Matcher;
 
 #[cfg(feature = "hyper-proxy")]
-pub use proxy::proxy_url_representable;
+pub use proxy::proxy_url_routable;
 
 // Skipped under Miri: the certificate distrust tests exercise ring-backed
 // signature verification, whose FFI cannot execute there.

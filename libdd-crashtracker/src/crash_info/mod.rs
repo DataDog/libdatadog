@@ -7,6 +7,7 @@ pub mod cxx;
 mod error_data;
 mod errors_intake;
 mod experimental;
+pub(crate) mod http;
 mod metadata;
 mod os_info;
 mod otel_thread_ctx;
@@ -19,7 +20,6 @@ mod telemetry;
 pub(crate) mod test_utils;
 mod ucontext;
 mod unknown_value;
-pub(crate) mod upload_http;
 
 // This is set compile time
 pub(crate) const TARGET_TRIPLE: &str = env!("TARGET");

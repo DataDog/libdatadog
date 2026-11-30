@@ -434,6 +434,18 @@ mod tests {
 
     #[cfg_attr(miri, ignore)] // real TLS/HTTP client construction is prohibitively slow under Miri
     #[test]
+    fn builder_follow_redirects_defaults_false() {
+        ensure_crypto_provider();
+        let client = HttpClientBuilder::new()
+            .base_url("http://localhost".to_owned())
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        assert!(!client.config().follow_redirects());
+    }
+
+    #[cfg_attr(miri, ignore)] // real TLS/HTTP client construction is prohibitively slow under Miri
+    #[test]
     fn builder_periodic_set_true() {
         ensure_crypto_provider();
         let client = HttpClientBuilder::new()
@@ -443,16 +455,5 @@ mod tests {
             .build()
             .unwrap();
         assert!(client.config().periodic());
-    }
-
-    #[test]
-    fn builder_follow_redirects_defaults_false() {
-        ensure_crypto_provider();
-        let client = HttpClientBuilder::new()
-            .base_url("http://localhost".to_owned())
-            .timeout(Duration::from_secs(1))
-            .build()
-            .unwrap();
-        assert!(!client.config().follow_redirects());
     }
 }
