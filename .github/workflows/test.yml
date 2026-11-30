@@ -755,6 +755,12 @@ jobs:
         uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
         with:
           node-version: 22
+      - name: Install the WASI archive tool
+        run: |
+          if ! command -v llvm-ar >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends llvm
+          fi
       - name: Build and test the Remote Config reactor
         run: |
           artifact_dir="$RUNNER_TEMP/remote-config-wasm"
