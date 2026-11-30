@@ -704,6 +704,13 @@ jobs:
           name: remote-config-native-${{ matrix.target }}-${{ github.sha }}
           path: ${{ runner.temp }}/remote-config-native-${{ matrix.target }}.tar.gz
           if-no-files-found: error
+      - name: Upload the Linux Remote Config debug symbols
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # 4.6.1
+        with:
+          name: remote-config-native-debug-${{ matrix.target }}-${{ github.sha }}
+          path: ${{ runner.temp }}/remote-config-native-debug-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
 
   wasm:
     name: "WASM checks and tests"

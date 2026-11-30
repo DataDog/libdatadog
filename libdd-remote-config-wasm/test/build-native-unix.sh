@@ -67,9 +67,6 @@ esac
 build_dir=$(mktemp -d "$output/remote-config-native-build.XXXXXX")
 "${cargo_env[@]}" CARGO_TARGET_DIR="$build_dir" cargo build --locked --release -p libdd-remote-config-wasm --target "$target"
 release_dir="$build_dir/$target/release"
-if [[ "$target" == *-linux-gnu ]]; then
-    check_glibc_baseline "$release_dir/$library"
-fi
 headers=()
 while IFS= read -r -d '' header; do
     headers+=("$header")
@@ -84,6 +81,19 @@ cp "${headers[0]}" "$stage/include/"
 cp "$release_dir/$library" "$stage/lib/"
 printf '%s\n' "$source_commit" > "$stage/SOURCE_COMMIT"
 printf '%s\n' "$target" > "$stage/TARGET"
+if [[ "$target" == *-linux-* ]]; then
+    debug_stage=$(mktemp -d "$output/remote-config-native-debug.XXXXXX")
+    debug_file="$library.debug"
+    objcopy --only-keep-debug "$stage/lib/$library" "$debug_stage/$debug_file"
+    objcopy --strip-debug --add-gnu-debuglink="$debug_stage/$debug_file" "$stage/lib/$library"
+    cp "$stage/SOURCE_COMMIT" "$stage/TARGET" "$debug_stage/"
+    (cd "$debug_stage" && "${checksum[@]}" "$debug_file" SOURCE_COMMIT TARGET > SHA256SUMS)
+    debug_archive="$output/remote-config-native-debug-$target.tar.gz"
+    tar -czf "$debug_archive" -C "$debug_stage" "$debug_file" SOURCE_COMMIT TARGET SHA256SUMS
+fi
+if [[ "$target" == *-linux-gnu ]]; then
+    check_glibc_baseline "$stage/lib/$library"
+fi
 (cd "$stage" && "${checksum[@]}" "lib/$library" include/ddog_remote_config.h SOURCE_COMMIT TARGET > SHA256SUMS)
 archive="$output/remote-config-native-$target.tar.gz"
 tar -czf "$archive" -C "$stage" include lib SOURCE_COMMIT TARGET SHA256SUMS
@@ -94,6 +104,20 @@ installed="$output/remote-config-native-installed"
 mkdir "$installed"
 tar -xzf "$archive" -C "$installed"
 (cd "$installed" && "${checksum[@]}" -c SHA256SUMS)
+if [[ "$target" == *-linux-* ]]; then
+    debug_check=$(mktemp -d "$output/remote-config-native-debug-check.XXXXXX")
+    mkdir "$debug_check/.debug"
+    cp "$installed/lib/$library" "$debug_check/"
+    tar -xzf "$debug_archive" -C "$debug_check/.debug"
+    (cd "$debug_check/.debug" && "${checksum[@]}" -c SHA256SUMS)
+    cmp "$installed/SOURCE_COMMIT" "$debug_check/.debug/SOURCE_COMMIT"
+    cmp "$installed/TARGET" "$debug_check/.debug/TARGET"
+    if ! LC_ALL=C DEBUGINFOD_URLS='' readelf -wLK "$debug_check/$library" |
+        grep -E 'exports[.]rs[[:space:]]+[1-9][0-9]*[[:space:]]' > /dev/null; then
+        printf 'Expected Remote Config source lines in %s\n' "$debug_archive" >&2
+        exit 1
+    fi
+fi
 "$compiler" -std=c11 -O2 -UNDEBUG -Wall -Wextra -Werror -pthread -I "$installed/include" \
     libdd-remote-config-wasm/test/native.c "$installed/lib/$library" \
     "-Wl,-rpath,$rpath" -o "$installed/native-check"

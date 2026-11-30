@@ -26,6 +26,8 @@ The native test job runs the C smoke test against the extracted library after it
 
 The GNU/Linux bundle builder links against glibc 2.17 for x64 and ARM64. The native test job loads each extracted library on that baseline so clients can use the same archive on newer distributions.
 
+The Linux native test job uploads debug symbols separately as `remote-config-native-debug-<target>-<sha>`. To debug a packaged library, use the symbols from the same workflow run and verify that both archives record the same `SOURCE_COMMIT` and `TARGET`. Verify the debug archive with `sha256sum -c SHA256SUMS`. Place its `.debug` file in a `.debug` directory beside the extracted library so the debugger can follow the library's debug link.
+
 Build the same crate for the native host with `cargo build --locked --release -p libdd-remote-config-wasm`. Use the generated `ddog_remote_config.h` from the Cargo build script output for that artifact. Native ABI version 1 is independent of the WASI ABI version. These builds do not change release packaging.
 
 On macOS, the native library has a run-path-relative install name. When a tracer links a shim against it, package the two libraries together and set the shim’s run path to `@loader_path`. The loader then finds the packaged library relative to the shim, not in the Cargo build tree.
