@@ -52,6 +52,17 @@ entries on commas when present and on literal spaces otherwise. It splits
 each pair at the first colon and trims keys and values with Python's
 whitespace rules. Bare keys get an empty value. Empty keys are ignored.
 
+Set `policy.arrays` to `ruby` for Ruby option lists. The parser splits on
+commas, trims ASCII whitespace, and drops empty entries. Set `parse.mapSyntax`
+to `ruby` for Ruby option maps. Each entry is trimmed before splitting at the
+first colon, so spaces next to the colon stay in the key or value. The resolver
+reports bare entries as invalid so Ruby can preserve their `nil` values.
+
+Set `parse.mapSyntax` to `ruby_tags` for Ruby global tags. The parser splits on
+commas when present and on ASCII whitespace otherwise. It accepts a colon or
+an equals sign between each key and value. It applies OpenTelemetry's service,
+version, and deployment environment aliases as each tag is read.
+
 `allowed` describes a regexp for the complete parsed scalar value. It accepts
 strings, booleans, and numbers. The object form
 accepts `pattern`, `ignoreCase`, and `validateDefault`. The resolver binds

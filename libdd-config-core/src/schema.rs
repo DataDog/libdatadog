@@ -9,7 +9,8 @@ use std::{
 };
 
 use indexmap::IndexMap;
-use libdd_regex::full::{Regex, RegexBuilder};
+use libdd_regex::full::{Error as RegexError, Regex, RegexBuilder};
+use regex_syntax::ast::parse::Parser;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -323,7 +324,12 @@ impl Allowed {
             return Ok((Arc::clone(compiled), validate_default));
         }
 
-        let anchored = format!(r"\A(?:{})\z", key.0);
+        // Parse before adding anchors so an extended-mode comment cannot swallow the closing group.
+        let pattern = Parser::new().parse(&key.0).map_err(|source| Error::Regex {
+            key: name.to_owned(),
+            source: RegexError::Syntax(source.to_string()),
+        })?;
+        let anchored = format!(r"\A(?:{pattern})\z");
         let compiled = RegexBuilder::new(&anchored)
             .case_insensitive(ignore_case)
             .build()

@@ -463,6 +463,61 @@ fn python_map_policy_preserves_tag_parsing() {
 }
 
 #[test]
+fn ruby_collection_policies_preserve_types_and_tag_precedence() {
+    let mut resolver = WireResolver::default();
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_LIST":[{"type":"array"}],
+        "DD_PEER":[{"type":"map","parse":{"mapSyntax":"ruby"}}],
+        "DD_TAGS":[{"type":"map","parse":{"mapSyntax":"ruby_tags"}}]
+    }}"#;
+    let reply = invoke(
+        &mut resolver,
+        json!({"operation":"initialize","manifest":{"kind":"json","value":manifest},
+            "policy":{"arrays":"ruby"},"inputs":{"layers":[{"origin":"env_var","entries":[
+            {"name":"DD_LIST","value":" \u{000b}one , \u{feff}two,\u{00a0}three, , "},
+            {"name":"DD_PEER","value":" first : second , :empty-key,blank:,\u{00a0}key:\u{00a0}value"},
+            {"name":"DD_TAGS","value":"service.name:old,service:middle,SERVICE.NAME=last,DEPLOYMENT.ENVIRONMENT:old,deployment.environment.name=prod,deployment.environment:ignored,service.version:2,bare"}
+        ]}]}}),
+    )
+    .unwrap();
+    assert_eq!(reply["status"], "complete", "{reply}");
+    let settings = reply["settings"].as_array().unwrap();
+    assert_eq!(
+        settings[0]["resolved"]["value"],
+        json!({"kind":"array","value":[
+            {"kind":"string","value":"one"},
+            {"kind":"string","value":"\u{feff}two"},
+            {"kind":"string","value":"\u{00a0}three"}
+        ]})
+    );
+    assert_eq!(
+        settings[1]["resolved"]["value"],
+        json!({"kind":"map","value":{"first ":" second","":"empty-key","blank":"","\u{00a0}key":"\u{00a0}value"}})
+    );
+    assert_eq!(
+        settings[2]["resolved"]["value"],
+        json!({"kind":"map","value":{"service":"last","env":"prod","version":"2","bare":""}})
+    );
+    assert_eq!(reply["diagnostics"], json!([]));
+
+    let reply = invoke(
+        &mut resolver,
+        json!({"operation":"resolve","inputs":{"layers":[{"origin":"local_stable_config","entries":[
+            {"name":"DD_PEER","value":"bare"},
+            {"name":"DD_TAGS","value":" key:value\u{000b}other=one\u{0085}two\tservice.name:api"}
+        ]}]}}),
+    )
+    .unwrap();
+    assert_eq!(reply["status"], "complete", "{reply}");
+    assert!(reply["settings"][1]["resolved"].is_null());
+    assert_eq!(reply["diagnostics"][0]["name"], "DD_PEER");
+    assert_eq!(
+        reply["settings"][2]["resolved"]["value"],
+        json!({"kind":"map","value":{"key":"value","other":"one\u{0085}two","service":"api"}})
+    );
+}
+
+#[test]
 fn applies_parser_policy_on_raw_and_typed_inputs() {
     let result = initialize(
         r#"{"version":"2","supportedConfigurations":{

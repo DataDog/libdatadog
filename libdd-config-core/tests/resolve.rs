@@ -190,6 +190,34 @@ fn batches_host_values_and_resumes_in_source_order() {
 }
 
 #[test]
+fn anchors_extended_regex_with_trailing_comment() {
+    let schema = ConfigSchema::from_bytes(
+        br#"{"version":"2","supportedConfigurations":{"DD_KEY":[
+            {"type":"string","allowed":"(?x) f o o | foo\\ bar # trailing comment","default":"foo bar"}
+        ]}}"#,
+        ParsePolicy::default(),
+        &TransformRegistry::default(),
+    )
+    .unwrap();
+
+    let inputs = ResolveInputs {
+        layers: vec![layer(Origin::EnvVar, &[("DD_KEY", "prefix foo bar")])],
+        ..ResolveInputs::default()
+    };
+    let Resolution::Complete(config) = schema.resolve(inputs).unwrap() else {
+        panic!("no host transforms");
+    };
+    assert_eq!(
+        config.get("DD_KEY").unwrap().value.as_str(),
+        Some("foo bar")
+    );
+    assert_eq!(
+        config.diagnostics()[0].problem,
+        DiagnosticKind::DisallowedValue
+    );
+}
+
+#[test]
 fn schema_rejects_unknown_transform_and_invalid_regexp() {
     let transforms = TransformRegistry::default();
     let unbound = br#"{"version":"2","supportedConfigurations":{"DD_KEY":[
@@ -198,14 +226,19 @@ fn schema_rejects_unknown_transform_and_invalid_regexp() {
     let malformed_pattern = br#"{"version":"2","supportedConfigurations":{"DD_KEY":[
         {"type":"string","allowed":"["}
     ]}}"#;
+    let unmatched_group = br#"{"version":"2","supportedConfigurations":{"DD_KEY":[
+        {"type":"string","allowed":")(?:"}
+    ]}}"#;
     assert!(matches!(
         ConfigSchema::from_bytes(unbound, ParsePolicy::default(), &transforms),
         Err(Error::UnboundTransform { key, name }) if key == "DD_KEY" && name == "missing"
     ));
-    assert!(matches!(
-        ConfigSchema::from_bytes(malformed_pattern, ParsePolicy::default(), &transforms),
-        Err(Error::Regex { key, .. }) if key == "DD_KEY"
-    ));
+    for pattern in [malformed_pattern.as_slice(), unmatched_group.as_slice()] {
+        assert!(matches!(
+            ConfigSchema::from_bytes(pattern, ParsePolicy::default(), &transforms),
+            Err(Error::Regex { key, .. }) if key == "DD_KEY"
+        ));
+    }
 }
 
 #[test]

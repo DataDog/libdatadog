@@ -147,6 +147,15 @@ pub enum BooleanSyntax {
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ArraySyntax {
+    #[default]
+    EcmaScript,
+    /// Ruby's option lists trim ASCII whitespace and discard blank entries.
+    Ruby,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum MapSyntax {
     #[default]
     Colon,
@@ -155,6 +164,10 @@ pub enum MapSyntax {
     EqualsPercentDecoded,
     /// Python tag strings use commas or literal spaces and Python's whitespace rules.
     Python,
+    /// Ruby option maps trim entries and preserve spaces around the colon.
+    Ruby,
+    /// Ruby global tags remap OpenTelemetry names as entries are parsed.
+    RubyTags,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -162,6 +175,7 @@ pub enum MapSyntax {
 pub struct ParsePolicy {
     pub numbers: NumberSyntax,
     pub booleans: BooleanSyntax,
+    pub arrays: ArraySyntax,
     pub coerce_code: bool,
 }
 
@@ -187,15 +201,9 @@ impl ParsePolicy {
                 self.numbers,
             )?),
             ValueKind::String => Value::String(input.to_owned()),
-            ValueKind::Array => Value::Array(if input.is_empty() {
-                Vec::new()
-            } else {
-                input
-                    .split(',')
-                    .map(trim)
-                    .filter(|part| options.preserve_empty_items || !part.is_empty())
-                    .map(|part| Value::String(part.to_owned()))
-                    .collect()
+            ValueKind::Array => Value::Array(match self.arrays {
+                ArraySyntax::EcmaScript => parse_array(input, trim, options.preserve_empty_items),
+                ArraySyntax::Ruby => parse_array(input, trim_ruby_option, false),
             }),
             ValueKind::Map => Value::Map(parse_map(input, options.map_syntax)?),
             ValueKind::Json if valid_json(input) => Value::Json(input.to_owned()),
@@ -265,11 +273,7 @@ fn parse_bool(value: &str, syntax: BooleanSyntax) -> Option<bool> {
             "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
             _ => None,
         },
-        BooleanSyntax::Ruby => {
-            Some(is_true(value.trim_matches(|character| {
-                matches!(character, '\0' | '\t'..='\r' | ' ')
-            })))
-        }
+        BooleanSyntax::Ruby => Some(is_true(trim_ruby_string(value))),
         BooleanSyntax::Python => Some(is_true(value)),
         BooleanSyntax::TrueFalse => None,
     }
@@ -495,6 +499,19 @@ fn trim(value: &str) -> &str {
     value.trim_matches(trim_char)
 }
 
+fn parse_array(input: &str, trim_entry: impl Fn(&str) -> &str, preserve_empty: bool) -> Vec<Value> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+
+    input
+        .split(',')
+        .map(trim_entry)
+        .filter(|part| preserve_empty || !part.is_empty())
+        .map(|part| Value::String(part.to_owned()))
+        .collect()
+}
+
 fn parse_map(input: &str, syntax: MapSyntax) -> Option<IndexMap<String, String>> {
     match syntax {
         MapSyntax::ColonOrSpaceSeparated if !input.contains(',') => {
@@ -509,7 +526,59 @@ fn parse_map(input: &str, syntax: MapSyntax) -> Option<IndexMap<String, String>>
             let delimiter = if input.contains(',') { ',' } else { ' ' };
             parse_map_entries(input.split(delimiter), ':', trim_python, false)
         }
+        MapSyntax::Ruby => input
+            .split(',')
+            .map(trim_ruby_option)
+            .filter(|entry| !entry.is_empty())
+            .map(|entry| {
+                let (key, value) = entry.split_once(':')?;
+                Some((key.to_owned(), value.to_owned()))
+            })
+            .collect(),
+        MapSyntax::RubyTags => Some(if input.contains(',') {
+            parse_ruby_tags(input.split(','))
+        } else {
+            parse_ruby_tags(input.split(ruby_whitespace))
+        }),
     }
+}
+
+fn parse_ruby_tags<'a>(items: impl Iterator<Item = &'a str>) -> IndexMap<String, String> {
+    let mut entries = IndexMap::new();
+    for entry in items {
+        let (key, value) = entry.split_once([':', '=']).unwrap_or((entry, ""));
+        let key = trim_ruby_string(key);
+        let key = if key.eq_ignore_ascii_case("deployment.environment.name") {
+            "env"
+        } else if key.eq_ignore_ascii_case("deployment.environment") {
+            if entries.contains_key("env") {
+                continue;
+            }
+            "env"
+        } else if key.eq_ignore_ascii_case("service.version") {
+            "version"
+        } else if key.eq_ignore_ascii_case("service.name") {
+            "service"
+        } else {
+            key
+        };
+        if !key.is_empty() {
+            entries.insert(key.to_owned(), trim_ruby_string(value).to_owned());
+        }
+    }
+    entries
+}
+
+const fn ruby_whitespace(character: char) -> bool {
+    matches!(character, '\t'..='\r' | ' ')
+}
+
+fn trim_ruby_option(value: &str) -> &str {
+    value.trim_matches(ruby_whitespace)
+}
+
+fn trim_ruby_string(value: &str) -> &str {
+    value.trim_matches(|character| character == '\0' || ruby_whitespace(character))
 }
 
 fn parse_map_entries<'a>(
