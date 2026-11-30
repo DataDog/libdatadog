@@ -52,6 +52,8 @@ entries on commas when present and on literal spaces otherwise. It splits
 each pair at the first colon and trims keys and values with Python's
 whitespace rules. Bare keys get an empty value. Empty keys are ignored.
 
+Set `policy.arrays` to `python` to trim each list entry with Python's whitespace rules.
+
 Set `policy.arrays` to `ruby` for Ruby option lists. The parser splits on
 commas, trims ASCII whitespace, and drops empty entries. Set `parse.mapSyntax`
 to `ruby` for Ruby option maps. Each entry is trimmed before splitting at the

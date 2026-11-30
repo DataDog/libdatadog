@@ -707,6 +707,42 @@ fn formats_ecmascript_numbers_for_string_coercion_and_allowed_patterns() {
 }
 
 #[test]
+fn resolves_python_lists_with_python_whitespace() {
+    let mut resolver = WireResolver::default();
+    let input = "\u{001c}TrAcEcOnTeXt\u{0085}, \u{feff}b3, ,baggage";
+    let result = invoke(
+        &mut resolver,
+        json!({
+            "operation": "initialize",
+            "manifest": {"kind": "json", "value": r#"{"version":"2","supportedConfigurations":{
+                "DD_TRACE_PROPAGATION_STYLE_EXTRACT":[{
+                    "type":"array","configurationNames":["tracePropagationStyle.extract"]
+                }]
+            }}"#},
+            "policy": {"arrays": "python"},
+            "inputs": {"report_sources": true, "skip_defaults": true, "layers": [{"origin": "fleet_stable_config", "entries": [
+                {"name": "DD_TRACE_PROPAGATION_STYLE_EXTRACT", "value": input, "config_id": "propagation-policy"}
+            ]}]},
+        }),
+    )
+    .unwrap();
+    assert_eq!(result["status"], "complete", "{result}");
+    let setting = &result["settings"][0];
+    assert_eq!(setting["property"], "tracePropagationStyle.extract");
+    assert_eq!(setting["resolved"]["origin"], "fleet_stable_config");
+    assert_eq!(setting["resolved"]["config_id"], "propagation-policy");
+    assert_eq!(
+        setting["resolved"]["value"]["value"],
+        json!([
+            {"kind": "string", "value": "TrAcEcOnTeXt"},
+            {"kind": "string", "value": "\u{feff}b3"},
+            {"kind": "string", "value": "baggage"},
+        ])
+    );
+    assert_eq!(result["sources"][0]["input"], input);
+}
+
+#[test]
 fn reports_later_unknown_options_after_pending_diagnostics() {
     let mut resolver = WireResolver::default();
     let pending = invoke(

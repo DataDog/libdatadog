@@ -152,6 +152,8 @@ pub enum ArraySyntax {
     EcmaScript,
     /// Ruby's option lists trim ASCII whitespace and discard blank entries.
     Ruby,
+    /// Python's option lists trim Python whitespace at each entry boundary.
+    Python,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -204,6 +206,9 @@ impl ParsePolicy {
             ValueKind::Array => Value::Array(match self.arrays {
                 ArraySyntax::EcmaScript => parse_array(input, trim, options.preserve_empty_items),
                 ArraySyntax::Ruby => parse_array(input, trim_ruby_option, false),
+                ArraySyntax::Python => {
+                    parse_array(input, trim_python, options.preserve_empty_items)
+                }
             }),
             ValueKind::Map => Value::Map(parse_map(input, options.map_syntax)?),
             ValueKind::Json if valid_json(input) => Value::Json(input.to_owned()),
