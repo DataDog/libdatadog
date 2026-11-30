@@ -24,6 +24,7 @@ FEATURES=(
     "ddsketch"
     "ffe"
     "http-client"
+    "otel-thread-ctx"
 )
 
 FEATURE_LIST=$(IFS=,; echo "${FEATURES[*]}")
