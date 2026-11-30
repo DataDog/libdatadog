@@ -34,8 +34,9 @@ where
         size += self.version.as_ref().len();
         size += self.component.as_ref().len();
 
-        // We expect VecMaps to be already deduped at this point, so `defensive_dedup` stays
-        // cheap (and alloc-free).
+        // `iter()` yields duplicate entries. The exporter dedups chunks before encoding, so
+        // counting duplicates overestimates the chunk. Chunks are expected to be
+        // deduped already, so `defensive_dedup` borrows for free (and alloc-free).
         for (k, v) in self.attributes.defensive_dedup().iter() {
             size += k.as_ref().len() + v1_attribute_size(v);
         }
@@ -169,18 +170,18 @@ mod tests {
         }
     }
 
-    struct V1ChunkExporter(
+    struct MockChunkExporter(
         Box<dyn FnMut(Vec<TraceChunkBytes>, bool) + Send + Sync>,
         Arc<tokio::sync::Semaphore>,
     );
 
-    impl std::fmt::Debug for V1ChunkExporter {
+    impl std::fmt::Debug for MockChunkExporter {
         fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_tuple("V1ChunkExporter").finish()
+            f.debug_tuple("MockChunkExporter").finish()
         }
     }
 
-    impl Export<TraceChunkBytes> for V1ChunkExporter {
+    impl Export<TraceChunkBytes> for MockChunkExporter {
         fn export_trace_chunks(
             &mut self,
             trace_chunks: Vec<TraceChunkBytes>,
@@ -231,7 +232,7 @@ mod tests {
                 .flush_threshold_bytes(100_000)
                 .max_flush_interval(Duration::from_secs(u32::MAX as u64)),
             Box::new(|_r: Result<AgentResponse, TraceExporterError>| {}),
-            Box::new(V1ChunkExporter(
+            Box::new(MockChunkExporter(
                 Box::new(|chunks, force_flush| {
                     assert!(force_flush, "force_flush must drive the export");
                     let mut span_counts: Vec<_> = chunks.iter().map(|c| c.span_count()).collect();
