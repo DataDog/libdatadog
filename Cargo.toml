@@ -76,6 +76,15 @@ members = [
   "libdd-weak-waker",
 ]
 
+# The next-generation profiling crates (version 3) use the same package names
+# as the libdd-profiling and libdd-profiling-ffi members, which a workspace
+# can't hold twice. They live beside them so git dependencies can pick either
+# major version.
+exclude = [
+  "libdd-profiling-ng",
+  "libdd-profiling-ffi-ng",
+]
+
 # https://doc.rust-lang.org/cargo/reference/resolver.html
 resolver = "2"
 
