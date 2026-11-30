@@ -154,3 +154,36 @@ fn invalid_proxy_url_is_rejected_at_build_time() {
         "expected InvalidConfig, got {client:?}"
     );
 }
+
+// reqwest can route through the URLs this test rejects (it handles userinfo
+// auth and socks natively), so the hyper-matcher contract only holds when
+// hyper is the selected backend — under `--all-features` reqwest wins.
+#[cfg(all(feature = "hyper-backend", not(feature = "reqwest-backend")))]
+#[cfg_attr(miri, ignore)]
+#[test]
+fn proxy_urls_the_transport_cannot_route_through_are_rejected() {
+    ensure_crypto_provider();
+
+    // `http::Uri` accepts these, but the matcher silently drops them,
+    // which would connect directly instead of through the proxy.
+    for url in [
+        "http://user@127.0.0.1:1",
+        "http://@127.0.0.1:1",
+        "http://caf\u{e9}.example:8080",
+        "socks5://127.0.0.1:1080",
+    ] {
+        let client = HttpClient::builder()
+            .base_url("https://example.invalid/".to_owned())
+            .timeout(Duration::from_secs(5))
+            .proxy(ProxyConfig::all(url))
+            .build();
+        assert!(
+            client.as_ref().is_err_and(|e| matches!(
+                e,
+                libdd_http_client::HttpClientError::InvalidConfig(message)
+                    if !message.contains(url)
+            )),
+            "expected non-disclosing InvalidConfig for {url}, got {client:?}"
+        );
+    }
+}

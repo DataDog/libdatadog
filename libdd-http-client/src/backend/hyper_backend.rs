@@ -28,21 +28,17 @@ fn build_connector(config: &HttpClientConfig) -> Result<Connector, HttpClientErr
 
     #[cfg(feature = "hyper-proxy")]
     {
-        use libdd_networking::connector::Matcher;
+        use libdd_networking::connector::{Matcher, proxy_url_representable};
 
-        // hyper-util's matcher builder silently drops unparseable proxy URLs;
-        // reject them here so misconfiguration surfaces as an error instead of
-        // a silently direct connection.
+        // URLs the matcher would silently drop would connect directly instead
+        // of through the proxy. The error never echoes the URL, which may
+        // carry credentials.
         let validate = |url: Option<&str>| -> Result<(), HttpClientError> {
             let Some(url) = url else { return Ok(()) };
-            let uri: hyper::Uri = url.parse().map_err(|e: hyper::http::uri::InvalidUri| {
-                HttpClientError::InvalidConfig(format!("invalid proxy URL '{url}': {e}"))
-            })?;
-            let scheme = uri.scheme_str();
-            if !matches!(scheme, Some("http") | Some("https")) || uri.host().is_none() {
-                return Err(HttpClientError::InvalidConfig(format!(
-                    "invalid proxy URL '{url}': expected http:// or https:// with a host"
-                )));
+            if !proxy_url_representable(url) {
+                return Err(HttpClientError::InvalidConfig(
+                    "invalid proxy URL: the transport cannot route through it".to_owned(),
+                ));
             }
             Ok(())
         };
