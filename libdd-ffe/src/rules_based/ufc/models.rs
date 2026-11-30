@@ -156,6 +156,8 @@ pub(crate) struct VariationWire {
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct AllocationWire {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end_at_exclusive: bool,
     pub key: Str,
     #[serde(default)]
     pub rules: Option<Box<[RuleWire]>>,
@@ -792,6 +794,8 @@ where
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct SplitWire {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<super::AssignmentReason>,
     pub shards: Vec<ShardWire>,
     pub variation_key: Str,
     #[serde(default)]
@@ -804,6 +808,8 @@ pub(crate) struct SplitWire {
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct ShardWire {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub salt_includes_separator: bool,
     pub salt: String,
     pub total_shards: NonZeroU32,
     pub ranges: Box<[ShardRange]>,

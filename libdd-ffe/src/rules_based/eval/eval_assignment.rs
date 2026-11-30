@@ -611,7 +611,13 @@ impl Allocation {
     fn is_active(&self, now: Timestamp, exclusion: ExperimentationExclusion) -> bool {
         !(exclusion != ExperimentationExclusion::None && exclusion.excludes(self)
             || self.start_at.is_some_and(|t| now < t)
-            || self.end_at.is_some_and(|t| now > t))
+            || self.end_at.is_some_and(|t| {
+                if self.end_at_exclusive {
+                    now >= t
+                } else {
+                    now > t
+                }
+            }))
     }
 
     fn assignment(&self, split: &Split) -> Assignment {
@@ -627,6 +633,9 @@ impl Allocation {
     }
 
     fn assignment_reason(&self, split: &Split) -> AssignmentReason {
+        if let Some(reason) = split.reason {
+            return reason;
+        }
         let has_time_bounds = self.start_at.is_some() || self.end_at.is_some();
         if !self.rules.is_empty() {
             AssignmentReason::TargetingMatch
