@@ -428,6 +428,41 @@ fn one_shot_drops_unrequested_aliases_shadowed_in_the_full_schema() {
 }
 
 #[test]
+fn python_map_policy_preserves_tag_parsing() {
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_TAGS":[{"type":"map","parse":{"mapSyntax":"python"},"configurationNames":["tags"]}]
+    }}"#;
+    for (raw, expected) in [
+        (
+            "a:\tb:1 c:\u{0085}value\u{0085} plain",
+            json!({"a":"b:1","c":"value","plain":""}),
+        ),
+        (
+            "\u{001c}key\u{001f}: value with space\u{0085},\u{feff}bom:\u{feff}value, :ignored,dup:old,dup:new,,,",
+            json!({"key":"value with space","\u{feff}bom":"\u{feff}value","dup":"new"}),
+        ),
+        ("\u{001c}\u{0085}:\u{0085}", json!({})),
+        ("", json!({})),
+    ] {
+        let reply = initialize(
+            manifest,
+            &json!({"layers":[
+                {"origin":"env_var","entries":[{"name":"DD_TAGS","value":raw}]}
+            ]}),
+            &json!([]),
+        )
+        .unwrap();
+        assert_eq!(reply["status"], "complete", "{reply}");
+        assert_eq!(
+            reply["settings"][0]["resolved"]["value"],
+            json!({"kind":"map","value":expected}),
+            "{raw:?}"
+        );
+        assert_eq!(reply["diagnostics"], json!([]));
+    }
+}
+
+#[test]
 fn applies_parser_policy_on_raw_and_typed_inputs() {
     let result = initialize(
         r#"{"version":"2","supportedConfigurations":{
@@ -435,14 +470,16 @@ fn applies_parser_policy_on_raw_and_typed_inputs() {
             "DD_ITEMS":[{"type":"array","parse":{"preserveEmptyItems":true}}],
             "DD_MAP":[{"type":"map","parse":{"mapSyntax":"equals_percent_decoded"}}],
             "DD_JSON":[{"type":"json","default":"{}"}],
-            "DD_LIMIT":[{"type":"int","configurationNames":["limit"]}]
+            "DD_LIMIT":[{"type":"int","configurationNames":["limit"]}],
+            "DD_LITERAL_MAP":[{"type":"map","parse":{"mapSyntax":"equals"}}]
         }}"#,
         &json!({"layers":[
             {"origin":"env_var","entries":[
                 {"name":"DD_BOOL","value":"t"},
                 {"name":"DD_ITEMS","value":"first, ,last,"},
                 {"name":"DD_MAP","value":"first%20key=a%2Fb,tag=on"},
-                {"name":"DD_JSON","value":"[\"kept\"]"}
+                {"name":"DD_JSON","value":"[\"kept\"]"},
+                {"name":"DD_LITERAL_MAP","value":"first%20key=a%2Fb"}
             ]},
             {"origin":"fleet_stable_config","skip_empty":true,"entries":[
                 {"name":"DD_BOOL","value":""},{"name":"DD_JSON","value":"{"}
@@ -471,6 +508,10 @@ fn applies_parser_policy_on_raw_and_typed_inputs() {
     assert_eq!(settings[3]["resolved"]["value"]["value"], "[\"kept\"]");
     assert_eq!(settings[4]["resolved"]["value"]["value"], 2.0);
     assert_eq!(settings[4]["resolved"]["origin"], "code");
+    assert_eq!(
+        settings[5]["resolved"]["value"]["value"],
+        json!({"first%20key":"a%2Fb"})
+    );
     assert_eq!(result["diagnostics"].as_array().unwrap().len(), 1);
     assert_eq!(result["diagnostics"][0]["name"], "DD_JSON");
 }

@@ -47,6 +47,11 @@ range as invalid. It also reports integer input longer than 640 bytes after
 trimming as invalid so the caller can apply Python's configured digit limit.
 [Python integer conversion limits](https://docs.python.org/3.11/library/stdtypes.html#integer-string-conversion-length-limitation)
 
+Set `parse.mapSyntax` to `python` for Python tag maps. The parser splits
+entries on commas when present and on literal spaces otherwise. It splits
+each pair at the first colon and trims keys and values with Python's
+whitespace rules. Bare keys get an empty value. Empty keys are ignored.
+
 `allowed` describes a regexp for the complete parsed scalar value. It accepts
 strings, booleans, and numbers. The object form
 accepts `pattern`, `ignoreCase`, and `validateDefault`. The resolver binds

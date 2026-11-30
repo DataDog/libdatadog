@@ -153,6 +153,8 @@ pub enum MapSyntax {
     ColonOrSpaceSeparated,
     Equals,
     EqualsPercentDecoded,
+    /// Python tag strings use commas or literal spaces and Python's whitespace rules.
+    Python,
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -494,20 +496,34 @@ fn trim(value: &str) -> &str {
 }
 
 fn parse_map(input: &str, syntax: MapSyntax) -> Option<IndexMap<String, String>> {
-    let (separator, split_spaces, decode) = match syntax {
-        MapSyntax::Colon => (':', false, false),
-        MapSyntax::ColonOrSpaceSeparated => (':', !input.contains(','), false),
-        MapSyntax::Equals => ('=', false, false),
-        MapSyntax::EqualsPercentDecoded => ('=', false, true),
-    };
+    match syntax {
+        MapSyntax::ColonOrSpaceSeparated if !input.contains(',') => {
+            parse_map_entries(input.split(trim_char), ':', trim, false)
+        }
+        MapSyntax::Colon | MapSyntax::ColonOrSpaceSeparated => {
+            parse_map_entries(input.split(','), ':', trim, false)
+        }
+        MapSyntax::Equals => parse_map_entries(input.split(','), '=', trim, false),
+        MapSyntax::EqualsPercentDecoded => parse_map_entries(input.split(','), '=', trim, true),
+        MapSyntax::Python => {
+            let delimiter = if input.contains(',') { ',' } else { ' ' };
+            parse_map_entries(input.split(delimiter), ':', trim_python, false)
+        }
+    }
+}
 
+fn parse_map_entries<'a>(
+    items: impl Iterator<Item = &'a str>,
+    separator: char,
+    trim_entry: impl Fn(&str) -> &str,
+    decode: bool,
+) -> Option<IndexMap<String, String>> {
     let mut entries = IndexMap::new();
-    for entry in input.split(|character| character == ',' || (split_spaces && trim_char(character)))
-    {
+    for entry in items {
         let (key, value) = entry.split_once(separator).unwrap_or((entry, ""));
-        let key = trim(key);
+        let key = trim_entry(key);
         if !key.is_empty() {
-            let value = trim(value);
+            let value = trim_entry(value);
             if decode {
                 entries.insert(decode_component(key)?, decode_component(value)?);
             } else {
@@ -520,6 +536,12 @@ fn parse_map(input: &str, syntax: MapSyntax) -> Option<IndexMap<String, String>>
 
 const fn trim_char(character: char) -> bool {
     character == '\u{feff}' || (character.is_whitespace() && character != '\u{0085}')
+}
+
+fn trim_python(value: &str) -> &str {
+    value.trim_matches(|character: char| {
+        character.is_whitespace() || matches!(character, '\u{001c}'..='\u{001f}')
+    })
 }
 
 fn decode_component(value: &str) -> Option<String> {
