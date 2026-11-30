@@ -442,8 +442,9 @@ mod tracing_integration_tests {
 
     /// Builds a TracerPayload that exercises the multi-key attribute paths the v0.4 to V1 encoder
     /// can't cover on its own (HashMap iteration order makes byte-by-byte cross-validation flaky
-    /// for n > 1), plus `AttributeValue::Bytes`, `AttributeValue::Array` and
-    /// `AttributeValue::KeyValueList`, which the v0.4 to V1 encoder never emits.
+    /// for n > 1), plus `AttributeValue::KeyValueList` (never emitted by the v0.4 to V1 encoder),
+    /// `AttributeValue::Array` on span attributes (v0.4 only produces arrays in span events) and
+    /// `AttributeValue::Bytes`.
     fn make_v1_payload(name_prefix: &str) -> libdd_trace_utils::span::v1::TracerPayloadBytes {
         use libdd_trace_utils::span::v1::{
             AttributeValue, AttributeValueBytes, SpanBytes as V1SpanBytes, SpanEventBytes,
