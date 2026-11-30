@@ -676,6 +676,141 @@ async fn test_agentless_stats_honors_additional_metric_tag_keys() {
     );
 }
 
+async fn run_agentless_peer_tags_case(
+    peer_tags: Option<Vec<String>>,
+    peer_tags_aggregation: Option<bool>,
+) -> Vec<pb::ClientGroupedStats> {
+    let mock = MockHttpCapabilities::new();
+    mock.queue_response_for_path("/v1/input", 200, "{}");
+    mock.queue_response_for_path("/api/v0.2/stats", 202, "");
+
+    let mock_clone = mock.clone();
+    task::spawn_blocking(move || {
+        mock_clone.register_on_current_thread();
+
+        let mut client_span = make_root_span(1, Some(1.0), 0);
+        client_span.name = BytesString::from_static("db.query");
+        client_span.resource = BytesString::from_static("SELECT 1");
+        client_span.meta.insert(
+            BytesString::from_static("span.kind"),
+            BytesString::from_static("client"),
+        );
+        client_span.meta.insert(
+            BytesString::from_static("db.system"),
+            BytesString::from_static("postgres"),
+        );
+        client_span.meta.insert(
+            BytesString::from_static("custom.peer"),
+            BytesString::from_static("custom-val"),
+        );
+
+        let mut internal_span = make_root_span(2, Some(1.0), 0);
+        internal_span.name = BytesString::from_static("internal.op");
+        internal_span.resource = BytesString::from_static("work");
+        internal_span.meta.insert(
+            BytesString::from_static("span.kind"),
+            BytesString::from_static("internal"),
+        );
+        internal_span.meta.insert(
+            BytesString::from_static("_dd.base_service"),
+            BytesString::from_static("base-svc"),
+        );
+
+        let mut builder = TraceExporterBuilder::<ForkSafeRuntime>::new();
+        builder
+            .set_agentless_endpoint("https://traces.fake.example.com/v1/input", "key")
+            .set_agentless_stats_endpoint("https://stats.fake.example.com/api/v0.2/stats")
+            .enable_stats(STATS_BUCKET)
+            .set_language("rust")
+            .set_tracer_version("0.0.0-test")
+            .set_env("integration-test")
+            .set_service("test-svc")
+            .set_hostname("test-host");
+        if let Some(tags) = peer_tags {
+            builder.set_peer_tags(tags);
+        }
+        if let Some(enabled) = peer_tags_aggregation {
+            builder.set_peer_tags_aggregation(enabled);
+        }
+
+        let exporter = builder
+            .build::<MockHttpCapabilities>()
+            .expect("build failed");
+
+        exporter
+            .send_trace_chunks(
+                PooledChunks::unpooled(vec![vec![client_span], vec![internal_span]]),
+                None,
+            )
+            .expect("send_trace_chunks failed");
+        exporter.shutdown(None).expect("shutdown failed");
+    })
+    .await
+    .expect("spawn_blocking panicked");
+
+    let reqs = mock.captured_requests();
+    let stats_req = reqs
+        .iter()
+        .find(|r| r.uri.path() == "/api/v0.2/stats")
+        .expect("stats request not found");
+    grouped_stats_from_request(stats_req)
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn test_agentless_stats_default_peer_tags() {
+    let groups = run_agentless_peer_tags_case(None, None).await;
+    let db_group = groups
+        .iter()
+        .find(|g| g.name == "db.query")
+        .expect("db.query stats group missing");
+    assert_eq!(db_group.peer_tags, vec!["db.system:postgres"]);
+
+    let internal_group = groups
+        .iter()
+        .find(|g| g.name == "internal.op")
+        .expect("internal.op stats group missing");
+    assert_eq!(internal_group.peer_tags, vec!["_dd.base_service:base-svc"]);
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn test_agentless_stats_merges_configured_peer_tags_with_defaults() {
+    let groups = run_agentless_peer_tags_case(Some(vec!["custom.peer".to_string()]), None).await;
+    let db_group = groups
+        .iter()
+        .find(|g| g.name == "db.query")
+        .expect("db.query stats group missing");
+    assert_eq!(
+        db_group.peer_tags,
+        vec!["custom.peer:custom-val", "db.system:postgres"]
+    );
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn test_agentless_stats_peer_tags_aggregation_opt_out() {
+    let groups =
+        run_agentless_peer_tags_case(Some(vec!["custom.peer".to_string()]), Some(false)).await;
+    let db_group = groups
+        .iter()
+        .find(|g| g.name == "db.query")
+        .expect("db.query stats group missing");
+    assert!(
+        db_group.peer_tags.is_empty(),
+        "expected no peer tags for db.query when peer_tags_aggregation is false; got {db_group:#?}"
+    );
+
+    let internal_group = groups
+        .iter()
+        .find(|g| g.name == "internal.op")
+        .expect("internal.op stats group missing");
+    assert!(
+        internal_group.peer_tags.is_empty(),
+        "expected no peer tags for internal.op when peer_tags_aggregation is false; got {internal_group:#?}"
+    );
+}
+
 /// Find the `/api/v0.2/stats` request in `reqs` and decode it as a valid agentless
 /// StatsPayload (msgpack), proving a real export path ran rather than a no-op.
 fn expect_stats_request(reqs: &[common::mock_http::CapturedRequest]) -> pb::StatsPayload {

@@ -1052,8 +1052,33 @@ pub unsafe extern "C" fn ddog_trace_exporter_builder_set_tracer_tags(
     )
 }
 
-/// Seeds the peer tags used for peer tags aggregation in stats computation (requires stats
-/// computation to be enabled).
+/// Enables or disables peer tags aggregation in the stats computed by this exporter (default
+/// `true`). When disabled, those stats have no peer tags, including the ones from
+/// `ddog_trace_exporter_builder_set_peer_tags` and the Agent's `/info`. Stats computed by the
+/// Agent itself are not affected.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_trace_exporter_builder_set_peer_tags_aggregation(
+    builder: Option<&mut TraceExporterBuilder<ForkSafeRuntime>>,
+    enabled: bool,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        if let Option::Some(handle) = builder {
+            handle.set_peer_tags_aggregation(enabled);
+            None
+        } else {
+            gen_error!(ErrorCode::InvalidArgument)
+        },
+        gen_error!(ErrorCode::Panic)
+    )
+}
+
+/// Adds peer tag keys for peer tags aggregation in stats computation (requires stats computation
+/// to be enabled).
+///
+/// When exporting through a Datadog Agent, this list is not used (`/info` is the sole source of
+/// peer tags). In agentless and OTLP metrics modes, these keys are added to the default peer tags
+/// from the trace semantics registry, so this list cannot be used to restrict peer tags; use
+/// `ddog_trace_exporter_builder_set_peer_tags_aggregation` to disable peer tags.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ddog_trace_exporter_builder_set_peer_tags(
     builder: Option<&mut TraceExporterBuilder<ForkSafeRuntime>>,

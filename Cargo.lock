@@ -3018,6 +3018,7 @@ dependencies = [
  "libdd-regex",
  "libdd-tinybytes",
  "libdd-trace-obfuscation",
+ "libdd-trace-semantics",
  "libdd-trace-stats",
  "libdd-trace-utils",
  "serde_json",
