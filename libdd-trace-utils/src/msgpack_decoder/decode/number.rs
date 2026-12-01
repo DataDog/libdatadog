@@ -4,6 +4,7 @@
 use crate::msgpack_decoder::decode::buffer::Buffer;
 use crate::msgpack_decoder::decode::error::DecodeError;
 use crate::span::DeserializableTraceData;
+use rmp::Marker;
 use std::fmt;
 
 #[derive(Debug, PartialEq)]
@@ -179,25 +180,21 @@ fn invalid_number_type_err() -> DecodeError {
 #[inline(always)]
 fn read_num(buf: &mut &[u8], allow_null: bool) -> Result<Number, DecodeError> {
     let (&marker, rest) = buf.split_first().ok_or_else(invalid_number_marker_err)?;
-    // Positive fixint: 0x00..=0x7f
-    if marker <= 0x7f {
-        *buf = rest;
-        return Ok(Number::Unsigned(marker as u64));
-    }
-    // Negative fixint: 0xe0..=0xff
-    if marker >= 0xe0 {
-        *buf = rest;
-        return Ok(Number::Signed((marker as i8) as i64));
-    }
-    match marker {
-        0xcc => {
-            // U8
+    match Marker::from_u8(marker) {
+        Marker::FixPos(val) => {
+            *buf = rest;
+            Ok(Number::Unsigned(u64::from(val)))
+        }
+        Marker::FixNeg(val) => {
+            *buf = rest;
+            Ok(Number::Signed(i64::from(val)))
+        }
+        Marker::U8 => {
             let (&val, rem) = rest.split_first().ok_or(DecodeError::IOError)?;
             *buf = rem;
             Ok(Number::Unsigned(val as u64))
         }
-        0xcd => {
-            // U16
+        Marker::U16 => {
             if rest.len() < 2 {
                 return Err(DecodeError::IOError);
             }
@@ -205,8 +202,7 @@ fn read_num(buf: &mut &[u8], allow_null: bool) -> Result<Number, DecodeError> {
             *buf = &rest[2..];
             Ok(Number::Unsigned(val))
         }
-        0xce => {
-            // U32
+        Marker::U32 => {
             if rest.len() < 4 {
                 return Err(DecodeError::IOError);
             }
@@ -214,8 +210,7 @@ fn read_num(buf: &mut &[u8], allow_null: bool) -> Result<Number, DecodeError> {
             *buf = &rest[4..];
             Ok(Number::Unsigned(val))
         }
-        0xcf => {
-            // U64
+        Marker::U64 => {
             if rest.len() < 8 {
                 return Err(DecodeError::IOError);
             }
@@ -225,14 +220,12 @@ fn read_num(buf: &mut &[u8], allow_null: bool) -> Result<Number, DecodeError> {
             *buf = &rest[8..];
             Ok(Number::Unsigned(val))
         }
-        0xd0 => {
-            // I8
+        Marker::I8 => {
             let (&val, rem) = rest.split_first().ok_or(DecodeError::IOError)?;
             *buf = rem;
             Ok(Number::Signed((val as i8) as i64))
         }
-        0xd1 => {
-            // I16
+        Marker::I16 => {
             if rest.len() < 2 {
                 return Err(DecodeError::IOError);
             }
@@ -240,8 +233,7 @@ fn read_num(buf: &mut &[u8], allow_null: bool) -> Result<Number, DecodeError> {
             *buf = &rest[2..];
             Ok(Number::Signed(val))
         }
-        0xd2 => {
-            // I32
+        Marker::I32 => {
             if rest.len() < 4 {
                 return Err(DecodeError::IOError);
             }
@@ -249,8 +241,7 @@ fn read_num(buf: &mut &[u8], allow_null: bool) -> Result<Number, DecodeError> {
             *buf = &rest[4..];
             Ok(Number::Signed(val))
         }
-        0xd3 => {
-            // I64
+        Marker::I64 => {
             if rest.len() < 8 {
                 return Err(DecodeError::IOError);
             }
@@ -260,8 +251,7 @@ fn read_num(buf: &mut &[u8], allow_null: bool) -> Result<Number, DecodeError> {
             *buf = &rest[8..];
             Ok(Number::Signed(val))
         }
-        0xca => {
-            // F32
+        Marker::F32 => {
             if rest.len() < 4 {
                 return Err(DecodeError::IOError);
             }
@@ -269,8 +259,7 @@ fn read_num(buf: &mut &[u8], allow_null: bool) -> Result<Number, DecodeError> {
             *buf = &rest[4..];
             Ok(Number::Float(val))
         }
-        0xcb => {
-            // F64
+        Marker::F64 => {
             if rest.len() < 8 {
                 return Err(DecodeError::IOError);
             }
@@ -280,7 +269,7 @@ fn read_num(buf: &mut &[u8], allow_null: bool) -> Result<Number, DecodeError> {
             *buf = &rest[8..];
             Ok(Number::Float(val))
         }
-        0xc0 if allow_null => {
+        Marker::Null if allow_null => {
             *buf = rest;
             Ok(Number::Unsigned(0))
         }

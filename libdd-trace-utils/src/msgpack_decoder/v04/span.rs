@@ -12,6 +12,7 @@ use crate::msgpack_decoder::decode::string::{
 use crate::msgpack_decoder::decode::{meta_struct::read_meta_struct, metrics::read_metrics};
 #[cfg(test)]
 use crate::span::v04::SpanKey;
+use crate::span::v04::raw_keys;
 use crate::span::{DeserializableTraceData, v04::Span};
 
 #[cfg(test)]
@@ -76,21 +77,21 @@ fn fill_span<T: DeserializableTraceData>(
     *slice = remaining;
 
     match key_bytes {
-        b"service" => span.service = read_nullable_string(buf)?,
-        b"name" => span.name = read_nullable_string(buf)?,
-        b"resource" => span.resource = read_nullable_string(buf)?,
-        b"trace_id" => span.trace_id = read_nullable_number::<_, u64>(buf)? as u128,
-        b"span_id" => span.span_id = read_nullable_number(buf)?,
-        b"parent_id" => span.parent_id = read_nullable_number(buf)?,
-        b"start" => span.start = read_nullable_number(buf)?,
-        b"duration" => span.duration = read_nullable_number(buf)?,
-        b"error" => span.error = read_nullable_number(buf)?,
-        b"type" => span.r#type = read_nullable_string(buf)?,
-        b"meta" => span.meta = read_nullable_str_map_to_strings(buf)?,
-        b"metrics" => span.metrics = read_metrics(buf)?,
-        b"meta_struct" => span.meta_struct = read_meta_struct(buf)?,
-        b"span_links" => span.span_links = read_span_links(buf)?,
-        b"span_events" => span.span_events = read_span_events(buf)?,
+        raw_keys::SERVICE => span.service = read_nullable_string(buf)?,
+        raw_keys::NAME => span.name = read_nullable_string(buf)?,
+        raw_keys::RESOURCE => span.resource = read_nullable_string(buf)?,
+        raw_keys::TRACE_ID => span.trace_id = read_nullable_number::<_, u64>(buf)? as u128,
+        raw_keys::SPAN_ID => span.span_id = read_nullable_number(buf)?,
+        raw_keys::PARENT_ID => span.parent_id = read_nullable_number(buf)?,
+        raw_keys::START => span.start = read_nullable_number(buf)?,
+        raw_keys::DURATION => span.duration = read_nullable_number(buf)?,
+        raw_keys::ERROR => span.error = read_nullable_number(buf)?,
+        raw_keys::TYPE => span.r#type = read_nullable_string(buf)?,
+        raw_keys::META => span.meta = read_nullable_str_map_to_strings(buf)?,
+        raw_keys::METRICS => span.metrics = read_metrics(buf)?,
+        raw_keys::META_STRUCT => span.meta_struct = read_meta_struct(buf)?,
+        raw_keys::SPAN_LINKS => span.span_links = read_span_links(buf)?,
+        raw_keys::SPAN_EVENTS => span.span_events = read_span_events(buf)?,
         _ => return Err(invalid_span_key_error(key_bytes)),
     }
     Ok(())

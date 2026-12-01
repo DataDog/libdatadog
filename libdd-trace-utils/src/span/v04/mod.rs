@@ -12,6 +12,26 @@ use std::str::FromStr;
 
 pub use super::vec_map::VecMap;
 
+/// Wire names of the v0.4 span map keys, as raw bytes so decoders can match on them without
+/// first validating them as UTF-8.
+pub(crate) mod raw_keys {
+    pub(crate) const SERVICE: &[u8] = b"service";
+    pub(crate) const NAME: &[u8] = b"name";
+    pub(crate) const RESOURCE: &[u8] = b"resource";
+    pub(crate) const TRACE_ID: &[u8] = b"trace_id";
+    pub(crate) const SPAN_ID: &[u8] = b"span_id";
+    pub(crate) const PARENT_ID: &[u8] = b"parent_id";
+    pub(crate) const START: &[u8] = b"start";
+    pub(crate) const DURATION: &[u8] = b"duration";
+    pub(crate) const ERROR: &[u8] = b"error";
+    pub(crate) const META: &[u8] = b"meta";
+    pub(crate) const METRICS: &[u8] = b"metrics";
+    pub(crate) const TYPE: &[u8] = b"type";
+    pub(crate) const META_STRUCT: &[u8] = b"meta_struct";
+    pub(crate) const SPAN_LINKS: &[u8] = b"span_links";
+    pub(crate) const SPAN_EVENTS: &[u8] = b"span_events";
+}
+
 #[derive(Debug, PartialEq)]
 pub enum SpanKey {
     Service,
@@ -35,22 +55,22 @@ impl FromStr for SpanKey {
     type Err = SpanKeyParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "service" => Ok(SpanKey::Service),
-            "name" => Ok(SpanKey::Name),
-            "resource" => Ok(SpanKey::Resource),
-            "trace_id" => Ok(SpanKey::TraceId),
-            "span_id" => Ok(SpanKey::SpanId),
-            "parent_id" => Ok(SpanKey::ParentId),
-            "start" => Ok(SpanKey::Start),
-            "duration" => Ok(SpanKey::Duration),
-            "error" => Ok(SpanKey::Error),
-            "meta" => Ok(SpanKey::Meta),
-            "metrics" => Ok(SpanKey::Metrics),
-            "type" => Ok(SpanKey::Type),
-            "meta_struct" => Ok(SpanKey::MetaStruct),
-            "span_links" => Ok(SpanKey::SpanLinks),
-            "span_events" => Ok(SpanKey::SpanEvents),
+        match s.as_bytes() {
+            raw_keys::SERVICE => Ok(SpanKey::Service),
+            raw_keys::NAME => Ok(SpanKey::Name),
+            raw_keys::RESOURCE => Ok(SpanKey::Resource),
+            raw_keys::TRACE_ID => Ok(SpanKey::TraceId),
+            raw_keys::SPAN_ID => Ok(SpanKey::SpanId),
+            raw_keys::PARENT_ID => Ok(SpanKey::ParentId),
+            raw_keys::START => Ok(SpanKey::Start),
+            raw_keys::DURATION => Ok(SpanKey::Duration),
+            raw_keys::ERROR => Ok(SpanKey::Error),
+            raw_keys::META => Ok(SpanKey::Meta),
+            raw_keys::METRICS => Ok(SpanKey::Metrics),
+            raw_keys::TYPE => Ok(SpanKey::Type),
+            raw_keys::META_STRUCT => Ok(SpanKey::MetaStruct),
+            raw_keys::SPAN_LINKS => Ok(SpanKey::SpanLinks),
+            raw_keys::SPAN_EVENTS => Ok(SpanKey::SpanEvents),
             _ => Err(SpanKeyParseError::new(format!("Invalid span key: {s}"))),
         }
     }

@@ -65,17 +65,7 @@ impl DDSketch {
             *self.store.bin_mut(index) += 1.0;
             return Ok(());
         }
-        self.add_with_count_cold(point, 1.0)
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn add_with_count_cold(
-        &mut self,
-        point: f64,
-        count: f64,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        self.add_with_count(point, count)
+        self.add_with_count(point, 1.0)
     }
 
     /// Add `count` point with value `point` to the sketch
@@ -238,9 +228,17 @@ impl LowCollapsingDenseStore {
     #[inline]
     fn bin_mut(&mut self, bin_index: i32) -> &mut f64 {
         // Fast path: `bin_index` already lies inside `[offset, offset + bins.len())`.
-        // When `bins` is empty, `bins.len() == 0` so `idx < 0` is false.
-        // When `bin_index < offset`, `wrapping_sub` produces a negative i32 whose u32 cast is
-        // >= 2^31, which is always >= `bins.len()` (capped at `max_size` = 2048).
+        //
+        // `bin_index.wrapping_sub(self.offset) as u32` is the true difference
+        // `bin_index - offset` taken modulo 2^32, so `idx < bins.len()` holds exactly when that
+        // difference is in `[0, bins.len())`, provided the store's last bin index
+        // `offset + bins.len() - 1` fits in an `i32`, which the rest of the store already relies
+        // on (e.g. `offset + bins.len() as i32` in `bin_idx_to_store_idx`):
+        // - difference non-negative (at most `2^32 - 1`): `idx` is the difference itself;
+        // - difference negative: it is at least `i32::MIN - offset >= bins.len() - 2^32`, so `idx`
+        //   (difference + 2^32) is at least `bins.len()` and we take the slow path. The
+        //   intermediate `i32` may come out positive (e.g. `i32::MIN - 5`), but the bound holds.
+        // An empty store has `bins.len() == 0`, so it always takes the slow path.
         let idx = bin_index.wrapping_sub(self.offset) as u32 as usize;
         if idx < self.bins.len() {
             return &mut self.bins[idx];

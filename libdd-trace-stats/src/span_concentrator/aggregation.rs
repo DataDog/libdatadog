@@ -10,7 +10,7 @@ use libdd_trace_obfuscation::ip_address::quantize_peer_ip_addresses;
 use libdd_trace_protobuf::pb;
 use std::{
     borrow::{Borrow, Cow},
-    hash::{BuildHasher as _, Hash, Hasher},
+    hash::{BuildHasher as _, Hash},
 };
 use tracing::warn;
 
@@ -72,27 +72,6 @@ pub struct FixedAggregationKey<T> {
     pub is_trace_root: pb::Trilean,
 }
 
-impl<T: Hash> FixedAggregationKey<T> {
-    /// Fast hash used by `BorrowedAggregationKey` and `OwnedAggregationKey`, packing all four
-    /// scalar fields into a single `u64` write to cut per-field `Hasher::write` calls.
-    #[inline]
-    fn hash_fast<H: Hasher>(&self, state: &mut H) {
-        self.resource_name.hash(state);
-        self.service_name.hash(state);
-        self.operation_name.hash(state);
-        self.span_type.hash(state);
-        self.span_kind.hash(state);
-        self.http_method.hash(state);
-        self.http_endpoint.hash(state);
-        self.service_source.hash(state);
-        let packed_scalars: u64 = (u64::from(self.http_status_code) << 32)
-            | (u64::from(self.grpc_status_code.map_or(0x100u16, u16::from)) << 16)
-            | (u64::from(self.is_synthetics_request) << 8)
-            | ((self.is_trace_root as i32 as u8) as u64);
-        state.write_u64(packed_scalars);
-    }
-}
-
 impl<T> FixedAggregationKey<T> {
     /// Map all string fields through `f`, preserving scalar fields.
     pub fn convert<'a, V: 'a, I: ?Sized + 'a, F: Fn(&'a I) -> V>(
@@ -119,29 +98,12 @@ impl<T> FixedAggregationKey<T> {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Hash, PartialEq, Eq)]
 /// Represent a stats aggregation key borrowed from span data
 pub(super) struct BorrowedAggregationKey<'a> {
     fixed: FixedAggregationKey<&'a str>,
     peer_tags: Vec<(&'a str, Cow<'a, str>)>,
     additional_metric_tags: Vec<(&'a str, &'a str)>,
-}
-
-impl Hash for BorrowedAggregationKey<'_> {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.fixed.hash_fast(state);
-        state.write_usize(self.peer_tags.len());
-        for (k, v) in &self.peer_tags {
-            k.hash(state);
-            v.as_ref().hash(state);
-        }
-        state.write_usize(self.additional_metric_tags.len());
-        for (k, v) in &self.additional_metric_tags {
-            k.hash(state);
-            v.hash(state);
-        }
-    }
 }
 
 impl hashbrown::Equivalent<OwnedAggregationKey> for BorrowedAggregationKey<'_> {
@@ -174,7 +136,7 @@ impl hashbrown::Equivalent<OwnedAggregationKey> for BorrowedAggregationKey<'_> {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Default)]
+#[derive(Debug, Clone, Hash, PartialEq, Eq, PartialOrd, Default)]
 /// Represents a span aggregation key with owned data
 ///
 /// To be able to use BorrowedAggregationKey to index into a stats bucket hashmap two
@@ -186,23 +148,6 @@ pub(super) struct OwnedAggregationKey {
     fixed: FixedAggregationKey<String>,
     peer_tags: Vec<(String, String)>,
     additional_metric_tags: Vec<(String, String)>,
-}
-
-impl Hash for OwnedAggregationKey {
-    #[inline]
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.fixed.hash_fast(state);
-        state.write_usize(self.peer_tags.len());
-        for (k, v) in &self.peer_tags {
-            k.as_str().hash(state);
-            v.as_str().hash(state);
-        }
-        state.write_usize(self.additional_metric_tags.len());
-        for (k, v) in &self.additional_metric_tags {
-            k.as_str().hash(state);
-            v.as_str().hash(state);
-        }
-    }
 }
 
 impl From<&BorrowedAggregationKey<'_>> for OwnedAggregationKey {
