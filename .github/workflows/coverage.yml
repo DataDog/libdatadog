@@ -89,11 +89,6 @@ jobs:
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
         with:
-          # cargo-llvm-cov 0.6.13 skipped every directory named `out`, which
-          # is where Cargo's new build-dir layout (the default on the pinned
-          # nightly) puts test binaries. Their coverage was dropped from the
-          # report, which failed with "No filenames specified" when no other
-          # object files were left.
           tool: cargo-llvm-cov@0.9.2,nextest@0.9.96
       - name: sccache
         id: sccache
