@@ -18,7 +18,8 @@ const DEFAULT_AGENT_HOST: &str = "localhost";
 const DEFAULT_AGENT_PORT: u16 = 8126;
 
 const DEFAULT_HEARTBEAT_INTERVAL: u64 = 60; // seconds
-const DEFAULT_HEARTBEAT_EXTENDED_INTERVAL: u64 = DEFAULT_HEARTBEAT_INTERVAL * DEFAULT_HEARTBEAT_INTERVAL * 24;
+const DEFAULT_HEARTBEAT_EXTENDED_INTERVAL: u64 =
+    DEFAULT_HEARTBEAT_INTERVAL * DEFAULT_HEARTBEAT_INTERVAL * 24;
 
 /// Partial endpoint configuration applied through [`Config::set_endpoint`].
 ///
@@ -153,7 +154,9 @@ impl Default for Settings {
             site: None,
             telemetry_dd_url: None,
             telemetry_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL),
-            telemetry_extended_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_EXTENDED_INTERVAL),
+            telemetry_extended_heartbeat_interval: Duration::from_secs(
+                DEFAULT_HEARTBEAT_EXTENDED_INTERVAL,
+            ),
             endpoints_message_limit: default_endpoints_message_limit(),
             shared_lib_debug: false,
 
@@ -168,7 +171,9 @@ impl Default for Config {
             endpoint: None,
             telemetry_debug_logging_enabled: false,
             telemetry_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL),
-            telemetry_extended_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_EXTENDED_INTERVAL),
+            telemetry_extended_heartbeat_interval: Duration::from_secs(
+                DEFAULT_HEARTBEAT_EXTENDED_INTERVAL,
+            ),
             direct_submission_enabled: false,
             restartable: false,
             debug_enabled: false,
