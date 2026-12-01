@@ -31,8 +31,8 @@ int main(void) {
   ddog_ThreadContextHandle *first =
       ddog_otel_thread_ctx_new(&trace_id, &span_id, trace_flags, &local_root_span_id);
 
-	// Attach it to the current thread. The context ownership moves to the
-	// thread-local slot.
+  // Attach it to the current thread. The context ownership moves to the
+  // thread-local slot.
   ddog_ThreadContextHandle *previous = ddog_otel_thread_ctx_attach(first);
   if (previous != NULL) {
     fail("expected no previously attached context on first attach");
