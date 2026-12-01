@@ -3202,6 +3202,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "libdd-http-client-ffi"
+version = "51.0.0"
+dependencies = [
+ "build_common",
+ "httpmock",
+ "libdd-common-ffi",
+ "libdd-http-client",
+ "libdd-shared-runtime",
+ "tempfile",
+ "tokio-util",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "libdd-ipc"
 version = "2.0.0"
 dependencies = [
@@ -3361,11 +3376,13 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httparse",
+ "httpmock",
  "hyper",
  "hyper-rustls",
  "hyper-util",
  "libdd-common",
  "libdd-process-utils",
+ "libdd-weak-waker",
  "pin-project",
  "rand 0.8.8",
  "rcgen",
@@ -3474,6 +3491,7 @@ dependencies = [
  "libdd-data-pipeline-ffi",
  "libdd-ddsketch-ffi",
  "libdd-ffe-ffi",
+ "libdd-http-client-ffi",
  "libdd-library-config-ffi",
  "libdd-log-ffi",
  "libdd-networking",
@@ -3613,6 +3631,7 @@ dependencies = [
  "libdd-capabilities-impl",
  "libdd-common",
  "libdd-regex",
+ "libdd-weak-waker",
  "tokio",
  "tracing",
  "wasm-bindgen-futures",
@@ -3794,6 +3813,7 @@ dependencies = [
  "libdd-trace-model",
  "libdd-trace-obfuscation",
  "libdd-trace-protobuf",
+ "libdd-trace-semantics",
  "libdd-trace-utils",
  "rand 0.8.8",
  "rmp-serde",
@@ -3912,6 +3932,14 @@ dependencies = [
  "http 1.1.0",
  "wasm-bindgen-test",
  "zrip",
+]
+
+[[package]]
+name = "libdd-weak-waker"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "futures-util",
 ]
 
 [[package]]
