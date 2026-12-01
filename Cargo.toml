@@ -152,7 +152,7 @@ bitmaps = { version = "3.2.0", default-features = false }
 blazesym = { version = "=0.2.3", default-features = false }
 blazesym-c = { version = "=0.1.7", default-features = false }
 bolero = { version = "0.13.4", default-features = false }
-byteorder = { version = "1.5", default-features = false }
+byteorder = { version = "1.5.1", default-features = false }
 bytes = { version = "1.11", default-features = false }
 cadence = { version = "1.3.0", default-features = false }
 cargo-platform = { version = "=0.1.7", default-features = false }
@@ -393,10 +393,6 @@ panic = "abort"
 # so benchmarks are not measuring the same thing as the release build. This patch removes
 # the default dependency on libm. A PR will be opened to proptest to make this optional.
 proptest = { git = 'https://github.com/bantonsson/proptest.git', branch = "ban/avoid-libm-in-std" }
-# byteorder's `read_f64_into` asserts `align_of::<u64>() <= align_of::<f64>()`, which does not hold
-# on AIX, breaking the build. This unmerged fix (unlikely to land upstream) works around it; remove
-# once we can shed the byteorder dependency: https://github.com/BurntSushi/byteorder/pull/223
-byteorder = { git = "https://github.com/amy-kwan/byteorder", branch = "amyk/update-byteorder-aix" }
 
 
 # Using `warn` instead of `deny` for iterating in local without blocking the build. Warnings fail CI anyway
