@@ -23,31 +23,51 @@ where
     T::Bytes: AsRef<[u8]>,
 {
     fn byte_size(&self) -> usize {
+        // Destructure the span so that a newly added field fails to compile here rather
+        // than being silently unsized.
+        let libdd_trace_utils::span::v1::Span {
+            service,
+            name,
+            resource,
+            r#type,
+            span_id: _,
+            parent_id: _,
+            start: _,
+            duration: _,
+            error: _,
+            span_kind: _,
+            env,
+            version,
+            component,
+            attributes,
+            span_links,
+            span_events,
+        } = self;
+
         // span_id(8) + parent_id(8) + start(8) + duration(8) + error(1) + span_kind(4)
         let mut size: usize = 37;
-
-        size += self.service.as_ref().len();
-        size += self.name.as_ref().len();
-        size += self.resource.as_ref().len();
-        size += self.r#type.as_ref().len();
-        size += self.env.as_ref().len();
-        size += self.version.as_ref().len();
-        size += self.component.as_ref().len();
+        size += service.as_ref().len();
+        size += name.as_ref().len();
+        size += resource.as_ref().len();
+        size += r#type.as_ref().len();
+        size += env.as_ref().len();
+        size += version.as_ref().len();
+        size += component.as_ref().len();
 
         // `iter()` yields duplicate entries. The exporter dedups chunks before encoding, so
         // counting duplicates overestimates the chunk. Chunks are expected to be
         // deduped already, so `defensive_dedup` borrows for free (and alloc-free).
-        for (k, v) in self.attributes.defensive_dedup().iter() {
+        for (k, v) in attributes.defensive_dedup().iter() {
             size += k.as_ref().len() + v1_attribute_size(v);
         }
-        for link in &self.span_links {
+        for link in span_links {
             // trace_id(16) + span_id(8) + flags(4) = 28
             size += 28 + link.tracestate.as_ref().len();
             for (k, v) in link.attributes.defensive_dedup().iter() {
                 size += k.as_ref().len() + v1_attribute_size(v);
             }
         }
-        for event in &self.span_events {
+        for event in span_events {
             // time_unix_nano(8)
             size += 8 + event.name.as_ref().len();
             for (k, v) in event.attributes.defensive_dedup().iter() {
