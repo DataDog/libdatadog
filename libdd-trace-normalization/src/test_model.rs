@@ -12,12 +12,12 @@ use std::collections::HashMap;
 
 pub(crate) type Value = AttributeValue<StringData>;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TestLink {
     pub(crate) attrs: HashMap<String, Value>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TestSpan {
     pub(crate) service: String,
     pub(crate) name: String,
@@ -33,11 +33,65 @@ pub(crate) struct TestSpan {
 }
 
 #[cfg(test)]
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct TestChunk {
     pub(crate) trace_id: u128,
     pub(crate) spans: Vec<TestSpan>,
     pub(crate) attrs: HashMap<String, Value>,
+}
+
+/// Whether `a` and `b` are equal, comparing floats by their bits so that a NaN equals itself.
+fn value_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| value_eq(a, b))
+        }
+        (Value::KeyValueList(a), Value::KeyValueList(b)) => attrs_eq(a, b),
+        _ => a == b,
+    }
+}
+
+/// Whether `a` and `b` are equal, comparing floats by their bits so that a NaN equals itself.
+pub(crate) fn attrs_eq(a: &HashMap<String, Value>, b: &HashMap<String, Value>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| b.get(k).is_some_and(|w| value_eq(v, w)))
+}
+
+// The `PartialEq` impls of the test types are written by hand rather than derived so that NaN
+// floats compare equal: the derived impls would compare the attributes with the `PartialEq` of
+// `AttributeValue`, where `NaN != NaN`, and a span holding a NaN would not equal itself. The
+// attributes are compared with [`attrs_eq`] instead.
+impl PartialEq for TestLink {
+    fn eq(&self, other: &Self) -> bool {
+        attrs_eq(&self.attrs, &other.attrs)
+    }
+}
+
+impl PartialEq for TestSpan {
+    fn eq(&self, other: &Self) -> bool {
+        self.service == other.service
+            && self.name == other.name
+            && self.resource == other.resource
+            && self.typ == other.typ
+            && self.span_id == other.span_id
+            && self.parent_id == other.parent_id
+            && self.start == other.start
+            && self.duration == other.duration
+            && self.env == other.env
+            && attrs_eq(&self.attrs, &other.attrs)
+            && self.links == other.links
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for TestChunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.trace_id == other.trace_id
+            && self.spans == other.spans
+            && attrs_eq(&self.attrs, &other.attrs)
+    }
 }
 
 thread_local! {

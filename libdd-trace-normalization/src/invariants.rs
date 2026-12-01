@@ -15,10 +15,9 @@ use crate::normalize_utils::{
 };
 use crate::normalizer::{self, is_valid_http_status_code};
 use crate::normalizer_v1;
-use crate::test_model::{TestLink, TestSpan, Value};
+use crate::test_model::{TestLink, TestSpan, Value, attrs_eq};
 use libdd_trace_model::AttributeRef;
 use libdd_trace_protobuf::pb;
-use std::collections::HashMap;
 
 const HTTP_STATUS_CODE_KEY: &str = "http.status_code";
 const LINK_NAME_KEY: &str = "link.name";
@@ -361,25 +360,6 @@ pub(crate) fn check_normalize_span(span: &pb::Span) {
     );
 }
 
-/// Whether `a` and `b` are equal, NaN floats included.
-fn value_eq(a: &Value, b: &Value) -> bool {
-    match (a, b) {
-        (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
-        (Value::Array(a), Value::Array(b)) => {
-            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| value_eq(a, b))
-        }
-        (Value::KeyValueList(a), Value::KeyValueList(b)) => attrs_eq(a, b),
-        _ => a == b,
-    }
-}
-
-/// Whether `a` and `b` are equal, NaN floats included.
-fn attrs_eq(a: &HashMap<String, Value>, b: &HashMap<String, Value>) -> bool {
-    a.len() == b.len()
-        && a.iter()
-            .all(|(k, v)| b.get(k).is_some_and(|w| value_eq(v, w)))
-}
-
 /// Checks the `link.name` of `link` after normalization.
 fn check_normalized_link(before: &TestLink, after: &TestLink) {
     let mut expected = before.attrs.clone();
@@ -469,22 +449,5 @@ pub(crate) fn check_normalize_span_v1(span: &TestSpan, lang: &str) {
     let mut again = out.clone();
     assert!(normalizer_v1::normalize_span(&mut again, lang).is_ok());
     (again.start, again.duration) = (out.start, out.duration);
-    assert!(
-        v1_span_eq(&again, &out),
-        "normalizing again changes the span: {again:?}, was {out:?}"
-    );
-}
-
-/// Whether `a` and `b` are equal, NaN floats included.
-fn v1_span_eq(a: &TestSpan, b: &TestSpan) -> bool {
-    (&a.service, &a.name, &a.resource, &a.typ, &a.env)
-        == (&b.service, &b.name, &b.resource, &b.typ, &b.env)
-        && (a.span_id, a.parent_id, a.start, a.duration)
-            == (b.span_id, b.parent_id, b.start, b.duration)
-        && attrs_eq(&a.attrs, &b.attrs)
-        && a.links.len() == b.links.len()
-        && a.links
-            .iter()
-            .zip(&b.links)
-            .all(|(a, b)| attrs_eq(&a.attrs, &b.attrs))
+    assert_eq!(again, out, "normalizing again changes the span");
 }
