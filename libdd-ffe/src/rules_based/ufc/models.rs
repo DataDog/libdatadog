@@ -11,6 +11,7 @@ use std::{
 use libdd_regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::MembershipValues;
 use crate::rules_based::timestamp::OptOutTimestamp;
 use crate::rules_based::{EvaluationError, FlagType, Str, Timestamp};
 
@@ -209,7 +210,7 @@ pub(crate) enum ConditionCheck {
     },
     Membership {
         expected_membership: bool,
-        values: Box<[Box<str>]>,
+        values: MembershipValues,
     },
     Null {
         expected_null: bool,
@@ -342,7 +343,7 @@ impl From<Condition> for ConditionWire {
                 } else {
                     ConditionOperator::NotOneOf
                 },
-                ConditionValue::Multiple(values),
+                ConditionValue::Multiple(values.into_values()),
             ),
             ConditionCheck::Null { expected_null } => {
                 (ConditionOperator::IsNull, expected_null.into())
@@ -469,7 +470,7 @@ impl TryFrom<ConditionWire> for Condition {
                 };
                 ConditionCheck::Membership {
                     expected_membership,
-                    values,
+                    values: MembershipValues::new(values),
                 }
             }
             ConditionOperator::IsNull => {
