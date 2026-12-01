@@ -299,3 +299,118 @@ mod tests {
         realistic_size(4 * 1024 * 1024);
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! Kani proofs for the page-size arithmetic. No bounds: every `usize`/`i64`/`u32` input is
+    //! covered.
+
+    use super::*;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Any `usize` power of two (`1 << 0` through `1 << 63` on 64-bit).
+    fn any_pow2() -> usize {
+        let shift: u32 = kani::any_where(|shift| *shift < usize::BITS);
+        1usize << shift
+    }
+
+    /// Page size returned by `stub_page_size`, set by each proof so that repeated
+    /// `os::page_size` calls agree, as they do on a real system.
+    static STUB_PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
+
+    /// Replaces `os::page_size` (a syscall Kani cannot model).
+    // Only referenced from `#[kani::stub]`, which rustc does not see as a use.
+    #[allow(dead_code)]
+    fn stub_page_size() -> Result<usize, AllocError> {
+        Ok(STUB_PAGE_SIZE.load(Ordering::Relaxed))
+    }
+
+    /// `pad_to_pow2` rounds up to the smallest multiple of `pow2` that is at least
+    /// `max(num, pow2)`, reports overflow exactly, and is idempotent.
+    #[kani::proof]
+    fn pad_to_pow2_rounds_up_to_smallest_multiple() {
+        let num: usize = kani::any();
+        let pow2 = any_pow2();
+        let bytes = num.max(pow2);
+        match pad_to_pow2(num, pow2) {
+            Some(padded) => {
+                assert_eq!(padded % pow2, 0);
+                assert!(padded >= bytes);
+                assert!(padded - bytes < pow2);
+                assert_eq!(pad_to_pow2(padded, pow2), Some(padded));
+            }
+            None => {
+                assert!(bytes.checked_add(pow2 - 1).is_none());
+            }
+        }
+    }
+
+    /// With `os::page_size` stubbed to any power of two, `layout_to_page_size` rejects zero-sized
+    /// and over-aligned layouts, and otherwise returns a page multiple covering the size unless
+    /// rounding up overflows. Feeding the padded size back with the same alignment (what
+    /// `LinearAllocator` passes to `deallocate`) gives the same size, so the `unwrap_unchecked`
+    /// in `VirtualAllocator::deallocate` is sound.
+    #[kani::proof]
+    #[kani::stub(crate::virtual_alloc::os::page_size, stub_page_size)]
+    fn layout_to_page_size_pads_to_page_multiple() {
+        let page_size = any_pow2();
+        STUB_PAGE_SIZE.store(page_size, Ordering::Relaxed);
+
+        let size: usize = kani::any();
+        let align = any_pow2();
+        let Ok(layout) = Layout::from_size_align(size, align) else {
+            return;
+        };
+        match layout_to_page_size(layout) {
+            Ok(padded) => {
+                assert!(size != 0 && align <= page_size);
+                assert!(padded >= size);
+                assert_eq!(padded % page_size, 0);
+                assert_eq!(padded % align, 0);
+                if let Ok(padded_layout) = Layout::from_size_align(padded, align) {
+                    assert_eq!(layout_to_page_size(padded_layout), Ok(padded));
+                }
+            }
+            Err(_) => {
+                assert!(
+                    size == 0 || align > page_size || size.checked_add(page_size - 1).is_none()
+                );
+            }
+        }
+    }
+
+    // `validate_page_size!` expands to an attributed `if`, which is only accepted in
+    // tail/statement position, as in `os::page_size`.
+    fn validate_signed(raw: i64) -> Result<usize, AllocError> {
+        validate_page_size!(raw)
+    }
+
+    fn validate_unsigned(raw: u32) -> Result<usize, AllocError> {
+        validate_page_size!(raw)
+    }
+
+    /// On unix, `validate_page_size!` on a `c_long` (`i64` on the 64-bit targets libdatadog
+    /// supports) accepts exactly the positive powers of two and returns them unchanged.
+    #[kani::proof]
+    fn validate_page_size_accepts_only_pow2_signed() {
+        let raw: i64 = kani::any();
+        let result = validate_signed(raw);
+        let expected = raw > 0 && (raw as u64).is_power_of_two();
+        assert_eq!(result.is_ok(), expected);
+        if let Ok(size) = result {
+            assert_eq!(size as i64, raw);
+        }
+    }
+
+    /// On windows, `validate_page_size!` on a `u32` (`SYSTEM_INFO::dwPageSize`) accepts exactly
+    /// the powers of two and returns them unchanged.
+    #[kani::proof]
+    fn validate_page_size_accepts_only_pow2_unsigned() {
+        let raw: u32 = kani::any();
+        let result = validate_unsigned(raw);
+        assert_eq!(result.is_ok(), raw.is_power_of_two());
+        if let Ok(size) = result {
+            assert_eq!(size, raw as usize);
+        }
+    }
+}

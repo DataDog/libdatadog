@@ -31,3 +31,6 @@ bolero = { workspace = true, features = ["std"] }
 
 [lib]
 bench = false
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }

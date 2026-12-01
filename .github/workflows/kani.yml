@@ -1,0 +1,77 @@
+name: Kani proofs
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - mq-working-branch-*
+  schedule:
+    - cron: '0 6 * * *'
+
+permissions:
+  contents: read
+
+jobs:
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      run: ${{ steps.check.outputs.run }}
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+      with:
+        fetch-depth: 0
+    - name: Get crates report
+      id: changed-crates
+      uses: ./.github/actions/crates-reporter
+    - name: Check whether a crate with Kani proofs is affected
+      id: check
+      env:
+        CHANGED_CRATES_STATUS: ${{ steps.changed-crates.outputs.status }}
+        AFFECTED_CRATES: ${{ steps.changed-crates.outputs.affected_crates }}
+        BASE_REF: ${{ steps.changed-crates.outputs.base_ref }}
+      run: |
+        # Crates with `#[cfg(kani)]` proofs.
+        KANI_CRATES='["libdd-alloc"]'
+        if [[ "$CHANGED_CRATES_STATUS" == "success" ]]; then
+          RUN=$(echo "$AFFECTED_CRATES" | jq --argjson kani "$KANI_CRATES" 'any(.[]; IN($kani[]))')
+          # Also run when this workflow itself changes (crates-reporter fetched origin/$BASE_REF).
+          git diff --quiet "origin/$BASE_REF...HEAD" -- .github/workflows/kani.yml || RUN=true
+        else
+          RUN=true
+        fi
+        echo "run=$RUN"
+        echo "run=$RUN" >> "$GITHUB_OUTPUT"
+
+  kani:
+    needs: setup
+    if: needs.setup.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      CARGO_TERM_COLOR: always
+      KANI_VERSION: 0.68.0
+    steps:
+    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+    - name: Read stable version from ci-toolchain.toml
+      id: stable-version
+      run: echo "version=$(grep -Po '^stable = "\K[^"]+' ci-toolchain.toml)" >> "$GITHUB_OUTPUT"
+    - name: Install Kani
+      env:
+        # Build the Kani driver on the pinned stable rather than the workspace MSRV. Kani then
+        # downloads its own pinned nightly toolchain and CBMC in `cargo kani setup`.
+        RUSTUP_TOOLCHAIN: ${{ steps.stable-version.outputs.version }}
+      run: |
+        set -e
+        rustup set profile minimal
+        rustup toolchain install "$RUSTUP_TOOLCHAIN"
+        cargo install --locked kani-verifier --version "$KANI_VERSION"
+        cargo kani setup
+        cargo kani --version  # Record the Kani and CBMC versions in the log.
+    - name: Run Kani proofs
+      env:
+        # Only selects the `cargo` that launches `cargo kani` (avoids installing the MSRV toolchain
+        # from rust-toolchain.toml); Kani compiles the crate with its own nightly regardless.
+        RUSTUP_TOOLCHAIN: ${{ steps.stable-version.outputs.version }}
+      # Same command as in libdd-alloc/README.md. The per-harness timeout is generous for
+      # slower CI runners; locally the slowest proof takes about 2.5 minutes.
+      run: cargo kani -p libdd-alloc -Z stubbing -Z unstable-options --harness-timeout 10m -j 2
