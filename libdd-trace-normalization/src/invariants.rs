@@ -25,6 +25,7 @@ const LINK_NAME_KEY: &str = "link.name";
 
 /// Asserts that `s` holds valid UTF-8. The normalizers write the bytes of a `String` directly, so
 /// a bug there could leave invalid UTF-8 in it without failing.
+#[track_caller]
 fn assert_utf8(s: &str) {
     assert!(
         std::str::from_utf8(s.as_bytes()).is_ok(),

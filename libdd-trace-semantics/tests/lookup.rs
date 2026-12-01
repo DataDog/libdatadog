@@ -82,10 +82,8 @@ impl Attributes for V04 {
     }
 
     fn attribute(&self, key: &str) -> Option<AttributeRef<'_, StringData>> {
-        match self.meta.get(key) {
-            Some(s) => Some(AttributeRef::String(s)),
-            None => self.metrics.get(key).copied().map(AttributeRef::Float),
-        }
+        self.meta.get(key).map(AttributeRef::String)
+            .or_else(|| self.metrics.get(key).copied().map(AttributeRef::Float)
     }
 }
 
