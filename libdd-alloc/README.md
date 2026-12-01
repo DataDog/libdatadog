@@ -25,7 +25,7 @@ block exactly once. The fuzz tests also check `is_valid()` after every operation
 To run them (tested with Kani 0.68.0; takes about three minutes):
 
 ```bash
-cargo kani -p libdd-alloc -Z stubbing -Z unstable-options --harness-timeout 4m -j 2
+cargo kani -p libdd-alloc -Z stubbing -Z unstable-options --harness-timeout 4m -j 2 --output-format terse
 ```
 
 CI runs them in `.github/workflows/kani.yml` on pull requests that affect this crate, on pushes to

@@ -73,5 +73,6 @@ jobs:
         # from rust-toolchain.toml); Kani compiles the crate with its own nightly regardless.
         RUSTUP_TOOLCHAIN: ${{ steps.stable-version.outputs.version }}
       # Same command as in libdd-alloc/README.md. The per-harness timeout is generous for
-      # slower CI runners; locally the slowest proof takes about 2.5 minutes.
-      run: cargo kani -p libdd-alloc -Z stubbing -Z unstable-options --harness-timeout 10m -j 2
+      # slower CI runners; locally the slowest proof takes about 2.5 minutes. Kani requires
+      # `--output-format terse` with `-j`.
+      run: cargo kani -p libdd-alloc -Z stubbing -Z unstable-options --harness-timeout 10m -j 2 --output-format terse
