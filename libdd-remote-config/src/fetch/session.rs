@@ -7,6 +7,7 @@ use hashbrown::HashMap;
 use libdd_capabilities::{Bytes, HttpClientCapability, SleepCapability};
 use libdd_trace_protobuf::remoteconfig::TargetFileHash;
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -512,6 +513,45 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
         self.desired.as_ref()
     }
 
+    /// Requires explicit application completion before advertising an Agent targets version.
+    /// Enable this before the first assignment and use [Self::poll_with_assignment_token].
+    pub fn defer_agent_assignment_completion(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.fetcher.fetcher.is_agent(),
+            "assignment completion requires an Agent"
+        );
+        anyhow::ensure!(
+            self.desired.is_none(),
+            "assignment completion must be enabled before polling"
+        );
+        self.fetcher.client_state.defer_assignment_completion();
+        Ok(())
+    }
+
+    /// Reports the application outcome of the latest verified Agent assignment.
+    pub fn complete_agent_assignment(
+        &mut self,
+        token: NonZeroU64,
+        outcome: WatchOutcome<'_>,
+    ) -> bool {
+        self.fetcher.client_state.complete_assignment(
+            token,
+            matches!(outcome, WatchOutcome::Retained),
+            outcome.failure(),
+        )
+    }
+
+    /// Reports a failure replaying the current snapshot without completing an assignment.
+    pub fn report_agent_replay_failure(&mut self, assignment: &Arc<Assignment>, error: &str) {
+        if self
+            .desired
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, assignment))
+        {
+            self.fetcher.client_state.set_replay_failure(Some(error));
+        }
+    }
+
     pub fn install_initial_watches(&mut self, pending: &mut WatchRegistry) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.watches.next == 0 && self.generation == 0,
@@ -748,8 +788,25 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
             .count())
     }
 
+    /// Polls for an assignment. If Agent assignment completion is deferred, this method returns
+    /// an error before sending a request. Use [Self::poll_with_assignment_token] in that mode.
     pub async fn poll(&mut self) -> SessionPoll {
-        let result = match self.fetcher.fetch_once().await {
+        if self.fetcher.client_state.assignment_completion_deferred() {
+            return SessionPoll {
+                result: Err(anyhow::anyhow!(
+                    "deferred assignment completion requires poll_with_assignment_token"
+                )),
+                next_poll_after: self.fetcher.get_refresh_interval(),
+            };
+        }
+        self.poll_with_assignment_token().await.0
+    }
+
+    /// Polls for an assignment and returns its completion token when deferral is enabled.
+    pub async fn poll_with_assignment_token(&mut self) -> (SessionPoll, Option<NonZeroU64>) {
+        let fetched = self.fetcher.fetch_once().await;
+        let verified = matches!(&fetched, Ok(Some(_)));
+        let result = match fetched {
             Ok(Some(revisions)) => self.accept(revisions),
             Ok(None) => Ok(None),
             Err(error) => Err(error),
@@ -759,20 +816,67 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
                 watch.observe(batch.as_ref());
             }
         }
-        SessionPoll {
-            result,
-            next_poll_after: self.fetcher.get_refresh_interval(),
-        }
+        let (result, application_token) = if verified {
+            match result.and_then(|batch| self.stage_batch_completion(batch)) {
+                Ok((batch, token)) => (Ok(batch), token),
+                Err(error) => (Err(error), None),
+            }
+        } else {
+            (result, None)
+        };
+        (
+            SessionPoll {
+                result,
+                next_poll_after: self.fetcher.get_refresh_interval(),
+            },
+            application_token,
+        )
+    }
+
+    fn stage_batch_completion(
+        &mut self,
+        batch: Option<AssignmentBatch>,
+    ) -> anyhow::Result<(Option<AssignmentBatch>, Option<NonZeroU64>)> {
+        let Some(application_token) = self.fetcher.client_state.stage_assignment()? else {
+            return Ok((batch, None));
+        };
+        let batch = match batch {
+            Some(batch) => batch,
+            None => AssignmentBatch {
+                changes: Vec::new(),
+                desired: self
+                    .desired
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing verified assignment"))?,
+            },
+        };
+        Ok((Some(batch), Some(application_token)))
     }
 
     /// Completes the exact assignment that produced `file`. Returns false for stale receipts.
     pub fn complete(&self, file: &AssignedFile, state: ConfigApplyState) -> bool {
+        self.complete_receipt(file, Some(state))
+    }
+
+    /// Completes a raw receipt. Use `None` for an explicit unknown outcome.
+    pub fn complete_receipt(&self, file: &AssignedFile, state: Option<ConfigApplyState>) -> bool {
         self.current_file(file) && self.complete_raw(file, state)
     }
 
     /// Completes a raw revision observed at `generation`, without retaining its payload.
     /// Call this on the session that delivered the observation.
     pub fn complete_observed(&self, path: &str, generation: u64, state: ConfigApplyState) -> bool {
+        self.complete_observed_receipt(path, generation, Some(state))
+    }
+
+    /// Completes a raw receipt on the session that delivered the observation.
+    /// Use `None` for an explicit unknown outcome.
+    pub fn complete_observed_receipt(
+        &self,
+        path: &str,
+        generation: u64,
+        state: Option<ConfigApplyState>,
+    ) -> bool {
         let Some(desired) = self
             .desired
             .as_ref()
@@ -804,7 +908,7 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
     }
 
     fn complete_current(&self, file: &AssignedFile, state: ConfigApplyState) -> bool {
-        self.current_file(file) && self.complete_file(file, state)
+        self.current_file(file) && self.complete_file(file, Some(state))
     }
 
     fn current_file(&self, file: &AssignedFile) -> bool {
@@ -814,12 +918,12 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
             .is_some_and(|current| std::ptr::eq(current.as_ref(), file))
     }
 
-    fn complete_raw(&self, file: &AssignedFile, state: ConfigApplyState) -> bool {
+    fn complete_raw(&self, file: &AssignedFile, state: Option<ConfigApplyState>) -> bool {
         !self.watches.entries.values().any(|watch| watch.owns(file))
             && self.complete_file(file, state)
     }
 
-    fn complete_file(&self, file: &AssignedFile, state: ConfigApplyState) -> bool {
+    fn complete_file(&self, file: &AssignedFile, state: Option<ConfigApplyState>) -> bool {
         self.fetcher
             .fetcher
             .complete_file(file.path(), &file.revision, state)
@@ -1135,6 +1239,38 @@ mod tests {
             RemoteConfigPath::parse("employee/APM_TRACING/test/config").unwrap(),
             (vec![target.clone()], version, format!("value-{version}")),
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn deferred_assignment_requires_token_aware_polling() {
+        let (server, mut session, target) = watched_session().await;
+        session.defer_agent_assignment_completion().unwrap();
+        assign(&server, &target, 1);
+
+        let rejected = session.poll().await;
+        assert!(server.last_request.lock().unwrap().is_none());
+        let Err(error) = rejected.result else {
+            panic!("expected deferred polling to require a token");
+        };
+        assert_eq!(
+            error.to_string(),
+            "deferred assignment completion requires poll_with_assignment_token"
+        );
+
+        let (poll, token) = session.poll_with_assignment_token().await;
+        let batch = poll.result.unwrap().unwrap();
+        assert!(session.complete(
+            batch.desired.files().next().unwrap(),
+            ConfigApplyState::Acknowledged
+        ));
+        assert!(session.complete_agent_assignment(token.unwrap(), WatchOutcome::Applied));
+
+        let (poll, _) = session.poll_with_assignment_token().await;
+        assert!(poll.result.is_ok());
+        let request = server.last_request.lock().unwrap();
+        let client = request.as_ref().unwrap().client.as_ref().unwrap();
+        assert_eq!(client.state.as_ref().unwrap().targets_version, 1);
     }
 
     #[tokio::test]

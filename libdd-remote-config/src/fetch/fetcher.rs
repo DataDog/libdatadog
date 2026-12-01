@@ -26,6 +26,7 @@ use sha2::{Digest, Sha256, Sha512};
 use std::collections::HashSet;
 use std::io;
 use std::marker::PhantomData;
+use std::num::NonZeroU64;
 use std::ops::Add;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::MutexGuard;
@@ -122,7 +123,7 @@ impl<S> StoredTargetFile<S> {
         {
             self.handle = handle;
             self.state.version = version;
-            set_apply_state(&mut self.state, ConfigApplyState::Unacknowledged);
+            set_apply_state(&mut self.state, Some(ConfigApplyState::Unacknowledged));
             self.meta.hashes = hashes.into_iter().collect();
         }
     }
@@ -282,7 +283,7 @@ impl<S, C: HttpClientCapability + SleepCapability> ConfigFetcherState<S, C> {
     /// Sets the apply state on a stored file.
     pub fn set_config_state(&self, file: &RemoteConfigPath, state: ConfigApplyState) {
         if let Some(target_file) = self.target_files_by_path.lock_or_panic().get_mut(file) {
-            set_apply_state(&mut target_file.state, state);
+            set_apply_state(&mut target_file.state, Some(state));
         }
     }
 
@@ -300,7 +301,7 @@ impl<S, C: HttpClientCapability + SleepCapability> ConfigFetcherState<S, C> {
             .get_mut(&file.refcount().path)
             && std::ptr::eq(Arc::as_ptr(&target_file.handle), file)
         {
-            set_apply_state(&mut target_file.state, state);
+            set_apply_state(&mut target_file.state, Some(state));
         }
     }
 
@@ -318,6 +319,40 @@ fn bounded_processing_diagnostic(message: String) -> String {
         return message;
     }
     message[..message.floor_char_boundary(MAX_PROCESSING_DIAGNOSTIC_BYTES)].to_owned()
+}
+
+fn bounded_request_diagnostics(messages: [Option<&str>; 3]) -> Option<String> {
+    let count = messages.iter().flatten().count();
+    if count == 0 {
+        return None;
+    }
+    let separators = count - 1;
+    let budget = MAX_PROCESSING_DIAGNOSTIC_BYTES - separators;
+    let mut lengths = messages.map(|message| message.map_or(0, str::len));
+    let total = lengths.iter().sum::<usize>();
+    let limit = if total > budget {
+        lengths.sort_unstable();
+        let mut remaining = budget;
+        let mut pending = lengths.len();
+        for length in lengths.into_iter().take(lengths.len() - 1) {
+            if length > remaining / pending {
+                break;
+            }
+            remaining -= length;
+            pending -= 1;
+        }
+        remaining / pending
+    } else {
+        budget
+    };
+    let mut error = String::with_capacity(total.min(budget) + separators);
+    for (index, message) in messages.into_iter().flatten().enumerate() {
+        if index != 0 {
+            error.push('\n');
+        }
+        error.push_str(&message[..message.floor_char_boundary(limit)]);
+    }
+    Some(error)
 }
 
 pub(super) fn omit_request_diagnostics(client: &mut Client) -> bool {
@@ -418,17 +453,21 @@ fn encode_agent_request(
     Ok(bytes::Bytes::from(output.bytes))
 }
 
-fn set_apply_state(target: &mut ConfigState, state: ConfigApplyState) {
+fn set_apply_state(target: &mut ConfigState, state: Option<ConfigApplyState>) {
     match state {
-        ConfigApplyState::Unacknowledged => {
+        None => {
+            target.apply_state = 0;
+            target.apply_error = String::new();
+        }
+        Some(ConfigApplyState::Unacknowledged) => {
             target.apply_state = 1;
             target.apply_error = "".to_string();
         }
-        ConfigApplyState::Acknowledged => {
+        Some(ConfigApplyState::Acknowledged) => {
             target.apply_state = 2;
             target.apply_error = "".to_string();
         }
-        ConfigApplyState::Error(error) => {
+        Some(ConfigApplyState::Error(error)) => {
             target.apply_state = 3;
             target.apply_error = error;
         }
@@ -449,12 +488,25 @@ pub struct ConfigFetcher<S: FileStorage, C: HttpClientCapability + SleepCapabili
     retain_agent_assignment: bool,
 }
 
+#[derive(Default)]
+struct AssignmentApplication {
+    sequence: u64,
+    pending: Option<NonZeroU64>,
+    targets_version: u64,
+    refresh_required: bool,
+    processing_error: Option<String>,
+    assignment_error: Option<String>,
+    replay_error: Option<String>,
+}
+
 pub struct ConfigClientState {
     opaque_backend_state: Vec<u8>,
     last_config_paths: HashSet<RemoteConfigPath>,
+    confirmed_agent_products: Vec<RemoteConfigProduct>,
     targets_version: u64,
     root_version: u64,
     last_error: Option<String>,
+    application: Option<Box<AssignmentApplication>>,
     /// Services discovered at runtime. Sent to the agent on each poll so it can route configs
     /// targeting those services to this client. Updated out-of-band by the consumer
     pub(super) extra_services: Vec<String>,
@@ -467,9 +519,11 @@ impl Default for ConfigClientState {
         ConfigClientState {
             opaque_backend_state: vec![],
             last_config_paths: Default::default(),
+            confirmed_agent_products: vec![],
             targets_version: 0,
             root_version: 1,
             last_error: None,
+            application: None,
             extra_services: vec![],
             refresh_interval: None,
         }
@@ -477,6 +531,61 @@ impl Default for ConfigClientState {
 }
 
 impl ConfigClientState {
+    pub(super) fn assignment_completion_deferred(&self) -> bool {
+        self.application.is_some()
+    }
+
+    pub(super) fn defer_assignment_completion(&mut self) {
+        self.application.get_or_insert_with(Box::default);
+    }
+
+    pub(super) fn stage_assignment(&mut self) -> anyhow::Result<Option<NonZeroU64>> {
+        let Some(application) = &mut self.application else {
+            return Ok(None);
+        };
+        application.sequence = application
+            .sequence
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("assignment completion sequence exhausted"))?;
+        application.pending = NonZeroU64::new(application.sequence);
+        Ok(application.pending)
+    }
+
+    pub(super) fn set_replay_failure(&mut self, error: Option<&str>) {
+        if let Some(application) = &mut self.application {
+            application.replay_error =
+                error.map(|message| bounded_processing_diagnostic(message.to_owned()));
+        }
+    }
+
+    pub(super) fn complete_assignment(
+        &mut self,
+        token: NonZeroU64,
+        retained: bool,
+        error: Option<&str>,
+    ) -> bool {
+        let Some(application) = self
+            .application
+            .as_mut()
+            .filter(|application| application.pending == Some(token))
+        else {
+            return false;
+        };
+        if !retained {
+            application.pending = None;
+            application.processing_error = self.last_error.take();
+            application.assignment_error =
+                error.map(|message| bounded_processing_diagnostic(message.to_owned()));
+            if application.processing_error.is_none() && application.assignment_error.is_none() {
+                application.targets_version = self.targets_version;
+                if self.targets_version != 0 {
+                    application.refresh_required = false;
+                }
+            }
+        }
+        true
+    }
+
     pub fn set_extra_services(&mut self, services: Vec<String>) {
         self.extra_services = services;
     }
@@ -533,6 +642,10 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         self.retain_agent_assignment = true;
     }
 
+    pub(super) fn is_agent(&self) -> bool {
+        matches!(self.mode, FetcherMode::Agent(_))
+    }
+
     /// Sets the apply state on a stored file.
     pub fn set_config_state(&self, file: &RemoteConfigPath, state: ConfigApplyState) {
         self.state.set_config_state(file, state)
@@ -550,7 +663,7 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         &self,
         path: &RemoteConfigPath,
         revision: &Arc<S::StoredFile>,
-        state: ConfigApplyState,
+        state: Option<ConfigApplyState>,
     ) -> bool {
         let mut files = self.state.target_files_by_path.lock_or_panic();
         if let Some(file) = files.get_mut(path)
@@ -571,8 +684,16 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         client_state.targets_version = 0;
         client_state.opaque_backend_state.clear();
         client_state.last_error = None;
+        if let Some(application) = &mut client_state.application {
+            application.pending = None;
+            application.targets_version = 0;
+            application.refresh_required = false;
+            application.processing_error = None;
+            application.assignment_error = None;
+            application.replay_error = None;
+        }
         for file in self.state.target_files_by_path.lock_or_panic().values_mut() {
-            set_apply_state(&mut file.state, ConfigApplyState::Unacknowledged);
+            set_apply_state(&mut file.state, Some(ConfigApplyState::Unacknowledged));
         }
     }
 
@@ -588,6 +709,7 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         product_capabilities: &ConfigProductCapabilities,
         client_id: &str,
         client_state: &ConfigClientState,
+        targets_version: u64,
     ) -> ClientGetConfigsRequest {
         let Target {
             service,
@@ -615,15 +737,23 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
             }
         }
         let extra_services = client_state.extra_services.clone();
+        let application = client_state.application.as_deref();
+        let processing_error = client_state.last_error.as_deref().or_else(|| {
+            application.and_then(|application| application.processing_error.as_deref())
+        });
+        let assignment_error =
+            application.and_then(|application| application.assignment_error.as_deref());
+        let replay_error = application.and_then(|application| application.replay_error.as_deref());
+        let error = bounded_request_diagnostics([processing_error, assignment_error, replay_error]);
 
         ClientGetConfigsRequest {
             client: Some(libdd_trace_protobuf::remoteconfig::Client {
                 state: Some(ClientState {
                     root_version: client_state.root_version,
-                    targets_version: client_state.targets_version,
+                    targets_version,
                     config_states,
-                    has_error: client_state.last_error.is_some(),
-                    error: client_state.last_error.clone().unwrap_or_default(),
+                    has_error: error.is_some(),
+                    error: error.unwrap_or_default(),
                     backend_client_state: client_state.opaque_backend_state.clone(),
                 }),
                 id: client_id.into(),
@@ -697,6 +827,7 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
             {
                 if status == StatusCode::NO_CONTENT {
                     client_state.last_error = None;
+                    client_state.set_replay_failure(None);
                 }
                 return Ok(None);
             }
@@ -719,10 +850,12 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         client_state.last_error = None;
 
         let result = self.process_agent_response(&body_bytes, target, client_state);
-        if let Err(e) = &result {
-            // Contrary to transport errors, failures to process the response are reported back
-            // to the agent with the next request.
-            client_state.last_error = Some(bounded_processing_diagnostic(format!("{e:#}")));
+        match &result {
+            Ok(_) => client_state.set_replay_failure(None),
+            Err(error) => {
+                // Unlike transport errors, processing failures are reported in the next request.
+                client_state.last_error = Some(bounded_processing_diagnostic(format!("{error:#}")));
+            }
         }
         result
     }
@@ -750,6 +883,10 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
                 self.state.target_files_by_path.lock_or_panic().clear();
             }
             client_state.last_config_paths.clear();
+            client_state.targets_version = 0;
+            if let Some(application) = &mut client_state.application {
+                application.refresh_required = true;
+            }
             return Ok(Some(vec![]));
         }
 
@@ -1023,15 +1160,42 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         client_id: &str,
         client_state: &mut ConfigClientState,
     ) -> anyhow::Result<Option<Vec<Arc<S::StoredFile>>>> {
+        let products = &product_capabilities.products;
+        let confirmed = &client_state.confirmed_agent_products;
+        let refresh_agent_assignment = matches!(self.mode, FetcherMode::Agent(_))
+            && products != confirmed
+            && (products.iter().any(|product| !confirmed.contains(product))
+                || confirmed.iter().any(|product| !products.contains(product)));
+        // The Agent checks the advertised version before it computes the matching assignment.
+        let targets_version = match &mut client_state.application {
+            Some(application) => {
+                application.pending = None;
+                application.refresh_required |= refresh_agent_assignment;
+                if application.refresh_required {
+                    0
+                } else {
+                    application.targets_version
+                }
+            }
+            None if refresh_agent_assignment => 0,
+            None => client_state.targets_version,
+        };
         let config_req = self.build_config_request(
             runtime_id,
             target,
             product_capabilities,
             client_id,
             &*client_state,
+            targets_version,
         );
         match &mut self.mode {
-            FetcherMode::Agent(_) => self.fetch_agent(config_req, target, client_state).await,
+            FetcherMode::Agent(_) => {
+                let result = self.fetch_agent(config_req, target, client_state).await;
+                if refresh_agent_assignment && matches!(&result, Ok(Some(_))) {
+                    client_state.confirmed_agent_products.clone_from(products);
+                }
+                result
+            }
             #[cfg(feature = "agentless-custom-transport")]
             FetcherMode::Agentless(agentless_fetcher) => {
                 #[allow(clippy::expect_used)]
