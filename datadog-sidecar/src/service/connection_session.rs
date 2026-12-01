@@ -119,7 +119,7 @@ impl ConnectionSession {
         agent_infos: &AgentInfos,
         dogstatsd: &DogStatsDPool,
     ) -> ConnectionSession {
-        let mut telemetry_config = libdd_telemetry::config::Config::from_env();
+        let mut telemetry_config = libdd_telemetry::config::Config::default();
         let endpoint = get_product_endpoint(
             libdd_telemetry::config::PROD_INTAKE_SUBDOMAIN,
             &config.endpoint,

@@ -53,7 +53,10 @@ fn build_request<'a>(
 }
 
 pub async fn push_telemetry(telemetry: &Telemetry<'_>) -> anyhow::Result<()> {
-    let config = Config::from_env();
+    let config = Config::from_settings(&libdd_telemetry::config::Settings {
+        agent_uds_socket_found: libdd_telemetry::config::Settings::detect_agent_uds_socket(),
+        ..Default::default()
+    });
     let timeout = Duration::from_millis(
         config
             .endpoint()

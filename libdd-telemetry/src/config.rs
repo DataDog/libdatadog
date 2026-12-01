@@ -3,9 +3,7 @@
 
 use http::{Uri, uri::PathAndQuery};
 use libdd_common::{Endpoint, parse_uri};
-use libdd_env::{env_bool, env_duration, env_from_str, env_str_not_empty};
 use std::{borrow::Cow, time::Duration};
-use tracing::debug;
 
 pub const DEFAULT_DD_SITE: &str = "datadoghq.com";
 pub const PROD_INTAKE_SUBDOMAIN: &str = "instrumentation-telemetry-intake";
@@ -105,11 +103,13 @@ fn endpoint_with_telemetry_path(
     Ok(endpoint)
 }
 
-/// Settings gathers configuration options from the environment, plus a
-/// filesystem check for the agent's Unix socket.
+/// Explicit settings used to derive a [`Config`] through [`Config::from_settings`].
+///
+/// This crate never reads the process environment: callers fill in these fields
+/// (for instance from their own configuration or environment variables).
+/// `agent_uds_socket_found` can be filled with [`Settings::detect_agent_uds_socket`].
 #[derive(Debug)]
 pub struct Settings {
-    // Env parameter
     pub agent_host: Option<String>,
     pub trace_agent_port: Option<u16>,
     pub trace_agent_url: Option<String>,
@@ -125,6 +125,17 @@ pub struct Settings {
 
     // Filesystem check
     pub agent_uds_socket_found: bool,
+}
+
+impl Settings {
+    /// Checks on the filesystem whether the agent's default Unix socket exists.
+    /// Always `false` on non-Unix platforms.
+    pub fn detect_agent_uds_socket() -> bool {
+        #[cfg(unix)]
+        return std::fs::metadata(TRACE_SOCKET_PATH).is_ok();
+        #[cfg(not(unix))]
+        return false;
+    }
 }
 
 impl Default for Settings {
@@ -144,68 +155,6 @@ impl Default for Settings {
             shared_lib_debug: false,
 
             agent_uds_socket_found: false,
-        }
-    }
-}
-
-impl Settings {
-    // Agent connection configuration
-    const DD_TRACE_AGENT_URL: &'static str = "DD_TRACE_AGENT_URL";
-    const DD_AGENT_HOST: &'static str = "DD_AGENT_HOST";
-    const DD_TRACE_AGENT_PORT: &'static str = "DD_TRACE_AGENT_PORT";
-    // Location of the named pipe on windows. Dotnet specific
-    const DD_TRACE_PIPE_NAME: &'static str = "DD_TRACE_PIPE_NAME";
-
-    // Direct submission configuration
-    const _DD_DIRECT_SUBMISSION_ENABLED: &'static str = "_DD_DIRECT_SUBMISSION_ENABLED";
-    const DD_API_KEY: &'static str = "DD_API_KEY";
-    const DD_SITE: &'static str = "DD_SITE";
-    const DD_APM_TELEMETRY_DD_URL: &'static str = "DD_APM_TELEMETRY_DD_URL";
-
-    // Development and test env variables - should not be used by customers
-    const DD_TELEMETRY_HEARTBEAT_INTERVAL: &'static str = "DD_TELEMETRY_HEARTBEAT_INTERVAL";
-    const DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL: &'static str =
-        "DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL";
-    const DD_API_SECURITY_ENDPOINT_COLLECTION_MESSAGE_LIMIT: &'static str =
-        "DD_API_SECURITY_ENDPOINT_COLLECTION_MESSAGE_LIMIT";
-    const _DD_SHARED_LIB_DEBUG: &'static str = "_DD_SHARED_LIB_DEBUG";
-
-    pub fn from_env() -> Self {
-        debug!(
-            config.source = "environment",
-            "Loading telemetry settings from environment variables"
-        );
-        let default = Self::default();
-        Self {
-            agent_host: env_str_not_empty(Self::DD_AGENT_HOST),
-            trace_agent_port: env_from_str(Self::DD_TRACE_AGENT_PORT),
-            trace_agent_url: env_str_not_empty(Self::DD_TRACE_AGENT_URL)
-                .or(default.trace_agent_url),
-            trace_pipe_name: env_str_not_empty(Self::DD_TRACE_PIPE_NAME)
-                .or(default.trace_pipe_name),
-            direct_submission_enabled: env_bool(Self::_DD_DIRECT_SUBMISSION_ENABLED)
-                .unwrap_or(default.direct_submission_enabled),
-            api_key: env_str_not_empty(Self::DD_API_KEY),
-            site: env_str_not_empty(Self::DD_SITE),
-            telemetry_dd_url: env_str_not_empty(Self::DD_APM_TELEMETRY_DD_URL),
-            telemetry_heartbeat_interval: env_duration(Self::DD_TELEMETRY_HEARTBEAT_INTERVAL)
-                .unwrap_or(Duration::from_secs(60)),
-            telemetry_extended_heartbeat_interval: env_duration(
-                Self::DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL,
-            )
-            .unwrap_or(Duration::from_secs(60 * 60 * 24)),
-            shared_lib_debug: env_bool(Self::_DD_SHARED_LIB_DEBUG).unwrap_or(false),
-            endpoints_message_limit: env_from_str(
-                Self::DD_API_SECURITY_ENDPOINT_COLLECTION_MESSAGE_LIMIT,
-            )
-            .unwrap_or(default_endpoints_message_limit()),
-
-            agent_uds_socket_found: (|| {
-                #[cfg(unix)]
-                return std::fs::metadata(TRACE_SOCKET_PATH).is_ok();
-                #[cfg(not(unix))]
-                return false;
-            })(),
         }
     }
 }
@@ -386,10 +335,35 @@ impl Config {
         this
     }
 
-    /// Get the configuration of the telemetry worker from env variables
-    pub fn from_env() -> Self {
-        let settings = Settings::from_env();
-        Self::from_settings(&settings)
+    /// Sets the interval between heartbeats.
+    pub fn set_heartbeat_interval(&mut self, interval: Duration) -> &mut Self {
+        self.telemetry_heartbeat_interval = interval;
+        self
+    }
+
+    /// Sets the interval between extended heartbeats.
+    pub fn set_extended_heartbeat_interval(&mut self, interval: Duration) -> &mut Self {
+        self.telemetry_extended_heartbeat_interval = interval;
+        self
+    }
+
+    /// Sets the maximum number of endpoints serialized into one payload.
+    pub fn set_endpoints_message_limit(&mut self, limit: u32) -> &mut Self {
+        self.endpoints_message_limit = limit;
+        self
+    }
+
+    /// Enables or disables the telemetry debug logging.
+    pub fn set_debug_logging_enabled(&mut self, enabled: bool) -> &mut Self {
+        self.telemetry_debug_logging_enabled = enabled;
+        self
+    }
+
+    /// Enables or disables direct submission to the intake. The endpoint path is
+    /// rewritten accordingly.
+    pub fn set_direct_submission_enabled(&mut self, enabled: bool) -> anyhow::Result<()> {
+        self.direct_submission_enabled = enabled;
+        self.apply_telemetry_path()
     }
 }
 
@@ -628,15 +602,53 @@ mod tests {
     }
 
     #[test]
-    fn test_extended_heartbeat_interval_from_env() {
+    fn test_setters() {
         use std::time::Duration;
-        use tools::test_utils::EnvGuard;
 
-        let _guard = EnvGuard::set("DD_TELEMETRY_EXTENDED_HEARTBEAT_INTERVAL", "5");
-        let settings = Settings::from_env();
+        let mut cfg = Config::default();
+        cfg.set_heartbeat_interval(Duration::from_secs(1))
+            .set_extended_heartbeat_interval(Duration::from_secs(2))
+            .set_endpoints_message_limit(3)
+            .set_debug_logging_enabled(true);
+        assert_eq!(cfg.telemetry_heartbeat_interval, Duration::from_secs(1));
         assert_eq!(
-            settings.telemetry_extended_heartbeat_interval,
-            Duration::from_secs(5)
+            cfg.telemetry_extended_heartbeat_interval,
+            Duration::from_secs(2)
+        );
+        assert_eq!(cfg.endpoints_message_limit, 3);
+        assert!(cfg.telemetry_debug_logging_enabled);
+    }
+
+    #[test]
+    fn test_set_direct_submission_enabled_rewrites_path() {
+        let mut cfg = Config::default();
+        cfg.set_endpoint(TelemetryEndpoint {
+            url: Some("https://example.org".to_owned()),
+            api_key: Some("key".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(
+            cfg.endpoint()
+                .unwrap()
+                .url
+                .to_string()
+                .ends_with("/telemetry/proxy/api/v2/apmtelemetry")
+        );
+        cfg.set_direct_submission_enabled(true).unwrap();
+        assert!(
+            cfg.endpoint()
+                .unwrap()
+                .url
+                .to_string()
+                .ends_with("/api/v2/apmtelemetry")
+        );
+        assert!(
+            !cfg.endpoint()
+                .unwrap()
+                .url
+                .to_string()
+                .contains("telemetry/proxy")
         );
     }
 }
