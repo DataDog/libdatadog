@@ -29,6 +29,49 @@ fn invoke(resolver: &mut WireResolver, mut request: Value) -> serde_json::Result
 }
 
 #[test]
+fn envier_boolean_policy_preserves_descriptor_coercion() {
+    let mut resolver = WireResolver::default();
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_SWITCH":[{"type":"boolean","default":"false"}]
+    }}"#;
+    for (input, expected) in [
+        ("1", true),
+        ("TrUe", true),
+        ("YeS", true),
+        ("On", true),
+        ("0", false),
+        ("false", false),
+        ("no", false),
+        ("off", false),
+        ("y", false),
+        ("t", false),
+        (" yes", false),
+        ("on\t", false),
+        ("\u{a0}true", false),
+        ("tr\0ue", false),
+        ("", false),
+    ] {
+        let reply = invoke(
+            &mut resolver,
+            json!({
+                "operation": "resolve_once",
+                "manifest": {"kind": "json", "value": manifest},
+                "policy": {"booleans": "envier"},
+                "inputs": {"layers": [
+                    {"origin": "env_var", "entries": [{"name": "DD_SWITCH", "value": input}]}
+                ]},
+            }),
+        )
+        .unwrap();
+        assert_eq!(reply["status"], "complete", "{input:?}: {reply}");
+        let setting = &reply["settings"][0]["resolved"];
+        assert_eq!(setting["origin"], "env_var", "{input:?}");
+        assert_eq!(setting["value"]["value"], expected, "{input:?}");
+        assert_eq!(reply["diagnostics"], json!([]), "{input:?}");
+    }
+}
+
+#[test]
 fn ruby_boolean_policy_preserves_ruby_startup_coercion() {
     let mut resolver = WireResolver::default();
     let manifest = r#"{"version":"2","supportedConfigurations":{

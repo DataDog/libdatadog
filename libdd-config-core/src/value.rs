@@ -143,6 +143,34 @@ pub enum BooleanSyntax {
     Go,
     Ruby,
     Python,
+    /// Envier booleans accept yes and on in addition to true and 1.
+    Envier,
+}
+
+impl BooleanSyntax {
+    /// Parse a raw Boolean according to this policy.
+    ///
+    /// A rejected value returns `None`.
+    #[must_use]
+    pub fn parse(self, value: &str) -> Option<bool> {
+        match self {
+            Self::TrueFalse if is_true(value) => Some(true),
+            Self::TrueFalse if value == "0" || value.eq_ignore_ascii_case("false") => Some(false),
+            Self::Go => match value {
+                "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
+                "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
+                _ => None,
+            },
+            Self::Ruby => Some(is_true(trim_ruby_string(value))),
+            Self::Python => Some(is_true(value)),
+            Self::Envier => Some(
+                is_true(value)
+                    || value.eq_ignore_ascii_case("yes")
+                    || value.eq_ignore_ascii_case("on"),
+            ),
+            Self::TrueFalse => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
@@ -196,7 +224,7 @@ impl ParsePolicy {
         input: &str,
     ) -> Option<Value> {
         let value = match kind {
-            ValueKind::Boolean => Value::Boolean(parse_bool(input, self.booleans)?),
+            ValueKind::Boolean => Value::Boolean(self.booleans.parse(input)?),
             ValueKind::Integer | ValueKind::Decimal => Value::Number(parse_number(
                 input,
                 kind == ValueKind::Integer,
@@ -265,23 +293,6 @@ impl ParsePolicy {
 
 fn valid_json(value: &str) -> bool {
     serde_json::from_str::<IgnoredAny>(value).is_ok()
-}
-
-fn parse_bool(value: &str, syntax: BooleanSyntax) -> Option<bool> {
-    match syntax {
-        BooleanSyntax::TrueFalse if is_true(value) => Some(true),
-        BooleanSyntax::TrueFalse if value == "0" || value.eq_ignore_ascii_case("false") => {
-            Some(false)
-        }
-        BooleanSyntax::Go => match value {
-            "1" | "t" | "T" | "true" | "TRUE" | "True" => Some(true),
-            "0" | "f" | "F" | "false" | "FALSE" | "False" => Some(false),
-            _ => None,
-        },
-        BooleanSyntax::Ruby => Some(is_true(trim_ruby_string(value))),
-        BooleanSyntax::Python => Some(is_true(value)),
-        BooleanSyntax::TrueFalse => None,
-    }
 }
 
 fn is_true(value: &str) -> bool {
