@@ -1,10 +1,9 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use core::hash::BuildHasher;
+use std::hash::{BuildHasher, RandomState};
 
 use hashbrown::HashTable;
-use rustc_hash::FxBuildHasher;
 
 /// Lists shorter than this are scanned: building and probing a table does not pay off for them.
 const MIN_INDEXED_LEN: usize = 2;
@@ -14,9 +13,13 @@ const MIN_INDEXED_LEN: usize = 2;
 /// A membership test compares strings for equality, so a hash table over the values gives the
 /// same answer as a scan of the list. The table holds positions into `values`, not copies of
 /// the strings.
+///
+/// Each list hashes with its own random SipHash keys, so a configuration cannot choose values
+/// that collide and make building the table quadratic.
 #[derive(Clone)]
 pub(crate) struct MembershipValues {
     values: Box<[Box<str>]>,
+    hasher: RandomState,
     /// Positions into `values`, hashed by the string they refer to. `None` for short lists and
     /// for lists that do not fit `u32` positions; these lists are scanned.
     index: Option<HashTable<u32>>,
@@ -24,17 +27,24 @@ pub(crate) struct MembershipValues {
 
 impl MembershipValues {
     pub(crate) fn new(values: Box<[Box<str>]>) -> Self {
+        let hasher = RandomState::new();
         let index = (values.len() >= MIN_INDEXED_LEN)
-            .then(|| build_index(&values))
+            .then(|| build_index(&hasher, &values))
             .flatten();
-        Self { values, index }
+        Self {
+            values,
+            hasher,
+            index,
+        }
     }
 
     /// Whether `s` equals one of the values.
     pub(crate) fn contains(&self, s: &str) -> bool {
         match &self.index {
             Some(index) => index
-                .find(hash(s), |&position| at(&self.values, position) == s)
+                .find(self.hasher.hash_one(s), |&position| {
+                    at(&self.values, position) == s
+                })
                 .is_some(),
             None => self.values.iter().any(|it| it.as_ref() == s),
         }
@@ -58,11 +68,8 @@ fn at(values: &[Box<str>], position: u32) -> &str {
         .map_or("", AsRef::as_ref)
 }
 
-fn hash(s: &str) -> u64 {
-    FxBuildHasher.hash_one(s)
-}
-
-fn build_index(values: &[Box<str>]) -> Option<HashTable<u32>> {
+fn build_index(hasher: &RandomState, values: &[Box<str>]) -> Option<HashTable<u32>> {
+    let hash = |s: &str| hasher.hash_one(s);
     let mut index = HashTable::with_capacity(values.len());
     for (position, value) in values.iter().enumerate() {
         let position = u32::try_from(position).ok()?;

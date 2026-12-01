@@ -3123,7 +3123,6 @@ dependencies = [
  "percent-encoding",
  "prost",
  "pyo3",
- "rustc-hash",
  "semver",
  "serde",
  "serde_json",
