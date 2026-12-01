@@ -21,7 +21,18 @@ use std::time::Duration;
 
 const START_INTERVAL: Duration = Duration::from_secs(5);
 type SessionSlot = Shared<SessionState>;
-type PollFuture = Pin<Box<dyn MaybeSendFuture<SessionPoll>>>;
+pub type ClientPoll = (SessionPoll, Option<NonZeroU64>);
+type PollFuture = Pin<Box<dyn MaybeSendFuture<ClientPoll>>>;
+
+fn failed_poll(error: anyhow::Error) -> ClientPoll {
+    (
+        SessionPoll {
+            result: Err(error),
+            next_poll_after: START_INTERVAL,
+        },
+        None,
+    )
+}
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -212,7 +223,7 @@ pub enum WatchOptions {
 
 pub struct Client {
     pub host: Host,
-    pub result: Option<SessionPoll>,
+    pub result: Option<ClientPoll>,
     setup: Option<Setup>,
     slot: SessionSlot,
     pending: Option<PollFuture>,
@@ -383,27 +394,16 @@ impl Client {
                         if let Err(error) =
                             session.install_initial_watches(&mut lease.state.initial_watches)
                         {
-                            return SessionPoll {
-                                result: Err(error),
-                                next_poll_after: START_INTERVAL,
-                            };
+                            return failed_poll(error);
                         }
                         lease.state.session = Some(session);
                     }
-                    Err(error) => {
-                        return SessionPoll {
-                            result: Err(error),
-                            next_poll_after: START_INTERVAL,
-                        };
-                    }
+                    Err(error) => return failed_poll(error),
                 }
             }
             match lease.state.session.as_mut() {
-                Some(session) => session.poll().await,
-                None => SessionPoll {
-                    result: Err(anyhow::anyhow!("session is not initialized")),
-                    next_poll_after: START_INTERVAL,
-                },
+                Some(session) => session.poll_with_assignment_token().await,
+                None => failed_poll(anyhow::anyhow!("session is not initialized")),
             }
         }));
         self.drive();
@@ -522,10 +522,7 @@ impl Client {
         if self.slot.read(|slot| slot.session.is_some()) {
             self.setup = None;
         }
-        self.result = Some(SessionPoll {
-            result: Err(anyhow::anyhow!("poll cancelled")),
-            next_poll_after: START_INTERVAL,
-        });
+        self.result = Some(failed_poll(anyhow::anyhow!("poll cancelled")));
         Ok(())
     }
 

@@ -531,6 +531,10 @@ impl Default for ConfigClientState {
 }
 
 impl ConfigClientState {
+    pub(super) fn assignment_completion_deferred(&self) -> bool {
+        self.application.is_some()
+    }
+
     pub(super) fn defer_assignment_completion(&mut self) {
         self.application.get_or_insert_with(Box::default);
     }

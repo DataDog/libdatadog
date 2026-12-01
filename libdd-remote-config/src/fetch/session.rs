@@ -134,13 +134,6 @@ impl AssignmentChange {
 pub struct AssignmentBatch {
     pub changes: Vec<AssignmentChange>,
     pub desired: Arc<Assignment>,
-    application_token: Option<NonZeroU64>,
-}
-
-impl AssignmentBatch {
-    pub fn application_token(&self) -> Option<NonZeroU64> {
-        self.application_token
-    }
 }
 
 pub struct SessionPoll {
@@ -521,7 +514,7 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
     }
 
     /// Requires explicit application completion before advertising an Agent targets version.
-    /// Enable this before the first assignment.
+    /// Enable this before the first assignment and use [Self::poll_with_assignment_token].
     pub fn defer_agent_assignment_completion(&mut self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.fetcher.fetcher.is_agent(),
@@ -795,7 +788,22 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
             .count())
     }
 
+    /// Polls for an assignment. If Agent assignment completion is deferred, this method returns
+    /// an error before sending a request. Use [Self::poll_with_assignment_token] in that mode.
     pub async fn poll(&mut self) -> SessionPoll {
+        if self.fetcher.client_state.assignment_completion_deferred() {
+            return SessionPoll {
+                result: Err(anyhow::anyhow!(
+                    "deferred assignment completion requires poll_with_assignment_token"
+                )),
+                next_poll_after: self.fetcher.get_refresh_interval(),
+            };
+        }
+        self.poll_with_assignment_token().await.0
+    }
+
+    /// Polls for an assignment and returns its completion token when deferral is enabled.
+    pub async fn poll_with_assignment_token(&mut self) -> (SessionPoll, Option<NonZeroU64>) {
         let fetched = self.fetcher.fetch_once().await;
         let verified = matches!(&fetched, Ok(Some(_)));
         let result = match fetched {
@@ -808,25 +816,31 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
                 watch.observe(batch.as_ref());
             }
         }
-        let result = if verified {
-            result.and_then(|batch| self.stage_batch_completion(batch))
+        let (result, application_token) = if verified {
+            match result.and_then(|batch| self.stage_batch_completion(batch)) {
+                Ok((batch, token)) => (Ok(batch), token),
+                Err(error) => (Err(error), None),
+            }
         } else {
-            result
+            (result, None)
         };
-        SessionPoll {
-            result,
-            next_poll_after: self.fetcher.get_refresh_interval(),
-        }
+        (
+            SessionPoll {
+                result,
+                next_poll_after: self.fetcher.get_refresh_interval(),
+            },
+            application_token,
+        )
     }
 
     fn stage_batch_completion(
         &mut self,
         batch: Option<AssignmentBatch>,
-    ) -> anyhow::Result<Option<AssignmentBatch>> {
+    ) -> anyhow::Result<(Option<AssignmentBatch>, Option<NonZeroU64>)> {
         let Some(application_token) = self.fetcher.client_state.stage_assignment()? else {
-            return Ok(batch);
+            return Ok((batch, None));
         };
-        let mut batch = match batch {
+        let batch = match batch {
             Some(batch) => batch,
             None => AssignmentBatch {
                 changes: Vec::new(),
@@ -834,11 +848,9 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
                     .desired
                     .clone()
                     .ok_or_else(|| anyhow::anyhow!("missing verified assignment"))?,
-                application_token: None,
             },
         };
-        batch.application_token = Some(application_token);
-        Ok(Some(batch))
+        Ok((Some(batch), Some(application_token)))
     }
 
     /// Completes the exact assignment that produced `file`. Returns false for stale receipts.
@@ -984,11 +996,7 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
         let desired = Arc::new(Assignment::new(generation, self.target_generation, files));
         self.generation = generation;
         self.desired = Some(desired.clone());
-        Ok(Some(AssignmentBatch {
-            changes,
-            desired,
-            application_token: None,
-        }))
+        Ok(Some(AssignmentBatch { changes, desired }))
     }
 }
 
@@ -1231,6 +1239,38 @@ mod tests {
             RemoteConfigPath::parse("employee/APM_TRACING/test/config").unwrap(),
             (vec![target.clone()], version, format!("value-{version}")),
         );
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn deferred_assignment_requires_token_aware_polling() {
+        let (server, mut session, target) = watched_session().await;
+        session.defer_agent_assignment_completion().unwrap();
+        assign(&server, &target, 1);
+
+        let rejected = session.poll().await;
+        assert!(server.last_request.lock().unwrap().is_none());
+        let Err(error) = rejected.result else {
+            panic!("expected deferred polling to require a token");
+        };
+        assert_eq!(
+            error.to_string(),
+            "deferred assignment completion requires poll_with_assignment_token"
+        );
+
+        let (poll, token) = session.poll_with_assignment_token().await;
+        let batch = poll.result.unwrap().unwrap();
+        assert!(session.complete(
+            batch.desired.files().next().unwrap(),
+            ConfigApplyState::Acknowledged
+        ));
+        assert!(session.complete_agent_assignment(token.unwrap(), WatchOutcome::Applied));
+
+        let (poll, _) = session.poll_with_assignment_token().await;
+        assert!(poll.result.is_ok());
+        let request = server.last_request.lock().unwrap();
+        let client = request.as_ref().unwrap().client.as_ref().unwrap();
+        assert_eq!(client.state.as_ref().unwrap().targets_version, 1);
     }
 
     #[tokio::test]
@@ -1509,7 +1549,6 @@ mod tests {
         for version in [1, 2] {
             let file = assignment_file(path.clone(), version, vec![b'1']);
             watch.observe(Some(&AssignmentBatch {
-                application_token: None,
                 desired: Arc::new(Assignment::new(
                     version,
                     1,

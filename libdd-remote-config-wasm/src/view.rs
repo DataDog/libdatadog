@@ -132,13 +132,18 @@ impl View {
         }
     }
 
-    pub fn batch(owner: i32, batch: &AssignmentBatch) -> Self {
+    pub fn batch(
+        owner: i32,
+        batch: &AssignmentBatch,
+        application_token: Option<NonZeroU64>,
+    ) -> Self {
+        let AssignmentBatch { changes, desired } = batch;
         Self {
             owner,
             watch: None,
-            application_token: batch.application_token(),
-            desired: Desired::Session(batch.desired.clone()),
-            records: Self::change_records(&batch.changes),
+            application_token,
+            desired: Desired::Session(desired.clone()),
+            records: Self::change_records(changes),
         }
     }
 

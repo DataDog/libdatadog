@@ -1,14 +1,14 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::client::Client;
+use crate::client::{Client, ClientPoll};
 use crate::host::{Event, MAX_BUFFER};
 use crate::view::{Kind, Record, View};
 use anyhow::{Context, Result, bail, ensure};
 use bytes::Bytes;
 use libdd_capabilities::HttpError;
 use libdd_remote_config::fetch::{
-    AssignedFile, ConfigApplyState, SessionPoll, WatchDecision, WatchOutcome, WatchOverflow,
+    AssignedFile, ConfigApplyState, WatchDecision, WatchOutcome, WatchOverflow,
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::collections::BTreeMap;
@@ -267,10 +267,11 @@ impl Registry {
         owner: i32,
         ready: bool,
         fully_watched: bool,
-        poll: &SessionPoll,
+        result: &ClientPoll,
     ) -> Result<i32> {
+        let (poll, application_token) = result;
         let batch = match &poll.result {
-            Ok(Some(batch)) => self.add_view(View::batch(owner, batch))?,
+            Ok(Some(batch)) => self.add_view(View::batch(owner, batch, *application_token))?,
             _ => 0,
         };
         let result = self.write_json(&PollReply {
@@ -475,7 +476,7 @@ pub fn rc_timer_elapsed(registry: &mut Registry, client: i32, operation: i32) ->
 pub fn rc_result(registry: &mut Registry, client: i32) -> i32 {
     entry(registry, |registry| {
         let slot = registry.client(client)?;
-        let Some(poll) = slot.result.as_ref() else {
+        let Some((poll, _)) = slot.result.as_ref() else {
             return Ok(0);
         };
         let (ready, fully_watched) = slot.result_flags(poll)?;
