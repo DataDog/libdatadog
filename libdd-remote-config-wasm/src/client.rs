@@ -13,6 +13,7 @@ use libdd_remote_config::fetch::{
 };
 use libdd_remote_config::{RemoteConfigCapabilities, RemoteConfigProduct, Target};
 use serde::Deserialize;
+use std::num::NonZeroU64;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context as TaskContext, Poll};
@@ -145,6 +146,8 @@ pub struct OpenOptions {
     hostname: Option<String>,
     config_root: Option<String>,
     director_root: Option<String>,
+    #[serde(default)]
+    defer_assignment_completion: bool,
 }
 
 #[derive(Clone)]
@@ -152,6 +155,7 @@ struct Setup {
     target: TargetOptions,
     identity: Identity,
     options: ConfigOptions,
+    defer_assignment_completion: bool,
 }
 
 impl Setup {
@@ -166,6 +170,9 @@ impl Setup {
         )
         .await?;
         session.set_extra_services(self.identity.extra_services);
+        if self.defer_assignment_completion {
+            session.defer_agent_assignment_completion()?;
+        }
         Ok(session)
     }
 }
@@ -215,6 +222,10 @@ impl Client {
     pub fn new(mut options: OpenOptions) -> Result<Self> {
         options.identity.apply_process_tags(&mut options.target);
         ensure!(
+            !options.defer_assignment_completion || options.api_key.is_none(),
+            "deferred assignment completion requires an Agent"
+        );
+        ensure!(
             options.timeout_ms <= i32::MAX as u32,
             "timeout exceeds the common host timer range"
         );
@@ -252,6 +263,7 @@ impl Client {
             setup: Some(Setup {
                 target: options.target,
                 identity: options.identity,
+                defer_assignment_completion: options.defer_assignment_completion,
                 options: ConfigOptions {
                     invariants: ConfigInvariants {
                         language: options.language,
@@ -449,6 +461,37 @@ impl Client {
                 .filter_map(|(file, state)| session.complete_receipt(file, state).then_some(()))
                 .count()
         })
+    }
+
+    pub fn apply_assignment_plan<'file>(
+        &self,
+        token: NonZeroU64,
+        outcome: WatchOutcome<'_>,
+        files: impl IntoIterator<Item = (&'file AssignedFile, Option<ConfigApplyState>)>,
+    ) -> Result<usize> {
+        self.ensure_idle()?;
+        Ok(self.slot.write(|slot| {
+            let Some(session) = slot.session.as_mut() else {
+                return 0;
+            };
+            if !session.complete_agent_assignment(token, outcome) {
+                return 0;
+            }
+            files
+                .into_iter()
+                .filter_map(|(file, state)| session.complete_receipt(file, state).then_some(()))
+                .count()
+        }))
+    }
+
+    pub fn report_replay_failure(&self, assignment: &Arc<Assignment>, error: &str) -> Result<()> {
+        self.ensure_idle()?;
+        self.slot.write(|slot| {
+            if let Some(session) = slot.session.as_mut() {
+                session.report_agent_replay_failure(assignment, error);
+            }
+        });
+        Ok(())
     }
 
     pub fn apply_receipts(

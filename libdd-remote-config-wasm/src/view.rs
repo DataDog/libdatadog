@@ -7,6 +7,7 @@ use libdd_remote_config::fetch::{
     WatchUpdate,
 };
 use serde::Serialize;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Serialize, PartialEq, Eq)]
@@ -26,6 +27,7 @@ pub struct Record {
 pub struct View {
     pub owner: i32,
     pub watch: Option<WatchTicket>,
+    pub application_token: Option<NonZeroU64>,
     desired: Desired,
     records: Vec<Record>,
 }
@@ -109,6 +111,7 @@ impl View {
         Self {
             owner,
             watch: None,
+            application_token: None,
             desired,
             records,
         }
@@ -119,13 +122,21 @@ impl View {
     }
 
     pub fn grants_receipts(&self) -> bool {
-        matches!(self.desired, Desired::Session(_))
+        self.session_assignment().is_some()
+    }
+
+    pub fn session_assignment(&self) -> Option<&Arc<Assignment>> {
+        match &self.desired {
+            Desired::Session(assignment) => Some(assignment),
+            Desired::Watch(_) => None,
+        }
     }
 
     pub fn batch(owner: i32, batch: &AssignmentBatch) -> Self {
         Self {
             owner,
             watch: None,
+            application_token: batch.application_token(),
             desired: Desired::Session(batch.desired.clone()),
             records: Self::change_records(&batch.changes),
         }
@@ -134,6 +145,7 @@ impl View {
     pub fn watch(owner: i32, watch: i32, update: WatchUpdate) -> Self {
         Self {
             owner,
+            application_token: None,
             watch: Some(WatchTicket {
                 watch,
                 ticket: update.ticket,

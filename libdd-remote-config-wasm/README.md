@@ -108,6 +108,14 @@ Submit an applied outcome after the product installs the value, or a retained ou
 
 The return value is the number of current receipts updated. Replaced, removed, and foreign-client receipts do not count. Complete between polls. Release the plan buffer and batch view separately. Use deferred receipts for snapshot replay or to report outcomes after releasing the view. Without that export, retain and complete individual payload handles instead.
 
+An Agent client can set `deferAssignmentCompletion: true` in its open options. Complete each verified assignment on the batch view from `rc_result` after product commits and batch callbacks. An identical verified assignment can produce a batch with zero records. Apply outcome `0` advances the advertised targets version. Outcome `2` reports its diagnostic in the next Agent request and preserves the last applied version. Outcome `1` leaves completion pending. The plan's file decisions report their own outcomes independently. Verified file bytes and backend state remain available while completion is pending.
+
+After a change in product interests or an expired assignment, the session requests a refresh with targets version zero until the replacement assignment is applied.
+
+With deferred completion enabled, use a failed plan with zero records on the current session snapshot to report a local replay failure. The call returns zero and keeps the applied targets version and pending assignment unchanged. Report individual file outcomes with the snapshot receipt APIs. The replay diagnostic persists across transport errors and endpoint-disabled responses. An accepted `200` or `204` response clears it. A change of target also clears it. Processing, assignment and replay diagnostics share the 4 KiB request diagnostic budget.
+
+An assignment completion is scoped to that poll. A new poll, a target change, or a final outcome ends the scope. Snapshot views can report file receipts. Release each batch after completion. With this option, a successful plan with zero file decisions still returns `0` because the return value counts file receipts.
+
 The tracer owns subscription order, application ownership, and product semantics. A value subscription can recompute settings from an assignment. A task handler must process each observed command without coalescing.
 
 ### Typed watches

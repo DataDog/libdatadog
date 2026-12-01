@@ -294,6 +294,54 @@ testBackends("requests the same targets version again after an expired Agent ass
   reactor.call("rc_close", client)
 })
 
+for (const trigger of ["interest changes", "cache expiry"]) {
+  testBackends(`keeps requesting the same targets version after ${trigger} until apply`, reactor => {
+    const client = reactor.open({ ...options, deferAssignmentCompletion: true })
+    const current = assignment(1n, Buffer.from("{}"))
+    const apply = (view, plan) => {
+      const input = reactor.input(plan)
+      try {
+        assert.equal(reactor.call("rc_apply_plan", client, view, input), 0)
+      } finally {
+        reactor.call("rc_free", input)
+      }
+    }
+    const applied = Buffer.from([0])
+    const retained = Buffer.from([1])
+    const failed = Buffer.concat([Buffer.from([2, 6, 0, 0, 0]), Buffer.from("failed")])
+    const initial = reactor.poll(client, current)
+    apply(initial.batch, applied)
+    reactor.call("rc_view_release", initial.batch)
+
+    if (trigger === "interest changes") {
+      reactor.withJson({ ...options.interest, products: ["APM_TRACING", "FFE_FLAGS"] },
+        input => reactor.call("rc_set_interest", client, input))
+    } else {
+      const expired = reactor.poll(client, { config_status: 1 })
+      assert.equal(expired.request.client.state.targets_version, 1)
+      assert.equal(reactor.json("rc_view_describe", expired.batch).records[0].kind, "remove")
+      apply(expired.batch, failed)
+      reactor.call("rc_view_release", expired.batch)
+    }
+
+    for (const outcome of [undefined, retained, failed, applied]) {
+      const replacement = reactor.poll(client, current)
+      assert.equal(replacement.request.client.state.targets_version, 0)
+      assert.ok(replacement.batch > 0)
+      if (outcome !== undefined) {
+        apply(replacement.batch, outcome)
+      }
+      reactor.call("rc_view_release", replacement.batch)
+    }
+
+    const accepted = reactor.poll(client, {}, 204)
+    assert.equal(accepted.request.client.state.targets_version, 1)
+    assert.equal(accepted.request.client.state.has_error, false)
+    assert.equal(accepted.batch, 0)
+    reactor.call("rc_close", client)
+  })
+}
+
 test("maps numeric capability indices to the same request bits as names", () => {
   const reactor = new Reactor()
   const client = reactor.open({
@@ -521,6 +569,151 @@ testBackends("completes deferred raw receipts without holding file or view handl
   reactor.call("rc_close", client)
   assert.equal(complete(retargeted), 0)
   reactor.call("rc_close", other)
+})
+
+testBackends("defers Agent targets versions until the raw assignment is applied", reactor => {
+  const client = reactor.open({ ...options, deferAssignmentCompletion: true })
+  const reply = version => {
+    const response = assignment(BigInt(version), Buffer.from(`value-${version}`), `backend-${version}`)
+    const metadata = JSON.parse(Buffer.from(response.targets, "base64"))
+    metadata.signed.version = version
+    response.targets = Buffer.from(JSON.stringify(metadata)).toString("base64")
+    return response
+  }
+  const apply = (view, plan) => {
+    const input = reactor.input(plan)
+    try {
+      return reactor.call("rc_apply_plan", client, view, input)
+    } finally {
+      reactor.call("rc_free", input)
+    }
+  }
+  const fileApplied = Buffer.from([0, 0, 0, 0, 0, 0])
+  const first = reactor.poll(client, reply(1))
+  assert.equal(first.request.client.state.targets_version, 0)
+  const originalSnapshot = reactor.call("rc_snapshot", client)
+  const replayDiagnostic = Buffer.from("snapshot replay rejected")
+  const replayFailed = Buffer.alloc(5 + replayDiagnostic.length)
+  replayFailed[0] = 2
+  replayFailed.writeUInt32LE(replayDiagnostic.length, 1)
+  replayDiagnostic.copy(replayFailed, 5)
+  assert.equal(apply(originalSnapshot, replayFailed), 0)
+  assert.equal(apply(first.batch, fileApplied), 1)
+
+  const unavailable = reactor.poll(client, {}, 503).request.client.state
+  assert.equal(unavailable.targets_version, 1)
+  assert.equal(unavailable.error, "snapshot replay rejected")
+  const disabled = reactor.poll(client, {}, 404).request.client.state
+  assert.equal(disabled.targets_version, 1)
+  assert.equal(disabled.error, "snapshot replay rejected")
+  const accepted = reactor.poll(client, {}, 204).request.client.state
+  assert.equal(accepted.targets_version, 1)
+  assert.equal(accepted.error, "snapshot replay rejected")
+  const second = reactor.poll(client, reply(2))
+  assert.equal(second.request.client.state.targets_version, 1)
+  assert.equal(second.request.client.state.has_error, false)
+
+  const diagnostic = Buffer.from("application rejected")
+  const failed = Buffer.alloc(6 + 4 + diagnostic.length)
+  failed[0] = 2
+  failed.writeUInt32LE(diagnostic.length, 1)
+  diagnostic.copy(failed, 5)
+  assert.equal(apply(second.batch, failed), 1)
+  assert.equal(apply(second.batch, fileApplied), 0)
+
+  const assertedFailure = state => {
+    assert.equal(state.targets_version, 1)
+    assert.equal(state.has_error, true)
+    assert.equal(state.error, "application rejected")
+    assert.deepEqual(state.backend_client_state, [...Buffer.from("backend-2")])
+    assert.equal(state.config_states[0].apply_state, 2)
+  }
+  const retained = reactor.poll(client, {}, 204)
+  assert.equal(retained.batch, 0)
+  assertedFailure(retained.request.client.state)
+  const repeated = reactor.poll(client, reply(2))
+  assertedFailure(repeated.request.client.state)
+  assert.deepEqual(reactor.json("rc_view_describe", repeated.batch).records, [])
+  assert.equal(apply(first.batch, fileApplied), 0)
+  const snapshot = reactor.call("rc_view_snapshot", repeated.batch)
+  assert.equal(apply(snapshot, Buffer.from([0])), 0)
+  assert.equal(apply(repeated.batch, Buffer.from([0])), 0)
+  assert.equal(apply(originalSnapshot, replayFailed), 0)
+
+  const next = reactor.poll(client, {}, 204).request.client.state
+  assert.equal(next.targets_version, 2)
+  assert.equal(next.has_error, false)
+  for (const view of [first.batch, second.batch, repeated.batch, snapshot, originalSnapshot]) {
+    reactor.call("rc_view_release", view)
+  }
+  reactor.call("rc_close", client)
+})
+
+/**
+ * @param {Reactor} reactor
+ * @param {number} client
+ * @param {number} view
+ * @param {string} message
+ */
+function reportRawDiagnostic (reactor, client, view, message) {
+  const bytes = Buffer.from(message)
+  const plan = Buffer.alloc(5 + bytes.length)
+  plan[0] = 2
+  plan.writeUInt32LE(bytes.length, 1)
+  bytes.copy(plan, 5)
+  const input = reactor.input(plan)
+  try {
+    assert.equal(reactor.call("rc_apply_plan", client, view, input), 0)
+  } finally {
+    reactor.call("rc_free", input)
+  }
+}
+
+testBackends("preserves processing, assignment, and replay errors within the request budget", reactor => {
+  const client = reactor.open({ ...options, deferAssignmentCompletion: true })
+  const response = assignment(1n, Buffer.from("value"))
+  const metadata = JSON.parse(Buffer.from(response.targets, "base64"))
+  for (let index = 0; index < 48; index++) {
+    const invalid = `datadog/2/APM_TRACING/invalid-${index}-${"x".repeat(80)}/config`
+    metadata.signed.targets[invalid] = metadata.signed.targets[path]
+    response.client_configs.push(invalid)
+    response.target_files.push({ path: invalid, raw: "?" })
+  }
+  response.targets = Buffer.from(JSON.stringify(metadata)).toString("base64")
+  const { batch } = reactor.poll(client, response)
+  const snapshot = reactor.call("rc_snapshot", client)
+  reportRawDiagnostic(reactor, client, batch, "assignment failed: " + "界".repeat(1500))
+  reportRawDiagnostic(reactor, client, snapshot, "replay failed: " + "字".repeat(1500))
+
+  const combined = reactor.poll(client, {}, 204).request.client.state
+  assert.equal(combined.targets_version, 0)
+  assert.equal(combined.has_error, true)
+  assert.match(combined.error, /^Failed base64 decoding config for path /)
+  assert.match(combined.error, /\nassignment failed: 界+\nreplay failed: 字+$/u)
+  assert.ok(Buffer.byteLength(combined.error) <= 4096)
+
+  const next = reactor.poll(client, {}, 204).request.client.state
+  assert.equal(next.targets_version, 0)
+  assert.match(next.error, /^Failed base64 decoding config for path /)
+  assert.match(next.error, /\nassignment failed: 界+$/u)
+  reactor.call("rc_view_release", snapshot)
+  reactor.call("rc_view_release", batch)
+  reactor.call("rc_close", client)
+})
+
+testBackends("fills the request budget when a replay diagnostic is short", reactor => {
+  const client = reactor.open({ ...options, deferAssignmentCompletion: true })
+  const { batch } = reactor.poll(client, assignment(1n, Buffer.from("value")))
+  const snapshot = reactor.call("rc_snapshot", client)
+  reportRawDiagnostic(reactor, client, batch, "assignment failed: " + "x".repeat(4096))
+  reportRawDiagnostic(reactor, client, snapshot, "replay failed")
+
+  const { error } = reactor.poll(client, {}, 204).request.client.state
+  assert.match(error, /^assignment failed: x+\nreplay failed$/)
+  assert.equal(Buffer.byteLength(error), 4096)
+  reactor.call("rc_view_release", snapshot)
+  reactor.call("rc_view_release", batch)
+  reactor.call("rc_close", client)
 })
 
 testBackends("completes projected decisions together without opening payload handles", reactor => {

@@ -596,15 +596,32 @@ pub fn rc_apply_plan(registry: &mut Registry, client: i32, view: i32, plan: i32)
         else {
             return Ok(0);
         };
-        let files = ApplyPlan::read(registry.buffer(plan)?)?
-            .project(view, |record, _, error| (record.file.as_ref(), error))?;
+        let mut plan = ApplyPlan::read(registry.buffer(plan)?)?;
+        let outcome = plan.outcome;
+        if view.application_token.is_none()
+            && plan.records.is_empty()
+            && let (Some(assignment), WatchOutcome::Failed(error)) =
+                (view.session_assignment(), outcome)
+        {
+            client.report_replay_failure(assignment, error)?;
+            return Ok(0);
+        }
+        if view.application_token.is_some() {
+            // An assignment diagnostic must not replace the outcomes of individual callbacks.
+            plan.outcome = WatchOutcome::Applied;
+        }
+        let files = plan.project(view, |record, _, error| (record.file.as_ref(), error))?;
         let states = files.into_iter().map(|(file, error)| {
             let state = error.map_or(ConfigApplyState::Acknowledged, |error| {
                 ConfigApplyState::Error(error.to_owned())
             });
             (file, Some(state))
         });
-        Ok(i32::try_from(client.apply_many(states)?)?)
+        let count = match view.application_token {
+            Some(token) => client.apply_assignment_plan(token, outcome, states)?,
+            None => client.apply_many(states)?,
+        };
+        Ok(i32::try_from(count)?)
     })
 }
 

@@ -7,6 +7,7 @@ use hashbrown::HashMap;
 use libdd_capabilities::{Bytes, HttpClientCapability, SleepCapability};
 use libdd_trace_protobuf::remoteconfig::TargetFileHash;
 use std::collections::VecDeque;
+use std::num::NonZeroU64;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -133,6 +134,13 @@ impl AssignmentChange {
 pub struct AssignmentBatch {
     pub changes: Vec<AssignmentChange>,
     pub desired: Arc<Assignment>,
+    application_token: Option<NonZeroU64>,
+}
+
+impl AssignmentBatch {
+    pub fn application_token(&self) -> Option<NonZeroU64> {
+        self.application_token
+    }
 }
 
 pub struct SessionPoll {
@@ -512,6 +520,45 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
         self.desired.as_ref()
     }
 
+    /// Requires explicit application completion before advertising an Agent targets version.
+    /// Enable this before the first assignment.
+    pub fn defer_agent_assignment_completion(&mut self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            self.fetcher.fetcher.is_agent(),
+            "assignment completion requires an Agent"
+        );
+        anyhow::ensure!(
+            self.desired.is_none(),
+            "assignment completion must be enabled before polling"
+        );
+        self.fetcher.client_state.defer_assignment_completion();
+        Ok(())
+    }
+
+    /// Reports the application outcome of the latest verified Agent assignment.
+    pub fn complete_agent_assignment(
+        &mut self,
+        token: NonZeroU64,
+        outcome: WatchOutcome<'_>,
+    ) -> bool {
+        self.fetcher.client_state.complete_assignment(
+            token,
+            matches!(outcome, WatchOutcome::Retained),
+            outcome.failure(),
+        )
+    }
+
+    /// Reports a failure replaying the current snapshot without completing an assignment.
+    pub fn report_agent_replay_failure(&mut self, assignment: &Arc<Assignment>, error: &str) {
+        if self
+            .desired
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, assignment))
+        {
+            self.fetcher.client_state.set_replay_failure(Some(error));
+        }
+    }
+
     pub fn install_initial_watches(&mut self, pending: &mut WatchRegistry) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.watches.next == 0 && self.generation == 0,
@@ -749,7 +796,9 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
     }
 
     pub async fn poll(&mut self) -> SessionPoll {
-        let result = match self.fetcher.fetch_once().await {
+        let fetched = self.fetcher.fetch_once().await;
+        let verified = matches!(&fetched, Ok(Some(_)));
+        let result = match fetched {
             Ok(Some(revisions)) => self.accept(revisions),
             Ok(None) => Ok(None),
             Err(error) => Err(error),
@@ -759,10 +808,37 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
                 watch.observe(batch.as_ref());
             }
         }
+        let result = if verified {
+            result.and_then(|batch| self.stage_batch_completion(batch))
+        } else {
+            result
+        };
         SessionPoll {
             result,
             next_poll_after: self.fetcher.get_refresh_interval(),
         }
+    }
+
+    fn stage_batch_completion(
+        &mut self,
+        batch: Option<AssignmentBatch>,
+    ) -> anyhow::Result<Option<AssignmentBatch>> {
+        let Some(application_token) = self.fetcher.client_state.stage_assignment()? else {
+            return Ok(batch);
+        };
+        let mut batch = match batch {
+            Some(batch) => batch,
+            None => AssignmentBatch {
+                changes: Vec::new(),
+                desired: self
+                    .desired
+                    .clone()
+                    .ok_or_else(|| anyhow::anyhow!("missing verified assignment"))?,
+                application_token: None,
+            },
+        };
+        batch.application_token = Some(application_token);
+        Ok(Some(batch))
     }
 
     /// Completes the exact assignment that produced `file`. Returns false for stale receipts.
@@ -908,7 +984,11 @@ impl<C: HttpClientCapability + SleepCapability> Session<C> {
         let desired = Arc::new(Assignment::new(generation, self.target_generation, files));
         self.generation = generation;
         self.desired = Some(desired.clone());
-        Ok(Some(AssignmentBatch { changes, desired }))
+        Ok(Some(AssignmentBatch {
+            changes,
+            desired,
+            application_token: None,
+        }))
     }
 }
 
@@ -1429,6 +1509,7 @@ mod tests {
         for version in [1, 2] {
             let file = assignment_file(path.clone(), version, vec![b'1']);
             watch.observe(Some(&AssignmentBatch {
+                application_token: None,
                 desired: Arc::new(Assignment::new(
                     version,
                     1,

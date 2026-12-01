@@ -22,7 +22,7 @@ pub struct SingleFetcher<S: FileStorage, C: HttpClientCapability + SleepCapabili
     product_capabilities: ConfigProductCapabilities,
     runtime_id: String,
     client_id: String,
-    client_state: ConfigClientState,
+    pub(super) client_state: ConfigClientState,
 }
 
 #[derive(Clone, Debug)]
