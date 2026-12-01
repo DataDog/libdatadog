@@ -17,6 +17,9 @@ const TRACE_SOCKET_PATH: &str = "/var/run/datadog/apm.socket";
 const DEFAULT_AGENT_HOST: &str = "localhost";
 const DEFAULT_AGENT_PORT: u16 = 8126;
 
+const DEFAULT_HEARTBEAT_INTERVAL: u64 = 60; // seconds
+const DEFAULT_HEARTBEAT_EXTENDED_INTERVAL: u64 = DEFAULT_HEARTBEAT_INTERVAL * DEFAULT_HEARTBEAT_INTERVAL * 24;
+
 /// Partial endpoint configuration applied through [`Config::set_endpoint`].
 ///
 /// A `None` (or, for `timeout_ms`, `0`) field leaves the corresponding endpoint
@@ -149,8 +152,8 @@ impl Default for Settings {
             api_key: None,
             site: None,
             telemetry_dd_url: None,
-            telemetry_heartbeat_interval: Duration::from_secs(60),
-            telemetry_extended_heartbeat_interval: Duration::from_secs(60 * 60 * 24),
+            telemetry_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL),
+            telemetry_extended_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_EXTENDED_INTERVAL),
             endpoints_message_limit: default_endpoints_message_limit(),
             shared_lib_debug: false,
 
@@ -164,8 +167,8 @@ impl Default for Config {
         Self {
             endpoint: None,
             telemetry_debug_logging_enabled: false,
-            telemetry_heartbeat_interval: Duration::from_secs(60),
-            telemetry_extended_heartbeat_interval: Duration::from_secs(60 * 60 * 24),
+            telemetry_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL),
+            telemetry_extended_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_EXTENDED_INTERVAL),
             direct_submission_enabled: false,
             restartable: false,
             debug_enabled: false,
@@ -376,7 +379,7 @@ mod tests {
 
     use libdd_networking::connector::named_pipe;
 
-    use super::{Config, Settings, TelemetryEndpoint};
+    use super::*;
 
     /// Test helper mirroring the old `set_host_from_url`: set only the URL and
     /// let `set_endpoint` resolve the telemetry path.
@@ -597,7 +600,7 @@ mod tests {
         let cfg = Config::from_settings(&settings);
         assert_eq!(
             cfg.telemetry_extended_heartbeat_interval,
-            Duration::from_secs(60 * 60 * 24)
+            Duration::from_secs(DEFAULT_HEARTBEAT_EXTENDED_INTERVAL)
         );
     }
 
