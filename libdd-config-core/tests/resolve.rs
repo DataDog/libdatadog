@@ -190,6 +190,84 @@ fn selects_and_validates_one_name_per_source() {
 }
 
 #[test]
+fn registers_another_input_kind_under_a_builtin_name() {
+    let name = "toLowerCase";
+    let custom_string = Transform::host(ValueKind::String, ValueKind::String, 5);
+    TransformRegistry::default()
+        .register(name, custom_string)
+        .unwrap();
+
+    let mut transforms = TransformRegistry::with_builtins();
+    assert!(matches!(
+        transforms.register(name, custom_string),
+        Err(Error::DuplicateTransform(duplicate)) if duplicate == name
+    ));
+    let custom_bool = Transform::host(ValueKind::Boolean, ValueKind::Boolean, 9);
+    transforms.register(name, custom_bool).unwrap();
+    transforms
+        .register(
+            name,
+            Transform::host(ValueKind::Decimal, ValueKind::Decimal, 12),
+        )
+        .unwrap();
+    assert!(matches!(
+        transforms.register(name, custom_bool),
+        Err(Error::DuplicateTransform(duplicate)) if duplicate == name
+    ));
+
+    let schema = ConfigSchema::from_bytes(
+        br#"{"version":"2","supportedConfigurations":{
+            "DD_MODE":[{"type":"string","default":"INFO","transform":"toLowerCase"}],
+            "DD_DEBUG":[{"type":"boolean","transform":"toLowerCase"}],
+            "DD_RATIO":[{"type":"decimal","transform":"toLowerCase"}]
+        }}"#,
+        ParsePolicy::default(),
+        &transforms,
+    )
+    .unwrap();
+    let Resolution::Pending(pending) = schema
+        .resolve(ResolveInputs {
+            layers: vec![layer(
+                Origin::EnvVar,
+                &[("DD_DEBUG", "true"), ("DD_RATIO", "0.25")],
+            )],
+            ..ResolveInputs::default()
+        })
+        .unwrap()
+    else {
+        panic!("the custom Boolean transform requires a host reply");
+    };
+    let [request, ratio] = pending.requests() else {
+        panic!("the built-in string transform runs in Rust");
+    };
+    assert_eq!(request.slot, 9);
+    assert_eq!(request.key, "DD_DEBUG");
+    assert_eq!(request.value.as_bool(), Some(true));
+
+    assert_eq!(ratio.slot, 12);
+    assert_eq!(ratio.key, "DD_RATIO");
+    assert_eq!(ratio.value, Value::Number(Number::Float(0.25)));
+
+    let outcomes = vec![
+        TransformResult::accept(request.value.clone()),
+        TransformResult::accept(ratio.value.clone()),
+    ];
+    let snapshot = pending.resume(outcomes).unwrap();
+    assert_eq!(
+        snapshot.get("DD_RATIO").unwrap().value,
+        Value::Number(Number::Float(0.25))
+    );
+    assert_eq!(
+        snapshot.get("DD_MODE").unwrap().value.as_str(),
+        Some("info")
+    );
+    assert_eq!(
+        snapshot.get("DD_DEBUG").unwrap().value.as_bool(),
+        Some(true)
+    );
+}
+
+#[test]
 fn batches_host_values_and_resumes_in_source_order() {
     let mut transforms = TransformRegistry::default();
     transforms

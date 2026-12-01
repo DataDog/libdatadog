@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
 use serde::{Deserialize, Serialize};
 
@@ -75,36 +76,15 @@ impl Transform {
 #[derive(Debug, Default)]
 pub struct TransformRegistry {
     bindings: HashMap<String, Vec<Transform>>,
+    include_builtins: bool,
 }
 
 impl TransformRegistry {
     #[must_use]
     pub fn with_builtins() -> Self {
         Self {
-            bindings: HashMap::from([
-                (
-                    "toLowerCase".to_owned(),
-                    vec![
-                        Transform::new(ValueKind::String, ValueKind::String, lower_case),
-                        Transform::new(ValueKind::Array, ValueKind::Array, lower_case),
-                    ],
-                ),
-                (
-                    "toUpperCase".to_owned(),
-                    vec![
-                        Transform::new(ValueKind::String, ValueKind::String, upper_case),
-                        Transform::new(ValueKind::Array, ValueKind::Array, upper_case),
-                    ],
-                ),
-                (
-                    "sampleRate".to_owned(),
-                    vec![Transform::new(
-                        ValueKind::Decimal,
-                        ValueKind::Decimal,
-                        sample_rate,
-                    )],
-                ),
-            ]),
+            include_builtins: true,
+            ..Self::default()
         }
     }
 
@@ -114,26 +94,49 @@ impl TransformRegistry {
     /// Returns an error if the name and input kind already have a binding.
     pub fn register(&mut self, name: impl Into<String>, transform: Transform) -> Result<(), Error> {
         let name = name.into();
-        let entries = self.bindings.entry(name.clone()).or_default();
-        if entries
-            .iter()
-            .any(|existing| existing.input == transform.input)
-        {
+        if self.builtin(&name, transform.input).is_some() {
             return Err(Error::DuplicateTransform(name));
         }
-        entries.push(transform);
+
+        let entry = self.bindings.entry(name);
+        if let Entry::Occupied(occupied) = &entry
+            && occupied
+                .get()
+                .iter()
+                .any(|existing| existing.input == transform.input)
+        {
+            return Err(Error::DuplicateTransform(occupied.key().clone()));
+        }
+        entry.or_default().push(transform);
         Ok(())
     }
 
     pub(crate) fn bind(&self, key: &str, label: &str, kind: ValueKind) -> Result<Transform, Error> {
-        self.bindings
-            .get(label)
-            .and_then(|entries| entries.iter().find(|transform| transform.input == kind))
-            .copied()
+        self.builtin(label, kind)
+            .or_else(|| {
+                self.bindings
+                    .get(label)
+                    .and_then(|entries| entries.iter().find(|transform| transform.input == kind))
+                    .copied()
+            })
             .ok_or_else(|| Error::UnboundTransform {
                 key: key.to_owned(),
                 name: label.to_owned(),
             })
+    }
+
+    fn builtin(&self, label: &str, kind: ValueKind) -> Option<Transform> {
+        if !self.include_builtins {
+            return None;
+        }
+
+        let function: TransformFn = match (label, kind) {
+            ("toLowerCase", ValueKind::String | ValueKind::Array) => lower_case,
+            ("toUpperCase", ValueKind::String | ValueKind::Array) => upper_case,
+            ("sampleRate", ValueKind::Decimal) => sample_rate,
+            _ => return None,
+        };
+        Some(Transform::new(kind, kind, function))
     }
 }
 
