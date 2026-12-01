@@ -428,6 +428,127 @@ fn one_shot_drops_unrequested_aliases_shadowed_in_the_full_schema() {
 }
 
 #[test]
+fn programmatic_only_settings_reject_raw_input() {
+    let manifest = r#"{"version":"2","supportedConfigurations":{},"programmaticConfigurations":{
+        "sampleRate":[{"type":"decimal","configurationNames":["sampleRate","ingestion.sampleRate"],
+            "default":"1"}]
+    }}"#;
+    for origin in ["env_var", "local_stable_config", "fleet_stable_config"] {
+        for operation in ["initialize", "resolve_once"] {
+            let mut resolver = WireResolver::default();
+            let result = invoke(
+                &mut resolver,
+                json!({
+                    "operation": operation,
+                    "manifest": {"kind": "json", "value": manifest},
+                    "inputs": {
+                        "skip_defaults": operation == "resolve_once",
+                        "layers": [{"origin": origin, "entries": [{"name": "sampleRate", "value": "0.25"}]}]
+                    },
+                }),
+            )
+            .unwrap();
+            assert_eq!(result["status"], "complete", "{result}");
+            if operation == "initialize" {
+                assert_eq!(
+                    result["settings"][0]["resolved"]["origin"], "default",
+                    "{origin}"
+                );
+                assert_eq!(result["settings"][0]["resolved"]["value"]["value"], 1.0);
+            } else {
+                assert_eq!(result["settings"], json!([]), "{origin}");
+            }
+        }
+    }
+}
+
+#[test]
+fn programmatic_only_settings_do_not_shadow_raw_aliases() {
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_TRACE_SAMPLE_RATE":[{"type":"decimal","aliases":["sampleRate"]}]
+    },"programmaticConfigurations":{
+        "sampleRate":[{"type":"decimal","configurationNames":["sampleRate","ingestion.sampleRate"],
+            "default":"1"}]
+    }}"#;
+    for name in ["sampleRate", "ingestion.sampleRate"] {
+        for operation in ["initialize", "resolve_once"] {
+            let mut resolver = WireResolver::default();
+            let result = invoke(
+                &mut resolver,
+                json!({
+                    "operation": operation,
+                    "manifest": {"kind": "json", "value": manifest},
+                    "inputs": {
+                        "skip_defaults": operation == "resolve_once",
+                        "layers": [
+                            {"origin": "env_var", "entries": [{"name": "sampleRate", "value": "0.75"}]},
+                            {"origin": "code", "entries": [
+                                {"name": name, "value": {"kind":"number", "value": 0.5}}
+                            ]}
+                        ]
+                    },
+                }),
+            )
+            .unwrap();
+            assert_eq!(result["status"], "complete", "{result}");
+            let [rule, code] = result["settings"].as_array().unwrap().as_slice() else {
+                panic!("expected both sampler settings");
+            };
+            assert_eq!(rule["name"], "DD_TRACE_SAMPLE_RATE");
+            assert_eq!(rule["resolved"]["origin"], "env_var", "{operation}, {name}");
+            assert_eq!(rule["resolved"]["value"]["value"], 0.75);
+            assert_eq!(code["name"], "sampleRate");
+            assert_eq!(code["resolved"]["origin"], "code");
+            assert_eq!(code["resolved"]["input_name"], name);
+            assert_eq!(code["resolved"]["value"]["value"], 0.5);
+        }
+    }
+}
+
+#[test]
+fn programmatic_only_settings_require_code_names_without_raw_aliases() {
+    for definition in [
+        r#"{"type":"string"}"#,
+        r#"{"type":"string","configurationNames":["mode"],"aliases":["DD_MODE"]}"#,
+        r#"{"type":"string","configurationNames":["mode"],"aliasOnly":true}"#,
+    ] {
+        let manifest = format!(
+            r#"{{"version":"2","supportedConfigurations":{{}},"programmaticConfigurations":{{"mode":[{definition}]}}}}"#
+        );
+        let result = initialize(&manifest, &json!({}), &json!([])).unwrap();
+        assert_eq!(result["status"], "error", "{definition}");
+        assert!(
+            result["message"]
+                .as_str()
+                .unwrap()
+                .contains("programmatic-only setting mode")
+        );
+    }
+}
+
+#[test]
+fn rejects_the_same_setting_in_both_catalogs() {
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "mode":[{"type":"string"}]
+    },"programmaticConfigurations":{
+        "mode":[{"type":"string","configurationNames":["mode"]}]
+    }}"#;
+    for operation in ["initialize", "resolve_once"] {
+        let result = invoke(
+            &mut WireResolver::default(),
+            json!({
+                "operation": operation,
+                "manifest": {"kind": "json", "value": manifest},
+                "inputs": {"skip_defaults": operation == "resolve_once"},
+            }),
+        )
+        .unwrap();
+        assert_eq!(result["status"], "error", "{operation}");
+        assert_eq!(result["message"], "ambiguous configuration name mode");
+    }
+}
+
+#[test]
 fn python_map_policy_preserves_tag_parsing() {
     let manifest = r#"{"version":"2","supportedConfigurations":{
         "DD_TAGS":[{"type":"map","parse":{"mapSyntax":"python"},"configurationNames":["tags"]}]

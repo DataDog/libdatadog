@@ -38,6 +38,71 @@ fn normalized_mode(value: Value, _: TransformContext<'_>) -> TransformResult {
 }
 
 #[test]
+fn looks_up_programmatic_settings_by_canonical_name() {
+    let schema = ConfigSchema::from_bytes(
+        br#"{"version":"2","supportedConfigurations":{
+            "DD_TRACE_SAMPLE_RATE":[{"type":"decimal","default":"0.75",
+                "aliases":["sampleRate","OLD_SAMPLE_RATE"]}]
+        },"programmaticConfigurations":{
+            "sampleRate":[{"type":"decimal","default":"1",
+                "configurationNames":["ingestion.sampleRate"]}],
+            "loggerMode":[{"type":"string","default":"info","configurationNames":["logging.mode"]}]
+        }}"#,
+        ParsePolicy::default(),
+        &TransformRegistry::default(),
+    )
+    .unwrap();
+    let resolve = |inputs| {
+        let Resolution::Complete(config) = schema.resolve(inputs).unwrap() else {
+            panic!("the manifest has no host transforms");
+        };
+        config
+    };
+
+    let defaults = resolve(ResolveInputs::default());
+    let code_default = defaults.get("sampleRate").unwrap();
+    assert_eq!(code_default.value, Value::Number(Number::Float(1.0)));
+    assert_eq!(code_default.origin, Origin::Default);
+    assert_eq!(
+        defaults.get("loggerMode").unwrap().value.as_str(),
+        Some("info")
+    );
+
+    let environment = || layer(Origin::EnvVar, &[("sampleRate", "0.25")]);
+    let configured = resolve(ResolveInputs {
+        layers: vec![
+            environment(),
+            Layer {
+                origin: Origin::Code,
+                entries: vec![Entry {
+                    name: "ingestion.sampleRate".into(),
+                    value: InputValue::Typed(Value::Number(Number::Float(0.5))),
+                    config_id: None,
+                }],
+                skip_empty: false,
+                alias_order: AliasOrder::AsProvided,
+            },
+        ],
+        ..ResolveInputs::default()
+    });
+    let code = configured.get("sampleRate").unwrap();
+    assert_eq!(code.value, Value::Number(Number::Float(0.5)));
+    assert_eq!(code.origin, Origin::Code);
+    let rule = configured.get("DD_TRACE_SAMPLE_RATE").unwrap();
+    assert_eq!(rule.value, Value::Number(Number::Float(0.25)));
+    assert_eq!(rule.origin, Origin::EnvVar);
+    assert_eq!(configured.get("OLD_SAMPLE_RATE"), Some(rule));
+
+    let raw_only = resolve(ResolveInputs {
+        layers: vec![environment()],
+        skip_defaults: true,
+        ..ResolveInputs::default()
+    });
+    assert!(raw_only.get("sampleRate").is_none());
+    assert_eq!(raw_only.get("DD_TRACE_SAMPLE_RATE"), Some(rule));
+}
+
+#[test]
 fn selects_and_validates_one_name_per_source() {
     let mut transforms = TransformRegistry::with_builtins();
     transforms

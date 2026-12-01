@@ -43,6 +43,10 @@ pub enum Error {
     UnsupportedManifest(String),
     #[error("expected one effective definition for {0}")]
     AmbiguousDefinition(String),
+    #[error(
+        "programmatic-only setting {0} requires configurationNames and cannot specify aliases or aliasOnly"
+    )]
+    InvalidProgrammaticDefinition(String),
     #[error("ambiguous configuration name {0}")]
     AmbiguousName(String),
     #[error("invalid default value for {0}")]

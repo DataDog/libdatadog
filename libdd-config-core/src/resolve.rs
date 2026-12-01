@@ -130,9 +130,18 @@ pub struct ResolvedConfig {
 }
 
 impl ResolvedConfig {
+    /// Return the value for a canonical setting name or raw alias.
+    ///
+    /// Canonical programmatic names take precedence over raw aliases.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&ResolvedValue> {
-        self.values[self.schema.0.names.get(name)?.slot].as_ref()
+        let schema = &self.schema.0;
+        let slot = schema
+            .programmatic_names
+            .get(name)
+            .copied()
+            .or_else(|| schema.names.get(name).map(|binding| binding.slot))?;
+        self.values[slot].as_ref()
     }
 
     #[must_use = "iterate over the settings to read the resolved values"]

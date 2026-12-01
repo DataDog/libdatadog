@@ -27,6 +27,7 @@ pub struct Schema {
     pub(crate) policy: ParsePolicy,
     pub(crate) rules: Vec<Rule>,
     pub(crate) names: HashMap<String, Name>,
+    pub(crate) programmatic_names: HashMap<String, usize>,
     pub(crate) options: HashMap<String, usize>,
 }
 
@@ -54,9 +55,25 @@ pub struct Name {
 struct Manifest {
     version: String,
     supported_configurations: IndexMap<String, Vec<Definition>>,
+    #[serde(default)]
+    programmatic_configurations: IndexMap<String, Vec<Definition>>,
 }
 
 impl Manifest {
+    fn validate(&self) -> Result<(), Error> {
+        if self.version != "2" {
+            return Err(Error::UnsupportedManifest(self.version.clone()));
+        }
+        if let Some(name) = self
+            .programmatic_configurations
+            .keys()
+            .find(|name| self.supported_configurations.contains_key(*name))
+        {
+            return Err(Error::AmbiguousName(name.clone()));
+        }
+        Ok(())
+    }
+
     fn retain_input_rules(&mut self, layers: &[Layer]) {
         let mut names = HashSet::new();
         let mut options = HashSet::new();
@@ -80,6 +97,12 @@ impl Manifest {
                     })
             })
             .collect();
+        let code_selected = |definition: &Definition| {
+            definition
+                .configuration_names
+                .iter()
+                .any(|option| options.contains(option.as_str()))
+        };
         self.supported_configurations.retain(|name, definitions| {
             let selected = names.contains(name.as_str())
                 || definitions.iter().any(|definition| {
@@ -87,10 +110,7 @@ impl Manifest {
                         .aliases
                         .iter()
                         .any(|alias| available_aliases.contains(alias.as_str()))
-                        || definition
-                            .configuration_names
-                            .iter()
-                            .any(|option| options.contains(option.as_str()))
+                        || code_selected(definition)
                 });
             if selected {
                 for definition in definitions {
@@ -101,6 +121,20 @@ impl Manifest {
             }
             selected
         });
+        self.programmatic_configurations
+            .retain(|_, definitions| definitions.iter().any(&code_selected));
+    }
+
+    fn into_definitions(self) -> impl Iterator<Item = (String, Vec<Definition>, bool)> {
+        let supported = self
+            .supported_configurations
+            .into_iter()
+            .map(|(name, definitions)| (name, definitions, false));
+        let programmatic = self
+            .programmatic_configurations
+            .into_iter()
+            .map(|(name, definitions)| (name, definitions, true));
+        supported.chain(programmatic)
     }
 }
 
@@ -184,38 +218,30 @@ impl ConfigSchema {
         active_layers: Option<&[Layer]>,
     ) -> Result<Self, Error> {
         let mut manifest: Manifest = serde_json::from_slice(bytes)?;
-        if manifest.version != "2" {
-            return Err(Error::UnsupportedManifest(manifest.version));
-        }
+        manifest.validate()?;
         if let Some(layers) = active_layers {
             manifest.retain_input_rules(layers);
         }
 
-        let mut rules = Vec::with_capacity(manifest.supported_configurations.len());
+        let mut rules = Vec::with_capacity(
+            manifest.supported_configurations.len() + manifest.programmatic_configurations.len(),
+        );
         let mut names = HashMap::with_capacity(manifest.supported_configurations.len());
+        let mut programmatic_names =
+            HashMap::with_capacity(manifest.programmatic_configurations.len());
         let mut aliases = Vec::new();
         let mut options = HashMap::new();
         let mut patterns = HashMap::new();
-        for (name, definitions) in manifest.supported_configurations {
+        for (name, definitions, programmatic_only) in manifest.into_definitions() {
             let [definition] = <[Definition; 1]>::try_from(definitions)
                 .map_err(|_| Error::AmbiguousDefinition(name.clone()))?;
+            definition.validate(&name, programmatic_only)?;
             if definition.alias_only {
                 continue;
             }
 
             let slot = rules.len();
             let property = definition.property(&name);
-            if definition.allowed.is_some()
-                && !matches!(
-                    definition.kind,
-                    ValueKind::Boolean
-                        | ValueKind::Integer
-                        | ValueKind::Decimal
-                        | ValueKind::String
-                )
-            {
-                return Err(Error::UnsupportedValidationKind(name));
-            }
             let transform = definition
                 .transform
                 .as_deref()
@@ -243,22 +269,26 @@ impl ConfigSchema {
                     return Err(Error::AmbiguousName(option));
                 }
             }
-            for (rank, alias) in definition.aliases.into_iter().enumerate() {
-                aliases.push((
-                    alias,
+            if programmatic_only {
+                programmatic_names.insert(name.clone(), slot);
+            } else {
+                for (rank, alias) in definition.aliases.into_iter().enumerate() {
+                    aliases.push((
+                        alias,
+                        Name {
+                            slot,
+                            alias_rank: rank + 1,
+                        },
+                    ));
+                }
+                names.insert(
+                    name.clone(),
                     Name {
                         slot,
-                        alias_rank: rank + 1,
+                        alias_rank: 0,
                     },
-                ));
+                );
             }
-            names.insert(
-                name.clone(),
-                Name {
-                    slot,
-                    alias_rank: 0,
-                },
-            );
             rules.push(Rule {
                 name,
                 property,
@@ -286,12 +316,31 @@ impl ConfigSchema {
             policy,
             rules,
             names,
+            programmatic_names,
             options,
         })))
     }
 }
 
 impl Definition {
+    fn validate(&self, name: &str, programmatic_only: bool) -> Result<(), Error> {
+        if programmatic_only
+            && (self.alias_only || self.configuration_names.is_empty() || !self.aliases.is_empty())
+        {
+            return Err(Error::InvalidProgrammaticDefinition(name.to_owned()));
+        }
+        if !self.alias_only
+            && self.allowed.is_some()
+            && !matches!(
+                self.kind,
+                ValueKind::Boolean | ValueKind::Integer | ValueKind::Decimal | ValueKind::String
+            )
+        {
+            return Err(Error::UnsupportedValidationKind(name.to_owned()));
+        }
+        Ok(())
+    }
+
     fn property(&self, name: &str) -> String {
         if let Some(namespace) = &self.namespace {
             format!("{namespace}.{name}")

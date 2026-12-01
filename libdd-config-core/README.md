@@ -27,6 +27,11 @@ can apply cross-setting fallbacks after resolution. If the selected value
 fails parsing, regexp validation, or transformation, the previous accepted
 value stays in the snapshot.
 
+Put settings that only take defaults and code inputs in the optional
+`programmaticConfigurations` section. Each entry specifies its code names in
+`configurationNames` and omits `aliases` and `aliasOnly`. Setting names are
+unique across both sections. The resolver binds these entries only in code layers.
+
 For Ruby's standard boolean settings, set `policy.booleans` to `ruby`.
 The parser trims ASCII whitespace and NUL bytes from both ends and accepts
 `true` (case insensitive) and `1` as true. All other strings resolve to false.
