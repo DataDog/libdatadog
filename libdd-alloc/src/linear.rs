@@ -22,7 +22,10 @@ pub struct LinearAllocator<A: Allocator> {
     allocator: A,
 }
 
-unsafe impl<A: Allocator> Send for LinearAllocator<A> {}
+// SAFETY: the allocator (and the memory region it manages) may be moved to
+// and used on another thread, which requires the inner allocator `A` to be
+// `Send` as well.
+unsafe impl<A: Allocator + Send> Send for LinearAllocator<A> {}
 
 impl<A: Allocator> LinearAllocator<A> {
     /// Creates a new [LinearAllocator] by requesting the `layout` from the
@@ -73,6 +76,9 @@ impl<A: Allocator> LinearAllocator<A> {
         // a serious bug elsewhere in our logic.
         let align_offset =
             unsafe { self.base_ptr().add(self.used_bytes()) }.align_offset(layout.align());
+        // Can't overflow: `align_offset` only returns `usize::MAX` when aligning is impossible,
+        // which never happens for a byte pointer, so it is below `align`, and a valid `Layout`
+        // has `size + align - 1 <= isize::MAX`. The check is kept as a defensive measure.
         if let Some(needed_size) = align_offset.checked_add(layout.size()) {
             self.remaining_capacity() >= needed_size
         } else {
@@ -102,6 +108,7 @@ unsafe impl<A: Allocator> Allocator for LinearAllocator<A> {
         // be the legally allowed one-past-the-end. If it doesn't fit, that's
         // a serious bug elsewhere in our logic.
         let align_offset = unsafe { self.base_ptr().add(size) }.align_offset(layout.align());
+        // Can't overflow, see `has_capacity_for`. The check is kept as a defensive measure.
         let needed_size = align_offset.checked_add(layout.size()).ok_or(AllocError)?;
         let remaining_capacity = self.reserved_bytes() - size;
 
