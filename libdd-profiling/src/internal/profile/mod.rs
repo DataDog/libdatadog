@@ -563,20 +563,29 @@ impl Profile {
         Ok(encoded_profile)
     }
 
-    /// Resolves label ids into labels and appends the endpoint label, leaving
-    /// one spare slot for a sample timestamp label.
-    fn expand_label_set(&self, label_set: &LabelSet) -> anyhow::Result<Vec<Label>> {
-        let endpoint_label = self.get_endpoint_for_label_set(label_set)?;
-        let mut labels = Vec::new();
-        // +1 for the timestamp label
-        labels.try_reserve_exact(label_set.len() + usize::from(endpoint_label.is_some()) + 1)?;
+    /// Resolves label ids into `out` and appends the endpoint label if any,
+    /// reusing `out`'s existing allocation and leaving one spare slot for a
+    /// sample timestamp label.
+    fn expand_label_set_into(
+        &self,
+        label_set: &LabelSet,
+        out: &mut Vec<Label>,
+    ) -> anyhow::Result<()> {
+        out.clear();
+        let endpoint_label = if self.endpoints.mappings.is_empty() {
+            None
+        } else {
+            self.get_endpoint_for_label_set(label_set)?
+        };
+        // +1 for the optional timestamp label pushed by the caller
+        out.try_reserve(label_set.len() + usize::from(endpoint_label.is_some()) + 1)?;
         for l in label_set.iter() {
-            labels.push(*self.get_label(*l)?);
+            out.push(*self.get_label(*l)?);
         }
         if let Some(endpoint_label) = endpoint_label {
-            labels.push(endpoint_label);
+            out.push(endpoint_label);
         }
-        Ok(labels)
+        Ok(())
     }
 
     /// Encodes the profile. Note that the buffer will be empty. The caller
@@ -602,13 +611,6 @@ impl Profile {
             .min(i64::MAX as u128) as i64;
 
         let label_sets = std::mem::take(&mut self.label_sets);
-        let mut extended_label_sets: Vec<Vec<Label>> = Vec::new();
-        extended_label_sets.try_reserve_exact(label_sets.len())?;
-
-        for label_set in label_sets {
-            extended_label_sets.push(self.expand_label_set(&label_set)?);
-        }
-
         let omit_local_root_span_id = self.experimental_omit_local_root_span_id_when_serializing;
         let local_root_span_id_label = self.endpoints.local_root_span_id_label;
 
@@ -619,38 +621,44 @@ impl Profile {
 
         let mut location_ids: Vec<u64> = Vec::new();
         let mut pprof_labels: Vec<protobuf::Label> = Vec::new();
+        let mut scratch_labels: Vec<Label> = Vec::new();
+        let mut last_label_set: Option<LabelSetId> = None;
         let observations = std::mem::take(&mut self.observations);
         observations.try_for_each(|sample, timestamp, values| {
-            let off = sample.labels.to_offset();
-            let labels = extended_label_sets.get_mut(off).ok_or_else(oob_label_set)?;
+            if last_label_set != Some(sample.labels) {
+                let off = sample.labels.to_offset();
+                let label_set = label_sets.get_index(off).ok_or_else(oob_label_set)?;
+                self.expand_label_set_into(label_set, &mut scratch_labels)?;
+                last_label_set = Some(sample.labels);
+            }
             let locations = &self.get_stacktrace(sample.stacktrace)?.locations;
             location_ids.clear();
             location_ids.try_reserve(locations.len())?;
             location_ids.extend(locations.iter().map(LocationId::to_raw_id));
-            self.upscaling_rules.upscale_values(values, labels);
+            self.upscaling_rules.upscale_values(values, &scratch_labels);
 
             pprof_labels.clear();
             // + 1 for the timestamp (which hasn't been pushed yet)
-            pprof_labels.try_reserve(labels.len() + 1)?;
+            pprof_labels.try_reserve(scratch_labels.len() + 1)?;
 
-            // Try not to fail between labels.push and labels.pop, which would
-            // leave the push.
+            // Try not to fail between push and pop, which would leave the timestamp in
+            // `scratch_labels` for the next sample if `last_label_set` hits.
             if let Some(ts) = timestamp {
-                // The memory was reserved by `expand_label_set`.
-                labels.push(Label::num(self.timestamp_key, ts.get(), StringId::ZERO))
+                // Spare capacity (+1) was reserved by `expand_label_set_into`.
+                scratch_labels.push(Label::num(self.timestamp_key, ts.get(), StringId::ZERO));
             }
             if omit_local_root_span_id {
                 pprof_labels.extend(
-                    labels
+                    scratch_labels
                         .iter()
                         .filter(|label| label.get_key() != local_root_span_id_label)
                         .map(protobuf::Label::from),
                 );
             } else {
-                pprof_labels.extend(labels.iter().map(protobuf::Label::from));
+                pprof_labels.extend(scratch_labels.iter().map(protobuf::Label::from));
             }
             if timestamp.is_some() {
-                labels.pop();
+                scratch_labels.pop();
             }
 
             let item = protobuf::Sample {
@@ -667,6 +675,7 @@ impl Profile {
             Record::<_, 2, NO_OPT_ZERO>::from(item).encode(writer)?;
             Ok(())
         })?;
+        drop(label_sets);
 
         for sample_type in self.sample_types.iter().copied() {
             self.ensure_custom_sample_type_resolved(sample_type, "sample")?;
