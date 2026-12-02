@@ -36,6 +36,7 @@ docker run --rm ${EXTRA_ARGS}\
   -v "${SCRIPT_DIR}/steps/":/steps/:ro \
   -w "/" \
   -e ARTIFACTS_DIR=/reports \
+  -e CACHE_LOCALLY="${CACHE_LOCALLY}" \
   -e LOCAL_BRANCH="${LOCAL_BRANCH}" \
   -e LOCAL_REPO_URL="${LOCAL_REPO_URL}" \
   "${IMAGE_TAG}" \

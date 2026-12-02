@@ -20,7 +20,17 @@ VERBOSE="true" source "${SCRIPT_DIR}/config-benchmark-env.sh"
 function get_source() {
   local repo_url=$1 dest=$2 target=$3
   if [[ -d "${dest}" ]]; then
-    message "Source already checked out at ${dest}, skipping ..."
+    if [[ "${CACHE_LOCALLY:-false}" == "true" ]]; then
+      # A cached checkout can be stale or from an earlier LOCAL_BRANCH; refresh it to the
+      # requested revision so the run measures what its metadata claims. FETCH_HEAD handles
+      # both branch names and commit SHAs.
+      message "Source already checked out at ${dest}; refreshing to ${target} ..."
+      git -C "${dest}" fetch origin "${target}"
+      git -C "${dest}" checkout --detach FETCH_HEAD
+      git -C "${dest}" submodule update --init --recursive
+    else
+      message "Source already checked out at ${dest}, skipping ..."
+    fi
   else
     message "Checking out source from ${repo_url} to ${dest} at ${target}..."
     git clone "${repo_url}" "${dest}"
