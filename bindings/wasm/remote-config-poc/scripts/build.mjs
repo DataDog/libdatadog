@@ -73,6 +73,11 @@ execFileSync('cp', [`${root}/target/wasm32-wasip2/release/libdd_remote_config_wa
     throw new Error(`Component artifact imports ${match[1]}`)
   }
 }
+// Extract the guest reactor's embedded core module: the Endive build-time compiler parses
+// core modules only, so the component's AOT path runs over this extraction (the wasip2
+// target also embeds small adapter modules; the reactor is by far the largest).
+const componentCore = `${root}/artifacts/remote-config-component-core.wasm`
+execFileSync(process.execPath, ['scripts/extract-component-core.mjs', componentArtifact, componentCore], { stdio: 'inherit' })
 const bytes = readFileSync(artifact)
 const componentBytes = readFileSync(componentArtifact)
 const manifest = {
@@ -87,7 +92,10 @@ const manifest = {
   component: {
     target: 'wasm32-wasip2',
     sha256: createHash('sha256').update(componentBytes).digest('hex'),
-    bytes: componentBytes.length
+    bytes: componentBytes.length,
+    // The embedded core module the AOT path compiles; its hash pairs the artifact with its
+    // machine classes (see hosts/java's componentAotCompile task).
+    coreSha256: createHash('sha256').update(readFileSync(componentCore)).digest('hex')
   }
 }
 writeFileSync(`${root}/artifacts/manifest.json`, JSON.stringify(manifest, null, 2) + '\n')
@@ -95,6 +103,7 @@ process.stdout.write(`Shared artifact: ${manifest.sha256} (${manifest.bytes} byt
 const javaBytes = readFileSync(javaArtifact)
 process.stdout.write(`Java AOT artifact: ${createHash('sha256').update(javaBytes).digest('hex')} (${javaBytes.length} bytes)\n`)
 process.stdout.write(`Component artifact: ${manifest.component.sha256} (${manifest.component.bytes} bytes)\n`)
+process.stdout.write(`Component core module: ${manifest.component.coreSha256}\n`)
 execFileSync('dotnet', ['build', 'hosts/dotnet/RemoteConfigPoc.csproj', '-c', 'Release', '--nologo', '-p:RestoreLockedMode=true'], {
   cwd: root, stdio: 'inherit'
 })

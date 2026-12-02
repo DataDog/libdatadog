@@ -55,7 +55,15 @@ async function execute (command, args) {
   return Buffer.concat(stdout).toString().trim().split('\n').map(line => JSON.parse(line))
 }
 
-for (const language of process.env.LANGUAGES?.split(',') ?? ['nodejs', 'dotnet', 'java']) {
+for (const language of process.env.LANGUAGES?.split(',') ?? ['nodejs', 'dotnet', 'java', 'java-component', 'java-component-aot']) {
+  // The component artifact reports the language the guest was configured with ("java"), not
+  // the matrix name, so the request assertions check the effective guest language.
+  const guestLanguage = language === 'java-component' || language === 'java-component-aot' ? 'java' : language
+  const componentWasm = fileURLToPath(new URL('artifacts/remote-config.component.wasm', root))
+  const javaArgs = (url, scenario) => language.startsWith('java-component')
+    ? ['-jar', fileURLToPath(new URL('hosts/java/build/libs/remote-config-host.jar', root)), wasm, url, scenario, '--component', componentWasm,
+      ...(language === 'java-component-aot' ? ['--aot'] : [])]
+    : ['-jar', fileURLToPath(new URL('hosts/java/build/libs/remote-config-host.jar', root)), wasm, url, scenario]
   test(`${language}: agentless TUF signatures, expiry, file integrity, and recovery`, async () => {
     const fixture = agentlessFixture(scenario)
     const directory = mkdtempSync(join(tmpdir(), 'libdd-agentless-'))
@@ -64,8 +72,8 @@ for (const language of process.env.LANGUAGES?.split(',') ?? ['nodejs', 'dotnet',
     try {
       const results = language === 'nodejs'
         ? await execute(process.execPath, [fileURLToPath(new URL('hosts/node/demo.mjs', root)), wasm, fixture.options.url, path])
-        : language === 'java'
-        ? await execute('java', ['-jar', fileURLToPath(new URL('hosts/java/build/libs/remote-config-host.jar', root)), wasm, fixture.options.url, path])
+        : language === 'java' || language.startsWith('java-component')
+        ? await execute('java', javaArgs(fixture.options.url, path))
         : await execute('dotnet', [fileURLToPath(new URL('hosts/dotnet/bin/Release/net10.0/RemoteConfigPoc.dll', root)), wasm, fixture.options.url, path])
       assert.equal(results.length, 9)
       assert.equal(results[0].error, 'cancelled')
@@ -88,7 +96,7 @@ for (const language of process.env.LANGUAGES?.split(',') ?? ['nodejs', 'dotnet',
         assert.ok(request.headers.some(([name, value]) => name === 'content-type' && value === 'application/x-protobuf'))
         if (request.method === 'POST') {
           const body = Buffer.from(request.body, 'base64')
-          assert.ok(body.includes(Buffer.from(language)))
+          assert.ok(body.includes(Buffer.from(guestLanguage)))
           assert.ok(body.includes(Buffer.from('poc-host')))
         }
       }
@@ -109,7 +117,7 @@ for (const language of process.env.LANGUAGES?.split(',') ?? ['nodejs', 'dotnet',
         assert.equal(request.method, 'POST')
         assert.equal(request.url, '/v0.7/config')
         const body = JSON.parse(Buffer.concat(chunks).toString())
-        assert.equal(body.client.client_tracer.language, language)
+        assert.equal(body.client.client_tracer.language, guestLanguage)
         assert.equal(body.client.client_tracer.service, 'shared-service')
         assert.equal(body.client.id, 'shared-wasm-poc')
         const index = requests.push(body) - 1
@@ -128,8 +136,8 @@ for (const language of process.env.LANGUAGES?.split(',') ?? ['nodejs', 'dotnet',
       const url = `http://127.0.0.1:${server.address().port}`
       const outcomes = language === 'nodejs'
         ? await execute(process.execPath, [fileURLToPath(new URL('hosts/node/demo.mjs', root)), wasm, url, scenarioPath])
-        : language === 'java'
-        ? await execute('java', ['-jar', fileURLToPath(new URL('hosts/java/build/libs/remote-config-host.jar', root)), wasm, url, scenarioPath])
+        : language === 'java' || language.startsWith('java-component')
+        ? await execute('java', javaArgs(url, scenarioPath))
         : await execute('dotnet', [fileURLToPath(new URL('hosts/dotnet/bin/Release/net10.0/RemoteConfigPoc.dll', root)), wasm, url, scenarioPath])
       assert.deepEqual(errors, [])
       assert.equal(requests.length, 7, JSON.stringify(outcomes))

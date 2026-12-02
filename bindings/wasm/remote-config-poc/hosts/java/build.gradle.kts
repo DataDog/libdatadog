@@ -28,6 +28,13 @@ val aotSources = layout.buildDirectory.dir("generated/aot/sources")
 val aotClasses = layout.buildDirectory.dir("generated/aot/classes")
 val aotWasmDir = layout.buildDirectory.dir("generated/aot/wasm")
 
+// The Component Model artifact's AOT chain (see componentAotCompile): the guest reactor's
+// core module, extracted from the component by scripts/extract-component-core.mjs.
+val componentCoreWasm = rootDir.resolve("../../artifacts/remote-config-component-core.wasm")
+val componentAotSources = layout.buildDirectory.dir("generated/aot-component/sources")
+val componentAotClasses = layout.buildDirectory.dir("generated/aot-component/classes")
+val componentAotWasmDir = layout.buildDirectory.dir("generated/aot-component/wasm")
+
 dependencies {
     // Endive 1.3.0 baseline: the same runtime version the Typewire Component Model route
     // (io.roastedroot:typewire-* 0.0.1, which declares endive 1.2.0 and tracks the 1.3.0 bump
@@ -41,6 +48,11 @@ dependencies {
     // Gradle resolves endive to the 1.3.0 pin above (typewire 0.0.1 declares 1.2.0), so one
     // classpath carries both the scalar AOT engine and the component bindings.
     implementation("io.roastedroot:typewire-runtime:0.0.1")
+    // ComponentHost parses the wasm32-wasip2 component at load time and links its full WASI
+    // import set through WasiPreview2 (the wasip2 target embeds more WASI interfaces than the
+    // world names; the module's Netty dependencies are provided-scope and not needed).
+    implementation("io.roastedroot:typewire-parser:0.0.1")
+    implementation("io.roastedroot:typewire-wasi-p2:0.0.1")
     annotationProcessor("io.roastedroot:typewire-bindgen-processor:0.0.1")
 
     implementation("org.json:json:20250517")
@@ -63,6 +75,10 @@ sourceSets {
         java.srcDir(aotSources)
         resources.srcDir(aotClasses)
         resources.srcDir(aotWasmDir)
+        // The component AOT chain (see componentAotCompile): same shape, second artifact.
+        java.srcDir(componentAotSources)
+        resources.srcDir(componentAotClasses)
+        resources.srcDir(componentAotWasmDir)
     }
 }
 
@@ -91,10 +107,35 @@ val aotCompile by tasks.registering(JavaExec::class) {
     outputs.dirs(aotSources, aotClasses, aotWasmDir)
 }
 
+// Ahead-of-time compile the component reactor's core module with the Endive build-time
+// compiler: method splitting keeps oversized functions AOT-compiled instead of falling back
+// to the interpreter — the wasip2 reactor has four such functions today — and the interpreter
+// fallback is a hard error so a silent demotion cannot ship.
+val componentAotCompile by tasks.registering(JavaExec::class) {
+    group = "build"
+    classpath = endiveCompilerCli
+    mainClass.set("run.endive.experimental.compiler.cli.Cli")
+    argumentProviders.add(CommandLineArgumentProvider {
+        listOf(
+            componentCoreWasm.toString(),
+            "--prefix", "com.datadoghq.remoteconfig.poc.component.RemoteConfigComponent",
+            "--source-dir", componentAotSources.get().toString(),
+            "--class-dir", componentAotClasses.get().toString(),
+            "--wasm-dir", componentAotWasmDir.get().toString(),
+            "--interpreter-fallback", "FAIL",
+            "--method-splitting"
+        )
+    })
+    inputs.file(componentCoreWasm)
+    outputs.dirs(componentAotSources, componentAotClasses, componentAotWasmDir)
+}
+
 tasks.named<JavaCompile>("compileJava") {
-    dependsOn(aotCompile, copyWitForBindgen)
+    dependsOn(aotCompile, componentAotCompile, copyWitForBindgen)
     // The generated wrapper references the machine class constructor.
     classpath += files(aotClasses)
+    // The component AOT wrapper references its machine classes too.
+    classpath += files(componentAotClasses)
     // The WIT resource for the @Bindgen processor (see copyWitForBindgen).
     classpath += files(bindgenWit)
 }
@@ -102,6 +143,7 @@ tasks.named<JavaCompile>("compileJava") {
 tasks.named("processResources") {
     // The machine classes and .meta wasm come from aotCompile via the source set resources.
     dependsOn(aotCompile)
+    dependsOn(componentAotCompile)
 }
 
 // A self-contained jar so the conformance runner can spawn
@@ -115,7 +157,10 @@ val fatJar = tasks.register<Jar>("fatJar") {
     from(sourceSets.main.get().output)
     from(aotClasses)
     from(aotWasmDir)
+    from(componentAotClasses)
+    from(componentAotWasmDir)
     dependsOn(aotCompile)
+    dependsOn(componentAotCompile)
     dependsOn(configurations.runtimeClasspath)
     doFirst {
         // Stamp the executed jar with the identity of the wasm it embeds.

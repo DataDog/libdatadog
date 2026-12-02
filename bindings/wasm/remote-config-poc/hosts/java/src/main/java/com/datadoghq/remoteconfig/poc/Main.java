@@ -33,9 +33,28 @@ public final class Main {
   }
 
   public static void main(String[] args) throws Exception {
+    // The Component Model mode: --component <path> runs the same scenario through the typed
+    // bindings instead of the scalar ABI. Everything else is the scalar CLI below.
+    for (int index = 0; index < args.length; index++) {
+      if (args[index].equals("--component")) {
+        if (index + 1 >= args.length || args.length < 3) {
+          throw new IllegalArgumentException(
+              "Usage: Main <wasm-path> <url> <scenario.json> [--component <path>] [--cancel-stdin]");
+        }
+        boolean cancelStdin = false;
+        boolean aot = false;
+        for (int rest = index + 2; rest < args.length; rest++) {
+          if (args[rest].equals("--cancel-stdin")) cancelStdin = true;
+          if (args[rest].equals("--aot")) aot = true;
+        }
+        com.datadoghq.remoteconfig.poc.component.ComponentDemo.run(
+            args[index + 1], args[1], args[2], cancelStdin, aot);
+        return;
+      }
+    }
     if (args.length < 3) {
       throw new IllegalArgumentException(
-          "Usage: Main <wasm-path> <url> <scenario.json> [--cancel-stdin]");
+          "Usage: Main <wasm-path> <url> <scenario.json> [--component <path>] [--cancel-stdin]");
     }
     // The wasm path is still accepted as the first argument to keep the host CLI uniform with
     // the Node and .NET hosts, but the guest executed here is the one AOT-compiled at build
