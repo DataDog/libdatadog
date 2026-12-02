@@ -476,7 +476,7 @@ mod kani_proofs {
     //!    chain (`is_valid()`).
     //! 2. From such a chain (empty, or one node with any fill level; any chunk-size hint),
     //!    `allocate` with *any* layout keeps it valid and either returns a correct block or fails
-    //!    without side effects.
+    //!    without side effects, and it fails only when it has to.
     //! 3. Dropping such a chain returns every underlying block exactly once.
     //!
     //! Unlike in `linear.rs`, the starting state is built with real calls instead of overwriting
@@ -522,6 +522,8 @@ mod kani_proofs {
         next: AtomicUsize,
         /// Number of blocks handed out so far.
         count: AtomicUsize,
+        /// Number of requests refused so far.
+        refusals: AtomicUsize,
         blocks: [Block; MAX_BLOCKS],
     }
 
@@ -537,6 +539,7 @@ mod kani_proofs {
     static STATE: State = State {
         next: AtomicUsize::new(0),
         count: AtomicUsize::new(0),
+        refusals: AtomicUsize::new(0),
         blocks: [const {
             Block {
                 start: AtomicUsize::new(FREE),
@@ -586,6 +589,7 @@ mod kani_proofs {
                 || layout.size() > BACKING_LEN
                 || start + layout.size() + extra > BACKING_LEN;
             if fails {
+                set(&STATE.refusals, get(&STATE.refusals) + 1);
                 return Err(AllocError);
             }
             let len = layout.size() + extra;
@@ -635,6 +639,18 @@ mod kani_proofs {
         (ptr, used)
     }
 
+    /// Whether the chunk `grow` would request for `layout` is too big to be a `Layout`. Mirrors
+    /// `allocate` and `grow`: padded size + node header + `align - 1` bytes for alignment padding,
+    /// at least the chain's `node_size`. The additions can't overflow (Kani checks this): a valid
+    /// `Layout` keeps its padded size plus `align - 1` within `isize::MAX`.
+    fn grow_layout_invalid(chain: &ChainAllocator<Stub>, layout: Layout) -> bool {
+        let min_size = layout.pad_to_align().size()
+            + ChainAllocator::<Stub>::CHAIN_NODE_OVERHEAD
+            + (layout.align() - 1);
+        let node_size = min_size.max(chain.node_size);
+        Layout::from_size_align(node_size, align_of::<ChainNode<Stub>>()).is_err()
+    }
+
     // Both proofs: `unwind(3)` because the longest loops walk at most two nodes; `minisat`
     // because it was faster than Kani's default solver while developing these proofs.
 
@@ -644,7 +660,8 @@ mod kani_proofs {
     ///   ends at the new fill level, so it can't overlap an earlier block or a node header. Writing
     ///   any byte anywhere in the block leaves the chain valid. A new node is added exactly when
     ///   the padded layout didn't fit, and it links to the old top; or
-    /// - fails without changing anything.
+    /// - fails without changing anything, which happens exactly when the layout is zero-sized, the
+    ///   underlying allocator refused, or the new node would be too big to be a `Layout`.
     #[kani::proof]
     #[kani::unwind(3)]
     #[kani::solver(minisat)]
@@ -657,18 +674,31 @@ mod kani_proofs {
             let fits = chain.has_capacity_for(layout.pad_to_align());
             let (top_before, used_before) = top(&chain);
             let blocks_before = live_blocks();
+            let refusals_before = get(&STATE.refusals);
 
-            match chain.allocate(layout) {
+            let result = chain.allocate(layout);
+            // `allocate` fails exactly when it has to: the layout is zero-sized, the underlying
+            // allocator refused, or the chunk it needs is too big to be a `Layout`.
+            let refused = get(&STATE.refusals) != refusals_before;
+            let too_big = grow_layout_invalid(&chain, layout);
+            assert_eq!(result.is_err(), layout.size() == 0 || refused || too_big);
+
+            match result {
                 Ok(block) => {
+                    // Where the block is: aligned, large enough, and the newest allocation in
+                    // the top node (it ends exactly at the node's new fill level).
                     let start = block.as_ptr().cast::<u8>() as usize;
                     assert!(start.is_multiple_of(layout.align()));
                     assert!(block.len() >= layout.size());
-
                     let (top_ptr, used) = top(&chain);
                     // SAFETY: allocation succeeded, so there is a top node.
                     let top_node = unsafe { &*top_ptr };
                     let base = top_node.linear.base_ptr() as usize;
                     assert_eq!(start + block.len(), base + used);
+
+                    // Whether the chain grew: exactly when the layout didn't fit. A new node
+                    // links to the old top, and its block starts after the node's header;
+                    // otherwise the block starts after the old fill level.
                     let grew = top_ptr != top_before;
                     assert_eq!(grew, !fits);
                     if grew {
@@ -689,16 +719,12 @@ mod kani_proofs {
                     assert_eq!(top(&chain), (top_before, used_before));
                     assert_eq!(live_blocks(), blocks_before);
                     // Every way `allocate` can fail is reached.
-                    let small = layout.size() != 0 && layout.size() <= BACKING_LEN;
                     kani::cover!(layout.size() == 0, "zero-sized layout");
-                    kani::cover!(layout.size() > isize::MAX as usize / 2, "huge layout");
+                    kani::cover!(too_big, "new node too big to be a `Layout`");
+                    kani::cover!(refused && top_before.is_null(), "refused on an empty chain");
                     kani::cover!(
-                        small && top_before.is_null(),
-                        "grow failed on an empty chain"
-                    );
-                    kani::cover!(
-                        small && !top_before.is_null(),
-                        "grow failed on a non-empty chain"
+                        refused && !top_before.is_null(),
+                        "refused on a non-empty chain"
                     );
                 }
             }

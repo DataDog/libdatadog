@@ -517,17 +517,15 @@ mod kani_proofs {
             match linear.allocate(layout) {
                 Ok(block) => {
                     let start = block.as_ptr().cast::<u8>();
+                    let addr = start as usize;
                     assert!(fits);
-                    assert!((start as usize).is_multiple_of(layout.align()));
+                    assert!(addr.is_multiple_of(layout.align()));
                     assert_eq!(block.len(), layout.size());
-                    assert!(start as usize >= base + used_before);
-                    assert_eq!(start as usize + block.len(), base + linear.used_bytes());
+                    assert!(addr >= base + used_before);
+                    assert_eq!(addr + block.len(), base + linear.used_bytes());
                     // SAFETY: Kani reports any byte written outside a live allocation.
                     unsafe { start.write_bytes(kani::any(), block.len()) };
-                    kani::cover!(
-                        start as usize > base + used_before,
-                        "padding before the block"
-                    );
+                    kani::cover!(addr > base + used_before, "padding before the block");
                 }
                 Err(_) => {
                     assert!(!fits || layout.size() == 0);
