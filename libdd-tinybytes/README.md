@@ -33,6 +33,28 @@ The crate uses a custom reference counting implementation optimized for its spec
 - `bytes_string`: Enable the `BytesString` UTF-8 validated string type
 - `serialization`: Enable serde support for serialization
 
+## Formal verification
+
+`Bytes` and `BytesString` have [Kani](https://github.com/model-checking/kani) proofs, in a
+`#[cfg(kani)] mod kani_proofs` in `src/lib.rs` and `src/bytes_string.rs`. For any range, subset,
+and symbolic contents, they show that:
+
+- `slice` returns exactly `std`'s `get(range)` without copying, and panics whenever `get` returns
+  `None`;
+- `slice_ref`/`try_from_bytes_slice` return `Some` exactly for empty or contained subsets;
+- for any sequence of clones, slices and drops, the reference count equals the number of handles
+  and the owner is dropped exactly once;
+- `BytesString::from_bytes` accepts a view exactly when it is valid UTF-8.
+
+Kani runs a single thread, so the reference count is checked, not its atomic orderings.
+
+To run them (tested with Kani 0.68.0; takes about 2.5 minutes):
+
+```bash
+cargo kani -p libdd-tinybytes --features bytes_string,serialization -Z unstable-options \
+  --harness-timeout 4m -j 2 --output-format terse
+```
+
 ## License
 
 Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/

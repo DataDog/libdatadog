@@ -324,3 +324,134 @@ mod tests {
         assert_eq!(bytes_string.copy_to_string(), "hello")
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! Kani proofs that `from_bytes` accepts exactly UTF-8 bytes, and that `try_from_bytes_slice`
+    //! and `from_bytes_slice` accept exactly the `str`s inside the bytes.
+
+    use super::*;
+    use crate::kani_proofs::{any_view_of, is_valid_with, unreachable_unless_panicked};
+    use std::ops::Range;
+
+    /// Capacity of the UTF-8 input buffers: room for any two chars of up to 4 bytes each, so that
+    /// a view can start or end on a char boundary or inside a char of every width.
+    const UTF8_BUFFER_CAPACITY: usize = 2 * 4;
+    // The `#[kani::unwind(9)]` below must exceed the capacity.
+    const _: () = if UTF8_BUFFER_CAPACITY >= 9 {
+        panic!("raise the unwind bound of the UTF-8 proofs")
+    };
+
+    fn is_valid(bytes: &Bytes) -> bool {
+        is_valid_with::<UTF8_BUFFER_CAPACITY>(bytes)
+    }
+
+    /// Any two chars, encoded. Building UTF-8 from chars is much faster for CBMC than assuming
+    /// `from_utf8` on symbolic bytes.
+    fn any_utf8() -> ([u8; UTF8_BUFFER_CAPACITY], usize) {
+        let (first, second): (char, char) = (kani::any(), kani::any());
+        let len = first.len_utf8() + second.len_utf8();
+        let mut buf = [0; UTF8_BUFFER_CAPACITY];
+        let first_len = first.encode_utf8(&mut buf).len();
+        second.encode_utf8(&mut buf[first_len..]);
+        (buf, len)
+    }
+
+    /// `from_bytes` accepts a view of a UTF-8 buffer exactly when it is empty or starts and ends
+    /// on char boundaries, and then keeps the bytes without copying.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn bytes_string_from_bytes_checks_utf8() {
+        let (buf, len) = any_utf8();
+        let (_, view_range, view) = any_view_of(buf, len);
+        // SAFETY: `any_utf8` returns UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        // An empty view is UTF-8 even inside a char.
+        let utf8 = view.is_empty() || text.get(view_range).is_some();
+        match BytesString::from_bytes(view.clone()) {
+            Ok(string) => {
+                assert!(utf8);
+                assert!(is_valid(&string.bytes));
+                assert_eq!(string.as_str().as_ptr(), view.as_ptr());
+                assert_eq!(string.as_str().len(), view.len());
+                kani::cover!(view.len() > 1 && view[0] >= 0x80, "multi-byte char");
+                kani::cover!(view.len() == 4 && view[0] >= 0xF0, "4-byte char");
+            }
+            Err(_) => {
+                assert!(!utf8);
+                kani::cover!(true, "view splits a char");
+            }
+        }
+    }
+
+    /// Any part of the UTF-8 buffer around the view, or of a foreign UTF-8 buffer, as a `str`,
+    /// and whether it lies in the view. `None` if it doesn't start and end on char boundaries.
+    fn any_subset<'a>(
+        whole: &'a Bytes,
+        view_range: &Range<usize>,
+        foreign: &'a str,
+    ) -> Option<(&'a str, bool)> {
+        let same_buffer: bool = kani::any();
+        // SAFETY: `whole` comes from `any_utf8`.
+        let whole = unsafe { std::str::from_utf8_unchecked(whole) };
+        let haystack = if same_buffer { whole } else { foreign };
+        let start = kani::any_where(|start: &usize| *start <= haystack.len());
+        let end = kani::any_where(|end: &usize| start <= *end && *end <= haystack.len());
+        let inside = same_buffer && view_range.start <= start && end <= view_range.end;
+        Some((haystack.get(start..end)?, inside))
+    }
+
+    /// `try_from_bytes_slice` returns `Some` exactly when `subset` is empty or lies in the bytes,
+    /// and then a valid string equal to `subset`, without copying. `from_bytes_slice` agrees.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn bytes_string_try_from_bytes_slice_finds_subsets() {
+        let (buf, len) = any_utf8();
+        let (whole, view_range, view) = any_view_of(buf, len);
+        let (foreign, foreign_len) = any_utf8();
+        // SAFETY: `any_utf8` returns UTF-8.
+        let foreign = unsafe { std::str::from_utf8_unchecked(&foreign[..foreign_len]) };
+        if let Some((subset, inside)) = any_subset(&whole, &view_range, foreign) {
+            match BytesString::try_from_bytes_slice(&view, subset) {
+                Some(found) => {
+                    assert!(subset.is_empty() || inside);
+                    assert!(is_valid(&found.bytes));
+                    assert_eq!(found.as_str(), subset);
+                    if !subset.is_empty() {
+                        assert_eq!(found.as_str().as_ptr(), subset.as_ptr());
+                    }
+                    assert_eq!(
+                        BytesString::from_bytes_slice(&view, subset).as_str(),
+                        subset
+                    );
+                    kani::cover!(
+                        subset.len() > 1 && subset.as_bytes()[0] >= 0x80,
+                        "multi-byte char"
+                    );
+                }
+                None => {
+                    assert!(!subset.is_empty() && !inside);
+                    let buffer = whole.as_ptr().addr()..whole.as_ptr().addr() + whole.len();
+                    let in_buffer = buffer.contains(&subset.as_ptr().addr());
+                    kani::cover!(in_buffer, "in the buffer but outside the view");
+                }
+            }
+        }
+    }
+
+    /// `from_bytes_slice` panics for any non-empty `subset` outside the bytes.
+    #[kani::proof]
+    #[kani::should_panic]
+    fn bytes_string_from_bytes_slice_panics_outside() {
+        let (buf, len) = any_utf8();
+        let (whole, view_range, view) = any_view_of(buf, len);
+        let (foreign, foreign_len) = any_utf8();
+        // SAFETY: `any_utf8` returns UTF-8.
+        let foreign = unsafe { std::str::from_utf8_unchecked(&foreign[..foreign_len]) };
+        if let Some((subset, inside)) = any_subset(&whole, &view_range, foreign) {
+            kani::assume(!subset.is_empty() && !inside);
+            let _ = BytesString::from_bytes_slice(&view, subset);
+            unreachable_unless_panicked();
+        }
+    }
+}
