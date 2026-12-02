@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
 # shellcheck disable=1091 # The script is not run from this directory so ./ relative path is incorrect
 source "${SCRIPT_DIR}/config-logging.sh"
 

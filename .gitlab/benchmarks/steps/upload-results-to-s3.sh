@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
 set -eu
 
 PROJECT="${UPSTREAM_PROJECT_NAME:-$CI_PROJECT_NAME}"
