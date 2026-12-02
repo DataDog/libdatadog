@@ -2,7 +2,9 @@ variables:
   # These are gitlab variables so that it's easier to do a manual deploy
   # If these are set witih value and description, then it gives you UI elements
   DOWNSTREAM_BRANCH:
-    value: "main"
+    # DO NOT MERGE: temporary, so this branch's pipelines run libddprof-build
+    # with the profiling-ng child pipeline. Must be "main" on merge.
+    value: "levi/profiling-v2-tests"
     description: "downstream jobs are triggered on this branch"
 
   # To bump: docker buildx imagetools inspect registry.ddbuild.io/ci/benchmarking-platform:libdatadog-benchmarks
