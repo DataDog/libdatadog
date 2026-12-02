@@ -4,7 +4,6 @@
 use alloc::sync::Arc;
 use std::{
     collections::{HashMap, HashSet},
-    fs,
     path::Path,
 };
 
@@ -194,7 +193,7 @@ impl ConfigSchema {
         transforms: &TransformRegistry,
         active_layers: Option<&[Layer]>,
     ) -> Result<Self, Error> {
-        let bytes = fs::read(path).map_err(|source| Error::Read {
+        let bytes = crate::filesystem::read(path).map_err(|source| Error::Read {
             path: path.to_owned(),
             source,
         })?;

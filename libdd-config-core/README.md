@@ -112,7 +112,8 @@ configuration data and stay out of source events and telemetry records.
 
 Build a Node-API bundle on macOS with the headers for the Node.js version
 under test. Set `DD_TRACE_JS_DIR` to the matching dd-trace-js checkout and
-`NODE_INCLUDE_DIR` to the directory that contains `node_api.h`.
+`NODE_INCLUDE_DIR` to the directory that contains `node_api.h`. Use the
+matching portable reactor in the dd-trace-js checkout before prepack.
 
 ```sh
 bash libdd-config-core/node/build-macos.sh "$NODE_INCLUDE_DIR" \
@@ -128,7 +129,25 @@ The optional `stable-config` feature adds a `read_stable_config` request
 to the native resolver. It uses libdatadog to read and evaluate the local
 and fleet files. Responses include the selected values, origins, policy
 IDs, and file diagnostics. The tracer uses its existing configuration
-path if the native bundle is absent or Node's permission model is active.
+resolver through the WebAssembly transport if the native bundle is absent
+or Node's permission model is active.
+
+## WebAssembly without WASI
+
+Build the same reactor for a host that supplies file I/O and randomness.
+
+```sh
+cargo build --locked --release --target wasm32-unknown-unknown -p libdd-config-core-wasi
+```
+
+The Node package embeds these bytes in `config-core-wasm.json` with the
+libdatadog revision. This lets Node-target bundles carry the same reactor.
+
+This target imports three functions from the `datadog` module.
+
+- `read_file(path, length, maximum)` reads a UTF-8 path from guest memory and returns the size of the buffered file. Return `-1` for a missing file, `-2` for permission denied, `-3` for another read error, or `-4` if the file exceeds `maximum`.
+- `copy_file(destination, length)` copies the buffered file into guest memory and returns zero on success. The guest requests a copy only for nonempty files and expects exactly the length returned by `read_file`.
+- `random_fill(destination, length)` fills a guest slice with random bytes and returns zero on success. Stable Config uses this for sampling.
 
 ## WASI Preview 1
 

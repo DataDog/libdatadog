@@ -71,6 +71,36 @@ fn resolves_manifest_environment_code_and_stable_paths() -> TestResult<()> {
 }
 
 #[test]
+fn rejects_fleet_overrides_without_losing_local_values() -> TestResult<()> {
+    let (directory, request) = request()?;
+    fs::write(
+        directory.path().join("local.yaml"),
+        "config_id: local-policy\napm_configuration_default:\n  DD_TRACE_LOG_LEVEL: info\n",
+    )?;
+    fs::write(
+        directory.path().join("fleet.yaml"),
+        "config_id: fleet-policy\napm_configuration_default:\n  DD_TRACE_LOG_LEVEL: invalid\n",
+    )?;
+    let request: StartupRequest = serde_json::from_value(request)?;
+    let result = resolve_startup(request, &TransformRegistry::with_builtins(), |_| {
+        panic!("no host transform expected")
+    })?;
+    let level = result
+        .config
+        .get("DD_TRACE_LOG_LEVEL")
+        .ok_or("missing log level")?;
+    assert_eq!(level.value, Value::String("info".to_owned()));
+    assert_eq!(level.origin, Origin::LocalStableConfig);
+    assert_eq!(level.config_id.as_deref(), Some("local-policy"));
+    assert_eq!(
+        result.config.diagnostics()[0].origin,
+        Origin::FleetStableConfig
+    );
+    assert_eq!(result.stable_config.entries.len(), 2);
+    Ok(())
+}
+
+#[test]
 fn observes_local_diagnostics_before_reading_live_environment() -> TestResult<()> {
     let (_directory, mut request) = request()?;
     request["observe"] = json!(true);

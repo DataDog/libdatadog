@@ -253,7 +253,13 @@ impl WireResolver {
             }
             Operation::Resume { outcomes } => {
                 let pending = self.pending.take().ok_or(WireError::MissingPending)?;
-                let snapshot = pending.resolution.resume(outcomes)?;
+                let snapshot = match pending.resolution.resume(outcomes) {
+                    Ok(snapshot) => snapshot,
+                    Err(error) => {
+                        self.startup = None;
+                        return Err(error.into());
+                    }
+                };
                 if self.startup.is_some() {
                     return self.observed_reply(Resolution::Complete(snapshot));
                 }

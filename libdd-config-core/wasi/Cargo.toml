@@ -7,15 +7,18 @@ version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "WASI reactor for libdd-config-core"
+description = "WebAssembly reactor for libdd-config-core"
 publish = false
 
 [lib]
 crate-type = ["cdylib"]
 bench = false
 
-[target.'cfg(target_os = "wasi")'.dependencies]
+[target.'cfg(target_arch = "wasm32")'.dependencies]
 libdd-config-core = { path = ".." }
+
+[target.'cfg(all(target_arch = "wasm32", target_os = "unknown"))'.dependencies]
+getrandom = { workspace = true, features = ["custom"] }
 
 [lints]
 workspace = true

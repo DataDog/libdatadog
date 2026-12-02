@@ -191,6 +191,8 @@ impl ResolvedConfig {
 pub struct TransformRequest {
     pub slot: u32,
     pub key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input_name: Option<String>,
     pub origin: Origin,
     pub value: Value,
 }
@@ -359,7 +361,9 @@ impl ConfigSchema {
                 }
                 let origin = Origin::Default;
                 let outcome = match &rule.default {
-                    Some(value) => self.evaluate(rule, value.clone(), origin, &mut pending)?,
+                    Some(value) => {
+                        self.evaluate(rule, value.clone(), origin, None, &mut pending)?
+                    }
                     None => Outcome::ready(None),
                 };
                 pending.add(
@@ -450,7 +454,14 @@ impl ConfigSchema {
             && let Some(transform) = rule.code_transform
             && let InputValue::Typed(value @ Value::Host(_)) = &entry.value
         {
-            let outcome = invoke_transform(rule, transform, value.clone(), origin, pending)?;
+            let outcome = invoke_transform(
+                rule,
+                transform,
+                value.clone(),
+                origin,
+                Some(&entry.name),
+                pending,
+            )?;
             pending.add(
                 Write {
                     slot,
@@ -472,7 +483,7 @@ impl ConfigSchema {
         };
         let parsed_for_source = rule.parsed_for_source(parsed.as_ref(), pending.report_sources);
         let outcome = match parsed {
-            Some(value) => self.evaluate(rule, value, origin, pending)?,
+            Some(value) => self.evaluate(rule, value, origin, Some(&entry.name), pending)?,
             None => Outcome::rejected(DiagnosticKind::InvalidValue),
         };
         pending.add(
@@ -494,6 +505,7 @@ impl ConfigSchema {
         rule: &Rule,
         value: Value,
         origin: Origin,
+        input_name: Option<&str>,
         pending: &mut PendingResolution,
     ) -> Result<Outcome, Error> {
         if (origin != Origin::Default || rule.validate_default)
@@ -506,7 +518,7 @@ impl ConfigSchema {
         let Some(transform) = rule.transform else {
             return Ok(Outcome::ready(Some(value)));
         };
-        invoke_transform(rule, transform, value, origin, pending)
+        invoke_transform(rule, transform, value, origin, input_name, pending)
     }
 }
 
@@ -515,6 +527,7 @@ fn invoke_transform(
     transform: Transform,
     value: Value,
     origin: Origin,
+    input_name: Option<&str>,
     pending: &mut PendingResolution,
 ) -> Result<Outcome, Error> {
     let context = TransformContext {
@@ -529,6 +542,9 @@ fn invoke_transform(
             pending.requests.push(TransformRequest {
                 slot,
                 key: rule.name.clone(),
+                input_name: input_name
+                    .filter(|_| origin == Origin::Code)
+                    .map(str::to_owned),
                 origin,
                 value,
             });

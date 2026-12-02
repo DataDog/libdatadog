@@ -1012,3 +1012,22 @@ fn rejects_malformed_json_returned_by_a_host_transform() {
         "transform returned an incompatible value for DD_JSON"
     );
 }
+
+#[test]
+fn rejects_invalid_observed_resume_and_allows_a_fresh_startup() {
+    let mut resolver = WireResolver::default();
+    let startup = json!({
+        "operation": "resolve_startup",
+        "observe": true,
+        "manifest": {"kind":"json","value":r#"{"version":"2","supportedConfigurations":{
+            "DD_TEST":[{"type":"string","default":"input","transform":"fixture.parse"}]
+        }}"#},
+        "host_transforms":[{"name":"fixture.parse","input":"string","output":"string","slot":3}]
+    });
+    let pending = invoke(&mut resolver, startup.clone()).unwrap();
+    assert_eq!(pending["status"], "pending");
+    let rejected = invoke(&mut resolver, json!({"operation":"resume","outcomes":[]})).unwrap();
+    assert_eq!(rejected["status"], "error");
+    let restarted = invoke(&mut resolver, startup).unwrap();
+    assert_eq!(restarted["status"], "pending");
+}

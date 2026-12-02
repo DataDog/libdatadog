@@ -1,7 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-#![cfg(all(target_os = "wasi", target_pointer_width = "32"))]
+#![cfg(target_arch = "wasm32")]
 
 use core::cell::RefCell;
 use std::collections::HashMap;
@@ -21,6 +21,24 @@ struct Reactor {
 
 thread_local! {
     static REACTOR: RefCell<Reactor> = RefCell::default();
+}
+
+#[cfg(target_os = "unknown")]
+getrandom::register_custom_getrandom!(random_fill);
+
+#[cfg(target_os = "unknown")]
+fn random_fill(bytes: &mut [u8]) -> Result<(), getrandom::Error> {
+    #[link(wasm_import_module = "datadog")]
+    unsafe extern "C" {
+        fn random_fill(destination: *mut u8, length: usize) -> i32;
+    }
+
+    // SAFETY: The destination is a live writable slice for the duration of the call.
+    if unsafe { random_fill(bytes.as_mut_ptr(), bytes.len()) } == 0 {
+        Ok(())
+    } else {
+        Err(getrandom::Error::UNSUPPORTED)
+    }
 }
 
 // allow(ffi-panic-boundary): A panic in this Wasm guest traps to the host.

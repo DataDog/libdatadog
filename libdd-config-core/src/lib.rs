@@ -5,6 +5,7 @@
 
 extern crate alloc;
 
+mod filesystem;
 mod resolve;
 mod schema;
 #[cfg(feature = "stable-config")]
