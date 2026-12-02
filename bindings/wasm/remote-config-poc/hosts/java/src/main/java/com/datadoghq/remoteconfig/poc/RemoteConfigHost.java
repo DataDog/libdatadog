@@ -3,6 +3,8 @@
 
 package com.datadoghq.remoteconfig.poc;
 
+import run.endive.log.Logger;
+import run.endive.log.Logger.Level;
 import run.endive.runtime.ImportValues;
 import run.endive.runtime.Instance;
 import run.endive.wasi.WasiOptions;
@@ -33,7 +35,12 @@ public final class RemoteConfigHost implements AutoCloseable {
   public static RemoteConfigHost load() {
     RemoteConfig compiled = new RemoteConfig();
     WasiOptions wasiOptions = WasiOptions.builder().inheritSystemStreams().build();
-    WasiPreview1 wasi = WasiPreview1.builder().withOptions(wasiOptions).build();
+    // A silent logger keeps the reactor off java.lang.System.getLogger: that call initializes
+    // the embedding application's java.util.logging.manager on whichever thread logs first, so
+    // an early poll would configure (or misconfigure) application logging before the
+    // application itself runs.
+    WasiPreview1 wasi =
+        WasiPreview1.builder().withOptions(wasiOptions).withLogger(SilentLogger.INSTANCE).build();
     try {
       ImportValues imports = ImportValues.builder().addFunction(wasi.toHostFunctions()).build();
       Instance instance =
