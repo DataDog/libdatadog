@@ -86,7 +86,7 @@ ensure_ast_grep() {
     echo "Downloading ast-grep ${AST_GREP_VERSION} (${target})..." >&2
     # GitHub's asset CDN sometimes fails transiently. Retry, then fail on a bad
     # or empty download instead of hashing an empty file.
-    curl -fsSL --retry 5 --retry-all-errors -o "$zip" "$url" \
+    curl -fsSL --retry 5 --retry-all-errors --max-time 120 -o "$zip" "$url" \
         || die "failed to download ${url}"
     [[ -s "$zip" ]] || die "download of ${url} produced an empty file"
     actual="$(sha256_of "$zip")"
