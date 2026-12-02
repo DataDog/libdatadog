@@ -46,12 +46,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_instantiate(
             tracer_version.to_utf8_lossy().into_owned(),
         );
         // Default agent endpoint; override through the endpoint/config setters
-        builder.config =
-            libdd_telemetry::config::Config::from_settings(&libdd_telemetry::config::Settings {
-                agent_uds_socket_found: libdd_telemetry::config::Settings::detect_agent_uds_socket(
-                ),
-                ..Default::default()
-            });
+        builder.config = libdd_telemetry::config::Config::with_default_agent();
 
         let new = Box::new(builder);
         out_builder.as_ptr().write(new);
@@ -79,12 +74,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_instantiate_with_hostname(
             tracer_version.to_utf8_lossy().into_owned(),
         );
         // Default agent endpoint; override through the endpoint/config setters
-        builder.config =
-            libdd_telemetry::config::Config::from_settings(&libdd_telemetry::config::Settings {
-                agent_uds_socket_found: libdd_telemetry::config::Settings::detect_agent_uds_socket(
-                ),
-                ..Default::default()
-            });
+        builder.config = libdd_telemetry::config::Config::with_default_agent();
 
         let new = Box::new(builder);
         out_builder.as_ptr().write(new);

@@ -187,6 +187,19 @@ impl Default for Config {
 }
 
 impl Config {
+    /// Config targeting the default local agent: the APM Unix socket if it
+    /// exists, otherwise `http://localhost:8126`.
+    ///
+    /// Unlike [`Config::default`], the endpoint is already set. This never
+    /// reads environment variables; its only side effect is one filesystem
+    /// probe for the agent socket ([`Settings::detect_agent_uds_socket`]).
+    pub fn with_default_agent() -> Self {
+        Self::from_settings(&Settings {
+            agent_uds_socket_found: Settings::detect_agent_uds_socket(),
+            ..Default::default()
+        })
+    }
+
     // Implemented following
     // https://github.com/DataDog/architecture/blob/master/rfcs/apm/integrations/trace-autodetect-agent-config/rfc.md
     fn trace_agent_url_from_setting(settings: &Settings) -> String {
@@ -385,6 +398,13 @@ mod tests {
     use libdd_networking::connector::named_pipe;
 
     use super::*;
+
+    #[test]
+    fn with_default_agent_sets_endpoint() {
+        let cfg = Config::with_default_agent();
+        assert!(cfg.endpoint().is_some());
+        assert!(!cfg.direct_submission_enabled);
+    }
 
     /// Test helper mirroring the old `set_host_from_url`: set only the URL and
     /// let `set_endpoint` resolve the telemetry path.

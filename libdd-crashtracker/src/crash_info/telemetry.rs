@@ -175,12 +175,7 @@ impl TelemetryCrashUploader {
         crashtracker_metadata: &Metadata,
         endpoint: &Option<Endpoint>,
     ) -> anyhow::Result<Self> {
-        let mut cfg =
-            libdd_telemetry::config::Config::from_settings(&libdd_telemetry::config::Settings {
-                agent_uds_socket_found: libdd_telemetry::config::Settings::detect_agent_uds_socket(
-                ),
-                ..Default::default()
-            });
+        let mut cfg = libdd_telemetry::config::Config::with_default_agent();
         if let Some(endpoint) = endpoint {
             // TODO: This changes the path part of the query to target the agent.
             // What about if the crashtracker is sending directly to the intake?
