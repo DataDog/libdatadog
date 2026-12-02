@@ -2888,11 +2888,13 @@ name = "libdd-config-core"
 version = "0.1.0"
 dependencies = [
  "indexmap 2.12.1",
+ "libdd-library-config",
  "libdd-regex",
  "regex-syntax",
  "ryu",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.17",
 ]
 

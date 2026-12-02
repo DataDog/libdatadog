@@ -7,6 +7,9 @@ extern crate alloc;
 
 mod resolve;
 mod schema;
+#[cfg(feature = "stable-config")]
+mod stable;
+mod startup;
 mod transforms;
 mod value;
 mod wire;
@@ -21,6 +24,10 @@ pub use resolve::{
     TransformRequest,
 };
 pub use schema::ConfigSchema;
+pub use startup::{
+    ConfigurationRecord, ManifestSource, ProcessFacts, StableConfigInput, StableConfigPaths,
+    StableSetting, StableSettings, StartupInputs, StartupRequest, StartupResult, resolve_startup,
+};
 pub use transforms::{
     Transform, TransformContext, TransformFn, TransformRegistry, TransformResult,
 };
@@ -67,4 +74,8 @@ pub enum Error {
     InvalidTransformResult(String),
     #[error("host returned {actual} transform results, expected {expected}")]
     TransformCount { expected: usize, actual: usize },
+    #[error("Stable Config support is required to read startup configuration files")]
+    StableConfigUnavailable,
+    #[error("configuration entry has an invalid Stable Config origin")]
+    InvalidStableOrigin,
 }

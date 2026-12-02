@@ -7,8 +7,8 @@ use indexmap::{IndexMap, map::Entry as MapEntry};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    ConfigSchema, Error, TransformContext, TransformResult, Value, ValueKind, schema::Rule,
-    transforms::Binding,
+    ConfigSchema, Error, Transform, TransformContext, TransformResult, Value, ValueKind,
+    schema::Rule, transforms::Binding,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -155,6 +155,24 @@ impl ResolvedConfig {
                 name: &rule.name,
                 property: &rule.property,
                 resolved: value.as_ref(),
+            })
+    }
+
+    pub(crate) fn sensitive_settings(&self) -> impl Iterator<Item = Setting<'_>> {
+        self.schema
+            .0
+            .rules
+            .iter()
+            .zip(&self.values)
+            .filter_map(|(rule, value)| {
+                if !rule.sensitive {
+                    return None;
+                }
+                Some(Setting {
+                    name: &rule.name,
+                    property: &rule.property,
+                    resolved: Some(value.as_ref()?),
+                })
             })
     }
 
@@ -314,13 +332,21 @@ impl ConfigSchema {
     /// # Errors
     /// Returns an error if a transform returns a value outside its declared output kind.
     pub fn resolve(&self, inputs: ResolveInputs) -> Result<Resolution, Error> {
+        self.resolve_with(inputs, None)
+    }
+
+    pub(crate) fn resolve_with(
+        &self,
+        inputs: ResolveInputs,
+        previous: Option<ResolvedConfig>,
+    ) -> Result<Resolution, Error> {
         let mut pending = PendingResolution {
-            snapshot: ResolvedConfig {
+            snapshot: previous.unwrap_or_else(|| ResolvedConfig {
                 schema: self.clone(),
                 values: vec![None; self.0.rules.len()],
                 diagnostics: Vec::new(),
                 sources: Vec::new(),
-            },
+            }),
             requests: Vec::new(),
             deferred: Vec::new(),
             report_sources: inputs.report_sources,
@@ -328,6 +354,9 @@ impl ConfigSchema {
 
         if !inputs.skip_defaults {
             for (slot, rule) in self.0.rules.iter().enumerate() {
+                if rule.kind == ValueKind::Host && rule.default.is_none() {
+                    continue;
+                }
                 let origin = Origin::Default;
                 let outcome = match &rule.default {
                     Some(value) => self.evaluate(rule, value.clone(), origin, &mut pending)?,
@@ -349,7 +378,8 @@ impl ConfigSchema {
         }
 
         for layer in inputs.layers {
-            if layer.origin == Origin::Code {
+            let origin = layer.origin;
+            if origin == Origin::Code {
                 for entry in layer.entries {
                     if let Some(&slot) = self.0.options.get(&entry.name) {
                         self.resolve_entry(slot, layer.origin, entry, &mut pending)?;
@@ -363,32 +393,8 @@ impl ConfigSchema {
                     }
                 }
             } else {
-                let mut selected = IndexMap::new();
-                for entry in layer.entries {
-                    if layer.skip_empty
-                        && matches!(&entry.value, InputValue::Raw(value) if value.is_empty())
-                    {
-                        continue;
-                    }
-                    if let Some(name) = self.0.names.get(&entry.name) {
-                        let rank = name.alias_rank;
-                        match selected.entry(name.slot) {
-                            MapEntry::Vacant(position) => {
-                                position.insert((rank, entry));
-                            }
-                            MapEntry::Occupied(mut position) => {
-                                if rank == 0
-                                    || (layer.alias_order == AliasOrder::AsDeclared
-                                        && rank < position.get().0)
-                                {
-                                    position.insert((rank, entry));
-                                }
-                            }
-                        }
-                    }
-                }
-                for (slot, (_, entry)) in selected {
-                    self.resolve_entry(slot, layer.origin, entry, &mut pending)?;
+                for (slot, (_, entry)) in self.select_environment_entries(layer) {
+                    self.resolve_entry(slot, origin, entry, &mut pending)?;
                 }
             }
         }
@@ -400,6 +406,37 @@ impl ConfigSchema {
         }
     }
 
+    pub(crate) fn select_environment_entries(
+        &self,
+        layer: Layer,
+    ) -> IndexMap<usize, (usize, Entry)> {
+        let mut selected = IndexMap::new();
+        for entry in layer.entries {
+            if layer.skip_empty
+                && matches!(&entry.value, InputValue::Raw(value) if value.is_empty())
+            {
+                continue;
+            }
+            if let Some(name) = self.0.names.get(&entry.name) {
+                let rank = name.alias_rank;
+                match selected.entry(name.slot) {
+                    MapEntry::Vacant(position) => {
+                        position.insert((rank, entry));
+                    }
+                    MapEntry::Occupied(mut position) => {
+                        if rank == 0
+                            || (layer.alias_order == AliasOrder::AsDeclared
+                                && rank < position.get().0)
+                        {
+                            position.insert((rank, entry));
+                        }
+                    }
+                }
+            }
+        }
+        selected
+    }
+
     fn resolve_entry(
         &self,
         slot: usize,
@@ -409,6 +446,24 @@ impl ConfigSchema {
     ) -> Result<(), Error> {
         let rule = &self.0.rules[slot];
         let input = (pending.report_sources && !rule.sensitive).then(|| entry.value.clone());
+        if origin == Origin::Code
+            && let Some(transform) = rule.code_transform
+            && let InputValue::Typed(value @ Value::Host(_)) = &entry.value
+        {
+            let outcome = invoke_transform(rule, transform, value.clone(), origin, pending)?;
+            pending.add(
+                Write {
+                    slot,
+                    origin,
+                    input_name: Some(entry.name),
+                    config_id: entry.config_id,
+                    input,
+                    parsed: None,
+                },
+                outcome,
+            );
+            return Ok(());
+        }
         let parsed = match entry.value {
             InputValue::Raw(raw) => self.0.policy.parse(rule.kind, rule.parse_options, &raw),
             InputValue::Typed(passed) => {
@@ -451,24 +506,33 @@ impl ConfigSchema {
         let Some(transform) = rule.transform else {
             return Ok(Outcome::ready(Some(value)));
         };
-        let context = TransformContext {
-            key: &rule.name,
-            origin,
-        };
-        match transform.binding {
-            Binding::Function(function) => {
-                validate_transform(rule, transform.output, function(value, context))
-                    .map(Outcome::Ready)
-            }
-            Binding::Host(slot) => {
-                pending.requests.push(TransformRequest {
-                    slot,
-                    key: rule.name.clone(),
-                    origin,
-                    value,
-                });
-                Ok(Outcome::Host(transform.output))
-            }
+        invoke_transform(rule, transform, value, origin, pending)
+    }
+}
+
+fn invoke_transform(
+    rule: &Rule,
+    transform: Transform,
+    value: Value,
+    origin: Origin,
+    pending: &mut PendingResolution,
+) -> Result<Outcome, Error> {
+    let context = TransformContext {
+        key: &rule.name,
+        origin,
+    };
+    match transform.binding {
+        Binding::Function(function) => {
+            validate_transform(rule, transform.output, function(value, context)).map(Outcome::Ready)
+        }
+        Binding::Host(slot) => {
+            pending.requests.push(TransformRequest {
+                slot,
+                key: rule.name.clone(),
+                origin,
+                value,
+            });
+            Ok(Outcome::Host(transform.output))
         }
     }
 }

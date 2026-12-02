@@ -14,14 +14,22 @@ description = "Compile tracer configuration manifests and resolve startup settin
 [lib]
 bench = false
 
+[features]
+default = ["stable-config"]
+stable-config = ["dep:libdd-library-config"]
+
 [dependencies]
 indexmap = { workspace = true, features = ["serde", "std"] }
+libdd-library-config = { path = "../libdd-library-config", version = "5.0.1", default-features = false, features = ["std"], optional = true }
 libdd-regex = { path = "../libdd-regex", version = "0.1.0", default-features = false, features = ["full"] }
 regex-syntax = { workspace = true, features = ["std"] }
 ryu.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["float_roundtrip", "raw_value", "std"] }
 thiserror = { workspace = true, features = ["std"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

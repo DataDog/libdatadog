@@ -92,6 +92,44 @@ event includes that parsed value. Source events and diagnostics carry
 Use `skip_defaults` when applying a new layer over defaults already
 materialized by the caller.
 
+## Resolve startup configuration
+
+Use `resolve_startup` with the effective manifest path, raw environment,
+programmatic options, and process facts. Supply local and fleet Stable Config
+paths or let the core select platform defaults. Omit Stable Config to disable it.
+The result contains the resolved settings, provenance, and diagnostics.
+Use `configuration_telemetry` on the returned configuration to obtain records
+in source order. Request source reporting to produce those records.
+
+Native and WASI callers use the same `resolve_startup` operation. Supply host
+transform outcomes in request order. The tracer adapter also handles optional
+startup observations, which preserve warnings before a live environment or
+programmatic option read. Each observation supplies new source telemetry and
+the effective sensitive settings for recovery. Sensitive settings are
+configuration data and stay out of source events and telemetry records.
+
+## Direct Node.js proof of concept
+
+Build a Node-API bundle on macOS with the headers for the Node.js version
+under test. Set `DD_TRACE_JS_DIR` to the matching dd-trace-js checkout and
+`NODE_INCLUDE_DIR` to the directory that contains `node_api.h`.
+
+```sh
+bash libdd-config-core/node/build-macos.sh "$NODE_INCLUDE_DIR" \
+  "$DD_TRACE_JS_DIR/packages/dd-trace/src/config/config-core.node"
+cd "$DD_TRACE_JS_DIR"
+node scripts/release/prepare-core-config.js
+./node_modules/.bin/mocha packages/dd-trace/test/config/direct-core.spec.js
+```
+
+The bundle links the native configuration FFI. The tracer passes the
+prepared manifest path and calls back into Node for host transforms.
+The optional `stable-config` feature adds a `read_stable_config` request
+to the native resolver. It uses libdatadog to read and evaluate the local
+and fleet files. Responses include the selected values, origins, policy
+IDs, and file diagnostics. The tracer uses its existing configuration
+path if the native bundle is absent or Node's permission model is active.
+
 ## WASI Preview 1
 
 Build the reactor with:

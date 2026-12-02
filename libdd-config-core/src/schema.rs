@@ -41,6 +41,7 @@ pub struct Rule {
     pub(crate) validate_default: bool,
     pub(crate) allowed: Option<Arc<Regex>>,
     pub(crate) transform: Option<Transform>,
+    pub(crate) code_transform: Option<Transform>,
     pub(crate) sensitive: bool,
 }
 
@@ -151,6 +152,7 @@ struct Definition {
     internal_property_name: Option<String>,
     namespace: Option<String>,
     transform: Option<String>,
+    code_transform: Option<String>,
     allowed: Option<Allowed>,
     #[serde(default)]
     sensitive: bool,
@@ -242,11 +244,13 @@ impl ConfigSchema {
 
             let slot = rules.len();
             let property = definition.property(&name);
-            let transform = definition
-                .transform
-                .as_deref()
-                .map(|label| transforms.bind(&name, label, definition.kind))
-                .transpose()?;
+            let bind = |label: Option<&str>, kind| {
+                label
+                    .map(|label| transforms.bind(&name, label, kind))
+                    .transpose()
+            };
+            let transform = bind(definition.transform.as_deref(), definition.kind)?;
+            let code_transform = bind(definition.code_transform.as_deref(), ValueKind::Host)?;
             let (allowed, validate_default) = definition
                 .allowed
                 .map(|allowed| allowed.compile(&name, &mut patterns))
@@ -298,6 +302,7 @@ impl ConfigSchema {
                 validate_default: validate_default.unwrap_or_default(),
                 allowed,
                 transform,
+                code_transform,
                 sensitive: definition.sensitive,
             });
         }
