@@ -175,11 +175,21 @@ mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
+    use httpmock::prelude::*;
     use libdd_shared_runtime::{BlockingRuntime, ForkSafeRuntime, SharedRuntime};
-    use libdd_trace_utils::span::v1::{SpanBytes as V1SpanBytes, TraceChunkBytes};
+    use libdd_tinybytes::BytesString;
+    use libdd_trace_utils::span::v1::{
+        AttributeValueBytes, SpanBytes as V1SpanBytes, SpanEventBytes, SpanLinkBytes,
+        TraceChunkBytes,
+    };
 
-    use crate::trace_buffer::{BufferChunk, Export, TraceBuffer, TraceBufferConfig};
-    use crate::trace_exporter::{agent_response::AgentResponse, error::TraceExporterError};
+    use crate::agent_info;
+    use crate::trace_buffer::{BufferChunk, DefaultExport, Export, TraceBuffer, TraceBufferConfig};
+    use crate::trace_exporter::tests::build_test_exporter;
+    use crate::trace_exporter::{
+        TraceExporterInputFormat, TraceExporterOutputFormat, agent_response::AgentResponse,
+        error::TraceExporterError,
+    };
 
     /// A v1 trace chunk with `spans` default spans. The buffer accepts it as a chunk type
     /// that is not a `Vec` of spans.
@@ -237,6 +247,111 @@ mod tests {
         // duration(8) + error(1) + span_kind(4).
         assert_eq!(one.byte_size(), 25 + 37);
         assert_eq!(two.byte_size(), 25 + 2 * 37);
+    }
+
+    #[test]
+    fn test_v1_span_size_counts_content() {
+        fn bs(s: &[u8]) -> BytesString {
+            BytesString::from_slice(s).unwrap()
+        }
+
+        let mut chunk = v1_chunk(1);
+        let span = &mut chunk.spans[0];
+        span.name = bs(b"aws.lambda");
+        span.attributes = vec![
+            (bs(b"k"), AttributeValueBytes::String(bs(b"v"))),
+            (bs(b"n"), AttributeValueBytes::Int(1)),
+        ]
+        .into();
+        span.span_links = vec![SpanLinkBytes {
+            tracestate: bs(b"ts"),
+            ..Default::default()
+        }]
+        .into();
+        span.span_events = vec![SpanEventBytes {
+            name: bs(b"evt"),
+            ..Default::default()
+        }]
+        .into();
+        chunk.origin = bs(b"origin");
+
+        let base = v1_chunk(1).byte_size();
+        // name(10) + attribute "k" = String "v" (1 + 1) + attribute "n" = Int (1 + 8)
+        // + link (28 + tracestate 2) + event (8 + name 3) + chunk origin (6).
+        assert_eq!(
+            chunk.byte_size(),
+            base + 10 + (1 + 1) + (1 + 8) + (28 + 2) + (8 + 3) + 6
+        );
+    }
+
+    /// Exercises the real DefaultExport on v1 chunks against a mock agent. The export
+    /// sends one msgpack payload to `/v1.0/traces` that carries the span name.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_default_export_sends_v1_chunks_to_the_agent() {
+        agent_info::clear_cache_for_test();
+        let server = MockServer::start();
+        let mock_traces = server.mock(|when, then| {
+            when.method(POST)
+                .path("/v1.0/traces")
+                .header("Content-type", "application/msgpack")
+                .header("X-Datadog-Trace-Count", "1")
+                .body_includes("aws.lambda");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{ "rate_by_service": { "service:,env:": 1.0 } }"#);
+        });
+        let _mock_info = server.mock(|when, then| {
+            when.method(GET).path("/info");
+            then.status(200)
+                .header("content-type", "application/json")
+                .body(r#"{"version":"1","client_drop_p0s":true,"endpoints":["/v1.0/traces"]}"#);
+        });
+        let exporter = build_test_exporter(
+            server.url("/"),
+            None,
+            TraceExporterInputFormat::V04,
+            TraceExporterOutputFormat::V1,
+            false,
+            false,
+        );
+        let mut export = DefaultExport::new(exporter, None);
+
+        // The export picks `/v1.0/traces` only once the fetched agent info advertises it.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while agent_info::get_agent_info().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timeout waiting for /info"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+
+        let chunk = TraceChunkBytes {
+            spans: vec![V1SpanBytes {
+                name: BytesString::from_slice(b"aws.lambda").unwrap(),
+                span_id: 2,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let rt = ForkSafeRuntime::new().unwrap();
+        let res = rt
+            .block_on(export.export_trace_chunks(vec![chunk], false))
+            .unwrap()
+            .unwrap();
+        // The test exporter does not track the rates payload version, so a successful send
+        // reports the response body as changed.
+        assert!(matches!(res, AgentResponse::Changed { .. }));
+        mock_traces.assert();
+        assert_eq!(mock_traces.calls(), 1);
+
+        // An empty automatic flush must not reach the agent.
+        rt.block_on(export.export_trace_chunks(Vec::<TraceChunkBytes>::new(), false))
+            .unwrap()
+            .unwrap();
+        assert_eq!(mock_traces.calls(), 1);
     }
 
     #[test]

@@ -914,7 +914,7 @@ pub trait ResponseCallback {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use self::error::AgentErrorKind;
     use super::v04::add_native_export_marker;
     use super::*;
