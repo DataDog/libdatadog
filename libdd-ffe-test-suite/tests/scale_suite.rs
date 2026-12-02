@@ -52,9 +52,16 @@ struct TestCase {
 struct TestResult {
     value: Value,
     reason: String,
+    /// `Some(Value::Null)` when the case expects no serial ID; `None` when it does not check one.
+    #[serde(default, deserialize_with = "present")]
     serial_id: Option<Value>,
     do_log: Option<bool>,
     features: Option<Value>,
+}
+
+/// Keeps an explicit `null`, which `Option<Value>` would read as a missing field.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
 }
 
 fn suite_root() -> PathBuf {
