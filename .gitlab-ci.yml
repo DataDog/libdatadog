@@ -5,11 +5,13 @@ variables:
     value: "main"
     description: "downstream jobs are triggered on this branch"
 
-  # To bump: docker buildx imagetools inspect registry.ddbuild.io/ci/benchmarking-platform:libdatadog-benchmarks
+  # To bump: run the manual build-benchmark-ci-images job on your branch, then
+  # docker buildx imagetools inspect registry.ddbuild.io/ci/benchmarking-platform:<tag from the job trace>
   BASE_CI_IMAGE: registry.ddbuild.io/ci/benchmarking-platform:libdatadog-benchmarks@sha256:941d9b580302c07194e9bd2141d5f47c6cfb97d5a73c8ce9af2fce7a76034a0b
 
-  # To bump: get commit sha from repo: https://gitlab.ddbuild.io/DataDog/benchmarking-platform branch: libdatadog/benchmarks
-  BENCHMARKING_PLATFORM_SHA: "eb17f69c717b5a252a9343316b31193f671a8389"
+stages:
+  - test
+  - benchmarks
 
 include:
   - local: .gitlab/impacted-crates.yml
