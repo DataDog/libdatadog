@@ -48,6 +48,7 @@ pub(crate) struct Flag {
 
 #[derive(Debug)]
 pub(crate) struct Allocation {
+    pub end_at_exclusive: bool,
     pub key: Str,
     pub start_at: Option<Timestamp>,
     pub end_at: Option<Timestamp>,
@@ -59,6 +60,7 @@ pub(crate) struct Allocation {
 
 #[derive(Debug)]
 pub(crate) struct Split {
+    pub reason: Option<super::AssignmentReason>,
     pub shards: Vec<Shard>,
     pub has_shards: bool,
     pub variation_key: Str,
@@ -180,6 +182,7 @@ fn compile_allocation(
         .map(|split| compile_split(split, variation_values))
         .collect::<Result<_, _>>()?;
     Ok(Allocation {
+        end_at_exclusive: allocation.end_at_exclusive,
         key: allocation.key,
         start_at: allocation.start_at,
         end_at: allocation.end_at,
@@ -216,6 +219,7 @@ fn compile_split(
         .ok_or(EvaluationError::ConfigurationParseError)?;
 
     Ok(Split {
+        reason: split.reason,
         shards,
         has_shards,
         variation_key: split.variation_key,
@@ -235,7 +239,11 @@ fn compile_shard(shard: ShardWire) -> Option<Shard> {
         None
     } else {
         Some(Shard {
-            sharder: PreSaltedSharder::new(&[shard.salt.as_bytes(), b"-"], shard.total_shards),
+            sharder: if shard.salt_includes_separator {
+                PreSaltedSharder::new(&[shard.salt.as_bytes()], shard.total_shards)
+            } else {
+                PreSaltedSharder::new(&[shard.salt.as_bytes(), b"-"], shard.total_shards)
+            },
             ranges: shard.ranges,
         })
     }

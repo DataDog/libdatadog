@@ -241,3 +241,34 @@ and bincode round-trip maximum-depth errors on a 64 KiB thread stack.
 The `dependent-flags` benchmark includes 127- and 255-edge success and terminal-failure
 chains. It reports latency plus allocation requests and total bytes requested per
 evaluation, excluding configuration compilation and benchmark bookkeeping.
+# Portable protobuf rules
+
+Enable the optional `protobuf` feature and pass decoded response bytes to
+`UniversalFlagConfig::from_protobuf()`, then use
+`Configuration::from_server_response()` and the existing evaluation APIs.
+Decoding does not start a source, thread, writer, or network request. Language
+SDKs own the versioned ConfigurationWire envelope and retrieval metadata.
+
+The ingestion adapter preserves variation types (including exact 64-bit integers
+and JSON null), explicit split reasons, serial IDs, exposure eligibility, split
+features, activation timestamps, and the full-evaluation-data privacy flag.
+Malformed protobuf and invalid top-level timestamps reject the response with
+structured, input-free errors. An invalid or unsupported flag remains a
+flag-scoped configuration error without discarding valid siblings.
+
+This initial adapter covers the existing JSON evaluator's numeric, regex,
+membership, presence, version, and dependent-flag operations, bounded AND/OR
+expressions, time ranges, and targeting-key MD5 sharding. It rejects hashed
+comparisons, string-prefix/suffix comparisons, nested attribute paths, explicit
+targeting-key conditions, the JSON evaluator's reserved `id` attribute, and
+attribute-based sharding. These are not silently omitted or treated as a
+non-match. This is not full browser evaluator parity.
+
+Condition expansion is bounded to 64 levels, 4096 visits, and 128 disjunctive
+rules; exceeding a bound invalidates that flag. Unknown feature levels and
+unknown condition/partition variants also invalidate only their flag.
+
+The schema is copied from `packages/core/proto/ufc.proto` in
+[openfeature-js-client](https://github.com/DataDog/openfeature-js-client).
+Regenerate the checked-in Prost types with
+`cargo check -p libdd-ffe --no-default-features --features generate-protobuf`.
