@@ -850,23 +850,45 @@ mod tests {
 
     #[test]
     fn obfuscate_credit_card_skip_list_key_skipped() {
-        let mut span = test_utils::create_test_span(111, 222, 0, 1, true);
-        // "env" is in the built-in skip-list inside should_obfuscate_cc_key
-        span.meta
-            .insert("env".to_string(), "4111111111111111".to_string());
-        let obf_config = obfuscation_config::ObfuscationConfig::default();
-        obfuscate_pb_span(&mut span, &obf_config);
-        assert_eq!(span.meta.get("env").unwrap(), "4111111111111111");
-    }
-
-    #[test]
-    fn obfuscate_credit_card_cloud_account_id_keys_skipped() {
-        // Cloud account ID attributes are in the built-in skip-list, matching the Agent's
-        // ShouldObfuscateCCKey.
+        // Every key in the built-in skip-list inside should_obfuscate_cc_key, matching the
+        // Agent's ShouldObfuscateCCKey.
         let keys = [
+            "_sample_rate",
+            "_sampling_priority_v1",
+            "account_id",
+            "aws_account",
             "aws.account.id",
             "aws.target.account.id",
             "cloud.account.id",
+            "error",
+            "error.msg",
+            "error.type",
+            "error.stack",
+            "env",
+            "graphql.field",
+            "graphql.query",
+            "graphql.type",
+            "graphql.operation.name",
+            "grpc.code",
+            "grpc.method",
+            "grpc.request",
+            "http.status_code",
+            "http.method",
+            "runtime-id",
+            "out.host",
+            "out.port",
+            "sampling.priority",
+            "span.type",
+            "span.name",
+            "service.name",
+            "service",
+            "sql.query",
+            "version",
+            "databricks_job_id",
+            "databricks_job_run_id",
+            "databricks_task_run_id",
+            "config.spark_app_startTime",
+            "config.spark_databricks_job_parentRunId",
         ];
         let mut span = test_utils::create_test_span(111, 222, 0, 1, true);
         for key in keys {
