@@ -121,7 +121,7 @@ tests/wasm/                          @DataDog/libdatadog-profiling @DataDog/serv
 tests/windows_package/               @DataDog/apm-common-components-core
 tools/                               @DataDog/apm-common-components-core
 /windows/                            @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
-fuzz/                                @DataDog/chaos-engineering
+fuzz/                                @DataDog/chaos-engineering @DataDog/apm-common-components-core-reviewers
 
 # Nix
 *.nix                                @DataDog/nix-guild @DataDog/apm-common-components-core
