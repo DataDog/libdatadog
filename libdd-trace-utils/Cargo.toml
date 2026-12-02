@@ -26,6 +26,11 @@ harness = false
 path = "benches/vec_map_bench.rs"
 required-features = ["bench-internals"]
 
+[[bench]]
+name = "v1_downgrade"
+harness = false
+path = "benches/v1_downgrade.rs"
+
 [dependencies]
 anyhow.workspace = true
 hashbrown = { workspace = true, default-features = true, features = [
