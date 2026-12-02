@@ -102,9 +102,8 @@ pub fn normalize_span<S: SpanMut>(span: &mut S, lang: &str) -> anyhow::Result<()
     // `i64` rules give the same result: a duration that makes `start + duration` overflow
     // `i64::MAX` becomes 0, and a start before the year 2000 becomes `now - duration`, or `now` if
     // that is negative. A V1 duration above `i64::MAX` is a negative `i64` once bit-cast, which
-    // also becomes 0, as in the agent. A V1 start above `i64::MAX` doesn't fit (see
-    // `Span::start`): saturated to `i64::MAX`, its non-zero duration becomes 0, where the agent
-    // keeps it.
+    // also becomes 0, as in the agent. A V1 start above `i64::MAX` is a negative `i64` once
+    // bit-cast, and becomes `now - duration`, where the agent keeps it (see `Span::start`).
     let (mut start, mut duration) = (span.start(), span.duration());
     normalize_utils::normalize_span_start_duration(&mut start, &mut duration);
     if duration != span.duration() {
@@ -190,7 +189,7 @@ pub fn normalize_chunk<C: TraceChunkMut>(chunk: &mut C, lang: &str) -> anyhow::R
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_types::*;
+    use crate::test_model::{TestChunk, TestLink, TestSpan, Value, attribute_mut_calls};
     use libdd_trace_model::Attributes;
     use std::collections::HashMap;
 

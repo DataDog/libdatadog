@@ -13,8 +13,9 @@ use libdd_trace_protobuf::pb;
 use std::hint::black_box;
 use std::{collections::HashMap, time::Duration};
 
-#[path = "../src/test_types.rs"]
-mod test_types;
+#[allow(dead_code)]
+#[path = "../src/test_model.rs"]
+mod test_model;
 
 fn normalize_service_bench(c: &mut Criterion) {
     let group = c.benchmark_group("normalization/normalize_service");
@@ -147,7 +148,7 @@ fn normalize_span_bench(c: &mut Criterion) {
 }
 
 fn normalize_v1_span_bench(c: &mut Criterion) {
-    let span = test_types::normalized_span();
+    let span = test_model::normalized_span();
     c.bench_with_input(
         BenchmarkId::new("normalization/normalize_v1_span", "already_normalized"),
         &span,

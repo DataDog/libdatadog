@@ -1,53 +1,106 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! Span and chunk types implementing the `libdd-trace-model` traits, backed by `HashMap`s, for the
-//! unit tests and the benchmarks. The benchmarks include this file with `#[path]`, so it only
-//! refers to other crates.
-#![allow(dead_code)]
+//! In-memory implementations of the [`libdd_trace_model`] traits, for the tests and fuzz targets
+//! of the V1 normalizer.
 
 use libdd_trace_model::{
-    AttributeRef, AttributeValue, Attributes, AttributesMut, Span, SpanMut, StringData, TraceChunk,
-    TraceChunkMut,
+    AttributeRef, AttributeValue, Attributes, AttributesMut, Span, SpanMut, StringData,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
 
-pub type Value = AttributeValue<StringData>;
+pub(crate) type Value = AttributeValue<StringData>;
 
-#[derive(Clone, Default)]
-pub struct TestLink {
-    pub attrs: HashMap<String, Value>,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TestLink {
+    pub(crate) attrs: HashMap<String, Value>,
 }
 
-#[derive(Clone, Default)]
-pub struct TestSpan {
-    pub service: String,
-    pub name: String,
-    pub resource: String,
-    pub typ: String,
-    pub span_id: u64,
-    pub parent_id: u64,
-    pub start: i64,
-    pub duration: i64,
-    pub env: Option<String>,
-    pub attrs: HashMap<String, Value>,
-    pub links: Vec<TestLink>,
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TestSpan {
+    pub(crate) service: String,
+    pub(crate) name: String,
+    pub(crate) resource: String,
+    pub(crate) typ: String,
+    pub(crate) span_id: u64,
+    pub(crate) parent_id: u64,
+    pub(crate) start: i64,
+    pub(crate) duration: i64,
+    pub(crate) env: Option<String>,
+    pub(crate) attrs: HashMap<String, Value>,
+    pub(crate) links: Vec<TestLink>,
 }
 
-#[derive(Clone, Default)]
-pub struct TestChunk {
-    pub trace_id: u128,
-    pub spans: Vec<TestSpan>,
-    pub attrs: HashMap<String, Value>,
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TestChunk {
+    pub(crate) trace_id: u128,
+    pub(crate) spans: Vec<TestSpan>,
+    pub(crate) attrs: HashMap<String, Value>,
+}
+
+/// Whether `a` and `b` are equal, comparing floats by their bits so that a NaN equals itself.
+fn value_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Float(a), Value::Float(b)) => a.to_bits() == b.to_bits(),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(a, b)| value_eq(a, b))
+        }
+        (Value::KeyValueList(a), Value::KeyValueList(b)) => attrs_eq(a, b),
+        _ => a == b,
+    }
+}
+
+/// Whether `a` and `b` are equal, comparing floats by their bits so that a NaN equals itself.
+pub(crate) fn attrs_eq(a: &HashMap<String, Value>, b: &HashMap<String, Value>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, v)| b.get(k).is_some_and(|w| value_eq(v, w)))
+}
+
+// The `PartialEq` impls of the test types are written by hand rather than derived so that NaN
+// floats compare equal: the derived impls would compare the attributes with the `PartialEq` of
+// `AttributeValue`, where `NaN != NaN`, and a span holding a NaN would not equal itself. The
+// attributes are compared with [`attrs_eq`] instead.
+impl PartialEq for TestLink {
+    fn eq(&self, other: &Self) -> bool {
+        attrs_eq(&self.attrs, &other.attrs)
+    }
+}
+
+impl PartialEq for TestSpan {
+    fn eq(&self, other: &Self) -> bool {
+        self.service == other.service
+            && self.name == other.name
+            && self.resource == other.resource
+            && self.typ == other.typ
+            && self.span_id == other.span_id
+            && self.parent_id == other.parent_id
+            && self.start == other.start
+            && self.duration == other.duration
+            && self.env == other.env
+            && attrs_eq(&self.attrs, &other.attrs)
+            && self.links == other.links
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for TestChunk {
+    fn eq(&self, other: &Self) -> bool {
+        self.trace_id == other.trace_id
+            && self.spans == other.spans
+            && attrs_eq(&self.attrs, &other.attrs)
+    }
 }
 
 thread_local! {
     static ATTRIBUTE_MUT_CALLS: Cell<usize> = const { Cell::new(0) };
 }
 
-/// The number of `AttributesMut::attribute_mut` calls on the test types, on the current thread.
-pub fn attribute_mut_calls() -> usize {
+/// The number of `AttributesMut::attribute_mut` calls on the test types, on this thread.
+#[cfg(test)]
+pub(crate) fn attribute_mut_calls() -> usize {
     ATTRIBUTE_MUT_CALLS.with(Cell::get)
 }
 
@@ -61,11 +114,7 @@ macro_rules! impl_attributes {
                 self.attrs.get(key).and_then(Value::as_str)
             }
             fn attribute_f64(&self, key: &str) -> Option<f64> {
-                match self.attrs.get(key)? {
-                    Value::Int(i) => Some(*i as f64),
-                    Value::Float(f) => Some(*f),
-                    _ => None,
-                }
+                self.attrs.get(key).and_then(Value::as_f64)
             }
             fn has_attribute(&self, key: &str) -> bool {
                 self.attrs.contains_key(key)
@@ -91,7 +140,9 @@ macro_rules! impl_attributes {
         }
     )*};
 }
-impl_attributes!(TestLink, TestSpan, TestChunk);
+impl_attributes!(TestLink, TestSpan);
+#[cfg(test)]
+impl_attributes!(TestChunk);
 
 impl libdd_trace_model::SpanEvent for TestLink {
     fn name(&self) -> &str {
@@ -204,7 +255,8 @@ impl SpanMut for TestSpan {
     }
 }
 
-impl TraceChunk for TestChunk {
+#[cfg(test)]
+impl libdd_trace_model::TraceChunk for TestChunk {
     type Span = TestSpan;
     fn trace_id(&self) -> u128 {
         self.trace_id
@@ -226,7 +278,8 @@ impl TraceChunk for TestChunk {
     }
 }
 
-impl TraceChunkMut for TestChunk {
+#[cfg(test)]
+impl libdd_trace_model::TraceChunkMut for TestChunk {
     fn set_origin(&mut self, _: String) {}
     fn set_priority(&mut self, _: i32) {}
     fn set_sampling_mechanism(&mut self, _: u32) {}
@@ -240,7 +293,9 @@ impl TraceChunkMut for TestChunk {
 }
 
 /// A span that is already normalized, with the fields and attributes that `normalizer_v1` reads.
-pub fn normalized_span() -> TestSpan {
+// Used by the benchmarks and `tests/no_alloc.rs`, which include this file with `#[path]`.
+#[allow(dead_code)]
+pub(crate) fn normalized_span() -> TestSpan {
     let string = |s: &str| Value::String(s.to_owned());
     TestSpan {
         service: "django".to_owned(),

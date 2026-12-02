@@ -132,9 +132,6 @@ pub trait Attributes {
     }
 
     /// Get the value of the attribute for a given key, of any type, `None` if it is missing.
-    ///
-    /// Unlike [`AttributesMut::attribute_mut`], it doesn't need a mutable borrow, so storage that
-    /// copies on write isn't copied to read a value.
     fn attribute(&self, key: &str) -> Option<AttributeRef<'_, Self::Values>>;
 }
 
@@ -218,18 +215,27 @@ pub trait Span: Attributes {
     ///
     /// # V1 spans
     ///
-    /// The V1 protocol encodes the start and the duration as `u64`, and the agent's V1 path works
-    /// on `u64` values. A V1 value up to `i64::MAX` (until the year 2262) converts exactly, and
-    /// the rules of `libdd-trace-normalization`'s `normalizer_v1` give the agent's result for it.
-    /// A V1 start above `i64::MAX` doesn't fit: an implementation that saturates it to `i64::MAX`
-    /// gets a non-zero duration set to 0 by the normalizer, where the agent keeps it, and one that
-    /// bit-casts it gets a negative start, which the normalizer replaces.
+    /// The V1 protocol encodes the start and the duration as `u64`, but this trait returns
+    /// `i64`. An implementation that stores them as `u64` has to convert them itself: it can't
+    /// return a value above `i64::MAX`, and it can't leave that case for the agent to handle.
+    /// **Bit-cast them** (`value as i64`) in [`Span::start`] and [`Span::duration`], and bit-cast
+    /// back (`value as u64`) in [`SpanMut::set_start`] and [`SpanMut::set_duration`].
+    ///
+    /// With bit-casting, `libdd-trace-normalization`'s `normalizer_v1` gives the same start and
+    /// duration as the agent for every start up to `i64::MAX` (the year 2262), whatever the
+    /// duration. A start above `i64::MAX` is the only case it can't match: the agent keeps that
+    /// start, while the normalizer sees a negative start and replaces it with `now - duration`
+    /// (or `now`). Saturating that start to `i64::MAX` doesn't match the agent either: the
+    /// normalizer then keeps the start but sets a non-zero duration to 0.
     fn start(&self) -> i64;
     /// The duration, in nanoseconds
     ///
-    /// For V1 spans, see [`Span::start`]. A V1 duration above `i64::MAX` is invalid: the agent
-    /// sets it to 0, and the normalizer does the same with a negative duration, so an
-    /// implementation can bit-cast it or saturate it.
+    /// # V1 spans
+    ///
+    /// Bit-cast the `u64` duration to `i64`, as described in [`Span::start`]. A duration above
+    /// `i64::MAX` then becomes a negative `i64`, which the normalizer sets to 0, as the agent does.
+    /// Don't saturate it: a duration saturated to `i64::MAX` on a span with a start of 0 is kept
+    /// by the normalizer, where the agent sets it to 0.
     fn duration(&self) -> i64;
     /// Returns true if the span is an error
     fn is_error(&self) -> bool;
@@ -972,5 +978,36 @@ mod tests {
         assert!(!ValueMap::contains_key(&map, "b"));
         assert_eq!(ValueMapMut::remove(&mut map, "a"), Some(V::Int(3)));
         assert!(ValueMap::is_empty(&map));
+    }
+
+    /// Arbitrary values, with arrays and maps nested up to 3 levels.
+    fn arbitrary_value() -> impl proptest::strategy::Strategy<Value = V> {
+        use proptest::prelude::{Strategy, any, prop, prop_oneof};
+        let leaf = prop_oneof![
+            "\\PC{0,20}".prop_map(V::String),
+            any::<bool>().prop_map(V::Bool),
+            any::<i64>().prop_map(V::Int),
+            any::<f64>().prop_map(V::Float),
+            prop::collection::vec(any::<u8>(), 0..20).prop_map(V::Bytes),
+        ];
+        leaf.prop_recursive(3, 32, 4, |inner| {
+            prop_oneof![
+                prop::collection::vec(inner.clone(), 0..4).prop_map(V::Array),
+                prop::collection::hash_map("\\PC{0,4}", inner, 0..4).prop_map(V::KeyValueList),
+            ]
+        })
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn format_as_string_truncated_is_a_bounded_prefix(
+            value in arbitrary_value(),
+            max_len in 0usize..128,
+        ) {
+            let full = value.format_as_string();
+            let truncated = AttributeRef::from(&value).format_as_string_truncated(max_len);
+            proptest::prop_assert!(truncated.len() <= max_len);
+            proptest::prop_assert_eq!(&*truncated, &full[..full.floor_char_boundary(max_len)]);
+        }
     }
 }

@@ -7,8 +7,9 @@ use libdd_trace_normalization::normalizer_v1;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
-#[path = "../src/test_types.rs"]
-mod test_types;
+#[allow(dead_code)]
+#[path = "../src/test_model.rs"]
+mod test_model;
 
 thread_local! {
     static ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -49,13 +50,13 @@ fn allocations(f: impl FnOnce()) -> usize {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn normalized_span_does_not_allocate() {
-    let mut span = test_types::normalized_span();
+    let mut span = test_model::normalized_span();
     let n = allocations(|| normalizer_v1::normalize_span(&mut span, "python").unwrap());
     assert_eq!(n, 0);
 
     // A number as status code doesn't allocate either.
     span.attrs
-        .insert("http.status_code".to_owned(), test_types::Value::Int(200));
+        .insert("http.status_code".to_owned(), test_model::Value::Int(200));
     let n = allocations(|| normalizer_v1::normalize_span(&mut span, "python").unwrap());
     assert_eq!(n, 0);
 }
