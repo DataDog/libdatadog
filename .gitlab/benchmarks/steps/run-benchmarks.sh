@@ -25,6 +25,8 @@ function get_source() {
     message "Checking out source from ${repo_url} to ${dest} at ${target}..."
     git clone "${repo_url}" "${dest}"
     git -C "${dest}" checkout "${target}"
+    # Some benches read submodule data (e.g. libdd-ffe-test-suite loads ffe-system-test-data).
+    git -C "${dest}" submodule update --init --recursive
   fi
 }
 
