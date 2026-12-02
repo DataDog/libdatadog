@@ -176,7 +176,8 @@ mod tests {
     use std::time::Duration;
 
     use httpmock::prelude::*;
-    use libdd_shared_runtime::{BlockingRuntime, ForkSafeRuntime, SharedRuntime};
+    use libdd_capabilities_impl::NativeCapabilities;
+    use libdd_shared_runtime::{ForkSafeRuntime, SharedRuntime};
     use libdd_tinybytes::BytesString;
     use libdd_trace_utils::span::v1::{
         AttributeValueBytes, SpanBytes as V1SpanBytes, SpanEventBytes, SpanLinkBytes,
@@ -184,8 +185,8 @@ mod tests {
     };
 
     use crate::agent_info;
-    use crate::trace_buffer::{BufferChunk, DefaultExport, Export, TraceBuffer, TraceBufferConfig};
-    use crate::trace_exporter::tests::build_test_exporter;
+    use crate::trace_buffer::{BufferChunk, DefaultExport, TraceBuffer, TraceBufferConfig};
+    use crate::trace_exporter::TraceExporterBuilder;
     use crate::trace_exporter::{
         TraceExporterInputFormat, TraceExporterOutputFormat, agent_response::AgentResponse,
         error::TraceExporterError,
@@ -200,32 +201,14 @@ mod tests {
         }
     }
 
-    struct MockChunkExporter(
-        Box<dyn FnMut(Vec<TraceChunkBytes>, bool) + Send + Sync>,
-        Arc<tokio::sync::Semaphore>,
-    );
-
-    impl std::fmt::Debug for MockChunkExporter {
-        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.debug_tuple("MockChunkExporter").finish()
-        }
-    }
-
-    impl Export<TraceChunkBytes> for MockChunkExporter {
-        fn export_trace_chunks(
-            &mut self,
-            trace_chunks: Vec<TraceChunkBytes>,
-            force_flush: bool,
-        ) -> std::pin::Pin<
-            Box<
-                dyn std::future::Future<Output = Result<AgentResponse, TraceExporterError>>
-                    + Send
-                    + '_,
-            >,
-        > {
-            (self.0)(trace_chunks, force_flush);
-            self.1.add_permits(1);
-            Box::pin(async { Ok(AgentResponse::Unchanged) })
+    /// A v1 chunk with one span named `name`.
+    fn named_chunk(name: &[u8]) -> TraceChunkBytes {
+        TraceChunkBytes {
+            spans: vec![V1SpanBytes {
+                name: BytesString::from_slice(name).unwrap(),
+                ..Default::default()
+            }],
+            ..Default::default()
         }
     }
 
@@ -284,19 +267,21 @@ mod tests {
         );
     }
 
-    /// Exercises the real DefaultExport on v1 chunks against a mock agent. The export
-    /// sends one msgpack payload to `/v1.0/traces` that carries the span name.
+    /// End-to-end: v1 chunks flow from the trace buffer through DefaultExport to the
+    /// agent. The buffer batches the two chunks, drops the empty one at the door, and
+    /// the force flush exports one msgpack payload carrying both span names.
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_default_export_sends_v1_chunks_to_the_agent() {
+    fn test_v1_chunks_flow_from_the_buffer_to_the_agent() {
         agent_info::clear_cache_for_test();
         let server = MockServer::start();
         let mock_traces = server.mock(|when, then| {
             when.method(POST)
                 .path("/v1.0/traces")
                 .header("Content-type", "application/msgpack")
-                .header("X-Datadog-Trace-Count", "1")
-                .body_includes("aws.lambda");
+                .header("X-Datadog-Trace-Count", "2")
+                .body_includes("aws.lambda")
+                .body_includes("http.request");
             then.status(200)
                 .header("content-type", "application/json")
                 .body(r#"{ "rate_by_service": { "service:,env:": 1.0 } }"#);
@@ -307,15 +292,27 @@ mod tests {
                 .header("content-type", "application/json")
                 .body(r#"{"version":"1","client_drop_p0s":true,"endpoints":["/v1.0/traces"]}"#);
         });
-        let exporter = build_test_exporter(
-            server.url("/"),
-            None,
-            TraceExporterInputFormat::V04,
-            TraceExporterOutputFormat::V1,
-            false,
-            false,
+        // The exporter shares the test's runtime. An exporter owning its own runtime
+        // drops it inside `rt.shutdown`'s async context, which panics.
+        let rt = Arc::new(ForkSafeRuntime::new().unwrap());
+        let mut builder = TraceExporterBuilder::default();
+        builder
+            .set_url(&server.url("/"))
+            .set_service("test")
+            .set_input_format(TraceExporterInputFormat::V04)
+            .set_output_format(TraceExporterOutputFormat::V1)
+            .set_shared_runtime(rt.clone());
+        let exporter = builder.build::<NativeCapabilities>().unwrap();
+
+        let (sender, worker) = TraceBuffer::new(
+            TraceBufferConfig::default()
+                .max_buffered_bytes(100_000)
+                .flush_threshold_bytes(100_000)
+                .max_flush_interval(Duration::from_secs(u32::MAX as u64)),
+            Box::new(|_r: Result<AgentResponse, TraceExporterError>| {}),
+            Box::new(DefaultExport::new(exporter, None)),
         );
-        let mut export = DefaultExport::new(exporter, None);
+        let _ = rt.spawn_worker(worker, true).unwrap();
 
         // The export picks `/v1.0/traces` only once the fetched agent info advertises it.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -327,70 +324,28 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
 
-        let chunk = TraceChunkBytes {
-            spans: vec![V1SpanBytes {
-                name: BytesString::from_slice(b"aws.lambda").unwrap(),
-                span_id: 2,
-                ..Default::default()
-            }],
-            ..Default::default()
-        };
+        // A chunk without spans is empty, so the buffer drops it at the door.
+        sender.send_chunk(v1_chunk(0)).unwrap();
+        sender.send_chunk(named_chunk(b"aws.lambda")).unwrap();
+        sender.send_chunk(named_chunk(b"http.request")).unwrap();
 
-        let rt = ForkSafeRuntime::new().unwrap();
-        let res = rt
-            .block_on(export.export_trace_chunks(vec![chunk], false))
-            .unwrap()
+        sender
+            .flush_and_wait(Some(Duration::from_secs(10)))
             .unwrap();
-        // The test exporter does not track the rates payload version, so a successful send
-        // reports the response body as changed.
-        assert!(matches!(res, AgentResponse::Changed { .. }));
+
+        // One export carried both buffered chunks to the agent.
         mock_traces.assert();
         assert_eq!(mock_traces.calls(), 1);
 
-        // An empty automatic flush must not reach the agent.
-        rt.block_on(export.export_trace_chunks(Vec::<TraceChunkBytes>::new(), false))
-            .unwrap()
+        let metrics = sender.queue_metrics().get_metrics();
+        assert_eq!(metrics.spans_queued, 2);
+        assert_eq!(metrics.spans_dropped_full_buffer, 0);
+
+        // A force flush on an empty batch drains stats without a network round-trip.
+        sender
+            .flush_and_wait(Some(Duration::from_secs(10)))
             .unwrap();
         assert_eq!(mock_traces.calls(), 1);
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn test_v1_trace_chunks_flow_through_the_buffer() {
-        // A v1 chunk is not a Vec. This exercises the buffer with a chunk type that
-        // is not a `Vec` of spans.
-        let rt = Arc::new(ForkSafeRuntime::new().unwrap());
-        let sem: Arc<tokio::sync::Semaphore> = Arc::new(tokio::sync::Semaphore::new(0));
-        let (sender, worker) = TraceBuffer::new(
-            TraceBufferConfig::default()
-                .max_buffered_bytes(100_000)
-                .flush_threshold_bytes(100_000)
-                .max_flush_interval(Duration::from_secs(u32::MAX as u64)),
-            Box::new(|_r: Result<AgentResponse, TraceExporterError>| {}),
-            Box::new(MockChunkExporter(
-                Box::new(|chunks, force_flush| {
-                    assert!(force_flush, "force_flush must drive the export");
-                    let mut span_counts: Vec<_> = chunks.iter().map(|c| c.span_count()).collect();
-                    span_counts.sort_unstable();
-                    assert_eq!(span_counts, vec![1, 2]);
-                }),
-                sem.clone(),
-            )),
-        );
-        let _ = rt.spawn_worker(worker, true).unwrap();
-
-        // A chunk without spans is empty, so the buffer drops it at the door.
-        sender.send_chunk(v1_chunk(0)).unwrap();
-        sender.send_chunk(v1_chunk(1)).unwrap();
-        sender.send_chunk(v1_chunk(2)).unwrap();
-
-        assert_eq!(sem.available_permits(), 0);
-        sender.force_flush().unwrap();
-        let _ = rt.block_on(sem.acquire_many(1)).unwrap().unwrap();
-
-        let metrics = sender.queue_metrics().get_metrics();
-        assert_eq!(metrics.spans_queued, 3);
-        assert_eq!(metrics.spans_dropped_full_buffer, 0);
 
         rt.shutdown(None).unwrap();
         sender.wait_close_done(Duration::from_secs(10)).unwrap();
