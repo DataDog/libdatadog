@@ -20,14 +20,6 @@ pub(crate) fn encode_to_slice(mut value: u64, buf: &mut [u8; 10]) -> usize {
     i + 1
 }
 
-/// Appends a protobuf varint to `out`.
-#[inline]
-pub(crate) fn encode_to_vec(value: u64, out: &mut Vec<u8>) {
-    let mut buf = [0u8; 10];
-    let len = encode_to_slice(value, &mut buf);
-    out.extend_from_slice(&buf[..len]);
-}
-
 /// Encodes a [`varint`] according to protobuf semantics in a single `write_all` call.
 ///
 /// [`varint`]: https://protobuf.dev/programming-guides/encoding/#varints
@@ -83,5 +75,18 @@ mod tests {
         assert_eq!(0u64.proto_len(), 1);
         assert_eq!(0x80u64.proto_len(), 2);
         assert_eq!(u64::MAX.proto_len(), 10);
+
+        let mut buf = [0u8; 10];
+        for bits in 0..=63 {
+            let v = 1u64 << bits;
+            for candidate in [v.saturating_sub(1), v] {
+                let len = encode_to_slice(candidate, &mut buf);
+                assert_eq!(len as u64, proto_len(candidate));
+            }
+        }
+        assert_eq!(
+            encode_to_slice(u64::MAX, &mut buf) as u64,
+            proto_len(u64::MAX)
+        );
     }
 }
