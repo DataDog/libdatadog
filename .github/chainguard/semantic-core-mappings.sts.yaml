@@ -1,6 +1,7 @@
 issuer: https://gitlab.ddbuild.io
 subject: project_path:ddoghq/semantic-core:ref_type:branch:ref:main
 claim_pattern:
+  project_id: '^13834$'
   project_path: '^ddoghq/semantic-core$'
   ref: '^main$'
   ref_type: '^branch$'
