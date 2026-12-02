@@ -46,6 +46,12 @@ const TAG_ELASTIC_BODY: &str = "elasticsearch.body";
 const TAG_OPEN_SEARCH_BODY: &str = "opensearch.body";
 /// `TAG_SQLQUERY` represents a SQL query tag
 const TAG_SQLQUERY: &str = "sql.query";
+/// `TAG_DB_STATEMENT` represents the OpenTelemetry `db.statement` tag
+const TAG_DB_STATEMENT: &str = "db.statement";
+/// `TAG_DB_QUERY_TEXT` represents the OpenTelemetry `db.query.text` tag
+const TAG_DB_QUERY_TEXT: &str = "db.query.text";
+/// SQL query attributes obfuscated alongside the span resource, matching the Datadog Agent.
+const SQL_QUERY_ATTRIBUTES: [&str; 3] = [TAG_SQLQUERY, TAG_DB_STATEMENT, TAG_DB_QUERY_TEXT];
 /// `TAG_HTTPURL` represents an HTTP URL tag
 const TAG_HTTPURL: &str = "http.url";
 /// `TAG_DBMS` represents a DBMS tag
@@ -142,18 +148,8 @@ pub fn obfuscate_pb_span(span: &mut pb::Span, config: &ObfuscationConfig) {
                 }
             }
         }
-        "sql" | "cassandra" if !span.resource.is_empty() => {
-            let dbms: DbmsKind = span
-                .meta
-                .get(TAG_DBMS)
-                .map(String::as_str)
-                .and_then(|dbms| TryInto::try_into(dbms).ok())
-                .unwrap_or_default();
-            // On failure the resource is discarded for the Agent's marker rather than forwarded
-            // as sent; see `obfuscate_sql_resource`.
-            let obfuscated_query = obfuscate_sql_resource(&span.resource, &config.sql, dbms);
-            span.resource.clone_from(&obfuscated_query);
-            span.meta.insert(TAG_SQLQUERY.to_owned(), obfuscated_query);
+        "sql" | "cassandra" => {
+            obfuscate_pb_sql_span(span, config);
         }
         "elasticsearch" if config.elasticsearch.config().enabled => {
             if let Some(elastic_query) = span.meta.get_mut(TAG_ELASTIC_BODY) {
@@ -178,6 +174,42 @@ pub fn obfuscate_pb_span(span: &mut pb::Span, config: &ObfuscationConfig) {
         _ => {}
     }
     replace_span_tags(span, &config.tag_replace_rules, &mut String::new());
+}
+
+/// Obfuscates the resource and SQL query attributes of a `pb::Span`, matching the Datadog Agent's
+/// `obfuscateSQLSpan` / `obfuscateSQLAttributes`.
+fn obfuscate_pb_sql_span(span: &mut pb::Span, config: &ObfuscationConfig) {
+    let dbms: DbmsKind = span
+        .meta
+        .get(TAG_DBMS)
+        .map(String::as_str)
+        .and_then(|dbms| TryInto::try_into(dbms).ok())
+        .unwrap_or_default();
+    let obfuscated_resource = (!span.resource.is_empty()).then(|| {
+        // On failure the resource is discarded for the Agent's marker rather than forwarded
+        // as sent; see `obfuscate_sql_resource`.
+        obfuscate_sql_resource(&span.resource, &config.sql, dbms)
+    });
+
+    for key in SQL_QUERY_ATTRIBUTES {
+        let Some(val) = span.meta.get_mut(key) else {
+            continue;
+        };
+        if val.is_empty() {
+            if key == TAG_SQLQUERY {
+                span.meta.remove(key);
+            }
+            continue;
+        }
+        *val = match &obfuscated_resource {
+            Some(obf) if val.as_str() == span.resource.as_str() => obf.clone(),
+            _ => obfuscate_sql_resource(val, &config.sql, dbms),
+        };
+    }
+
+    if let Some(obf) = obfuscated_resource {
+        span.resource = obf;
+    }
 }
 
 pub fn obfuscate_span_event(event: &mut pb::SpanEvent, config: &ObfuscationConfig) {
@@ -318,21 +350,8 @@ pub fn obfuscate_v04_span<T: TraceData>(span: &mut v04::Span<T>, config: &Obfusc
                 }
             }
         }
-        "sql" | "cassandra" if !span.resource.borrow().is_empty() => {
-            let dbms: DbmsKind = span
-                .meta
-                .get(TAG_DBMS)
-                .map(as_str)
-                .and_then(|dbms| TryInto::try_into(dbms).ok())
-                .unwrap_or_default();
-            // On failure the resource is discarded for the Agent's marker rather than forwarded
-            // as sent; see `obfuscate_sql_resource`.
-            let query = obfuscate_sql_resource(as_str(&span.resource), &config.sql, dbms);
-            span.resource = T::Text::from_owned(query.clone());
-            span.meta.insert(
-                T::Text::from_static_str(TAG_SQLQUERY),
-                T::Text::from_owned(query),
-            );
+        "sql" | "cassandra" => {
+            obfuscate_v04_sql_span(span, config);
         }
         "elasticsearch" if config.elasticsearch.config().enabled => {
             if let Some(elastic_query) = span.meta.get_mut(TAG_ELASTIC_BODY) {
@@ -353,6 +372,46 @@ pub fn obfuscate_v04_span<T: TraceData>(span: &mut v04::Span<T>, config: &Obfusc
     }
 
     replace_span_tags_v04(span, &config.tag_replace_rules);
+}
+
+/// Obfuscates the resource and SQL query attributes of a [`v04::Span`], matching the Datadog
+/// Agent's `obfuscateSQLSpan` / `obfuscateSQLAttributes`.
+fn obfuscate_v04_sql_span<T: TraceData>(span: &mut v04::Span<T>, config: &ObfuscationConfig) {
+    let dbms: DbmsKind = span
+        .meta
+        .get(TAG_DBMS)
+        .map(as_str)
+        .and_then(|dbms| TryInto::try_into(dbms).ok())
+        .unwrap_or_default();
+    let raw_resource = as_str(&span.resource);
+    let obfuscated_resource = (!raw_resource.is_empty()).then(|| {
+        // On failure the resource is discarded for the Agent's marker rather than forwarded
+        // as sent; see `obfuscate_sql_resource`.
+        T::Text::from_owned(obfuscate_sql_resource(raw_resource, &config.sql, dbms))
+    });
+
+    for key in SQL_QUERY_ATTRIBUTES {
+        let Some(val) = span.meta.get_mut(key) else {
+            continue;
+        };
+        let raw_val = as_str(val);
+        if raw_val.is_empty() {
+            if key == TAG_SQLQUERY {
+                span.meta.remove(key);
+            }
+            continue;
+        }
+        // For reference-counted text types (`BytesString`), cloning `obf` shares one allocation
+        // between the resource and matching attributes.
+        *val = match &obfuscated_resource {
+            Some(obf) if raw_val == raw_resource => obf.clone(),
+            _ => T::Text::from_owned(obfuscate_sql_resource(raw_val, &config.sql, dbms)),
+        };
+    }
+
+    if let Some(obf) = obfuscated_resource {
+        span.resource = obf;
+    }
 }
 
 /// Obfuscates credit-card numbers inside the attributes of a [`v04::SpanEvent`].
@@ -478,23 +537,8 @@ pub fn obfuscate_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig) {
                 }
             }
         }
-        "sql" | "cassandra" if !span.resource().is_empty() => {
-            let dbms: DbmsKind = span
-                .attribute_str(TAG_DBMS)
-                .and_then(|dbms| dbms.try_into().ok())
-                .unwrap_or_default();
-            // On failure the resource is discarded for the Agent's marker rather than forwarded
-            // as sent; see `obfuscate_sql_resource`.
-            let query = obfuscate_sql_resource(span.resource(), &config.sql, dbms);
-            // The resource and the `sql.query` attribute share one allocation: `TraceText`
-            // clones share the buffer for reference-counted text types (`BytesString`),
-            // while `String` copies, exactly like the `query.clone()` this replaces.
-            let obfuscated = S::Text::from(query);
-            span.set_resource(obfuscated.clone());
-            span.set_attribute(
-                S::Text::from_static(TAG_SQLQUERY),
-                AttributeValue::String(obfuscated),
-            );
+        "sql" | "cassandra" => {
+            obfuscate_trait_sql_span(span, config);
         }
         "elasticsearch" if config.elasticsearch.config().enabled => {
             apply_string_attr(span, TAG_ELASTIC_BODY, |q| {
@@ -513,6 +557,78 @@ pub fn obfuscate_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig) {
     }
 
     replace_span_tags_trait(span, &config.tag_replace_rules);
+}
+
+enum SqlAttrAction<T> {
+    Skip,
+    Delete,
+    ReuseResource,
+    Replace(T),
+}
+
+/// Obfuscates the resource and SQL query attributes of a [`SpanMut`], matching the Datadog Agent's
+/// `obfuscateSQLSpan` / `obfuscateSQLAttributes`.
+fn obfuscate_trait_sql_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig) {
+    let dbms: DbmsKind = span
+        .attribute_str(TAG_DBMS)
+        .and_then(|dbms| dbms.try_into().ok())
+        .unwrap_or_default();
+    let raw_resource = span.resource();
+    let obfuscated_resource = (!raw_resource.is_empty()).then(|| {
+        // On failure the resource is discarded for the Agent's marker rather than forwarded
+        // as sent; see `obfuscate_sql_resource`.
+        S::Text::from(obfuscate_sql_resource(raw_resource, &config.sql, dbms))
+    });
+
+    // Plan attribute updates while `span.resource()` still holds the raw resource, avoiding an
+    // owned copy of `raw_resource` just to compare against attribute values.
+    let actions = SQL_QUERY_ATTRIBUTES.map(|key| {
+        let Some(raw_val) = span.attribute_str(key) else {
+            return SqlAttrAction::Skip;
+        };
+        if raw_val.is_empty() {
+            if key == TAG_SQLQUERY {
+                SqlAttrAction::Delete
+            } else {
+                SqlAttrAction::Skip
+            }
+        } else if obfuscated_resource.is_some() && raw_val == raw_resource {
+            SqlAttrAction::ReuseResource
+        } else {
+            SqlAttrAction::Replace(S::Text::from(obfuscate_sql_resource(
+                raw_val,
+                &config.sql,
+                dbms,
+            )))
+        }
+    });
+
+    for (key, action) in SQL_QUERY_ATTRIBUTES.into_iter().zip(actions) {
+        match action {
+            SqlAttrAction::Skip => {}
+            SqlAttrAction::Delete => {
+                span.remove_attribute(key);
+            }
+            SqlAttrAction::ReuseResource => {
+                // `TraceText` clones share the buffer for reference-counted text types
+                // (`BytesString`), sharing one allocation with the resource.
+                if let Some(obf) = &obfuscated_resource
+                    && let Some(AttributeValue::String(val)) = span.attribute_mut(key)
+                {
+                    *val = obf.clone();
+                }
+            }
+            SqlAttrAction::Replace(obf) => {
+                if let Some(AttributeValue::String(val)) = span.attribute_mut(key) {
+                    *val = obf;
+                }
+            }
+        }
+    }
+
+    if let Some(obf) = obfuscated_resource {
+        span.set_resource(obf);
+    }
 }
 
 /// Obfuscates the fields of a [`v1::Span`], see [`obfuscate_span`].
@@ -865,17 +981,16 @@ mod tests {
     }
 
     #[test]
-    fn obfuscate_sql_resource_and_query() {
-        let span = sql_pb_span("sql", "SELECT * FROM users WHERE id = 42");
-        assert_eq!(span.resource, "SELECT * FROM users WHERE id = ?");
-        assert_eq!(
-            span.meta.get("sql.query").map(String::as_str),
-            Some("SELECT * FROM users WHERE id = ?")
-        );
+    fn obfuscate_sql_resource_does_not_add_absent_sql_query() {
+        for span_type in ["sql", "cassandra"] {
+            let span = sql_pb_span(span_type, "SELECT * FROM users WHERE id = 42");
+            assert_eq!(span.resource, "SELECT * FROM users WHERE id = ?");
+            assert!(!span.meta.contains_key("sql.query"));
+        }
     }
 
-    /// SQL that cannot be obfuscated is discarded for the Agent's marker in both the resource and
-    /// `sql.query`, rather than reaching the backend as sent.
+    /// SQL that cannot be obfuscated is discarded for the Agent's marker rather than reaching the
+    /// backend as sent, and absent `sql.query` is not added.
     /// See <https://github.com/DataDog/libdatadog/issues/2541>.
     #[test]
     fn obfuscate_unobfuscatable_sql_resource_is_replaced() {
@@ -886,9 +1001,8 @@ mod tests {
                     span.resource, SQL_NON_PARSABLE_REPLACEMENT,
                     "{span_type} resource: {resource:?}"
                 );
-                assert_eq!(
-                    span.meta.get("sql.query").map(String::as_str),
-                    Some(SQL_NON_PARSABLE_REPLACEMENT),
+                assert!(
+                    !span.meta.contains_key("sql.query"),
                     "{span_type} resource: {resource:?}"
                 );
             }
@@ -901,6 +1015,176 @@ mod tests {
         let span = sql_pb_span("sql", "");
         assert_eq!(span.resource, "");
         assert!(!span.meta.contains_key("sql.query"));
+    }
+
+    #[test]
+    fn obfuscate_sql_attributes_matching_and_distinct() {
+        for span_type in ["sql", "cassandra"] {
+            // Matching valid SQL reuses the obfuscated resource across all three attributes.
+            let mut span = test_utils::create_test_span(111, 222, 0, 1, true);
+            span.r#type = span_type.to_string();
+            span.resource = "SELECT * FROM users WHERE id = 42".to_string();
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                span.meta.insert(
+                    key.to_string(),
+                    "SELECT * FROM users WHERE id = 42".to_string(),
+                );
+            }
+            obfuscate_pb_span(&mut span, &obfuscation_config::ObfuscationConfig::default());
+            assert_eq!(span.resource, "SELECT * FROM users WHERE id = ?");
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                assert_eq!(
+                    span.meta.get(key).map(String::as_str),
+                    Some("SELECT * FROM users WHERE id = ?"),
+                    "{span_type} matching {key}"
+                );
+            }
+
+            // Matching unparsable SQL replaces both resource and present attributes with marker.
+            let mut unparsable = test_utils::create_test_span(111, 222, 0, 1, true);
+            unparsable.r#type = span_type.to_string();
+            unparsable.resource = UNOBFUSCATABLE_SQL[2].to_string();
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                unparsable
+                    .meta
+                    .insert(key.to_string(), UNOBFUSCATABLE_SQL[2].to_string());
+            }
+            obfuscate_pb_span(
+                &mut unparsable,
+                &obfuscation_config::ObfuscationConfig::default(),
+            );
+            assert_eq!(unparsable.resource, SQL_NON_PARSABLE_REPLACEMENT);
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                assert_eq!(
+                    unparsable.meta.get(key).map(String::as_str),
+                    Some(SQL_NON_PARSABLE_REPLACEMENT),
+                    "{span_type} matching unparsable {key}"
+                );
+            }
+
+            // Distinct values (including DBMS hint and unparsable attribute) are obfuscated
+            // independently.
+            let mut distinct = test_utils::create_test_span(111, 222, 0, 1, true);
+            distinct.r#type = span_type.to_string();
+            distinct.resource = "SELECT * FROM users WHERE id = 42".to_string();
+            distinct
+                .meta
+                .insert("db.type".to_string(), "postgresql".to_string());
+            distinct.meta.insert(
+                "sql.query".to_string(),
+                "select users.custom #> '{a,b}' from users".to_string(),
+            );
+            distinct.meta.insert(
+                "db.statement".to_string(),
+                "SELECT * FROM orders WHERE secret = 'hunter2'".to_string(),
+            );
+            distinct.meta.insert(
+                "db.query.text".to_string(),
+                UNOBFUSCATABLE_SQL[3].to_string(),
+            );
+            obfuscate_pb_span(
+                &mut distinct,
+                &obfuscation_config::ObfuscationConfig::default(),
+            );
+            assert_eq!(distinct.resource, "SELECT * FROM users WHERE id = ?");
+            assert_eq!(
+                distinct.meta.get("sql.query").map(String::as_str),
+                Some("select users.custom #> ? from users")
+            );
+            assert_eq!(
+                distinct.meta.get("db.statement").map(String::as_str),
+                Some("SELECT * FROM orders WHERE secret = ?")
+            );
+            assert_eq!(
+                distinct.meta.get("db.query.text").map(String::as_str),
+                Some(SQL_NON_PARSABLE_REPLACEMENT)
+            );
+        }
+    }
+
+    #[test]
+    fn obfuscate_sql_attributes_with_empty_resource_and_empty_values() {
+        // Empty resource still obfuscates present non-empty attributes.
+        let mut span = test_utils::create_test_span(111, 222, 0, 1, true);
+        span.r#type = "sql".to_string();
+        span.resource = String::new();
+        span.meta.insert(
+            "sql.query".to_string(),
+            "SELECT * FROM users WHERE id = 1".to_string(),
+        );
+        span.meta.insert(
+            "db.statement".to_string(),
+            "SELECT * FROM orders WHERE id = 2".to_string(),
+        );
+        span.meta.insert(
+            "db.query.text".to_string(),
+            "SELECT * FROM items WHERE id = 3".to_string(),
+        );
+        obfuscate_pb_span(&mut span, &obfuscation_config::ObfuscationConfig::default());
+        assert_eq!(span.resource, "");
+        assert_eq!(
+            span.meta.get("sql.query").map(String::as_str),
+            Some("SELECT * FROM users WHERE id = ?")
+        );
+        assert_eq!(
+            span.meta.get("db.statement").map(String::as_str),
+            Some("SELECT * FROM orders WHERE id = ?")
+        );
+        assert_eq!(
+            span.meta.get("db.query.text").map(String::as_str),
+            Some("SELECT * FROM items WHERE id = ?")
+        );
+
+        // Empty sql.query is deleted while empty db.statement / db.query.text stay untouched,
+        // for both non-empty and empty resources.
+        for resource in ["SELECT * FROM users WHERE id = 42", ""] {
+            let mut empty_attrs = test_utils::create_test_span(111, 222, 0, 1, true);
+            empty_attrs.r#type = "sql".to_string();
+            empty_attrs.resource = resource.to_string();
+            empty_attrs
+                .meta
+                .insert("sql.query".to_string(), String::new());
+            empty_attrs
+                .meta
+                .insert("db.statement".to_string(), String::new());
+            empty_attrs
+                .meta
+                .insert("db.query.text".to_string(), String::new());
+            obfuscate_pb_span(
+                &mut empty_attrs,
+                &obfuscation_config::ObfuscationConfig::default(),
+            );
+            assert!(!empty_attrs.meta.contains_key("sql.query"));
+            assert_eq!(
+                empty_attrs.meta.get("db.statement").map(String::as_str),
+                Some("")
+            );
+            assert_eq!(
+                empty_attrs.meta.get("db.query.text").map(String::as_str),
+                Some("")
+            );
+        }
+
+        // Non-SQL spans leave SQL attributes untouched.
+        let mut non_sql = test_utils::create_test_span(111, 222, 0, 1, true);
+        non_sql.r#type = "http".to_string();
+        non_sql.resource = "GET /users".to_string();
+        for key in ["sql.query", "db.statement", "db.query.text"] {
+            non_sql.meta.insert(
+                key.to_string(),
+                "SELECT * FROM users WHERE id = 42".to_string(),
+            );
+        }
+        obfuscate_pb_span(
+            &mut non_sql,
+            &obfuscation_config::ObfuscationConfig::default(),
+        );
+        for key in ["sql.query", "db.statement", "db.query.text"] {
+            assert_eq!(
+                non_sql.meta.get(key).map(String::as_str),
+                Some("SELECT * FROM users WHERE id = 42")
+            );
+        }
     }
 }
 
@@ -1020,13 +1304,12 @@ mod v04_tests {
     }
 
     #[test]
-    fn obfuscate_sql_resource_and_query() {
-        let span = sql_v04_span("sql", "SELECT * FROM users WHERE id = 42");
-        assert_eq!(span.resource.as_str(), "SELECT * FROM users WHERE id = ?");
-        assert_eq!(
-            span.meta.get("sql.query").map(BytesString::as_str),
-            Some("SELECT * FROM users WHERE id = ?")
-        );
+    fn obfuscate_sql_resource_does_not_add_absent_sql_query() {
+        for span_type in ["sql", "cassandra"] {
+            let span = sql_v04_span(span_type, "SELECT * FROM users WHERE id = 42");
+            assert_eq!(span.resource.as_str(), "SELECT * FROM users WHERE id = ?");
+            assert!(!span.meta.contains_key("sql.query"));
+        }
     }
 
     fn sql_v04_span(span_type: &str, resource: &str) -> SpanBytes {
@@ -1037,8 +1320,8 @@ mod v04_tests {
         span
     }
 
-    /// SQL that cannot be obfuscated is discarded for the Agent's marker in both the resource and
-    /// `sql.query`, rather than reaching the backend as sent.
+    /// SQL that cannot be obfuscated is discarded for the Agent's marker rather than reaching the
+    /// backend as sent, and absent `sql.query` is not added.
     /// See <https://github.com/DataDog/libdatadog/issues/2541>.
     #[test]
     fn obfuscate_unobfuscatable_sql_resource_is_replaced() {
@@ -1050,9 +1333,8 @@ mod v04_tests {
                     SQL_NON_PARSABLE_REPLACEMENT,
                     "{span_type} resource: {resource:?}"
                 );
-                assert_eq!(
-                    span.meta.get("sql.query").map(BytesString::as_str),
-                    Some(SQL_NON_PARSABLE_REPLACEMENT),
+                assert!(
+                    !span.meta.contains_key("sql.query"),
                     "{span_type} resource: {resource:?}"
                 );
             }
@@ -1065,6 +1347,145 @@ mod v04_tests {
         let span = sql_v04_span("sql", "");
         assert_eq!(span.resource.as_str(), "");
         assert!(!span.meta.contains_key("sql.query"));
+    }
+
+    #[test]
+    fn obfuscate_sql_attributes_matching_and_distinct() {
+        for span_type in ["sql", "cassandra"] {
+            let mut span = test_span();
+            span.r#type = bs(span_type);
+            span.resource = bs("SELECT * FROM users WHERE id = 42");
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                span.meta
+                    .insert(bs(key), bs("SELECT * FROM users WHERE id = 42"));
+            }
+            obfuscate_v04_span(&mut span, &ObfuscationConfig::default());
+            assert_eq!(span.resource.as_str(), "SELECT * FROM users WHERE id = ?");
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                assert_eq!(
+                    span.meta.get(key).map(BytesString::as_str),
+                    Some("SELECT * FROM users WHERE id = ?"),
+                    "{span_type} matching {key}"
+                );
+            }
+
+            let mut unparsable = test_span();
+            unparsable.r#type = bs(span_type);
+            unparsable.resource = bs(UNOBFUSCATABLE_SQL[2]);
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                unparsable.meta.insert(bs(key), bs(UNOBFUSCATABLE_SQL[2]));
+            }
+            obfuscate_v04_span(&mut unparsable, &ObfuscationConfig::default());
+            assert_eq!(unparsable.resource.as_str(), SQL_NON_PARSABLE_REPLACEMENT);
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                assert_eq!(
+                    unparsable.meta.get(key).map(BytesString::as_str),
+                    Some(SQL_NON_PARSABLE_REPLACEMENT),
+                    "{span_type} matching unparsable {key}"
+                );
+            }
+
+            let mut distinct = test_span();
+            distinct.r#type = bs(span_type);
+            distinct.resource = bs("SELECT * FROM users WHERE id = 42");
+            distinct.meta.insert(bs("db.type"), bs("postgresql"));
+            distinct.meta.insert(
+                bs("sql.query"),
+                bs("select users.custom #> '{a,b}' from users"),
+            );
+            distinct.meta.insert(
+                bs("db.statement"),
+                bs("SELECT * FROM orders WHERE secret = 'hunter2'"),
+            );
+            distinct
+                .meta
+                .insert(bs("db.query.text"), bs(UNOBFUSCATABLE_SQL[3]));
+            obfuscate_v04_span(&mut distinct, &ObfuscationConfig::default());
+            assert_eq!(
+                distinct.resource.as_str(),
+                "SELECT * FROM users WHERE id = ?"
+            );
+            assert_eq!(
+                distinct.meta.get("sql.query").map(BytesString::as_str),
+                Some("select users.custom #> ? from users")
+            );
+            assert_eq!(
+                distinct.meta.get("db.statement").map(BytesString::as_str),
+                Some("SELECT * FROM orders WHERE secret = ?")
+            );
+            assert_eq!(
+                distinct.meta.get("db.query.text").map(BytesString::as_str),
+                Some(SQL_NON_PARSABLE_REPLACEMENT)
+            );
+        }
+    }
+
+    #[test]
+    fn obfuscate_sql_attributes_with_empty_resource_and_empty_values() {
+        let mut span = test_span();
+        span.r#type = bs("sql");
+        span.resource = bs("");
+        span.meta
+            .insert(bs("sql.query"), bs("SELECT * FROM users WHERE id = 1"));
+        span.meta
+            .insert(bs("db.statement"), bs("SELECT * FROM orders WHERE id = 2"));
+        span.meta
+            .insert(bs("db.query.text"), bs("SELECT * FROM items WHERE id = 3"));
+        obfuscate_v04_span(&mut span, &ObfuscationConfig::default());
+        assert_eq!(span.resource.as_str(), "");
+        assert_eq!(
+            span.meta.get("sql.query").map(BytesString::as_str),
+            Some("SELECT * FROM users WHERE id = ?")
+        );
+        assert_eq!(
+            span.meta.get("db.statement").map(BytesString::as_str),
+            Some("SELECT * FROM orders WHERE id = ?")
+        );
+        assert_eq!(
+            span.meta.get("db.query.text").map(BytesString::as_str),
+            Some("SELECT * FROM items WHERE id = ?")
+        );
+
+        for resource in ["SELECT * FROM users WHERE id = 42", ""] {
+            let mut empty_attrs = test_span();
+            empty_attrs.r#type = bs("sql");
+            empty_attrs.resource = bs(resource);
+            empty_attrs.meta.insert(bs("sql.query"), bs(""));
+            empty_attrs.meta.insert(bs("db.statement"), bs(""));
+            empty_attrs.meta.insert(bs("db.query.text"), bs(""));
+            obfuscate_v04_span(&mut empty_attrs, &ObfuscationConfig::default());
+            assert!(!empty_attrs.meta.contains_key("sql.query"));
+            assert_eq!(
+                empty_attrs
+                    .meta
+                    .get("db.statement")
+                    .map(BytesString::as_str),
+                Some("")
+            );
+            assert_eq!(
+                empty_attrs
+                    .meta
+                    .get("db.query.text")
+                    .map(BytesString::as_str),
+                Some("")
+            );
+        }
+
+        let mut non_sql = test_span();
+        non_sql.r#type = bs("http");
+        non_sql.resource = bs("GET /users");
+        for key in ["sql.query", "db.statement", "db.query.text"] {
+            non_sql
+                .meta
+                .insert(bs(key), bs("SELECT * FROM users WHERE id = 42"));
+        }
+        obfuscate_v04_span(&mut non_sql, &ObfuscationConfig::default());
+        for key in ["sql.query", "db.statement", "db.query.text"] {
+            assert_eq!(
+                non_sql.meta.get(key).map(BytesString::as_str),
+                Some("SELECT * FROM users WHERE id = 42")
+            );
+        }
     }
 
     #[test]
@@ -1215,11 +1636,11 @@ mod v04_tests {
 
 #[cfg(test)]
 mod v1_tests {
-    use super::{obfuscate_v1_chunk_attributes, obfuscate_v1_span};
+    use super::{obfuscate_v1_chunk_attributes, obfuscate_v1_span, tests::UNOBFUSCATABLE_SQL};
     use crate::obfuscation_config::{
         CreditCardConfig, HttpConfig, MemcachedConfig, ObfuscationConfig, RedisConfig,
     };
-    use crate::replacer;
+    use crate::{replacer, sql::SQL_NON_PARSABLE_REPLACEMENT};
     use libdd_tinybytes::BytesString;
     use libdd_trace_utils::span::v1::{AttributeValue, SpanBytes, SpanEventBytes, TraceChunkBytes};
 
@@ -1321,6 +1742,223 @@ mod v1_tests {
             Some(AttributeValue::String(s)) if s.as_str() == "SELECT * FROM users WHERE id = ?"
         ));
         assert_eq!(span.attributes.len(), 1);
+    }
+
+    #[test]
+    fn obfuscate_sql_resource_does_not_add_absent_sql_query() {
+        for span_type in ["sql", "cassandra"] {
+            let mut span = test_span();
+            span.r#type = bs(span_type);
+            span.resource = bs("SELECT * FROM users WHERE id = 42");
+            obfuscate_v1_span(&mut span, &ObfuscationConfig::default());
+            assert_eq!(span.resource.as_str(), "SELECT * FROM users WHERE id = ?");
+            assert!(!span.attributes.contains_key("sql.query"));
+
+            for resource in UNOBFUSCATABLE_SQL {
+                let mut unparsable = test_span();
+                unparsable.r#type = bs(span_type);
+                unparsable.resource = bs(resource);
+                obfuscate_v1_span(&mut unparsable, &ObfuscationConfig::default());
+                assert_eq!(
+                    unparsable.resource.as_str(),
+                    SQL_NON_PARSABLE_REPLACEMENT,
+                    "{span_type} resource: {resource:?}"
+                );
+                assert!(!unparsable.attributes.contains_key("sql.query"));
+            }
+        }
+    }
+
+    #[test]
+    fn obfuscate_sql_attributes_matching_and_distinct() {
+        for span_type in ["sql", "cassandra"] {
+            let mut span = test_span();
+            span.r#type = bs(span_type);
+            span.resource = bs("SELECT * FROM users WHERE id = 42");
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                span.attributes.insert(
+                    bs(key),
+                    AttributeValue::String(bs("SELECT * FROM users WHERE id = 42")),
+                );
+            }
+            obfuscate_v1_span(&mut span, &ObfuscationConfig::default());
+            assert_eq!(span.resource.as_str(), "SELECT * FROM users WHERE id = ?");
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                assert!(
+                    matches!(
+                        span.attributes.get(key),
+                        Some(AttributeValue::String(s)) if s.as_str() == "SELECT * FROM users WHERE id = ?"
+                    ),
+                    "{span_type} matching {key}"
+                );
+            }
+
+            let mut unparsable = test_span();
+            unparsable.r#type = bs(span_type);
+            unparsable.resource = bs(UNOBFUSCATABLE_SQL[2]);
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                unparsable
+                    .attributes
+                    .insert(bs(key), AttributeValue::String(bs(UNOBFUSCATABLE_SQL[2])));
+            }
+            obfuscate_v1_span(&mut unparsable, &ObfuscationConfig::default());
+            assert_eq!(unparsable.resource.as_str(), SQL_NON_PARSABLE_REPLACEMENT);
+            for key in ["sql.query", "db.statement", "db.query.text"] {
+                assert!(
+                    matches!(
+                        unparsable.attributes.get(key),
+                        Some(AttributeValue::String(s)) if s.as_str() == SQL_NON_PARSABLE_REPLACEMENT
+                    ),
+                    "{span_type} matching unparsable {key}"
+                );
+            }
+
+            let mut distinct = test_span();
+            distinct.r#type = bs(span_type);
+            distinct.resource = bs("SELECT * FROM users WHERE id = 42");
+            distinct
+                .attributes
+                .insert(bs("db.type"), AttributeValue::String(bs("postgresql")));
+            distinct.attributes.insert(
+                bs("sql.query"),
+                AttributeValue::String(bs("select users.custom #> '{a,b}' from users")),
+            );
+            distinct.attributes.insert(
+                bs("db.statement"),
+                AttributeValue::String(bs("SELECT * FROM orders WHERE secret = 'hunter2'")),
+            );
+            distinct.attributes.insert(
+                bs("db.query.text"),
+                AttributeValue::String(bs(UNOBFUSCATABLE_SQL[3])),
+            );
+            obfuscate_v1_span(&mut distinct, &ObfuscationConfig::default());
+            assert_eq!(
+                distinct.resource.as_str(),
+                "SELECT * FROM users WHERE id = ?"
+            );
+            assert!(matches!(
+                distinct.attributes.get("sql.query"),
+                Some(AttributeValue::String(s)) if s.as_str() == "select users.custom #> ? from users"
+            ));
+            assert!(matches!(
+                distinct.attributes.get("db.statement"),
+                Some(AttributeValue::String(s)) if s.as_str() == "SELECT * FROM orders WHERE secret = ?"
+            ));
+            assert!(matches!(
+                distinct.attributes.get("db.query.text"),
+                Some(AttributeValue::String(s)) if s.as_str() == SQL_NON_PARSABLE_REPLACEMENT
+            ));
+        }
+    }
+
+    #[test]
+    fn obfuscate_sql_attributes_empty_non_string_and_non_sql_edge_cases() {
+        // Empty resource still obfuscates present non-empty attributes.
+        let mut span = test_span();
+        span.r#type = bs("sql");
+        span.resource = bs("");
+        span.attributes.insert(
+            bs("sql.query"),
+            AttributeValue::String(bs("SELECT * FROM users WHERE id = 1")),
+        );
+        span.attributes.insert(
+            bs("db.statement"),
+            AttributeValue::String(bs("SELECT * FROM orders WHERE id = 2")),
+        );
+        span.attributes.insert(
+            bs("db.query.text"),
+            AttributeValue::String(bs("SELECT * FROM items WHERE id = 3")),
+        );
+        obfuscate_v1_span(&mut span, &ObfuscationConfig::default());
+        assert_eq!(span.resource.as_str(), "");
+        assert!(matches!(
+            span.attributes.get("sql.query"),
+            Some(AttributeValue::String(s)) if s.as_str() == "SELECT * FROM users WHERE id = ?"
+        ));
+        assert!(matches!(
+            span.attributes.get("db.statement"),
+            Some(AttributeValue::String(s)) if s.as_str() == "SELECT * FROM orders WHERE id = ?"
+        ));
+        assert!(matches!(
+            span.attributes.get("db.query.text"),
+            Some(AttributeValue::String(s)) if s.as_str() == "SELECT * FROM items WHERE id = ?"
+        ));
+
+        // Empty sql.query is deleted while empty db.statement / db.query.text stay untouched,
+        // for both non-empty and empty resources.
+        for resource in ["SELECT * FROM users WHERE id = 42", ""] {
+            let mut empty_attrs = test_span();
+            empty_attrs.r#type = bs("sql");
+            empty_attrs.resource = bs(resource);
+            empty_attrs
+                .attributes
+                .insert(bs("sql.query"), AttributeValue::String(bs("")));
+            empty_attrs
+                .attributes
+                .insert(bs("db.statement"), AttributeValue::String(bs("")));
+            empty_attrs
+                .attributes
+                .insert(bs("db.query.text"), AttributeValue::String(bs("")));
+            obfuscate_v1_span(&mut empty_attrs, &ObfuscationConfig::default());
+            assert!(!empty_attrs.attributes.contains_key("sql.query"));
+            assert!(matches!(
+                empty_attrs.attributes.get("db.statement"),
+                Some(AttributeValue::String(s)) if s.as_str().is_empty()
+            ));
+            assert!(matches!(
+                empty_attrs.attributes.get("db.query.text"),
+                Some(AttributeValue::String(s)) if s.as_str().is_empty()
+            ));
+        }
+
+        // Non-string SQL attribute values are left untouched.
+        let mut non_string = test_span();
+        non_string.r#type = bs("sql");
+        non_string.resource = bs("SELECT * FROM users WHERE id = 42");
+        non_string
+            .attributes
+            .insert(bs("sql.query"), AttributeValue::Int(123));
+        non_string
+            .attributes
+            .insert(bs("db.statement"), AttributeValue::Bool(true));
+        non_string
+            .attributes
+            .insert(bs("db.query.text"), AttributeValue::Int(456));
+        obfuscate_v1_span(&mut non_string, &ObfuscationConfig::default());
+        assert_eq!(
+            non_string.resource.as_str(),
+            "SELECT * FROM users WHERE id = ?"
+        );
+        assert!(matches!(
+            non_string.attributes.get("sql.query"),
+            Some(AttributeValue::Int(123))
+        ));
+        assert!(matches!(
+            non_string.attributes.get("db.statement"),
+            Some(AttributeValue::Bool(true))
+        ));
+        assert!(matches!(
+            non_string.attributes.get("db.query.text"),
+            Some(AttributeValue::Int(456))
+        ));
+
+        // Non-SQL spans leave SQL attributes untouched.
+        let mut non_sql = test_span();
+        non_sql.r#type = bs("http");
+        non_sql.resource = bs("GET /users");
+        for key in ["sql.query", "db.statement", "db.query.text"] {
+            non_sql.attributes.insert(
+                bs(key),
+                AttributeValue::String(bs("SELECT * FROM users WHERE id = 42")),
+            );
+        }
+        obfuscate_v1_span(&mut non_sql, &ObfuscationConfig::default());
+        for key in ["sql.query", "db.statement", "db.query.text"] {
+            assert!(matches!(
+                non_sql.attributes.get(key),
+                Some(AttributeValue::String(s)) if s.as_str() == "SELECT * FROM users WHERE id = 42"
+            ));
+        }
     }
 
     #[test]
