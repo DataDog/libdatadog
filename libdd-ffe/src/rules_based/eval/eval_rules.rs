@@ -493,8 +493,10 @@ mod tests {
             Some(serde_json::from_str("null").unwrap()),
         ];
         attributes.extend(numbers.iter().map(|&n| Some(Attribute::from(n))));
+        // Miri interprets every probe; a few lists still cover the table code under it.
+        let lists = if cfg!(miri) { 5 } else { 4_000 };
         let mut lookups = 0usize;
-        for _ in 0..4_000 {
+        for _ in 0..lists {
             let len = match rng.u8(0..4) {
                 0 => rng.usize(0..3),
                 1 | 2 => rng.usize(0..40),
@@ -530,7 +532,8 @@ mod tests {
                 }
             }
         }
-        assert!(lookups > 500_000, "{lookups} lookups");
+        // Each list has at least 69 probes, evaluated with both operators.
+        assert!(lookups >= lists * 138, "{lookups} lookups");
     }
 
     #[test]

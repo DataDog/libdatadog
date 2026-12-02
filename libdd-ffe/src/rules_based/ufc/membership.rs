@@ -142,10 +142,11 @@ mod tests {
 
     #[test]
     fn large_list() {
-        let items: Vec<String> = (0..10_000).map(|n| format!("acct-{n:05}")).collect();
+        let len = if cfg!(miri) { 500 } else { 10_000 };
+        let items: Vec<String> = (0..len).map(|n| format!("acct-{n:05}")).collect();
         let list = MembershipValues::new(items.iter().map(|it| Box::from(it.as_str())).collect());
         assert!(items.iter().all(|it| list.contains(it)));
-        assert!(!list.contains("acct-10000"));
+        assert!(!list.contains(&format!("acct-{len:05}")));
         assert!(!list.contains("ACCT-00001"));
     }
 }
