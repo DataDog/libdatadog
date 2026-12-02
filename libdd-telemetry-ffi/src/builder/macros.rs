@@ -24,22 +24,22 @@ crate::c_setters!(
     property_type_name_camel_case => Str,
     convert_fn => (|s: ffi::CharSlice| -> Result<_, String> { Ok(Some(s.to_utf8_lossy().into_owned())) }),
     SETTERS {
-        application.service_version,
-        application.env,
-        application.runtime_name,
-        application.runtime_version,
-        application.runtime_patches,
+        application.service_version => set_service_version,
+        application.env => set_env,
+        application.runtime_name => set_runtime_name,
+        application.runtime_version => set_runtime_version,
+        application.runtime_patches => set_runtime_patches,
 
-        host.container_id,
-        host.os,
-        host.kernel_name,
-        host.kernel_release,
-        host.kernel_version,
+        host.container_id => set_container_id,
+        host.os => set_os,
+        host.kernel_name => set_kernel_name,
+        host.kernel_release => set_kernel_release,
+        host.kernel_version => set_kernel_version,
 
-        runtime_id,
-        config.session_id,
-        config.parent_session_id,
-        config.root_session_id,
+        runtime_id => set_runtime_id,
+        config.session_id => set_session_id,
+        config.parent_session_id => set_parent_session_id,
+        config.root_session_id => set_root_session_id,
     }
 );
 
@@ -51,6 +51,6 @@ crate::c_setters!(
     property_type_name_camel_case => Bool,
     convert_fn => (|b: bool| -> Result<_, String> { Ok(b) }),
     SETTERS {
-        config.telemetry_debug_logging_enabled,
+        config.telemetry_debug_logging_enabled => set_debug_logging_enabled,
     }
 );

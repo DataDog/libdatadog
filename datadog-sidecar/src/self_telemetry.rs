@@ -261,7 +261,7 @@ pub fn self_telemetry(server: SidecarServer, watchdog_handle: WatchdogHandle) ->
 pub struct SelfTelemetry {
     pub submission_interval: tokio::time::Interval,
     pub watchdog_handle: WatchdogHandle,
-    pub config: libdd_telemetry::config::Config,
+    pub config: crate::service::telemetry::SidecarTelemetryConfig,
     pub server: SidecarServer,
 }
 
@@ -277,7 +277,7 @@ impl SelfTelemetry {
             "SIDECAR".to_string(),
             crate::sidecar_version!().to_string(),
         );
-        builder.config = self.config.clone();
+        self.config.apply_to(&mut builder);
         let (worker, join_handle) = builder.spawn::<NativeCapabilities>();
 
         let metrics = MetricData {
@@ -423,7 +423,6 @@ mod tests {
     use crate::watchdog::Watchdog;
     use httpmock::{Method::POST, MockServer};
     use libdd_common::Endpoint;
-    use libdd_telemetry::config::TelemetryEndpoint;
     use serde_json::{Value, json};
 
     fn contains_expected_omission_metric(value: &Value) -> bool {
@@ -523,13 +522,10 @@ mod tests {
         let watchdog_handle = watchdog.spawn_watchdog(server.clone());
         shutdown.send(()).await.unwrap();
         watchdog_handle.wait_for_shutdown().await;
-        let mut config = libdd_telemetry::config::Config::default();
-        config
-            .set_endpoint(TelemetryEndpoint {
-                url: Some(http.url("/")),
-                ..Default::default()
-            })
-            .unwrap();
+        let config = crate::service::telemetry::SidecarTelemetryConfig {
+            url: Some(libdd_common::parse_uri(&http.url("/")).unwrap()),
+            ..Default::default()
+        };
         // The ready shutdown signal drives one final collection and waits for HTTP completion.
         let telemetry = SelfTelemetry {
             submission_interval: tokio::time::interval_at(

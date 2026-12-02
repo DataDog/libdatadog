@@ -31,7 +31,12 @@ pub struct TelemetryClientBuilder {
     language: Option<String>,
     language_version: Option<String>,
     tracer_version: Option<String>,
-    config: libdd_telemetry::config::Config,
+    url: Option<String>,
+    heartbeat_interval: Option<Duration>,
+    session_id: Option<String>,
+    root_session_id: Option<String>,
+    parent_session_id: Option<String>,
+    debug_enabled: bool,
     mutable_metadata: Option<MutableMetadataHandle>,
 }
 
@@ -74,19 +79,14 @@ impl TelemetryClientBuilder {
 
     /// Sets the url where the metrics will be sent.
     pub fn set_url(mut self, url: &str) -> Self {
-        let _ = self
-            .config
-            .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
-                url: Some(url.to_owned()),
-                ..Default::default()
-            });
+        self.url = Some(url.to_owned());
         self
     }
 
     /// Sets the heartbeat notification interval in millis.
     pub fn set_heartbeat(mut self, interval: u64) -> Self {
         if interval > 0 {
-            self.config.telemetry_heartbeat_interval = Duration::from_millis(interval);
+            self.heartbeat_interval = Some(Duration::from_millis(interval));
         }
         self
     }
@@ -99,25 +99,25 @@ impl TelemetryClientBuilder {
 
     /// `dd-session-id` header (with non-empty session id).
     pub fn set_session_id(mut self, id: &str) -> Self {
-        self.config.session_id = Some(id.to_string());
+        self.session_id = Some(id.to_string());
         self
     }
 
     /// `dd-root-session-id` (omitted if equal to session id).
     pub fn set_root_session_id(mut self, id: &str) -> Self {
-        self.config.root_session_id = Some(id.to_string());
+        self.root_session_id = Some(id.to_string());
         self
     }
 
     /// `dd-parent-session-id` (omitted if equal to session id).
     pub fn set_parent_session_id(mut self, id: &str) -> Self {
-        self.config.parent_session_id = Some(id.to_string());
+        self.parent_session_id = Some(id.to_string());
         self
     }
 
     /// Sets the debug enabled flag for the telemetry client.
     pub fn set_debug_enabled(mut self, debug: bool) -> Self {
-        self.config.debug_enabled = debug;
+        self.debug_enabled = debug;
         self
     }
 
@@ -145,13 +145,27 @@ impl TelemetryClientBuilder {
             language_version,
             tracer_version,
         );
-        builder.config = self.config;
         // Send only metrics and logs and drop lifecycle events
-        builder.flavor = TelemetryWorkerFlavor::MetricsLogs;
-        builder.application.env = self.env;
-        builder.application.service_version = self.service_version;
-
-        builder.mutable_metadata = self.mutable_metadata;
+        builder
+            .set_flavor(TelemetryWorkerFlavor::MetricsLogs)
+            .set_env(self.env)
+            .set_service_version(self.service_version)
+            .set_mutable_metadata(self.mutable_metadata)
+            .set_session_id(self.session_id)
+            .set_root_session_id(self.root_session_id)
+            .set_parent_session_id(self.parent_session_id)
+            .set_debug_enabled(self.debug_enabled);
+        if let Some(interval) = self.heartbeat_interval {
+            builder.set_heartbeat_interval(interval);
+        }
+        if let Some(url) = self.url {
+            builder
+                .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+                    url: Some(url),
+                    ..Default::default()
+                })
+                .map_err(|e| TelemetryError::Builder(format!("invalid telemetry url: {e}")))?;
+        }
 
         // No cancellation runtime handle: telemetry workers driven by SharedRuntime
         // handle shutdown via WorkerHandle::stop, not the per-handle deadline path.
@@ -480,15 +494,9 @@ mod tests {
         assert_eq!(&builder.language.unwrap(), "test_language");
         assert_eq!(&builder.language_version.unwrap(), "test_language_version");
         assert_eq!(&builder.tracer_version.unwrap(), "test_tracer_version");
-        assert!(builder.config.debug_enabled);
-        assert_eq!(
-            <String as AsRef<str>>::as_ref(&builder.config.endpoint().unwrap().url.to_string()),
-            "http://localhost/telemetry/proxy/api/v2/apmtelemetry"
-        );
-        assert_eq!(
-            builder.config.telemetry_heartbeat_interval,
-            Duration::from_millis(30)
-        );
+        assert!(builder.debug_enabled);
+        assert_eq!(builder.url.as_deref(), Some("http://localhost"));
+        assert_eq!(builder.heartbeat_interval, Some(Duration::from_millis(30)));
     }
 
     #[cfg_attr(miri, ignore)]

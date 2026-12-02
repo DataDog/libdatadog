@@ -2,10 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use http::request::Builder as HttpRequestBuilder;
+use libdd_common::Endpoint;
 use libdd_host_identity::entity_id::EntityHeadersExt;
 use libdd_networking::endpoint::EndpointExt;
 
-use crate::config::Config;
 use tracing::{debug, error};
 
 pub mod header {
@@ -53,8 +53,15 @@ pub(crate) fn add_instrumentation_session_headers(
     builder
 }
 
-pub fn request_builder(c: &Config) -> anyhow::Result<HttpRequestBuilder> {
-    match &c.endpoint {
+/// Starts a telemetry request towards `endpoint` (with the debug header when `debug_enabled`).
+/// `endpoint` is expected to come from [`TelemetryWorkerBuilder::endpoint`].
+///
+/// [`TelemetryWorkerBuilder::endpoint`]: crate::worker::TelemetryWorkerBuilder::endpoint
+pub fn request_builder(
+    endpoint: Option<&Endpoint>,
+    debug_enabled: bool,
+) -> anyhow::Result<HttpRequestBuilder> {
+    match endpoint {
         Some(e) => {
             debug!(
                 endpoint.url = %e.url,
@@ -65,7 +72,7 @@ pub fn request_builder(c: &Config) -> anyhow::Result<HttpRequestBuilder> {
             let mut builder = e
                 .to_request_builder(concat!("telemetry/", env!("CARGO_PKG_VERSION")))
                 .map(|builder| builder.with_entity_headers());
-            if c.debug_enabled {
+            if debug_enabled {
                 debug!(
                     telemetry.debug_enabled = true,
                     "Telemetry debug mode enabled"

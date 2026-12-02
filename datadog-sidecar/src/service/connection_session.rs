@@ -12,7 +12,6 @@ use libdd_common::tag::Tag;
 use libdd_dogstatsd_client::DogStatsDClient;
 use libdd_live_debugger::sender::{DebuggerType, PayloadSender};
 use libdd_remote_config::fetch::{ConfigInvariants, ConfigOptions};
-use libdd_telemetry::config::TelemetryEndpoint;
 use tracing::{debug, error, trace, warn};
 
 use crate::config::get_product_endpoint;
@@ -25,6 +24,7 @@ use crate::service::evp_proxy::EVENT_PLATFORM_INTAKE_SUBDOMAIN;
 use crate::service::evp_transport::EvpTransport;
 use crate::service::remote_configs::RemoteConfigNotifyTarget;
 use crate::service::stats_flusher::{StatsConfig, stats_endpoint};
+use crate::service::telemetry::SidecarTelemetryConfig;
 use crate::service::{EvpTransportConfigWithIdentity, InstanceId, RuntimeMetadata, SessionConfig};
 use crate::{spawn_map_err, tracer};
 
@@ -42,7 +42,7 @@ struct EvpTransportState {
 #[derive(Clone)]
 pub struct ConnectionSession {
     pub instance_id: InstanceId,
-    pub telemetry_config: libdd_telemetry::config::Config,
+    pub telemetry_config: SidecarTelemetryConfig,
     pub tracer_config: tracer::Config,
     debugger_config: libdd_live_debugger::sender::Config,
     pub dogstatsd: Option<Arc<DogStatsDClient>>,
@@ -113,38 +113,27 @@ impl ConnectionSessionHandle {
 fn telemetry_config_from_session(
     instance_id: &InstanceId,
     config: &SessionConfig,
-) -> libdd_telemetry::config::Config {
-    let mut telemetry_config = libdd_telemetry::config::Config::default();
+) -> SidecarTelemetryConfig {
     let endpoint = get_product_endpoint(
         libdd_telemetry::config::PROD_INTAKE_SUBDOMAIN,
         &config.endpoint,
     );
-    // An API key means agentless: telemetry goes straight to the intake instead of the agent proxy.
-    telemetry_config
-        .set_direct_submission_enabled(endpoint.api_key.is_some())
-        .ok();
-    telemetry_config
-        .set_endpoint(TelemetryEndpoint {
-            api_key: endpoint.api_key.as_deref().map(str::to_owned),
-            test_token: endpoint.test_token.as_deref().map(str::to_owned),
-            timeout_ms: endpoint.timeout_ms,
-            use_system_resolver: endpoint.use_system_resolver,
-            ..Default::default()
-        })
-        .ok();
-    telemetry_config.set_endpoint_uri(endpoint.url).ok();
-    telemetry_config
-        .set_heartbeat_interval(config.telemetry_heartbeat_interval)
-        .set_extended_heartbeat_interval(config.telemetry_extended_heartbeat_interval)
-        .set_debug_logging_enabled(config.telemetry_debug_enabled);
-    telemetry_config.session_id = Some(instance_id.session_id.clone());
-    telemetry_config
-        .parent_session_id
-        .clone_from(&config.parent_session_id);
-    telemetry_config
-        .root_session_id
-        .clone_from(&config.root_session_id);
-    telemetry_config
+    SidecarTelemetryConfig {
+        // An API key means agentless: telemetry goes straight to the intake instead of the agent
+        // proxy.
+        direct_submission_enabled: endpoint.api_key.is_some(),
+        api_key: endpoint.api_key.as_deref().map(str::to_owned),
+        test_token: endpoint.test_token.clone(),
+        timeout_ms: endpoint.timeout_ms,
+        use_system_resolver: endpoint.use_system_resolver,
+        url: Some(endpoint.url),
+        heartbeat_interval: Some(config.telemetry_heartbeat_interval),
+        extended_heartbeat_interval: Some(config.telemetry_extended_heartbeat_interval),
+        debug_logging_enabled: config.telemetry_debug_enabled,
+        session_id: Some(instance_id.session_id.clone()),
+        parent_session_id: config.parent_session_id.clone(),
+        root_session_id: config.root_session_id.clone(),
+    }
 }
 
 impl ConnectionSession {
@@ -424,7 +413,7 @@ impl ConnectionSession {
     }
 
     pub(crate) fn set_test_session_token(&mut self, token: Option<Cow<'static, str>>) {
-        self.telemetry_config.set_endpoint_test_token(token.clone());
+        self.telemetry_config.test_token.clone_from(&token);
         self.tracer_config.set_endpoint_test_token(token.clone());
         if let Some(endpoint) = self.otlp_metrics_endpoint.as_mut() {
             endpoint.test_token = token.clone();
@@ -568,6 +557,20 @@ impl ConnectionSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use libdd_telemetry::worker::TelemetryWorkerBuilder;
+
+    /// URL the telemetry worker would send to once the session config is applied.
+    fn built_endpoint_url(telemetry: &SidecarTelemetryConfig) -> String {
+        let mut builder = TelemetryWorkerBuilder::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        telemetry.apply_to(&mut builder);
+        builder.endpoint().unwrap().url.to_string()
+    }
 
     #[test]
     fn telemetry_config_is_agentless_when_an_api_key_is_set() {
@@ -575,7 +578,7 @@ mod tests {
         let config = SessionConfig::for_test();
         let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
         assert!(telemetry.direct_submission_enabled);
-        let url = telemetry.endpoint().unwrap().url.to_string();
+        let url = built_endpoint_url(&telemetry);
         assert!(url.contains("instrumentation-telemetry-intake"), "{url}");
         assert!(url.ends_with("/api/v2/apmtelemetry"), "{url}");
         assert!(!url.contains("/telemetry/proxy/"), "{url}");
@@ -588,7 +591,7 @@ mod tests {
         config.endpoint = Endpoint::from_slice("http://localhost:8126");
         let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
         assert!(!telemetry.direct_submission_enabled);
-        let url = telemetry.endpoint().unwrap().url.to_string();
+        let url = built_endpoint_url(&telemetry);
         assert!(
             url.ends_with("/telemetry/proxy/api/v2/apmtelemetry"),
             "{url}"
@@ -602,10 +605,7 @@ mod tests {
             config.log_level = log_level.to_owned();
             config.telemetry_debug_enabled = flag;
             let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
-            assert_eq!(
-                telemetry.telemetry_debug_logging_enabled, flag,
-                "{log_level}/{flag}"
-            );
+            assert_eq!(telemetry.debug_logging_enabled, flag, "{log_level}/{flag}");
         }
     }
 

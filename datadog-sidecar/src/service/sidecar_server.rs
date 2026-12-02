@@ -108,8 +108,9 @@ pub struct SidecarServer {
     /// A `Mutex` guarded `HashMap` that stores the active telemetry clients.
     pub(crate) telemetry_clients: TelemetryCachedClientSet,
     /// A `Mutex` guarded optional `ManualFutureCompleter` for telemetry configuration.
-    pub self_telemetry_config:
-        Arc<Mutex<Option<ManualFutureCompleter<libdd_telemetry::config::Config>>>>,
+    pub self_telemetry_config: Arc<
+        Mutex<Option<ManualFutureCompleter<crate::service::telemetry::SidecarTelemetryConfig>>>,
+    >,
     /// Weak references to per-connection payload counters, for telemetry aggregation.
     pub(crate) connection_counters: Arc<Mutex<Vec<Weak<AtomicU64>>>>,
     /// All tracked agent infos per endpoint
@@ -1644,6 +1645,7 @@ mod cdn_tests;
 mod tests {
     use super::*;
     use crate::service::evp_proxy;
+    use crate::service::telemetry::SidecarTelemetryConfig;
     use crate::service::{
         DynamicInstrumentationConfigState, EvpProducerIdentity, EvpTransportConfig,
         EvpTransportMode, FfeEvaluationMetric, FfeExposure, FfeExposureBatch,
@@ -1653,7 +1655,6 @@ mod tests {
     use httpmock::{Method::POST, MockServer};
     use libdd_ffe::telemetry::flagevaluation::EVP_FLAGEVALUATION_PATH;
     use libdd_ipc::PeerCredentials;
-    use libdd_telemetry::config::Config;
     use tokio::time::{Duration as TokioDuration, sleep};
 
     #[cfg(target_os = "linux")]
@@ -1926,7 +1927,7 @@ mod tests {
             &key.1,
             &next_instance,
             &RuntimeMetadata::new("php", "8.3", "1.0"),
-            Config::default,
+            SidecarTelemetryConfig::default,
             Vec::new(),
         );
         assert!(!Arc::ptr_eq(&client, &replacement));

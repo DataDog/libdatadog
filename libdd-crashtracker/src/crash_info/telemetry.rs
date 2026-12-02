@@ -14,7 +14,7 @@ use libdd_common::Endpoint;
 use libdd_telemetry::{
     build_host,
     data::{self, Application, LogLevel},
-    worker::http_client::request_builder,
+    worker::{TelemetryWorkerBuilder, http_client::request_builder},
 };
 use serde::Serialize;
 use uuid::Uuid;
@@ -167,7 +167,8 @@ impl CrashPing {
 
 pub struct TelemetryCrashUploader {
     metadata: TelemetryMetadata,
-    cfg: libdd_telemetry::config::Config,
+    /// Only used to hold and resolve the telemetry endpoint.
+    cfg: TelemetryWorkerBuilder,
 }
 
 impl TelemetryCrashUploader {
@@ -175,7 +176,14 @@ impl TelemetryCrashUploader {
         crashtracker_metadata: &Metadata,
         endpoint: &Option<Endpoint>,
     ) -> anyhow::Result<Self> {
-        let mut cfg = libdd_telemetry::config::Config::with_default_agent();
+        let mut cfg = TelemetryWorkerBuilder::new(
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        cfg.set_default_agent_endpoint();
         if let Some(endpoint) = endpoint {
             // TODO: This changes the path part of the query to target the agent.
             // What about if the crashtracker is sending directly to the intake?
@@ -344,7 +352,7 @@ impl TelemetryCrashUploader {
     /// Helper to perform actual HTTP submission via the native HTTP capability.
     async fn send_telemetry_payload(&self, payload: &data::Telemetry<'_>) -> anyhow::Result<()> {
         let client = NativeCapabilities::new_client();
-        let req = request_builder(&self.cfg)?
+        let req = request_builder(self.cfg.endpoint(), false)?
             .method(http::Method::POST)
             .header(
                 http::header::CONTENT_TYPE,

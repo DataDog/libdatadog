@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use std::ops::Sub;
 use std::time::SystemTime;
 
-use libdd_telemetry::config::Config;
+use libdd_telemetry::config::TelemetryEndpoint;
 use libdd_telemetry::data::{self, Integration};
 use libdd_telemetry::metrics::{ContextKey, MetricContext};
 use libdd_telemetry::worker::TelemetryActions;
@@ -428,13 +428,68 @@ impl Default for TelemetryCachedClientShmData {
     }
 }
 
+/// Telemetry options kept per session by the sidecar. They are applied field by field to a
+/// [`TelemetryWorkerBuilder`] when a worker is created.
+#[derive(Clone, Debug, Default)]
+pub struct SidecarTelemetryConfig {
+    /// Telemetry goes straight to the intake instead of the agent proxy.
+    pub direct_submission_enabled: bool,
+    /// Endpoint URL; no endpoint is configured while unset.
+    pub url: Option<http::Uri>,
+    pub api_key: Option<String>,
+    pub test_token: Option<std::borrow::Cow<'static, str>>,
+    pub timeout_ms: u64,
+    pub use_system_resolver: bool,
+    pub heartbeat_interval: Option<Duration>,
+    pub extended_heartbeat_interval: Option<Duration>,
+    pub debug_logging_enabled: bool,
+    pub session_id: Option<String>,
+    pub parent_session_id: Option<String>,
+    pub root_session_id: Option<String>,
+}
+
+impl SidecarTelemetryConfig {
+    /// Applies every option to `builder`.
+    pub fn apply_to(&self, builder: &mut TelemetryWorkerBuilder) {
+        builder
+            .set_debug_logging_enabled(self.debug_logging_enabled)
+            .set_session_id(self.session_id.clone())
+            .set_parent_session_id(self.parent_session_id.clone())
+            .set_root_session_id(self.root_session_id.clone());
+        if let Some(interval) = self.heartbeat_interval {
+            builder.set_heartbeat_interval(interval);
+        }
+        if let Some(interval) = self.extended_heartbeat_interval {
+            builder.set_extended_heartbeat_interval(interval);
+        }
+        // Errors are ignored on purpose: a sidecar that cannot configure telemetry must not
+        // bring down other functionality; the worker then simply has no endpoint.
+        let Some(url) = &self.url else {
+            return;
+        };
+        builder
+            .set_direct_submission_enabled(self.direct_submission_enabled)
+            .ok();
+        builder
+            .set_endpoint(TelemetryEndpoint {
+                api_key: self.api_key.clone(),
+                test_token: self.test_token.as_deref().map(str::to_owned),
+                timeout_ms: self.timeout_ms,
+                use_system_resolver: self.use_system_resolver,
+                ..Default::default()
+            })
+            .ok();
+        builder.set_endpoint_uri(url.clone()).ok();
+    }
+}
+
 impl TelemetryCachedClient {
     fn new(
         service: &str,
         env: &str,
         instance_id: &InstanceId,
         runtime_meta: &RuntimeMetadata,
-        get_config: impl FnOnce() -> Config,
+        get_config: impl FnOnce() -> SidecarTelemetryConfig,
         process_tags: Vec<Tag>,
     ) -> Self {
         let mut builder = TelemetryWorkerBuilder::new_fetch_host(
@@ -444,18 +499,18 @@ impl TelemetryCachedClient {
             runtime_meta.tracer_version.to_string(),
         );
 
-        builder.runtime_id = Some(instance_id.runtime_id.clone());
-
-        builder.application.env = Some(env.to_string());
-        builder.application.process_tags = (!process_tags.is_empty()).then(|| {
-            process_tags
-                .iter()
-                .map(|tag| tag.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        });
+        builder
+            .set_runtime_id(Some(instance_id.runtime_id.clone()))
+            .set_env(Some(env.to_string()))
+            .set_process_tags((!process_tags.is_empty()).then(|| {
+                process_tags
+                    .iter()
+                    .map(|tag| tag.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            }));
         let config = get_config();
-        builder.config = config.clone();
+        config.apply_to(&mut builder);
 
         let (handle, _join) = builder.spawn();
         info!("spawned telemetry worker {config:?}");
@@ -725,7 +780,7 @@ impl TelemetryCachedClientSet {
         process_tags: Vec<Tag>,
     ) -> Arc<Mutex<Option<TelemetryCachedClient>>>
     where
-        F: FnOnce() -> Config,
+        F: FnOnce() -> SidecarTelemetryConfig,
     {
         if let Some(client) = self.get_existing_client(service, env) {
             return client;
@@ -898,12 +953,10 @@ mod tests {
     async fn client_start_precedes_immediate_stop() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("telemetry.json");
-        let mut config = Config::default();
-        config
-            .set_endpoint_uri(
-                libdd_common::parse_uri(&format!("file://{}", path.display())).unwrap(),
-            )
-            .unwrap();
+        let config = SidecarTelemetryConfig {
+            url: Some(libdd_common::parse_uri(&format!("file://{}", path.display())).unwrap()),
+            ..Default::default()
+        };
         let client = TelemetryCachedClient::new(
             &format!("telemetry-start-stop-{}", std::process::id()),
             "test",
@@ -960,7 +1013,7 @@ mod tests {
             "test",
             &InstanceId::new("session", "runtime"),
             &RuntimeMetadata::new("php", "8", "test"),
-            Config::default,
+            SidecarTelemetryConfig::default,
             vec![],
         );
         let (changed, bytes) = reader.read();
@@ -996,7 +1049,7 @@ mod tests {
                             || {
                                 creations.fetch_add(1, Ordering::Relaxed);
                                 std::thread::sleep(Duration::from_millis(20));
-                                Config::default()
+                                SidecarTelemetryConfig::default()
                             },
                             vec![],
                         )

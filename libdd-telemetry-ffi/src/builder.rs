@@ -46,7 +46,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_instantiate(
             tracer_version.to_utf8_lossy().into_owned(),
         );
         // Default agent endpoint; override through the endpoint/config setters
-        builder.config = libdd_telemetry::config::Config::with_default_agent();
+        builder.set_default_agent_endpoint();
 
         let new = Box::new(builder);
         out_builder.as_ptr().write(new);
@@ -74,7 +74,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_instantiate_with_hostname(
             tracer_version.to_utf8_lossy().into_owned(),
         );
         // Default agent endpoint; override through the endpoint/config setters
-        builder.config = libdd_telemetry::config::Config::with_default_agent();
+        builder.set_default_agent_endpoint();
 
         let new = Box::new(builder);
         out_builder.as_ptr().write(new);
@@ -88,7 +88,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_native_deps(
     builder: &mut TelemetryWorkerBuilder,
     include_native_deps: bool,
 ) -> MaybeError {
-    builder.native_deps = include_native_deps;
+    builder.set_native_deps(include_native_deps);
     MaybeError::None
 }
 
@@ -98,7 +98,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_rust_shared_lib_deps(
     builder: &mut TelemetryWorkerBuilder,
     include_rust_shared_lib_deps: bool,
 ) -> MaybeError {
-    builder.rust_shared_lib_deps = include_rust_shared_lib_deps;
+    builder.set_rust_shared_lib_deps(include_rust_shared_lib_deps);
     MaybeError::None
 }
 
@@ -110,11 +110,11 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_heartbeat_interval_ms(
     interval_ms: u64,
 ) -> MaybeError {
     let interval = if interval_ms == 0 {
-        config::Config::default().telemetry_heartbeat_interval
+        config::DEFAULT_HEARTBEAT_INTERVAL
     } else {
         std::time::Duration::from_millis(interval_ms)
     };
-    builder.config.set_heartbeat_interval(interval);
+    builder.set_heartbeat_interval(interval);
     MaybeError::None
 }
 
@@ -127,11 +127,11 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_extended_heartbeat_interval
     interval_ms: u64,
 ) -> MaybeError {
     let interval = if interval_ms == 0 {
-        config::Config::default().telemetry_extended_heartbeat_interval
+        config::DEFAULT_EXTENDED_HEARTBEAT_INTERVAL
     } else {
         std::time::Duration::from_millis(interval_ms)
     };
-    builder.config.set_extended_heartbeat_interval(interval);
+    builder.set_extended_heartbeat_interval(interval);
     MaybeError::None
 }
 
@@ -144,11 +144,11 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_endpoints_message_limit(
     limit: u32,
 ) -> MaybeError {
     let limit = if limit == 0 {
-        config::Config::default().endpoints_message_limit
+        config::DEFAULT_ENDPOINTS_MESSAGE_LIMIT
     } else {
         limit
     };
-    builder.config.set_endpoints_message_limit(limit);
+    builder.set_endpoints_message_limit(limit);
     MaybeError::None
 }
 
@@ -160,7 +160,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_direct_submission_enabled(
     builder: &mut TelemetryWorkerBuilder,
     enabled: bool,
 ) -> MaybeError {
-    try_c!(builder.config.set_direct_submission_enabled(enabled));
+    try_c!(builder.set_direct_submission_enabled(enabled));
     MaybeError::None
 }
 
@@ -182,7 +182,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_config(
         Some(config_id.to_utf8_lossy().into_owned())
     };
     let seq_id = seq_id.to_std();
-    builder.configurations.insert(data::Configuration {
+    builder.add_configuration(data::Configuration {
         name,
         value: Some(value),
         origin,
@@ -221,7 +221,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_run_metric_logs(
     out_handle: NonNull<Box<TelemetryWorkerHandle>>,
 ) -> MaybeError {
     unsafe {
-        builder.flavor = TelemetryWorkerFlavor::MetricsLogs;
+        builder.set_flavor(TelemetryWorkerFlavor::MetricsLogs);
         out_handle
             .as_ptr()
             .write(Box::new(crate::try_c!(builder.run::<NativeCapabilities>())));
@@ -271,11 +271,7 @@ fn set_builder_endpoint(
     telemetry_builder: &mut TelemetryWorkerBuilder,
     endpoint: TelemetryEndpoint,
 ) -> ffi::MaybeError {
-    try_c!(
-        telemetry_builder
-            .config
-            .set_endpoint(endpoint.into_config())
-    );
+    try_c!(telemetry_builder.set_endpoint(endpoint.into_config()));
     ffi::MaybeError::None
 }
 
@@ -398,14 +394,8 @@ mod tests {
                 MaybeError::None
             ));
         }
-        assert_eq!(
-            b.config.telemetry_heartbeat_interval,
-            Duration::from_millis(1500)
-        );
-        assert_eq!(
-            b.config.telemetry_extended_heartbeat_interval,
-            Duration::from_millis(2500)
-        );
+        assert_eq!(b.heartbeat_interval(), Duration::from_millis(1500));
+        assert_eq!(b.extended_heartbeat_interval(), Duration::from_millis(2500));
         {
             assert!(matches!(
                 unsafe { ddog_telemetry_builder_with_heartbeat_interval_ms(&mut b, 0) },
@@ -416,14 +406,11 @@ mod tests {
                 MaybeError::None
             ));
         }
-        let default = config::Config::default();
+
+        assert_eq!(b.heartbeat_interval(), config::DEFAULT_HEARTBEAT_INTERVAL);
         assert_eq!(
-            b.config.telemetry_heartbeat_interval,
-            default.telemetry_heartbeat_interval
-        );
-        assert_eq!(
-            b.config.telemetry_extended_heartbeat_interval,
-            default.telemetry_extended_heartbeat_interval
+            b.extended_heartbeat_interval(),
+            config::DEFAULT_EXTENDED_HEARTBEAT_INTERVAL
         );
     }
 
@@ -434,34 +421,32 @@ mod tests {
             unsafe { ddog_telemetry_builder_with_endpoints_message_limit(&mut b, 7) },
             MaybeError::None
         ));
-        assert_eq!(b.config.endpoints_message_limit, 7);
+        assert_eq!(b.endpoints_message_limit(), 7);
         assert!(matches!(
             unsafe { ddog_telemetry_builder_with_endpoints_message_limit(&mut b, 0) },
             MaybeError::None
         ));
         assert_eq!(
-            b.config.endpoints_message_limit,
-            config::Config::default().endpoints_message_limit
+            b.endpoints_message_limit(),
+            config::DEFAULT_ENDPOINTS_MESSAGE_LIMIT
         );
     }
 
     #[test]
     fn direct_submission_rewrites_path() {
         let mut b = builder();
-        b.config
-            .set_endpoint(config::TelemetryEndpoint {
-                url: Some("https://example.org".to_owned()),
-                api_key: Some("key".to_owned()),
-                ..Default::default()
-            })
-            .unwrap();
-        let url = |b: &TelemetryWorkerBuilder| b.config.endpoint().unwrap().url.to_string();
+        b.set_endpoint(config::TelemetryEndpoint {
+            url: Some("https://example.org".to_owned()),
+            api_key: Some("key".to_owned()),
+            ..Default::default()
+        })
+        .unwrap();
+        let url = |b: &TelemetryWorkerBuilder| b.endpoint().unwrap().url.to_string();
         assert!(url(&b).contains("/telemetry/proxy/"));
         assert!(matches!(
             unsafe { ddog_telemetry_builder_with_direct_submission_enabled(&mut b, true) },
             MaybeError::None
         ));
-        assert!(b.config.direct_submission_enabled);
         assert!(!url(&b).contains("/telemetry/proxy/"));
     }
 }
