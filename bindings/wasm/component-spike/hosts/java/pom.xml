@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+
+Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+SPDX-License-Identifier: Apache-2.0
+
+Phase-0 Java spike (Maven). Prerequisite: endive-cm has no published
+releases. Build the companion repo from source into the local Maven
+repository first:
+
+    git clone https://github.com/roastedroot/endive-cm.git
+    cd endive-cm && mvn -q -DskipTests install
+
+Coordinates verified against endive-cm's poms on 2026-11-18: group
+run.endive.cm, version 999-SNAPSHOT, artifacts canonical-abi/parser/types/
+runtime/wasi-p2; endive itself is released as run.endive:runtime 1.2.0.
+
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0"
+         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+
+  <groupId>com.datadoghq.libdatadog</groupId>
+  <artifactId>component-spike</artifactId>
+  <version>0.1.0</version>
+  <packaging>jar</packaging>
+
+  <properties>
+    <maven.compiler.release>11</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <endive.version>1.2.0</endive.version>
+    <endive.cm.version>999-SNAPSHOT</endive.cm.version>
+  </properties>
+
+  <dependencies>
+    <!-- The untyped route Main.java drives: parse, instantiate, WASI host. -->
+    <dependency>
+      <groupId>run.endive.cm</groupId>
+      <artifactId>parser</artifactId>
+      <version>${endive.cm.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>run.endive.cm</groupId>
+      <artifactId>runtime</artifactId>
+      <version>${endive.cm.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>run.endive.cm</groupId>
+      <artifactId>canonical-abi</artifactId>
+      <version>${endive.cm.version}</version>
+    </dependency>
+    <dependency>
+      <groupId>run.endive.cm</groupId>
+      <artifactId>wasi-p2</artifactId>
+      <version>${endive.cm.version}</version>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <finalName>component-spike</finalName>
+    <plugins>
+      <plugin>
+        <groupId>org.apache.maven.plugins</groupId>
+        <artifactId>maven-compiler-plugin</artifactId>
+        <version>3.16.0</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>

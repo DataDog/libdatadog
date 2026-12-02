@@ -1,0 +1,11 @@
+{
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "spike": "node run.mjs"
+  },
+  "devDependencies": {
+    "@bytecodealliance/jco": "latest",
+    "@bytecodealliance/preview2-shim": "latest"
+  }
+}

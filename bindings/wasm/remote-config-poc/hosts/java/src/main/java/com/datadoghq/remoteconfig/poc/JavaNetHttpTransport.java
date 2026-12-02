@@ -114,6 +114,8 @@ public final class JavaNetHttpTransport implements HttpTransport {
 
     @Override
     public void onComplete() {
+      // The delegate's body future only completes through its own onComplete; without
+      // this the combined body future never resolves and the poll loop waits forever.
       limit.complete(null);
       delegate.onComplete();
     }

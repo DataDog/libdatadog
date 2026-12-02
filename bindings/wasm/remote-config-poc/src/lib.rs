@@ -25,7 +25,7 @@ use std::task::{Context as TaskContext, Poll};
 
 type Fetcher = SingleChangesFetcher<SimpleFileStorage, host::Host>;
 type FetcherSlot = Rc<RefCell<Option<FetcherState>>>;
-type PollFuture = Pin<Box<dyn Future<Output = Result<Vec<ChangeRecord>>>>>;
+type PollFuture = Pin<Box<dyn Future<Output = Result<Vec<ChangeOut>>>>>;
 const MAX_BUFFER: usize = 16 * 1024 * 1024;
 const MAX_BUFFERS: usize = 32 * 1024 * 1024;
 
@@ -58,13 +58,18 @@ struct Options {
     capabilities: Vec<RemoteConfigCapabilities>,
 }
 
-/// Internal change record: contents are raw bytes; they attach to guest buffers when the
-/// outcome crosses the wire at rc_result time.
-struct ChangeRecord {
-    kind: &'static str,
+/// Internal change record: contents are raw bytes and the version is the upstream u64. The
+/// scalar ABI formats the version as decimal text and attaches contents to guest buffers when
+/// the outcome crosses the wire at rc_result time; the Component Model ABI uses both natively.
+enum ChangeOut {
+    Add(ChangedFileOut),
+    Update(ChangedFileOut),
+    Remove(ChangedFileOut),
+}
+
+struct ChangedFileOut {
     path: String,
-    // Decimal text preserves all u64 versions in JavaScript as well as C#.
-    version: String,
+    version: u64,
     contents: Option<Vec<u8>>,
 }
 
@@ -95,7 +100,7 @@ struct Acknowledgement {
 }
 
 enum Outcome {
-    Success { changes: Vec<ChangeRecord> },
+    Success { changes: Vec<ChangeOut> },
     Error { error: String },
 }
 
@@ -108,11 +113,17 @@ impl Outcome {
                 changes: changes
                     .into_iter()
                     .map(|change| {
+                        let (kind, file) = match change {
+                            ChangeOut::Add(file) => ("add", file),
+                            ChangeOut::Update(file) => ("update", file),
+                            ChangeOut::Remove(file) => ("remove", file),
+                        };
                         Ok(ChangeRecordWire {
-                            kind: change.kind,
-                            path: change.path,
-                            version: change.version,
-                            contents: change.contents.map(&mut *attach).transpose()?,
+                            kind,
+                            path: file.path,
+                            // Decimal text preserves all u64 versions in JavaScript as well as C#.
+                            version: file.version.to_string(),
+                            contents: file.contents.map(&mut *attach).transpose()?,
                         })
                     })
                     .collect::<Result<_>>()?,
@@ -262,19 +273,22 @@ impl Client {
             let changes = fetcher.fetch_changes::<Vec<u8>>().await?;
             Ok(changes
                 .into_iter()
-                .map(|change| {
-                    let (kind, file, removed) = match change {
-                        Change::Add(file) => ("add", file, false),
-                        Change::Update(file, _) => ("update", file, false),
-                        Change::Remove(file) => ("remove", file, true),
-                    };
-                    let contents = (!removed).then(|| file.contents().as_slice().to_vec());
-                    ChangeRecord {
-                        kind,
+                .map(|change| match change {
+                    Change::Add(file) => ChangeOut::Add(ChangedFileOut {
                         path: file.path().to_string(),
-                        version: file.version().to_string(),
-                        contents,
-                    }
+                        version: file.version(),
+                        contents: Some(file.contents().as_slice().to_vec()),
+                    }),
+                    Change::Update(file, _) => ChangeOut::Update(ChangedFileOut {
+                        path: file.path().to_string(),
+                        version: file.version(),
+                        contents: Some(file.contents().as_slice().to_vec()),
+                    }),
+                    Change::Remove(file) => ChangeOut::Remove(ChangedFileOut {
+                        path: file.path().to_string(),
+                        version: file.version(),
+                        contents: None,
+                    }),
                 })
                 .collect())
         }));
@@ -300,24 +314,18 @@ impl Client {
         }
     }
 
-    fn ack(&mut self, acknowledgement: Acknowledgement) -> Result<()> {
+    fn ack(&mut self, path: String, state: ConfigApplyState) -> Result<()> {
         ensure!(
             self.pending.is_none(),
             "cannot acknowledge during an active poll"
         );
-        let state = match acknowledgement.state {
-            1 => ConfigApplyState::Unacknowledged,
-            2 => ConfigApplyState::Acknowledged,
-            3 => ConfigApplyState::Error(acknowledgement.error),
-            _ => bail!("invalid apply state"),
-        };
         let slot = self.slot.borrow();
         let Some(FetcherState::Ready(fetcher)) = slot.as_ref() else {
             bail!("client is not initialized")
         };
         fetcher
             .fetcher
-            .set_config_state(&RemoteConfigPath::parse(&acknowledgement.path)?, state);
+            .set_config_state(&RemoteConfigPath::parse(&path)?, state);
         Ok(())
     }
 }
@@ -542,8 +550,14 @@ mod api {
 
     pub fn rc_ack(client: i32, acknowledgement: i32) -> i32 {
         entry(|registry| {
-            let acknowledgement = registry.decode(acknowledgement)?;
-            registry.client(client)?.ack(acknowledgement)?;
+            let acknowledgement = registry.decode::<Acknowledgement>(acknowledgement)?;
+            let state = match acknowledgement.state {
+                1 => ConfigApplyState::Unacknowledged,
+                2 => ConfigApplyState::Acknowledged,
+                3 => ConfigApplyState::Error(acknowledgement.error),
+                _ => bail!("invalid apply state"),
+            };
+            registry.client(client)?.ack(acknowledgement.path, state)?;
             Ok(0)
         })
     }
@@ -568,5 +582,259 @@ mod api {
                 .context("invalid or closed client")?;
             Ok(0)
         })
+    }
+}
+
+/// Component Model export surface: the `datadog:remote-config/client` interface from
+/// `wit/remote-config.wit`. Compiled for wasm32-wasip2 with the `component` feature. The
+/// scalar ABI above stays the interface of the wasm32-wasip1 reactor until the hosts migrate.
+#[cfg(feature = "component")]
+mod component {
+    use super::*;
+
+    mod bindings {
+        use super::ComponentApi;
+        wit_bindgen::generate!({
+            path: "wit",
+            with: {
+                "wasi:random/random@0.2.0": generate,
+                "wasi:clocks/monotonic-clock@0.2.0": generate,
+                "wasi:io/poll@0.2.0": generate,
+            },
+        });
+        export!(ComponentApi);
+    }
+
+    use bindings::exports::datadog::remote_config::client as wit;
+
+    /// Guest-side failure classification for one component call.
+    enum GuestError {
+        Options(String),
+        Handle,
+        Protocol(String),
+    }
+
+    fn to_wit(error: GuestError) -> wit::RcError {
+        match error {
+            GuestError::Options(detail) => wit::RcError::InvalidOptions(detail),
+            GuestError::Handle => wit::RcError::InvalidHandle,
+            GuestError::Protocol(detail) => wit::RcError::Protocol(detail),
+        }
+    }
+
+    /// Runs one component call to completion. A guest panic aborts the whole host call (the
+    /// crate builds with panic=abort), so there is no containment to do here; every failure
+    /// the operation reports is classified into a typed RcError.
+    fn contained<T>(operation: impl FnOnce() -> Result<T, GuestError>) -> Result<T, wit::RcError> {
+        operation().map_err(to_wit)
+    }
+
+    fn op_id(id: i32) -> Result<u32, GuestError> {
+        u32::try_from(id).map_err(|_| GuestError::Protocol("operation id out of range".into()))
+    }
+
+    /// Runs one operation against a live client; a missing handle is InvalidHandle and
+    /// everything else the operation reports is a protocol error with detail.
+    fn with_client<T>(
+        handle: u32,
+        operation: impl FnOnce(&mut Client) -> anyhow::Result<T>,
+    ) -> Result<T, GuestError> {
+        let key = i32::try_from(handle).map_err(|_| GuestError::Handle)?;
+        REGISTRY.with_borrow_mut(|registry| {
+            let client = registry.clients.get_mut(&key).ok_or(GuestError::Handle)?;
+            operation(client).map_err(|error| GuestError::Protocol(format!("{error:#}")))
+        })
+    }
+
+    fn wit_headers(headers: Vec<(String, String)>) -> Vec<wit::Header> {
+        headers
+            .into_iter()
+            .map(|(name, value)| wit::Header { name, value })
+            .collect()
+    }
+
+    fn wit_event(event: host::Event) -> Result<wit::HostEvent, GuestError> {
+        match event {
+            host::Event::Http {
+                id,
+                method,
+                url,
+                headers,
+                body,
+            } => Ok(wit::HostEvent::Http(wit::HttpEvent {
+                id: op_id(id)?,
+                request: wit::HttpRequest {
+                    method,
+                    url,
+                    headers: wit_headers(headers),
+                    body: body.to_vec(),
+                },
+            })),
+            host::Event::Sleep { id, milliseconds } => Ok(wit::HostEvent::Sleep(wit::SleepEvent {
+                id: op_id(id)?,
+                milliseconds,
+            })),
+            host::Event::Cancel { id } => Ok(wit::HostEvent::Cancel(op_id(id)?)),
+        }
+    }
+
+    fn wit_change(change: ChangeOut) -> wit::Change {
+        let file = |out: ChangedFileOut| wit::ChangedFile {
+            path: out.path,
+            version: out.version,
+            contents: out.contents,
+        };
+        match change {
+            ChangeOut::Add(out) => wit::Change::Add(file(out)),
+            ChangeOut::Update(out) => wit::Change::Update(file(out)),
+            ChangeOut::Remove(out) => wit::Change::Remove(file(out)),
+        }
+    }
+
+    fn wit_outcome(outcome: Outcome) -> wit::PollOutcome {
+        match outcome {
+            Outcome::Success { changes } => {
+                wit::PollOutcome::Ok(changes.into_iter().map(wit_change).collect())
+            }
+            Outcome::Error { error } => wit::PollOutcome::Error(error),
+        }
+    }
+
+    /// Validates capability names against the upstream #[non_exhaustive] enum, which travels
+    /// as SCREAMING_SNAKE_CASE text exactly as the scalar ABI's JSON does.
+    fn internal_options(options: wit::Options) -> Result<Options, GuestError> {
+        let capabilities = options
+            .capabilities
+            .iter()
+            .map(|name| {
+                serde_json::from_str::<RemoteConfigCapabilities>(name)
+                    .map_err(|_| GuestError::Options(format!("invalid capability {name}")))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(Options {
+            client_id: options.client_id,
+            runtime_id: options.runtime_id,
+            service: options.service,
+            env: options.env,
+            app_version: options.app_version,
+            language: options.language,
+            tracer_version: options.tracer_version,
+            url: options.url,
+            timeout_ms: options.timeout_ms,
+            api_key: options.api_key,
+            hostname: options.hostname,
+            config_root: options.config_root,
+            director_root: options.director_root,
+            tags: options.tags,
+            process_tags: options.process_tags,
+            products: options.products,
+            capabilities,
+        })
+    }
+
+    pub struct ComponentApi;
+
+    impl wit::Guest for ComponentApi {
+        fn create(options: wit::Options) -> Result<u32, wit::RcError> {
+            contained(|| {
+                let internal = internal_options(options)?;
+                REGISTRY.with_borrow_mut(|registry| {
+                    let client = Client::new(internal)
+                        .map_err(|error| GuestError::Options(format!("{error:#}")))?;
+                    let id = registry
+                        .id()
+                        .map_err(|error| GuestError::Protocol(format!("{error:#}")))?;
+                    registry.clients.insert(id, client);
+                    op_id(id)
+                })
+            })
+        }
+
+        fn poll(handle: u32) -> Result<(), wit::RcError> {
+            contained(|| with_client(handle, |client| client.start()))
+        }
+
+        fn events(handle: u32) -> Result<Vec<wit::HostEvent>, wit::RcError> {
+            contained(|| {
+                let events = with_client(handle, |client| client.host.events())?;
+                events.into_iter().map(wit_event).collect()
+            })
+        }
+
+        fn complete(
+            handle: u32,
+            operation: u32,
+            completion: wit::Completion,
+        ) -> Result<(), wit::RcError> {
+            contained(|| {
+                let operation = i32::try_from(operation)
+                    .map_err(|_| GuestError::Protocol("operation id out of range".into()))?;
+                let reply = match completion {
+                    wit::Completion::Http(reply) => {
+                        let body = reply.body.unwrap_or_default();
+                        if body.len() > MAX_BUFFER {
+                            return Err(GuestError::Protocol("reply body exceeds 16 MiB".into()));
+                        }
+                        host::ResolvedReply::http(
+                            reply.status,
+                            reply
+                                .headers
+                                .into_iter()
+                                .map(|header| (header.name, header.value))
+                                .collect(),
+                            bytes::Bytes::from(body),
+                            reply.error,
+                        )
+                    }
+                    wit::Completion::Timer => host::ResolvedReply::timer(),
+                };
+                with_client(handle, |client| {
+                    client.host.complete(operation, reply)?;
+                    client.drive();
+                    Ok(())
+                })
+            })
+        }
+
+        fn outcome(handle: u32) -> Result<Option<wit::PollOutcome>, wit::RcError> {
+            contained(|| {
+                let outcome = with_client(handle, |client| Ok(client.outcome.take()))?;
+                Ok(outcome.map(wit_outcome))
+            })
+        }
+
+        fn ack(handle: u32, acknowledgement: wit::Acknowledgement) -> Result<(), wit::RcError> {
+            contained(|| {
+                let state = match acknowledgement.state {
+                    wit::ApplyState::Unacknowledged => ConfigApplyState::Unacknowledged,
+                    wit::ApplyState::Acknowledged => ConfigApplyState::Acknowledged,
+                    wit::ApplyState::Fail(error) => ConfigApplyState::Error(error),
+                };
+                with_client(handle, |client| client.ack(acknowledgement.path, state))
+            })
+        }
+
+        fn cancel(handle: u32) -> Result<(), wit::RcError> {
+            contained(|| {
+                with_client(handle, |client| {
+                    anyhow::ensure!(client.pending.is_some(), "no active poll");
+                    client.pending = None;
+                    client.outcome = Some(Outcome::Error {
+                        error: "cancelled".into(),
+                    });
+                    Ok(())
+                })
+            })
+        }
+
+        fn close(handle: u32) -> Result<(), wit::RcError> {
+            contained(|| {
+                let key = i32::try_from(handle).map_err(|_| GuestError::Handle)?;
+                REGISTRY.with_borrow_mut(|registry| {
+                    registry.clients.remove(&key).ok_or(GuestError::Handle)?;
+                    Ok(())
+                })
+            })
+        }
     }
 }

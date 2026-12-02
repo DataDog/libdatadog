@@ -101,6 +101,35 @@ pub struct ResolvedReply {
     error: Option<String>,
 }
 
+#[cfg(feature = "component")]
+impl ResolvedReply {
+    /// A timer completion. Sleep operations carry no reply data.
+    pub fn timer() -> Self {
+        ResolvedReply {
+            status: None,
+            headers: Vec::new(),
+            body: Bytes::new(),
+            error: None,
+        }
+    }
+
+    /// Builds an HTTP reply directly from typed Component Model values, with no registry and
+    /// no wire conversion.
+    pub fn http(
+        status: Option<u16>,
+        headers: Vec<(String, String)>,
+        body: Bytes,
+        error: Option<String>,
+    ) -> Self {
+        ResolvedReply {
+            status,
+            headers,
+            body,
+            error,
+        }
+    }
+}
+
 impl ReplyWire {
     /// Takes the referenced body buffer out of the registry through `take` (the
     /// `Registry::take_buffer` call). The guest owns the buffer from `rc_complete` entry on.

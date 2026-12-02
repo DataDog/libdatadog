@@ -1,0 +1,207 @@
+// Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+// WIT definitions for the libdatadog remote-configuration WASM guest.
+// This replaces the v2 scalar ABI (abi.json + scripts/generate.mjs + the
+// JSON envelopes with base64/raw buffer ids). The guest keeps the inverted
+// event protocol: the host drives every poll from outside, and guest calls
+// never overlap.
+//
+// Deliberate scope decisions, mirroring the phase-0 spike findings:
+//   - No async functions: wasmtime-dotnet has no component API yet and
+//     endive-cm excludes async from its conformance corpus.
+//   - No WIT resources: incomplete in wasmtime-dotnet, unproven in endive-cm.
+//     Clients keep integer handles.
+//   - Capabilities and products stay string lists. RemoteConfigCapabilities
+//     is #[non_exhaustive] upstream and grows often, so a closed WIT enum
+//     would force a world-version bump on every upstream addition. The guest
+//     validates both, matching the current JSON behavior.
+//   - Bodies and config contents are list<u8> in both directions; the
+//     base64 and raw-buffer-id indirections are gone, replaced by the
+//     canonical ABI.
+//
+// Mapping from the v2 scalar ABI:
+//   rc_create -> create, rc_poll -> poll, rc_events -> events,
+//   rc_complete -> complete, rc_result -> outcome, rc_ack -> ack,
+//   rc_cancel -> cancel, rc_close -> close. The memory plumbing
+//   (rc_alloc, rc_buffer_ptr, rc_buffer_len, rc_free) and the error and
+//   version probes (rc_error, rc_version) are deleted: the canonical ABI
+//   replaces the first five, typed results replace rc_error, and the
+//   interface identity datadog:remote-config/client@0.1.0 replaces the
+//   version number.
+//
+// Field naming: kebab-case here, camelCase in generated JavaScript,
+// snake_case in generated Rust, exact WIT labels in endive-cm's untyped
+// values.
+
+package datadog:remote-config@0.1.0;
+
+interface client {
+
+    /// One HTTP header. A record, not a tuple, because tuple support across
+    /// the three host bindgens (jco, wasmtime-dotnet, endive-cm) is uneven.
+    record header {
+        name: string,
+        value: string,
+    }
+
+    /// An HTTP operation the guest wants performed. The host owns transport
+    /// and policy; the guest only sees method, url, headers, and bytes.
+    record http-request {
+        method: string,
+        url: string,
+        headers: list<header>,
+        body: list<u8>,
+    }
+
+    /// The reply to an HTTP operation. A network failure fills error and
+    /// leaves status unset; a transport reply fills status.
+    record http-reply {
+        status: option<u16>,
+        headers: list<header>,
+        body: option<list<u8>>,
+        error: option<string>,
+    }
+
+    /// What the host hands back for one operation id. Sleep operations
+    /// complete with the timer arm and carry no data.
+    variant completion {
+        http(http-reply),
+        timer,
+    }
+
+    /// An HTTP operation the guest wants performed, with its operation id.
+    record http-event {
+        id: u32,
+        request: http-request,
+    }
+
+    /// A timer the guest wants armed, with its operation id.
+    record sleep-event {
+        id: u32,
+        milliseconds: u64,
+    }
+
+    /// Work the guest asks the host to perform during a poll. Ids are
+    /// allocated by the guest, unique per client lifetime, and rejected on
+    /// late or duplicate completion. The cancel case tells the host to abort
+    /// a previously emitted operation, because the guest side dropped it.
+    variant host-event {
+        http(http-event),
+        sleep(sleep-event),
+        cancel(u32),
+    }
+
+    /// Client creation options. Field parity with the current camelCase JSON
+    /// options; supplying api-key selects agentless mode, whose extra fields
+    /// (hostname, config-root, director-root) are then required and are
+    /// rejected otherwise, exactly as today.
+    record options {
+        client-id: string,
+        runtime-id: string,
+        service: string,
+        env: string,
+        app-version: string,
+        language: string,
+        tracer-version: string,
+        url: string,
+        timeout-ms: u64,
+        api-key: option<string>,
+        hostname: option<string>,
+        config-root: option<string>,
+        director-root: option<string>,
+        tags: list<string>,
+        process-tags: list<string>,
+        /// RemoteConfigProduct names, validated by the guest.
+        products: list<string>,
+        /// RemoteConfigCapabilities names (SCREAMING_SNAKE_CASE), validated by
+        /// the guest against the upstream #[non_exhaustive] enum.
+        capabilities: list<string>,
+    }
+
+    /// An acknowledgement state for one config path.
+    variant apply-state {
+        unacknowledged,
+        acknowledged,
+        fail(string),
+    }
+
+    record acknowledgement {
+        path: string,
+        state: apply-state,
+    }
+
+    /// One delivered file. Contents are present for add and update and absent
+    /// for remove.
+    record changed-file {
+        path: string,
+        /// Config version, a u64 upstream. The old decimal-string hack existed
+        /// only for the scalar ABI; the canonical ABI carries u64 into
+        /// bigint/BigInteger/ulong on the hosts.
+        version: u64,
+        contents: option<list<u8>>,
+    }
+
+    variant change {
+        add(changed-file),
+        update(changed-file),
+        remove(changed-file),
+    }
+
+    /// The result of one poll, replacing the JSON outcome envelope.
+    variant poll-outcome {
+        ok(list<change>),
+        error(string),
+    }
+
+    /// Typed failure surface for every call, replacing the -1 sentinel and
+    /// the rc_error buffer. invalid-options carries the validation detail;
+    /// protocol covers busy clients, late or duplicate completions, and
+    /// acknowledgement during an active poll, with the detail string.
+    variant rc-error {
+        invalid-options(string),
+        invalid-handle,
+        protocol(string),
+    }
+
+    /// Creates a guest client. Returns its handle, allocated from 1.
+    create: func(options: options) -> result<u32, rc-error>;
+
+    /// Starts one poll. The host then drains events until outcome reports a
+    /// result. Polling while a previous result is unread, or while a poll is
+    /// active, is a protocol error.
+    poll: func(handle: u32) -> result<_, rc-error>;
+
+    /// Takes the host operations emitted since the last call. Each event's
+    /// id is completed exactly once through complete.
+    events: func(handle: u32) -> result<list<host-event>, rc-error>;
+
+    /// Completes one operation. Late and duplicate completions are protocol
+    /// errors. The completion kind is not checked against the emitted
+    /// event's kind — the same gap as the scalar ABI — so a mismatched
+    /// completion is accepted and surfaces later as a transport error
+    /// carried by the poll outcome.
+    complete: func(handle: u32, operation: u32, completion: completion) -> result<_, rc-error>;
+
+    /// The outcome of the current poll, or none while the poll is still
+    /// waiting on host operations. Reading it consumes it.
+    outcome: func(handle: u32) -> result<option<poll-outcome>, rc-error>;
+
+    /// Reports the application state for one config path. Acknowledging
+    /// during an active poll is a protocol error.
+    ack: func(handle: u32, acknowledgement: acknowledgement) -> result<_, rc-error>;
+
+    /// Cancels the active poll. The next outcome reports it as an error, and
+    /// the client can poll again.
+    cancel: func(handle: u32) -> result<_, rc-error>;
+
+    /// Disposes the client and its state. Buffers no longer cross: values
+    /// are transferred by value, so close has no buffer-budget semantics.
+    close: func(handle: u32) -> result<_, rc-error>;
+}
+
+world remote-config {
+    import wasi:random/random@0.2.0;
+    import wasi:clocks/monotonic-clock@0.2.0;
+    export client;
+}

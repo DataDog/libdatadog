@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/ -->
+  <!-- SPDX-License-Identifier: Apache-2.0 -->
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AssemblyName>Spike</AssemblyName>
+  </PropertyGroup>
+
+  <!-- SPIKE NOTE: as of Wasmtime 50.0.1 the component-model API in Program.cs
+       is NOT part of the released NuGet. It lives on the experimental component
+       branch tracked by https://github.com/bytecodealliance/wasmtime-dotnet/issues/324.
+       Build that branch locally and replace the PackageReference with a
+       ProjectReference, e.g.:
+
+       <ProjectReference Include="/path/to/wasmtime-dotnet/src/Wasmtime/Wasmtime.csproj" />
+
+       Record the exact commit that worked in the spike README. -->
+  <ItemGroup>
+    <PackageReference Include="Wasmtime" Version="50.0.1" />
+  </ItemGroup>
+
+</Project>

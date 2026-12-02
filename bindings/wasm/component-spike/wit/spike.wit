@@ -1,0 +1,35 @@
+// Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+// Phase-0 spike world. Mirrors the shapes the remote-config component needs:
+// records in, variants out, list<u8> both directions, and WASI 0.2 imports for
+// clocks and randomness (the PoC reactor's only WASI use).
+package datadog:spike@0.1.0;
+
+interface probe {
+    record request {
+        label: string,
+        body: list<u8>,
+    }
+
+    variant outcome {
+        ok(list<u8>),
+        error(string),
+    }
+
+    /// Concatenates the label bytes and the body. An empty label takes the
+    /// error arm so every host proves variant error handling too.
+    round-trip: func(request: request) -> outcome;
+
+    /// Proves the wasi:random import is linked and produces non-degenerate output.
+    entropy: func(length: u32) -> list<u8>;
+
+    /// Proves the wasi:clocks import is linked.
+    clock: func() -> u64;
+}
+
+world spike {
+    import wasi:random/random@0.2.0;
+    import wasi:clocks/monotonic-clock@0.2.0;
+    export probe;
+}

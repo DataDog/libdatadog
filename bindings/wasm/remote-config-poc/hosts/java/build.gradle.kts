@@ -29,10 +29,31 @@ val aotClasses = layout.buildDirectory.dir("generated/aot/classes")
 val aotWasmDir = layout.buildDirectory.dir("generated/aot/wasm")
 
 dependencies {
-    implementation("run.endive:runtime:1.2.0")
-    implementation("run.endive:wasi:1.2.0")
+    // Endive 1.3.0 baseline: the same runtime version the Typewire Component Model route
+    // (io.roastedroot:typewire-* 0.0.1, which declares endive 1.2.0 and tracks the 1.3.0 bump
+    // in typewire PR #101) will share on one classpath. Bump verified against the scalar
+    // AOT host and the conformance suite.
+    implementation("run.endive:runtime:1.3.0")
+    implementation("run.endive:wasi:1.3.0")
+
+    // Component Model route (verification baseline): generated host bindings for the
+    // datadog:remote-config@0.1.0 WIT world, plus the Typewire runtime they compile against.
+    // Gradle resolves endive to the 1.3.0 pin above (typewire 0.0.1 declares 1.2.0), so one
+    // classpath carries both the scalar AOT engine and the component bindings.
+    implementation("io.roastedroot:typewire-runtime:0.0.1")
+    annotationProcessor("io.roastedroot:typewire-bindgen-processor:0.0.1")
+
     implementation("org.json:json:20250517")
-    endiveCompilerCli("run.endive:build-time-compiler-cli-experimental:1.2.0")
+    endiveCompilerCli("run.endive:build-time-compiler-cli-experimental:1.3.0")
+}
+
+// The @Bindgen processor reads the WIT world from a wit/ resource on the class path; the
+// crate's wit/ tree (remote-config.wit plus the vendored WASI deps) is mirrored there before
+// compilation so the guest and the host bindings generate from one source of truth.
+val bindgenWit = layout.buildDirectory.dir("bindgen-wit")
+val copyWitForBindgen by tasks.registering(Copy::class) {
+    from(rootDir.resolve("../../wit"))
+    into(bindgenWit.map { it.dir("wit") })
 }
 
 sourceSets {
@@ -71,9 +92,11 @@ val aotCompile by tasks.registering(JavaExec::class) {
 }
 
 tasks.named<JavaCompile>("compileJava") {
-    dependsOn(aotCompile)
+    dependsOn(aotCompile, copyWitForBindgen)
     // The generated wrapper references the machine class constructor.
     classpath += files(aotClasses)
+    // The WIT resource for the @Bindgen processor (see copyWitForBindgen).
+    classpath += files(bindgenWit)
 }
 
 tasks.named("processResources") {

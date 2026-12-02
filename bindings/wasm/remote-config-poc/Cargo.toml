@@ -22,6 +22,14 @@ futures = { version = "0.3", default-features = false }
 http = { version = "1", default-features = false }
 serde = { version = "1", default-features = false }
 serde_json = { version = "1", default-features = false }
+# The guest-rust macro runtime ships as a default feature; the Component Model exports do
+# not compile without it, so this entry keeps default features on.
+wit-bindgen = "=0.63.0"
+
+[features]
+# Exports the datadog:remote-config/client Component Model interface for wasm32-wasip2
+# builds. Without it the crate is the wasm32-wasip1 scalar-ABI reactor the current hosts load.
+component = ["dep:wit-bindgen"]
 
 [dependencies]
 anyhow = { workspace = true, features = ["std"] }
@@ -30,6 +38,7 @@ futures = { workspace = true, features = ["std", "async-await"] }
 http = { workspace = true, features = ["std"] }
 serde = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }
+wit-bindgen = { workspace = true, optional = true }
 libdd-capabilities = { path = "../../../libdd-capabilities" }
 libdd-common = { path = "../../../libdd-common", default-features = false, features = ["std"] }
 libdd-remote-config = { path = "../../../libdd-remote-config", default-features = false, features = ["client", "agentless"] }

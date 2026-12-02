@@ -15,14 +15,30 @@ const llvmBin = process.env.LLVM_BIN ?? (process.platform === 'darwin'
   : '')
 env.CC_wasm32_wasip1 ??= `${llvmBin}clang`
 env.AR_wasm32_wasip1 ??= `${llvmBin}llvm-ar`
+// The Component Model artifact builds for wasm32-wasip2 with the same LLVM tools, which the
+// TUF cryptography dependency needs to build ring for that target.
+env.CC_wasm32_wasip2 ??= `${llvmBin}clang`
+env.AR_wasm32_wasip2 ??= `${llvmBin}llvm-ar`
 const wasmOpt = process.env.WASM_OPT ?? 'wasm-opt'
 const optimizerVersion = execFileSync(wasmOpt, ['--version'], { encoding: 'utf8' }).trim()
 if (!/^wasm-opt version 133\b/.test(optimizerVersion)) throw new Error('Binaryen wasm-opt version 133 is required')
+const wasmTools = process.env.WASM_TOOLS ?? 'wasm-tools'
+const wasmToolsVersion = execFileSync(wasmTools, ['--version'], { encoding: 'utf8' }).trim()
+if (!/^wasm-tools 1\.258\.0\b/.test(wasmToolsVersion)) throw new Error('wasm-tools version 1.258.0 is required')
 execFileSync(process.execPath, ['scripts/generate.mjs'], { cwd: root, stdio: 'inherit' })
 execFileSync('rustup', ['run', toolchain, 'cargo', 'build', '--target', 'wasm32-wasip1', '--release', '--locked'], {
   cwd: root, env, stdio: 'inherit'
 })
-const metadata = JSON.parse(execFileSync('rustup', ['run', toolchain, 'cargo', 'metadata', '--locked', '--format-version', '1'], {
+// The Component Model artifact: wasm32-wasip2 emits a component directly (no adapter or
+// componentization step), exporting datadog:remote-config/client@0.1.0 behind the
+// `component` feature. No Binaryen pass: wasm-opt's component support is weaker than its
+// core-module support, and the release profile already optimizes for size.
+execFileSync('rustup', ['run', toolchain, 'cargo', 'build', '--target', 'wasm32-wasip2', '--release', '--locked', '--features', 'component'], {
+  cwd: root, env, stdio: 'inherit'
+})
+// Metadata resolves with the component feature so the license list covers the union of the
+// scalar (wasm32-wasip1) and Component Model (wasm32-wasip2) artifacts.
+const metadata = JSON.parse(execFileSync('rustup', ['run', toolchain, 'cargo', 'metadata', '--locked', '--format-version', '1', '--features', 'component'], {
   cwd: root, env, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024
 }))
 const licenses = metadata.packages.filter(entry => entry.source).map(entry =>
@@ -44,20 +60,41 @@ const javaArtifact = `${root}/artifacts/remote-config-java.wasm`
 execFileSync(wasmOpt, [source, '-O1', '--enable-mutable-globals',
   '--enable-nontrapping-float-to-int', '--enable-bulk-memory', '--enable-sign-ext',
   '--enable-reference-types', '--enable-multivalue', '--disable-gc', '-o', javaArtifact], { stdio: 'inherit' })
+const componentArtifact = `${root}/artifacts/remote-config.component.wasm`
+execFileSync('cp', [`${root}/target/wasm32-wasip2/release/libdd_remote_config_wasm_poc.wasm`, componentArtifact])
+// The import check: the component must export the client interface and import WASI only.
+// wasm-tools is required, not optional: the check is the gate on the component artifact.
+{
+  const componentWit = execFileSync(wasmTools, ['component', 'wit', componentArtifact], { encoding: 'utf8' })
+  if (!/^  export datadog:remote-config\/client@0\.1\.0;$/m.test(componentWit)) {
+    throw new Error('Component artifact does not export datadog:remote-config/client@0.1.0')
+  }
+  for (const match of componentWit.matchAll(/^  import (?!wasi:)(.+);$/gm)) {
+    throw new Error(`Component artifact imports ${match[1]}`)
+  }
+}
 const bytes = readFileSync(artifact)
+const componentBytes = readFileSync(componentArtifact)
 const manifest = {
   abiVersion: JSON.parse(readFileSync(`${root}/abi.json`)).version,
+  worldVersion: 'datadog:remote-config@0.1.0',
   sourceBase: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' }).trim(),
   target: 'wasm32-wasip1',
   rustToolchain: toolchain,
   optimizer: optimizerVersion,
   sha256: createHash('sha256').update(bytes).digest('hex'),
-  bytes: bytes.length
+  bytes: bytes.length,
+  component: {
+    target: 'wasm32-wasip2',
+    sha256: createHash('sha256').update(componentBytes).digest('hex'),
+    bytes: componentBytes.length
+  }
 }
 writeFileSync(`${root}/artifacts/manifest.json`, JSON.stringify(manifest, null, 2) + '\n')
 process.stdout.write(`Shared artifact: ${manifest.sha256} (${manifest.bytes} bytes)\n`)
 const javaBytes = readFileSync(javaArtifact)
 process.stdout.write(`Java AOT artifact: ${createHash('sha256').update(javaBytes).digest('hex')} (${javaBytes.length} bytes)\n`)
+process.stdout.write(`Component artifact: ${manifest.component.sha256} (${manifest.component.bytes} bytes)\n`)
 execFileSync('dotnet', ['build', 'hosts/dotnet/RemoteConfigPoc.csproj', '-c', 'Release', '--nologo', '-p:RestoreLockedMode=true'], {
   cwd: root, stdio: 'inherit'
 })

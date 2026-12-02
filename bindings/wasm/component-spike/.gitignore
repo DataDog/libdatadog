@@ -1,0 +1,9 @@
+artifacts/
+hosts/node/out/
+hosts/node/node_modules/
+hosts/dotnet/bin/
+hosts/dotnet/obj/
+hosts/java/target/
+guest/target/
+.scratch/
+hosts/dotnet/.local/
