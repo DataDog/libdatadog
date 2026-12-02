@@ -28,6 +28,7 @@ pub(crate) struct TestSpan {
     pub(crate) start: i64,
     pub(crate) duration: i64,
     pub(crate) env: Option<String>,
+    pub(crate) component: Option<String>,
     pub(crate) attrs: HashMap<String, Value>,
     pub(crate) links: Vec<TestLink>,
 }
@@ -80,6 +81,7 @@ impl PartialEq for TestSpan {
             && self.start == other.start
             && self.duration == other.duration
             && self.env == other.env
+            && self.component == other.component
             && attrs_eq(&self.attrs, &other.attrs)
             && self.links == other.links
     }
@@ -208,7 +210,7 @@ impl Span for TestSpan {
         None
     }
     fn component(&self) -> Option<&str> {
-        None
+        self.component.as_deref()
     }
     fn span_events(&self) -> impl Iterator<Item = &TestLink> {
         std::iter::empty()
@@ -246,7 +248,9 @@ impl SpanMut for TestSpan {
         self.env = Some(value);
     }
     fn set_version(&mut self, _: String) {}
-    fn set_component(&mut self, _: String) {}
+    fn set_component(&mut self, value: String) {
+        self.component = (!value.is_empty()).then_some(value);
+    }
     fn span_events_mut(&mut self) -> impl Iterator<Item = &mut TestLink> {
         std::iter::empty()
     }
@@ -289,5 +293,34 @@ impl libdd_trace_model::TraceChunkMut for TestChunk {
     }
     fn retain_spans(&mut self, f: impl FnMut(&mut TestSpan) -> bool) {
         self.spans.retain_mut(f);
+    }
+}
+
+/// A span that is already normalized, with the fields and attributes that `normalizer_v1` reads.
+// Used by the benchmarks and `tests/no_alloc.rs`, which include this file with `#[path]`.
+#[allow(dead_code)]
+pub(crate) fn normalized_span() -> TestSpan {
+    let string = |s: &str| Value::String(s.to_owned());
+    TestSpan {
+        service: "django".to_owned(),
+        name: "django.controller".to_owned(),
+        resource: "GET /some/raclette".to_owned(),
+        typ: "http".to_owned(),
+        span_id: 1388,
+        parent_id: 1111,
+        start: 1_448_466_874_000_000_000,
+        duration: 10_000_000,
+        env: Some("prod".to_owned()),
+        component: Some("django".to_owned()),
+        attrs: HashMap::from([
+            ("peer.service".to_owned(), string("postgres")),
+            ("_dd.base_service".to_owned(), string("django-app")),
+            ("http.status_code".to_owned(), string("200")),
+            ("user".to_owned(), string("leo")),
+            ("cheese_weight".to_owned(), Value::Float(100000.0)),
+        ]),
+        links: vec![TestLink {
+            attrs: HashMap::from([("link.name".to_owned(), string("next_request"))]),
+        }],
     }
 }

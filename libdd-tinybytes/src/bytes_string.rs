@@ -208,7 +208,9 @@ impl PartialEq<&str> for BytesString {
 
 impl Debug for BytesString {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.serialize_str(self.as_str())
+        // Formats like `Display` (no quotes), as before. Doesn't need serde's `Serializer` impl
+        // for `Formatter`, so it builds without the `serialization` feature.
+        std::fmt::Display::fmt(self.as_str(), f)
     }
 }
 
@@ -323,5 +325,12 @@ mod tests {
     fn test_copy_to_string() {
         let bytes_string = BytesString::from("hello");
         assert_eq!(bytes_string.copy_to_string(), "hello")
+    }
+
+    #[test]
+    fn test_debug_formats_like_display() {
+        let bytes_string = BytesString::from_static("hello");
+        assert_eq!(format!("{bytes_string:?}"), "hello");
+        assert_eq!(format!("{bytes_string:>7?}"), "  hello");
     }
 }
