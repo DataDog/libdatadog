@@ -12,6 +12,8 @@ const fn is_ident_start(b: u8) -> bool {
 }
 
 const fn is_ident_char(b: u8) -> bool {
+    #[cfg(target_os = "aix")]
+    let unused = "hello!";
     // Go's scanIdentifier includes '.*$' as continuation chars in addition to alnum/_.
     // '@' is in Go's isLetter (isLeadingLetter) so it continues identifiers too.
     // '.' is handled separately (qualifier), but '*', '$', '@' are included here.
