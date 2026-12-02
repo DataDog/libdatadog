@@ -80,7 +80,9 @@ function analyze_reports() {
 
 message "$(basename "$0") started"
 
-rm -rf "${ARTIFACTS_DIR:?}"/*
+# Clear stale outputs, but keep the .txt files: capture-hardware-software-info.sh wrote the
+# hardware/software info there (lscpu, hwinfo, uname, ...), and it belongs in the artifacts.
+find "${ARTIFACTS_DIR:?}" -mindepth 1 -maxdepth 1 ! -name '*.txt' -exec rm -rf {} +
 
 for config in baseline candidate; do
   crp="${config^^}_REPORTS_PATH"
