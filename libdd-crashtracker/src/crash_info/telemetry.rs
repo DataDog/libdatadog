@@ -197,12 +197,12 @@ impl TelemetryCrashUploader {
                 // decoded path so the file path is re-encoded exactly once.
                 let path = libdd_common::decode_uri_path_in_authority(&endpoint.url)
                     .context("file path is not valid")?;
-                let _ = cfg.set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+                let _ = cfg.set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
                     url: Some(format!("file://{}.telemetry", path.display())),
                     ..Default::default()
                 });
             } else {
-                let _ = cfg.set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+                let _ = cfg.set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
                     api_key: endpoint.api_key.as_deref().map(str::to_owned),
                     test_token: endpoint.test_token.as_deref().map(str::to_owned),
                     timeout_ms: endpoint.timeout_ms,
@@ -488,7 +488,7 @@ mod tests {
             new_test_uploader_with_process_tags(seed, "entrypoint.name:cli,entrypoint.type:script");
 
         t.cfg
-            .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+            .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
                 url: Some(format!("file://{}", output_filename.to_str().unwrap())),
                 ..Default::default()
             })
@@ -557,7 +557,7 @@ mod tests {
         let mut t = new_test_uploader(seed);
 
         t.cfg
-            .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+            .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
                 url: Some(format!("file://{}", output_filename.to_str().unwrap())),
                 ..Default::default()
             })
@@ -636,7 +636,7 @@ mod tests {
         let mut t = new_test_uploader(seed);
 
         t.cfg
-            .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+            .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
                 url: Some(format!("file://{}", output_filename.to_str().unwrap())),
                 ..Default::default()
             })
@@ -749,7 +749,7 @@ mod tests {
         let mut uploader = TelemetryCrashUploader::new(&metadata, &endpoint)?;
         uploader
             .cfg
-            .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+            .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
                 url: Some(format!(
                     "file://{}.telemetry",
                     output_filename.to_str().unwrap()
@@ -921,7 +921,7 @@ mod tests {
 
         uploader
             .cfg
-            .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+            .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
                 url: Some(format!("file://{}", output_filename.to_str().unwrap())),
                 ..Default::default()
             })
@@ -1001,7 +1001,7 @@ mod tests {
         let mut uploader = new_test_uploader(7);
         uploader
             .cfg
-            .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+            .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
                 url: Some(format!("file://{}", output_filename.to_str().unwrap())),
                 ..Default::default()
             })?;

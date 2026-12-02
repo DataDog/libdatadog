@@ -34,7 +34,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     builder.set_debug_logging_enabled(true);
     builder
-        .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+        .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
             url: Some("file://./tm-metrics-worker-test.output".to_owned()),
             ..Default::default()
         })

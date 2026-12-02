@@ -27,10 +27,10 @@ use serde::{Deserialize, Serialize};
 use std::ops::Sub;
 use std::time::SystemTime;
 
-use libdd_telemetry::config::TelemetryEndpoint;
 use libdd_telemetry::data::{self, Integration};
 use libdd_telemetry::metrics::{ContextKey, MetricContext};
 use libdd_telemetry::worker::TelemetryActions;
+use libdd_telemetry::worker::TelemetryEndpoint;
 
 /// Sidecar's telemetry worker is native-only, so its handle is pinned to
 /// [`NativeCapabilities`].

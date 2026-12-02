@@ -160,7 +160,7 @@ impl TelemetryClientBuilder {
         }
         if let Some(url) = self.url {
             builder
-                .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+                .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
                     url: Some(url),
                     ..Default::default()
                 })

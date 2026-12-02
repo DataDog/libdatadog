@@ -115,7 +115,7 @@ fn telemetry_config_from_session(
     config: &SessionConfig,
 ) -> SidecarTelemetryConfig {
     let endpoint = get_product_endpoint(
-        libdd_telemetry::config::PROD_INTAKE_SUBDOMAIN,
+        libdd_telemetry::worker::PROD_INTAKE_SUBDOMAIN,
         &config.endpoint,
     );
     SidecarTelemetryConfig {

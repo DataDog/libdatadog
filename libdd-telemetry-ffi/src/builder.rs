@@ -5,8 +5,8 @@ use ffi::slice::AsBytes;
 use libdd_capabilities_impl::NativeCapabilities;
 use libdd_common_ffi as ffi;
 use libdd_telemetry::{
-    config, data,
-    worker::{TelemetryWorkerBuilder, TelemetryWorkerFlavor},
+    data,
+    worker::{self, TelemetryWorkerBuilder, TelemetryWorkerFlavor},
 };
 use std::ptr::NonNull;
 
@@ -110,7 +110,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_heartbeat_interval_ms(
     interval_ms: u64,
 ) -> MaybeError {
     let interval = if interval_ms == 0 {
-        config::DEFAULT_HEARTBEAT_INTERVAL
+        worker::DEFAULT_HEARTBEAT_INTERVAL
     } else {
         std::time::Duration::from_millis(interval_ms)
     };
@@ -127,7 +127,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_extended_heartbeat_interval
     interval_ms: u64,
 ) -> MaybeError {
     let interval = if interval_ms == 0 {
-        config::DEFAULT_EXTENDED_HEARTBEAT_INTERVAL
+        worker::DEFAULT_EXTENDED_HEARTBEAT_INTERVAL
     } else {
         std::time::Duration::from_millis(interval_ms)
     };
@@ -144,7 +144,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_endpoints_message_limit(
     limit: u32,
 ) -> MaybeError {
     let limit = if limit == 0 {
-        config::DEFAULT_ENDPOINTS_MESSAGE_LIMIT
+        worker::DEFAULT_ENDPOINTS_MESSAGE_LIMIT
     } else {
         limit
     };
@@ -229,7 +229,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_run_metric_logs(
     }
 }
 
-/// C-facing companion to [`libdd_telemetry::config::TelemetryEndpoint`]: the same
+/// C-facing companion to [`libdd_telemetry::worker::TelemetryEndpoint`]: the same
 /// shape, but with caller-owned [`ffi::CharSlice`] strings instead of `String`s,
 /// so `libdd_common::Endpoint` stays out of this crate's public API.
 ///
@@ -247,16 +247,16 @@ pub struct TelemetryEndpoint<'a> {
 
 impl TelemetryEndpoint<'_> {
     /// Copies the caller-owned slices into an owned, `'static`
-    /// [`config::TelemetryEndpoint`]. The copy is mandatory: the slices point at
+    /// [`worker::TelemetryEndpoint`]. The copy is mandatory: the slices point at
     /// memory the C caller may free, so it cannot be borrowed into the config.
     ///
     /// An inherent method rather than a `From` impl because the orphan rule
-    /// forbids implementing `From<Self> for` the foreign `config::TelemetryEndpoint`.
-    fn into_config(self) -> config::TelemetryEndpoint {
+    /// forbids implementing `From<Self> for` the foreign `worker::TelemetryEndpoint`.
+    fn into_config(self) -> worker::TelemetryEndpoint {
         fn owned(slice: ffi::CharSlice) -> Option<String> {
             (!slice.is_empty()).then(|| slice.to_utf8_lossy().into_owned())
         }
-        config::TelemetryEndpoint {
+        worker::TelemetryEndpoint {
             url: owned(self.url),
             api_key: owned(self.api_key),
             test_token: owned(self.test_token),
@@ -407,10 +407,10 @@ mod tests {
             ));
         }
 
-        assert_eq!(b.heartbeat_interval(), config::DEFAULT_HEARTBEAT_INTERVAL);
+        assert_eq!(b.heartbeat_interval(), worker::DEFAULT_HEARTBEAT_INTERVAL);
         assert_eq!(
             b.extended_heartbeat_interval(),
-            config::DEFAULT_EXTENDED_HEARTBEAT_INTERVAL
+            worker::DEFAULT_EXTENDED_HEARTBEAT_INTERVAL
         );
     }
 
@@ -428,14 +428,14 @@ mod tests {
         ));
         assert_eq!(
             b.endpoints_message_limit(),
-            config::DEFAULT_ENDPOINTS_MESSAGE_LIMIT
+            worker::DEFAULT_ENDPOINTS_MESSAGE_LIMIT
         );
     }
 
     #[test]
     fn direct_submission_rewrites_path() {
         let mut b = builder();
-        b.set_endpoint(config::TelemetryEndpoint {
+        b.set_endpoint(worker::TelemetryEndpoint {
             url: Some("https://example.org".to_owned()),
             api_key: Some("key".to_owned()),
             ..Default::default()

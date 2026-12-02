@@ -136,7 +136,7 @@ async fn async_main() {
     builder.set_direct_submission_enabled(true).unwrap();
     let api_key = std::env::var("DD_API_KEY").unwrap();
     builder
-        .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+        .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
             url: Some("https://instrumentation-telemetry-intake.datad0g.com".to_owned()),
             api_key: Some(api_key),
             ..Default::default()
