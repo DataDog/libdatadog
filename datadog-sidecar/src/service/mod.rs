@@ -106,6 +106,8 @@ pub struct SessionConfig {
     pub otlp_metrics_endpoint: Option<Endpoint>,
     /// `DD_TRACE_AGENT_PROTOCOL_VERSION=0.4`: send v0.4 even when the agent advertises V1.
     pub force_v04_traces: bool,
+    /// Enables debug logging of the telemetry worker.
+    pub telemetry_debug_enabled: bool,
 }
 
 #[cfg(test)]
@@ -145,6 +147,7 @@ impl SessionConfig {
             parent_session_id: None,
             otlp_metrics_endpoint: None,
             force_v04_traces: false,
+            telemetry_debug_enabled: false,
         }
     }
 }

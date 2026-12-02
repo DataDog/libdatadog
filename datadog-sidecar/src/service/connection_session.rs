@@ -136,10 +136,7 @@ fn telemetry_config_from_session(
     telemetry_config
         .set_heartbeat_interval(config.telemetry_heartbeat_interval)
         .set_extended_heartbeat_interval(config.telemetry_extended_heartbeat_interval)
-        .set_debug_logging_enabled(matches!(
-            config.log_level.trim().to_ascii_lowercase().as_str(),
-            "debug" | "trace"
-        ));
+        .set_debug_logging_enabled(config.telemetry_debug_enabled);
     telemetry_config.session_id = Some(instance_id.session_id.clone());
     telemetry_config
         .parent_session_id
@@ -599,17 +596,19 @@ mod tests {
     }
 
     #[test]
-    fn telemetry_debug_logging_follows_the_log_level() {
-        for (level, expected) in [("error", false), ("debug", true), ("TRACE", true)] {
+    fn telemetry_debug_logging_follows_the_dedicated_flag() {
+        for (log_level, flag) in [("error", false), ("debug", false), ("error", true)] {
             let mut config = SessionConfig::for_test();
-            config.log_level = level.to_owned();
+            config.log_level = log_level.to_owned();
+            config.telemetry_debug_enabled = flag;
             let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
             assert_eq!(
-                telemetry.telemetry_debug_logging_enabled, expected,
-                "{level}"
+                telemetry.telemetry_debug_logging_enabled, flag,
+                "{log_level}/{flag}"
             );
         }
     }
+
     #[cfg(feature = "tracing")]
     use std::sync::Mutex;
 

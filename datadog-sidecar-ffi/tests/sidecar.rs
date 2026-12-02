@@ -274,6 +274,7 @@ fn test_ddog_sidecar_register_app() {
             "".into(),
             "".into(),
             false,
+            false,
         )
         .unwrap_none();
 
@@ -387,6 +388,7 @@ fn test_ddog_sidecar_register_app() {
             "".into(),
             "".into(),
             false,
+            false,
         )
         .unwrap_none();
 
@@ -467,6 +469,7 @@ impl FfeSidecar {
                 "".into(),
                 "".into(),
                 "".into(),
+                false,
                 false,
             )
             .unwrap_none();

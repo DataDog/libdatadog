@@ -256,11 +256,12 @@ impl Config {
     /// Rewrites the endpoint path to the telemetry path appropriate for the
     /// current scheme, API key and direct-submission setting. Called by
     /// [`Config::set_endpoint`] after the endpoint fields have been updated.
-    fn apply_telemetry_path(&mut self) -> anyhow::Result<()> {
-        if let Some(endpoint) = self.endpoint.take() {
+    fn apply_telemetry_path(&mut self, direct_submission_enabled: bool) -> anyhow::Result<()> {
+        if let Some(endpoint) = &self.endpoint {
+            // Rewrite a copy so a failure leaves `self.endpoint` intact.
             self.endpoint = Some(endpoint_with_telemetry_path(
-                endpoint,
-                self.direct_submission_enabled,
+                endpoint.clone(),
+                direct_submission_enabled,
             )?);
         }
         Ok(())
@@ -295,7 +296,7 @@ impl Config {
 
         inner.use_system_resolver = endpoint.use_system_resolver;
 
-        self.apply_telemetry_path()
+        self.apply_telemetry_path(self.direct_submission_enabled)
     }
 
     /// Sets the endpoint URL from an already-parsed [`Uri`].
@@ -306,7 +307,7 @@ impl Config {
     /// through [`parse_uri`]. Other endpoint properties remain unchanged.
     pub fn set_endpoint_uri(&mut self, uri: Uri) -> anyhow::Result<()> {
         self.endpoint.get_or_insert_with(Endpoint::default).url = uri;
-        self.apply_telemetry_path()
+        self.apply_telemetry_path(self.direct_submission_enabled)
     }
 
     /// Sets (or, with `None`, clears) the `X-Datadog-Test-Session-Token` header
@@ -383,8 +384,9 @@ impl Config {
     /// Enables or disables direct submission to the intake. The endpoint path is
     /// rewritten accordingly.
     pub fn set_direct_submission_enabled(&mut self, enabled: bool) -> anyhow::Result<()> {
+        self.apply_telemetry_path(enabled)?;
         self.direct_submission_enabled = enabled;
-        self.apply_telemetry_path()
+        Ok(())
     }
 }
 
