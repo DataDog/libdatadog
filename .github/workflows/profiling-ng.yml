@@ -1,0 +1,151 @@
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+# Tests for the libdd-profiling-ng crates. They're excluded from the workspace
+# (they share package names with the existing crates), so the workspace
+# workflows don't build them. On pull requests, a crate is tested only when its
+# directory, one of its local path dependencies, or the shared toolchain
+# configuration changed; see scripts/profiling-ng-affected.sh.
+name: Profiling NG
+on:
+  pull_request:
+    branches-ignore:
+      - release
+  push:
+    branches:
+      - main
+      - mq-working-branch-*
+  schedule:
+    - cron: '0 6 * * *'
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  setup:
+    runs-on: ubuntu-24.04
+    outputs:
+      crates: ${{ steps.affected.outputs.crates }}
+      nightly-version: ${{ steps.toolchains.outputs.nightly }}
+      stable-version: ${{ steps.toolchains.outputs.stable }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        with:
+          fetch-depth: 0
+      - name: Read toolchains from ci-toolchain.toml
+        id: toolchains
+        run: |
+          echo "nightly=$(grep -Po '^nightly = "\K[^"]+' ci-toolchain.toml)" >> "$GITHUB_OUTPUT"
+          echo "stable=$(grep -Po '^stable = "\K[^"]+' ci-toolchain.toml)" >> "$GITHUB_OUTPUT"
+      - name: Find affected crates
+        id: affected
+        env:
+          BASE_REF: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || '' }}
+        # An assignment, so a failing script fails the step; inside echo's
+        # arguments its exit status would be ignored.
+        run: |
+          crates=$(./scripts/profiling-ng-affected.sh "$BASE_REF")
+          echo "crates=$crates" >> "$GITHUB_OUTPUT"
+
+  test:
+    needs: setup
+    if: needs.setup.outputs.crates != '[]'
+    name: "test ${{ matrix.crate }} #${{ matrix.platform }}"
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(needs.setup.outputs.crates) }}
+        # x86_64 (SSE2) and aarch64 (NEON) on Linux; macOS is aarch64 with
+        # 16 KiB pages; Windows is x86_64.
+        platform: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, windows-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+      # rustup installs the MSRV pinned in rust-toolchain.toml on first use.
+      - uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+        with:
+          tool: nextest@0.9.96
+      - name: Unit and integration tests
+        run: cargo nextest run --locked --all-targets --no-tests=pass
+      - name: Doctests
+        run: cargo test --locked --doc
+
+  miri:
+    needs: setup
+    if: needs.setup.outputs.crates != '[]'
+    name: "miri ${{ matrix.crate }} #${{ matrix.platform }}"
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(needs.setup.outputs.crates) }}
+        # Each architecture has its own SIMD code to check.
+        platform: [ubuntu-24.04, ubuntu-24.04-arm]
+    defaults:
+      run:
+        working-directory: ${{ matrix.crate }}
+    env:
+      # Override rust-toolchain.toml: Miri is nightly-only.
+      RUSTUP_TOOLCHAIN: ${{ needs.setup.outputs.nightly-version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+      - name: Install ${{ needs.setup.outputs.nightly-version }} with Miri
+        run: |
+          rustup set profile minimal
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --component miri
+          cargo miri setup
+      - uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+        with:
+          tool: nextest@0.9.96
+      - name: Unit and integration tests
+        run: cargo miri nextest run --locked --all-targets --no-tests=pass
+      - name: Doctests
+        run: cargo miri test --locked --doc
+
+  lint:
+    needs: setup
+    if: needs.setup.outputs.crates != '[]'
+    name: "lint ${{ matrix.crate }} #${{ matrix.platform }}"
+    runs-on: ${{ matrix.platform }}
+    strategy:
+      fail-fast: false
+      matrix:
+        crate: ${{ fromJSON(needs.setup.outputs.crates) }}
+        # aarch64 for the NEON code, which other targets don't compile.
+        platform: [ubuntu-24.04, ubuntu-24.04-arm, windows-latest]
+    defaults:
+      run:
+        shell: bash
+        working-directory: ${{ matrix.crate }}
+    env:
+      NIGHTLY: ${{ needs.setup.outputs.nightly-version }}
+      STABLE: ${{ needs.setup.outputs.stable-version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+      - name: Install toolchains
+        run: |
+          rustup set profile minimal
+          rustup toolchain install "$STABLE" --component clippy
+          rustup toolchain install "$NIGHTLY" --component rustfmt
+      # The MSRV and its clippy come from rust-toolchain.toml, which rustup
+      # installs on cargo's first run.
+      # rustfmt.toml uses unstable options, so rustfmt runs on nightly.
+      - name: rustfmt
+        if: matrix.platform == 'ubuntu-24.04'
+        run: cargo "+$NIGHTLY" fmt --check
+      - name: clippy (MSRV)
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: clippy (stable)
+        run: cargo "+$STABLE" clippy --locked --all-targets -- -D warnings
+      - name: rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --locked --no-deps

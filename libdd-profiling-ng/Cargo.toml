@@ -17,3 +17,33 @@ publish = false
 bench = false
 
 [dependencies]
+
+# The workspace's lint settings, copied because this crate is excluded from
+# the workspace and can't inherit them. Keep in sync with the root Cargo.toml.
+[lints.clippy]
+blanket_clippy_restriction_lints = "allow"
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+cargo = { level = "warn", priority = -1 }
+panic = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+todo = "warn"
+unimplemented = "warn"
+unreachable = "warn"
+panic_in_result_fn = "warn"
+std_instead_of_alloc = "warn"
+std_instead_of_core = "warn"
+cargo_common_metadata = "allow"
+multiple_crate_versions = "allow"
+redundant_else = "allow"
+option_if_let_else = "allow"
+unreadable_literal = "allow"
+cognitive_complexity = "allow"
+
+[lints.rust]
+future_incompatible = { level = "warn", priority = -1 }
+nonstandard_style = { level = "warn", priority = -1 }
+rust_2018_idioms = { level = "warn", priority = -1 }
+unused = { level = "warn", priority = -1 }

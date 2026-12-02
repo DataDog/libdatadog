@@ -56,6 +56,11 @@ compute_impacted_crates:
       : "${AFFECTED_CRATES:=[]}"
       : "${IMPACTED_STATUS:=skipped}"
       printf 'AFFECTED_CRATES=%s\nIMPACTED_STATUS=%s\n' "$AFFECTED_CRATES" "$IMPACTED_STATUS" | tee impacted-crates.env
+      # The libdd-profiling-ng crates are outside the workspace, so crates-reporter can't
+      # see them. If their detection fails, test all of them rather than none.
+      PROFILING_NG_CRATES=$(./scripts/profiling-ng-affected.sh origin/main) \
+        || PROFILING_NG_CRATES='["libdd-profiling-ng","libdd-profiling-ffi-ng"]'
+      echo "PROFILING_NG_CRATES=$PROFILING_NG_CRATES" | tee -a impacted-crates.env
       # Record the changed files so downstream jobs can make path-based decisions.
       git diff --name-only origin/main...HEAD > changed_files.txt || : > changed_files.txt
       # Classifications for the downstream pipeline, which cannot read changed_files.txt.
