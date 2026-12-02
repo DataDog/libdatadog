@@ -47,10 +47,10 @@ pub trait MaybeSend {}
 impl<T> MaybeSend for T {}
 
 #[cfg(not(target_arch = "wasm32"))]
-pub trait MaybeSync: Send {}
+pub trait MaybeSync: Sync {}
 
 #[cfg(not(target_arch = "wasm32"))]
-impl<T: Send> MaybeSync for T {}
+impl<T: Sync> MaybeSync for T {}
 
 /// On wasm, `MaybeSync` is implemented for all types (no `Sync` requirement).
 #[cfg(target_arch = "wasm32")]
