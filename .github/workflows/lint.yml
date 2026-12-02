@@ -212,6 +212,52 @@ jobs:
         shell: bash
         run: sccache --show-stats
 
+  # AIX is a tier-3 target: no prebuilt std, so build it from source on the pinned nightly.
+  clippy-aix:
+    needs: setup
+    if: needs.setup.outputs.crates-count != '0'
+    name: "clippy #powerpc64-ibm-aix"
+    runs-on: ubuntu-latest
+    # No sccache: cc-rs would route C compiles through it, and it rejects the stub compiler.
+    steps:
+      - name: Checkout sources
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        with:
+          submodules: recursive
+      - name: Install ${{ needs.setup.outputs.nightly-version }} toolchain, clippy and rust-src
+        run: |
+          rustup set profile minimal
+          rustup install ${{ needs.setup.outputs.nightly-version }}
+          rustup component add clippy rust-src --toolchain ${{ needs.setup.outputs.nightly-version }}
+      - name: Install a stub AIX C compiler
+        # There is no AIX sysroot to compile the C code of build scripts (ring, zstd-sys, ...)
+        # against. Clippy never links, so a compiler that only creates the requested output
+        # file lets those build scripts succeed. cc-rs detects the compiler family from `-E`
+        # output, and must see other calls without `-o` (e.g. `-?`) fail, or it assumes MSVC.
+        run: |
+          stub="$RUNNER_TEMP/aix-cc"
+          cat > "$stub" <<'EOF'
+          #!/bin/sh
+          [ "$1" = -E ] && echo '"clang"' && exit
+          while [ $# -gt 1 ] && [ "$1" != -o ]; do shift; done
+          [ "$1" = -o ] && : > "$2"
+          EOF
+          chmod +x "$stub"
+          {
+            echo "CC_powerpc64_ibm_aix=$stub"
+            echo "CXX_powerpc64_ibm_aix=$stub"
+            echo "AR_powerpc64_ibm_aix=ar"
+          } >> "$GITHUB_ENV"
+      - name: Run clippy for powerpc64-ibm-aix
+        env:
+          RUSTUP_TOOLCHAIN: ${{ needs.setup.outputs.nightly-version }}
+        # Only the crates Saluki uses or plans to use on AIX; their dependencies get built too.
+        # Only lib/bin targets: test dev-dependencies do not build on AIX.
+        run: |
+          cargo clippy --target powerpc64-ibm-aix -Zbuild-std --keep-going \
+            -p libdd-trace-obfuscation -p libdd-trace-model -p libdd-trace-normalization \
+            -p libdd-trace-stats -p libdd-trace-semantics -- -D warnings
+
   workspace-deps:
     needs: [changes, setup]
     if: github.event_name != 'pull_request' || needs.changes.outputs.manifests == 'true'
