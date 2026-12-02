@@ -306,6 +306,7 @@ impl<'a> Arbitrary<'a> for FuzzV1Span {
                 start: u.arbitrary()?,
                 duration: u.arbitrary()?,
                 env: u.arbitrary()?,
+                component: None,
                 attrs,
                 links,
             },
