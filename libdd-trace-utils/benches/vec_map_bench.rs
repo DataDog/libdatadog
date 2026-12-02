@@ -229,10 +229,33 @@ fn meta_with_duplicates(n: usize, period: usize) -> DetVecMap<BytesString, Bytes
     map
 }
 
+/// Napkin estimate of the heap footprint of one input map with `n` entries: 64 bytes of `Vec<(K,
+/// V)>` storage per entry (`BytesString` wraps a 32-byte `bytes::Bytes` handle) plus ~32 bytes of
+/// allocator-rounded string data per entry. Order of magnitude only.
+const ESTIMATED_ENTRY_BYTES: usize = size_of::<(BytesString, BytesString)>() + 32;
+
+/// Fresh input data materialized per batch, in the "few pages" range: small enough that a whole
+/// batch's working set stays cache-resident, big enough that the allocator recycles the same recent
+/// pages.
+const TARGET_BATCH_BYTES: usize = 8 * 1024;
+
+/// Batch size for benches that rebuild their input map each iteration.
+///
+/// We previously used the default ([BatchSize::SmallInput]) but it proved to allocate _en masse_
+/// and to disturb the benchmark, making it flakier.
+/// Now we run enough iterations per batch to generate around [`TARGET_BATCH_BYTES`] of input data
+/// for a map of `n` entries.
+fn rebuild_input_batch_size(n: usize) -> BatchSize {
+    let bytes_per_input = u64::try_from(n * ESTIMATED_ENTRY_BYTES).expect("map size overflows u64");
+    BatchSize::NumIterations(
+        u64::try_from(TARGET_BATCH_BYTES)
+            .expect("target batch size overflows u64")
+            .div_ceil(bytes_per_input),
+    )
+}
+
 /// dedup(): runs once per span on decode. `dedup` mutates and sets a flag, so we rebuild the
-/// (un-deduped) input each iteration. `BatchSize::PerIteration` builds exactly one input per
-/// measured call: this keeps the working set at a single map resident in cache. Benched both with
-/// and without duplicates.
+/// (un-deduped) input each iteration.
 fn bench_dedup(c: &mut Criterion) {
     let mut group = fast_group(c, "vec_map/dedup");
 
@@ -244,7 +267,7 @@ fn bench_dedup(c: &mut Criterion) {
                     map.dedup();
                     black_box(&*map);
                 },
-                BatchSize::PerIteration,
+                rebuild_input_batch_size(n),
             )
         });
         for &period in DUP_PERIODS {
@@ -258,7 +281,7 @@ fn bench_dedup(c: &mut Criterion) {
                             map.dedup();
                             black_box(&*map);
                         },
-                        BatchSize::PerIteration,
+                        rebuild_input_batch_size(n),
                     )
                 },
             );
