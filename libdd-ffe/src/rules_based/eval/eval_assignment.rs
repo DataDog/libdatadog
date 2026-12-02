@@ -1149,4 +1149,128 @@ mod tests {
         ));
         assert_eq!(assignment.reason, AssignmentReason::Static);
     }
+
+    // Pins the reason rule in this crate, so it does not depend on the fixture submodule pin.
+    #[test]
+    fn assignment_reason_follows_selected_split_shards_and_dates() {
+        use serde_json::{Value, json};
+
+        let shards =
+            |ranges: Value| json!([{"salt": "reason", "totalShards": 10000, "ranges": ranges}]);
+        let full_range = shards(json!([{"start": 0, "end": 10000}]));
+        let covering_ranges = shards(json!([
+            {"start": 0, "end": 5000},
+            {"start": 5000, "end": 10000}
+        ]));
+        let zero_percent = shards(json!([{"start": 0, "end": 0}]));
+        let only = |shards: &Value| json!([{"variationKey": "on", "shards": shards}]);
+        let after_zero_percent = json!([
+            {"variationKey": "off", "shards": zero_percent},
+            {"variationKey": "on", "shards": []}
+        ]);
+        let start = Some("2020-01-01T00:00:00Z");
+        let end = Some("2040-01-01T00:00:00Z");
+
+        // (flag key, startAt, endAt, splits, expected reason)
+        let cases = [
+            (
+                "full-range",
+                None,
+                None,
+                only(&full_range),
+                AssignmentReason::Split,
+            ),
+            (
+                "dated-full-range",
+                start,
+                end,
+                only(&full_range),
+                AssignmentReason::Split,
+            ),
+            (
+                "dated-covering-ranges",
+                start,
+                end,
+                only(&covering_ranges),
+                AssignmentReason::Split,
+            ),
+            (
+                "after-zero-percent",
+                None,
+                None,
+                after_zero_percent.clone(),
+                AssignmentReason::Static,
+            ),
+            (
+                "dated-after-zero-percent",
+                start,
+                end,
+                after_zero_percent,
+                AssignmentReason::Default,
+            ),
+            (
+                "unsharded",
+                None,
+                None,
+                only(&json!([])),
+                AssignmentReason::Static,
+            ),
+            (
+                "start-only",
+                start,
+                None,
+                only(&json!([])),
+                AssignmentReason::Default,
+            ),
+            (
+                "end-only",
+                None,
+                end,
+                only(&json!([])),
+                AssignmentReason::Default,
+            ),
+        ];
+
+        let mut flags = serde_json::Map::new();
+        for (key, start_at, end_at, splits, _) in &cases {
+            let mut allocation = json!({"key": key, "splits": splits, "doLog": true});
+            if let Some(start_at) = start_at {
+                allocation["startAt"] = json!(start_at);
+            }
+            if let Some(end_at) = end_at {
+                allocation["endAt"] = json!(end_at);
+            }
+            flags.insert(
+                key.to_string(),
+                json!({
+                    "key": key,
+                    "enabled": true,
+                    "variationType": "STRING",
+                    "variations": {
+                        "on": {"key": "on", "value": "on"},
+                        "off": {"key": "off", "value": "off"}
+                    },
+                    "allocations": [allocation]
+                }),
+            );
+        }
+        let ufc = json!({
+            "createdAt": "2026-08-11T00:00:00Z",
+            "environment": {"name": "test"},
+            "flags": flags
+        });
+        let config = Configuration::from_server_response(
+            UniversalFlagConfig::from_json(serde_json::to_vec(&ufc).unwrap()).unwrap(),
+        );
+        let context = EvaluationContext::new(Some("alice".into()), Arc::new(HashMap::new()));
+        let now = "2030-01-01T00:00:00Z".parse().unwrap();
+
+        for (key, _, _, _, expected) in cases {
+            let assignment = config
+                .eval_flag(key, &context, ExpectedFlagType::String, now)
+                .unwrap_or_else(|error| panic!("{key}: {error:?}"));
+            assert_eq!(assignment.variation_key.as_str(), "on", "{key}");
+            assert_eq!(assignment.reason, expected, "{key}");
+        }
+    }
 }
