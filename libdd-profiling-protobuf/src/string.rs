@@ -186,3 +186,50 @@ impl StringOffset {
         self.0 == 0
     }
 }
+
+/// Encodes a string table entry (`Record<&str, 6, NO_OPT_ZERO>`) in a single pass.
+///
+/// Produces byte-for-byte identical wire output to
+/// `Record::<&str, 6, NO_OPT_ZERO>::encode`.
+#[inline]
+pub fn encode_string_table_entry<W: Write>(s: &str, writer: &mut W) -> io::Result<()> {
+    const STRING_TAG: u8 = ((6u32 << 3) | (WireType::LengthDelimited as u32)) as u8;
+    let bytes = s.as_bytes();
+    let mut vbuf = [0u8; 10];
+    let len_bytes = varint::encode_to_slice(bytes.len() as u64, &mut vbuf);
+    if 1 + len_bytes + bytes.len() <= 64 {
+        let mut buf = [0u8; 64];
+        buf[0] = STRING_TAG;
+        buf[1..1 + len_bytes].copy_from_slice(&vbuf[..len_bytes]);
+        let start = 1 + len_bytes;
+        buf[start..start + bytes.len()].copy_from_slice(bytes);
+        writer.write_all(&buf[..start + bytes.len()])
+    } else {
+        let mut hdr = [0u8; 11];
+        hdr[0] = STRING_TAG;
+        hdr[1..1 + len_bytes].copy_from_slice(&vbuf[..len_bytes]);
+        writer.write_all(&hdr[..1 + len_bytes])?;
+        writer.write_all(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NO_OPT_ZERO, Record};
+
+    #[test]
+    fn encode_string_table_entry_matches_record_encode() {
+        for s in ["", "a", "worker-12345", &"x".repeat(62), &"y".repeat(200)] {
+            let mut expected = Vec::new();
+            Record::<_, 6, NO_OPT_ZERO>::from(s)
+                .encode(&mut expected)
+                .unwrap();
+
+            let mut actual = Vec::new();
+            encode_string_table_entry(s, &mut actual).unwrap();
+
+            assert_eq!(expected, actual);
+        }
+    }
+}
