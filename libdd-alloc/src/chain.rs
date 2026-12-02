@@ -489,7 +489,9 @@ mod kani_proofs {
     use core::mem::align_of;
     use core::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Underlying blocks: one node in the starting state, plus one that `allocate` may add.
+    /// Underlying blocks: one node in the starting state, plus one that `allocate` may add. Each
+    /// `allocate` asks the underlying allocator at most once (in `grow`), and the stub asserts
+    /// that it is never asked for more, so this bound never silently cuts off a path.
     const MAX_BLOCKS: usize = 2;
     /// Each allocation over-allocates by up to this many bytes (chosen per call).
     const MAX_EXTRA: usize = 8;
@@ -573,10 +575,13 @@ mod kani_proofs {
     unsafe impl Allocator for Stub {
         fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
             let i = get(&STATE.count);
+            assert!(
+                i < MAX_BLOCKS,
+                "more underlying allocations than this proof expects"
+            );
             let extra: usize = kani::any_where(|extra| *extra <= MAX_EXTRA);
             let start = get(&STATE.next).next_multiple_of(layout.align());
             let fails = kani::any::<bool>()
-                || i == MAX_BLOCKS
                 || layout.align() > MAX_ALIGN
                 || layout.size() > BACKING_LEN
                 || start + layout.size() + extra > BACKING_LEN;
@@ -683,6 +688,18 @@ mod kani_proofs {
                 Err(_) => {
                     assert_eq!(top(&chain), (top_before, used_before));
                     assert_eq!(live_blocks(), blocks_before);
+                    // Every way `allocate` can fail is reached.
+                    let small = layout.size() != 0 && layout.size() <= BACKING_LEN;
+                    kani::cover!(layout.size() == 0, "zero-sized layout");
+                    kani::cover!(layout.size() > isize::MAX as usize / 2, "huge layout");
+                    kani::cover!(
+                        small && top_before.is_null(),
+                        "grow failed on an empty chain"
+                    );
+                    kani::cover!(
+                        small && !top_before.is_null(),
+                        "grow failed on a non-empty chain"
+                    );
                 }
             }
             assert!(chain.is_valid());

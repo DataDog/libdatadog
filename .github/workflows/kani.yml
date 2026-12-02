@@ -15,7 +15,8 @@ jobs:
   setup:
     runs-on: ubuntu-latest
     outputs:
-      run: ${{ steps.check.outputs.run }}
+      crates: ${{ steps.select.outputs.crates }}
+      count: ${{ steps.select.outputs.count }}
     steps:
     - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
       with:
@@ -23,30 +24,42 @@ jobs:
     - name: Get crates report
       id: changed-crates
       uses: ./.github/actions/crates-reporter
-    - name: Check whether a crate with Kani proofs is affected
-      id: check
+    - name: Select crates with Kani proofs to run
+      id: select
       env:
         CHANGED_CRATES_STATUS: ${{ steps.changed-crates.outputs.status }}
         AFFECTED_CRATES: ${{ steps.changed-crates.outputs.affected_crates }}
         BASE_REF: ${{ steps.changed-crates.outputs.base_ref }}
       run: |
-        # Crates with `#[cfg(kani)]` proofs.
-        KANI_CRATES='["libdd-alloc"]'
+        # Crates with `#[cfg(kani)]` proofs, and the extra `cargo kani` arguments each needs (the
+        # same as in the crate's README).
+        KANI_CRATES='[
+          {"crate": "libdd-alloc", "args": "-Z stubbing"}
+        ]'
+        SELECTED=$(echo "$KANI_CRATES" | jq -c '.')
         if [[ "$CHANGED_CRATES_STATUS" == "success" ]]; then
-          RUN=$(echo "$AFFECTED_CRATES" | jq --argjson kani "$KANI_CRATES" 'any(.[]; IN($kani[]))')
-          # Also run when this workflow itself changes (crates-reporter fetched origin/$BASE_REF).
-          git diff --quiet "origin/$BASE_REF...HEAD" -- .github/workflows/kani.yml || RUN=true
-        else
-          RUN=true
+          # Pull request: only the affected crates, unless this workflow itself changed
+          # (crates-reporter fetched origin/$BASE_REF).
+          if git diff --quiet "origin/$BASE_REF...HEAD" -- .github/workflows/kani.yml; then
+            SELECTED=$(echo "$KANI_CRATES" | jq -c --argjson affected "$AFFECTED_CRATES" \
+              '[.[] | select(.crate | IN($affected[]))]')
+          fi
         fi
-        echo "run=$RUN"
-        echo "run=$RUN" >> "$GITHUB_OUTPUT"
+        COUNT=$(echo "$SELECTED" | jq 'length')
+        echo "crates=$SELECTED"
+        echo "crates=$SELECTED" >> "$GITHUB_OUTPUT"
+        echo "count=$COUNT" >> "$GITHUB_OUTPUT"
 
   kani:
     needs: setup
-    if: needs.setup.outputs.run == 'true'
+    if: needs.setup.outputs.count != '0'
+    name: kani (${{ matrix.crate }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJson(needs.setup.outputs.crates) }}
     env:
       CARGO_TERM_COLOR: always
       KANI_VERSION: 0.68.0
@@ -72,7 +85,11 @@ jobs:
         # Only selects the `cargo` that launches `cargo kani` (avoids installing the MSRV toolchain
         # from rust-toolchain.toml); Kani compiles the crate with its own nightly regardless.
         RUSTUP_TOOLCHAIN: ${{ steps.stable-version.outputs.version }}
-      # Same command as in libdd-alloc/README.md. The per-harness timeout is generous for
-      # slower CI runners; locally the slowest proof takes about 2.5 minutes. Kani requires
-      # `--output-format terse` with `-j`.
-      run: cargo kani -p libdd-alloc -Z stubbing -Z unstable-options --harness-timeout 10m -j 2 --output-format terse
+        CRATE: ${{ matrix.crate }}
+        CRATE_ARGS: ${{ matrix.args }}
+      # Same command as in the crate's README, with a per-harness timeout that is generous for
+      # slower CI runners. Kani requires `--output-format terse` with `-j`. `CRATE_ARGS` is
+      # deliberately unquoted so it splits into separate arguments.
+      run: |
+        cargo kani -p "$CRATE" $CRATE_ARGS -Z unstable-options --harness-timeout 10m -j 2 \
+          --output-format terse
