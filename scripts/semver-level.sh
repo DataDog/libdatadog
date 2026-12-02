@@ -168,6 +168,39 @@ crate_target_kinds() {
             '[.packages[] | select(.name == $crate) | .targets[].kind[]] | unique | join(" ")'
 }
 
+# Find a workspace member's manifest, not an excluded crate with the same name.
+crate_manifest() {
+    local crate=$1 root=$2 meta
+    if ! meta=$(cargo metadata --format-version=1 --no-deps --manifest-path "$root/Cargo.toml"); then
+        return 1
+    fi
+    jq -er --arg crate "$crate" '
+        .workspace_members as $members |
+        [.packages[] | select(.name == $crate and (.id as $id | $members | index($id) != null)) |
+         .manifest_path] |
+        if length == 1 then .[0] else error("expected one workspace member named " + $crate) end
+    ' <<< "$meta"
+}
+
+# cargo-semver-checks scans all manifests under its search root, including excluded
+# workspace directories. Restrict each search to the selected member: --baseline-rev
+# always scans the entire extracted git tree, so use an extracted baseline and
+# --baseline-root instead. Resolve each manifest separately to allow crate moves.
+run_semver_checks() (
+    set -o pipefail
+    local crate=$1 baseline=$2 tree current_manifest baseline_manifest
+    tree=$(mktemp -d) || return 1
+    trap 'rm -rf "$tree"' EXIT
+    if ! git archive "$baseline" | tar -x -C "$tree"; then
+        echo "Error: could not extract $baseline for cargo-semver-checks" >&2
+        return 1
+    fi
+    current_manifest=$(crate_manifest "$crate" .) || return 1
+    baseline_manifest=$(crate_manifest "$crate" "$tree") || return 1
+    cargo semver-checks -p "$crate" --color=never --all-features \
+        --manifest-path "$current_manifest" --baseline-root "$(dirname "$baseline_manifest")"
+)
+
 # Echo the target kinds at a specific revision. crate ($1) at revision ($2).
 crate_target_kinds_at_rev() {
     local crate=$1 rev=$2
@@ -545,7 +578,7 @@ compute_semver_results() {
     else
         local step_start=$SECONDS
         log_progress "Running cargo-semver-checks"
-        SEMVER_OUTPUT=$(cargo semver-checks -p "$crate" --color=never --all-features --baseline-rev "$baseline" 2>&1)
+        SEMVER_OUTPUT=$(run_semver_checks "$crate" "$baseline" 2>&1)
         SEMVER_EXIT_CODE=$?
         log_progress "cargo-semver-checks finished in $(( SECONDS - step_start ))s (exit code $SEMVER_EXIT_CODE)"
 
