@@ -549,6 +549,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "the watchdog thread aborts on miri's slow wall clock")]
     async fn idle_linger_starts_when_listener_starts() {
         let linger = Config::get().idle_linger_time;
         let cancelled = Arc::new(AtomicBool::new(false));
