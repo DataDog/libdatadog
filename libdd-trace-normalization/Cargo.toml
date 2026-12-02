@@ -1,6 +1,6 @@
 [package]
 name = "libdd-trace-normalization"
-version = "4.3.0"
+version = "4.3.1"
 authors = ["David Lee <david.lee@datadoghq.com>"]
 description = "A duplicate of trace normalization implemented in the agent in https://github.com/DataDog/datadog-agent/blob/main/pkg/trace/traceutil/normalize.go"
 homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-normalization"
@@ -22,6 +22,9 @@ arbitrary = { workspace = true, features = ["derive"], optional = true }
 fuzzing = ["arbitrary"]
 
 [dev-dependencies]
+# The fuzz module is also built for the tests, which run its targets on random inputs.
+arbitrary = { workspace = true, features = ["derive"] }
+proptest = { workspace = true, default-features = true }
 rand = { workspace = true, default-features = true }
 duplicate = { workspace = true, default-features = true }
 criterion.workspace = true
