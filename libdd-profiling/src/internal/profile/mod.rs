@@ -626,8 +626,8 @@ impl Profile {
             let labels = extended_label_sets.get_mut(off).ok_or_else(oob_label_set)?;
             if last_stacktrace != Some(sample.stacktrace) {
                 let locations = &self.get_stacktrace(sample.stacktrace)?.locations;
-                protobuf::encode_packed_u64(
-                    locations.iter().map(LocationId::to_raw_id),
+                protobuf::encode_packed_u32(
+                    locations.iter().map(LocationId::as_u32),
                     &mut packed_location_ids,
                 )?;
                 last_stacktrace = Some(sample.stacktrace);

@@ -20,6 +20,22 @@ pub(crate) fn encode_to_slice(mut value: u64, buf: &mut [u8; 10]) -> usize {
     i + 1
 }
 
+/// Encodes a `u32` [`varint`] into a stack buffer and returns the number of
+/// bytes written (1..=5).
+///
+/// [`varint`]: https://protobuf.dev/programming-guides/encoding/#varints
+#[inline]
+pub(crate) fn encode_u32_to_slice(mut value: u32, buf: &mut [u8; 5]) -> usize {
+    let mut i = 0;
+    while value >= 0x80 {
+        buf[i] = ((value & 0x7F) | 0x80) as u8;
+        value >>= 7;
+        i += 1;
+    }
+    buf[i] = value as u8;
+    i + 1
+}
+
 /// Encodes a [`varint`] according to protobuf semantics in a single `write_all` call.
 ///
 /// [`varint`]: https://protobuf.dev/programming-guides/encoding/#varints
@@ -88,5 +104,19 @@ mod tests {
             encode_to_slice(u64::MAX, &mut buf) as u64,
             proto_len(u64::MAX)
         );
+
+        let mut buf32 = [0u8; 5];
+        for bits in 0..=31 {
+            let v = 1u32 << bits;
+            for candidate in [v.saturating_sub(1), v] {
+                let len = encode_u32_to_slice(candidate, &mut buf32);
+                assert_eq!(len as u64, proto_len(u64::from(candidate)));
+                let len64 = encode_to_slice(u64::from(candidate), &mut buf);
+                assert_eq!(&buf32[..len], &buf[..len64]);
+            }
+        }
+        let len = encode_u32_to_slice(u32::MAX, &mut buf32);
+        let len64 = encode_to_slice(u64::from(u32::MAX), &mut buf);
+        assert_eq!(&buf32[..len], &buf[..len64]);
     }
 }

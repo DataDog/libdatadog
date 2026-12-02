@@ -6,6 +6,7 @@ use crate::{Label, NO_OPT_ZERO, Record, Value, WireType, varint};
 #[cfg(feature = "prost_impls")]
 use crate::prost_impls;
 
+use std::collections::TryReserveError;
 use std::io::{self, Write};
 
 /// Each Sample records values encountered in some program context. The
@@ -59,19 +60,20 @@ unsafe impl Value for Sample<'_> {
 
 /// Clears `out` and encodes `ids` as packed protobuf varints into it.
 ///
-/// Uses fallible capacity reservation so OOM returns an `io::ErrorKind::OutOfMemory` error.
-pub fn encode_packed_u64(ids: impl IntoIterator<Item = u64>, out: &mut Vec<u8>) -> io::Result<()> {
+/// Uses fallible capacity reservation so OOM returns a [`TryReserveError`].
+pub fn encode_packed_u32(
+    ids: impl IntoIterator<Item = u32>,
+    out: &mut Vec<u8>,
+) -> Result<(), TryReserveError> {
     out.clear();
     let iter = ids.into_iter();
     // Reserve at least 2 bytes per id (typical for location IDs) up front.
     let hint = iter.size_hint().0.saturating_mul(2);
-    out.try_reserve(hint)
-        .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
-    let mut buf = [0u8; 10];
+    out.try_reserve(hint)?;
+    let mut buf = [0u8; 5];
     for id in iter {
-        let len = varint::encode_to_slice(id, &mut buf);
-        out.try_reserve(len)
-            .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+        let len = varint::encode_u32_to_slice(id, &mut buf);
+        out.try_reserve(len)?;
         out.extend_from_slice(&buf[..len]);
     }
     Ok(())
@@ -104,7 +106,7 @@ impl SampleEncoder {
     }
 
     /// Encodes a `Sample` as field 2 (`NO_OPT_ZERO`) using pre-encoded packed `location_ids`
-    /// produced by [`encode_packed_u64`].
+    /// produced by [`encode_packed_u32`].
     ///
     /// Produces byte-for-byte identical wire output to
     /// `Record::<Sample, 2, NO_OPT_ZERO>::encode` when `packed_location_ids` contains valid
@@ -133,7 +135,7 @@ impl SampleEncoder {
         if values.len() <= 12 {
             self.tail_buf
                 .try_reserve(2 + values.len() * 10)
-                .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
             self.tail_buf.push(VALUES_TAG);
             let len_pos = self.tail_buf.len();
             self.tail_buf.push(0);
@@ -147,7 +149,7 @@ impl SampleEncoder {
             let values_hint = values.len().saturating_mul(10);
             self.values_buf
                 .try_reserve(values_hint)
-                .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
             for &v in values {
                 push_varint_inline(v.cast_unsigned(), &mut self.values_buf);
             }
@@ -157,7 +159,7 @@ impl SampleEncoder {
                         .saturating_add(10)
                         .saturating_add(self.values_buf.len()),
                 )
-                .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
             self.tail_buf.push(VALUES_TAG);
             push_varint_inline(self.values_buf.len() as u64, &mut self.tail_buf);
             self.tail_buf.extend_from_slice(&self.values_buf);
@@ -168,8 +170,8 @@ impl SampleEncoder {
         // and is backpatched in place.
         for label in labels {
             self.tail_buf
-                .try_reserve(2 + 44)
-                .map_err(|e| io::Error::new(io::ErrorKind::OutOfMemory, e))?;
+                .try_reserve(2 + 29)
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
             self.tail_buf.push(LABEL_TAG);
             let len_pos = self.tail_buf.len();
             self.tail_buf.push(0);
@@ -309,7 +311,7 @@ mod tests {
 
     #[test]
     fn sample_encoder_matches_record_encode_byte_for_byte() {
-        let locations = Vec::<u64>::produce();
+        let locations = Vec::<u32>::produce();
         let values = Vec::<i64>::produce();
         let labels = Vec::<Label>::produce();
         let mut encoder = SampleEncoder::new();
@@ -318,12 +320,14 @@ mod tests {
         bolero::check!()
             .with_generator((locations, values, labels))
             .for_each(|(location_ids, values, labels)| {
+                let location_ids_u64: Vec<u64> =
+                    location_ids.iter().copied().map(u64::from).collect();
                 let record_labels = labels
                     .iter()
                     .map(|l| Record::<_, 3, NO_OPT_ZERO>::from(*l))
                     .collect::<Vec<_>>();
                 let sample = Sample {
-                    location_ids: Record::from(location_ids.as_slice()),
+                    location_ids: Record::from(location_ids_u64.as_slice()),
                     values: Record::from(values.as_slice()),
                     labels: record_labels.as_slice(),
                 };
@@ -333,7 +337,7 @@ mod tests {
                     .encode(&mut expected)
                     .unwrap();
 
-                encode_packed_u64(location_ids.iter().copied(), &mut packed_locations).unwrap();
+                encode_packed_u32(location_ids.iter().copied(), &mut packed_locations).unwrap();
                 let mut actual = Vec::new();
                 encoder
                     .encode_sample_record(
@@ -351,12 +355,13 @@ mod tests {
     #[test]
     fn sample_encoder_large_sample_matches_record_encode() {
         // Exercises >12 values (values_buf fallback) and >= 16,384-byte payload (3-byte outer len).
-        let location_ids: Vec<u64> = (1..=6_000).map(|i| i * 100).collect();
+        let location_ids: Vec<u32> = (1..=6_000).map(|i| i * 100).collect();
+        let location_ids_u64: Vec<u64> = location_ids.iter().copied().map(u64::from).collect();
         let values: Vec<i64> = (-20..20).collect();
         let labels = vec![Label::default()];
         let record_labels = vec![Record::<_, 3, NO_OPT_ZERO>::from(Label::default())];
         let sample = Sample {
-            location_ids: Record::from(location_ids.as_slice()),
+            location_ids: Record::from(location_ids_u64.as_slice()),
             values: Record::from(values.as_slice()),
             labels: record_labels.as_slice(),
         };
@@ -368,7 +373,7 @@ mod tests {
         assert!(expected.len() >= 16_384);
 
         let mut packed_locations = Vec::new();
-        encode_packed_u64(location_ids, &mut packed_locations).unwrap();
+        encode_packed_u32(location_ids, &mut packed_locations).unwrap();
         let mut encoder = SampleEncoder::new();
         let mut actual = Vec::new();
         encoder
