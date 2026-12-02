@@ -26,7 +26,7 @@ const LINK_NAME_KEY: &str = "link.name";
 /// `is_normalized` is a check that doesn't allocate, such as the agent's `isNormalizedASCIITag`:
 /// if it returns `true`, `value` isn't copied. Otherwise, `value` is copied and normalized, and the
 /// result is compared with `value`.
-fn repaired(
+fn normalized_if_changed(
     value: &str,
     is_normalized: impl FnOnce(&str) -> bool,
     normalize: impl FnOnce(&mut String),
@@ -59,7 +59,7 @@ fn is_valid_http_status_code_value<T: ValueTypes>(value: AttributeRef<'_, T>) ->
 pub fn normalize_span<S: SpanMut>(span: &mut S, lang: &str) -> anyhow::Result<()> {
     anyhow::ensure!(span.span_id() != 0, "SpanID is zero (reason:span_id_zero)");
 
-    if let Some(v) = repaired(
+    if let Some(v) = normalized_if_changed(
         span.service(),
         normalize_utils::is_normalized_service,
         |s| normalize_utils::normalize_service_with_lang(s, lang),
@@ -69,7 +69,7 @@ pub fn normalize_span<S: SpanMut>(span: &mut S, lang: &str) -> anyhow::Result<()
     for key in [PEER_SERVICE_KEY, BASE_SERVICE_KEY] {
         if let Some(v) = span.attribute_str(key).and_then(|v| {
             // An empty value is skipped, and is already normalized.
-            repaired(
+            normalized_if_changed(
                 v,
                 normalize_utils::is_normalized_peer_service,
                 normalize_utils::normalize_peer_service,
@@ -82,7 +82,7 @@ pub fn normalize_span<S: SpanMut>(span: &mut S, lang: &str) -> anyhow::Result<()
         }
     }
 
-    if let Some(v) = repaired(
+    if let Some(v) = normalized_if_changed(
         span.name(),
         normalize_utils::is_normalized_name,
         normalize_utils::normalize_name,
@@ -113,7 +113,7 @@ pub fn normalize_span<S: SpanMut>(span: &mut S, lang: &str) -> anyhow::Result<()
         span.set_start(start);
     }
 
-    if let Some(v) = repaired(
+    if let Some(v) = normalized_if_changed(
         span.typ(),
         normalize_utils::is_normalized_span_type,
         normalize_utils::normalize_span_type,
@@ -122,7 +122,7 @@ pub fn normalize_span<S: SpanMut>(span: &mut S, lang: &str) -> anyhow::Result<()
     }
     // An empty env is skipped, and is already normalized.
     if let Some(v) = span.env().and_then(|v| {
-        repaired(
+        normalized_if_changed(
             v,
             normalize_utils::is_normalized_tag_value,
             normalize_utils::normalize_tag_value,

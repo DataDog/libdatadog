@@ -225,29 +225,26 @@ pub(crate) fn is_normalized_ascii_tag(tag: &str, check_valid_start_char: bool) -
         is_valid_start_char(b) || b.is_ascii_digit() || matches!(b, b'.' | b'/' | b'-')
     }
 
-    let bytes = tag.as_bytes();
-    if bytes.len() > MAX_TAG_LEN {
+    if tag.len() > MAX_TAG_LEN {
         return false;
     }
-    let mut i = 0;
-    if check_valid_start_char && let Some(&first) = bytes.first() {
-        if !is_valid_start_char(first) {
-            return false;
-        }
-        i = 1;
+    let mut bytes = tag.bytes();
+    if check_valid_start_char
+        && let Some(first) = bytes.next()
+        && !is_valid_start_char(first)
+    {
+        return false;
     }
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'_' {
+    while let Some(b) = bytes.next() {
+        let valid = if b == b'_' {
             // An `_` is only valid if a valid character other than `_` follows it.
-            i += 1;
-            if !bytes.get(i).is_some_and(|&b| is_valid_char(b)) {
-                return false;
-            }
-        } else if !is_valid_char(b) {
+            bytes.next().is_some_and(is_valid_char)
+        } else {
+            is_valid_char(b)
+        };
+        if !valid {
             return false;
         }
-        i += 1;
     }
     true
 }
