@@ -175,7 +175,7 @@ impl TelemetryCrashUploader {
         crashtracker_metadata: &Metadata,
         endpoint: &Option<Endpoint>,
     ) -> anyhow::Result<Self> {
-        let mut cfg = libdd_telemetry::config::Config::from_env();
+        let mut cfg = libdd_telemetry::config::Config::with_default_agent();
         if let Some(endpoint) = endpoint {
             // TODO: This changes the path part of the query to target the agent.
             // What about if the crashtracker is sending directly to the intake?
@@ -202,6 +202,9 @@ impl TelemetryCrashUploader {
                     ..Default::default()
                 });
                 let _ = cfg.set_endpoint_uri(endpoint.url.clone());
+                // An API key means we submit directly to the intake, which uses a different
+                // path than the agent proxy.
+                cfg.set_direct_submission_enabled(endpoint.api_key.is_some())?;
             }
         }
 

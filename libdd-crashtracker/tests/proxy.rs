@@ -10,6 +10,7 @@ use std::net::TcpListener;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
+use libdd_common::Endpoint;
 use libdd_crashtracker::{CrashInfoBuilder, ErrorKind};
 
 fn spawn_connect_proxy() -> (SocketAddr, Receiver<String>) {
@@ -53,31 +54,31 @@ fn spawn_connect_proxy() -> (SocketAddr, Receiver<String>) {
 async fn direct_crash_requests_use_https_proxy() -> anyhow::Result<()> {
     let (proxy_address, targets) = spawn_connect_proxy();
 
+    // The errors intake still reads this from the environment.
     unsafe { std::env::set_var("_DD_DIRECT_SUBMISSION_ENABLED", "true") };
-    unsafe { std::env::set_var("DD_API_KEY", "test-api-key") };
-    unsafe {
-        std::env::set_var(
-            "DD_APM_TELEMETRY_DD_URL",
-            "https://telemetry.example.invalid",
-        )
-    };
-    unsafe { std::env::set_var("DD_TRACE_AGENT_URL", "https://telemetry.example.invalid") };
-    unsafe { std::env::set_var("DD_ERRORS_INTAKE_DD_URL", "https://errors.example.invalid") };
     unsafe { std::env::set_var("HTTPS_PROXY", format!("http://{proxy_address}")) };
     unsafe { std::env::set_var("NO_PROXY", "") };
     unsafe { std::env::remove_var("REQUEST_METHOD") };
 
     let mut builder = CrashInfoBuilder::new();
     builder.with_kind(ErrorKind::UnixSignal)?;
-    builder.build()?.async_upload_to_endpoint(&None).await?;
+    // Telemetry no longer reads its URL from the environment, so the endpoint is explicit.
+    // The same endpoint is used by both the telemetry and the errors intake uploaders.
+    let endpoint = Endpoint {
+        api_key: Some("test-api-key".into()),
+        ..Endpoint::from_slice("https://telemetry.example.invalid")
+    };
+    builder
+        .build()?
+        .async_upload_to_endpoint(&Some(endpoint))
+        .await?;
 
-    let mut targets = [targets.try_recv()?, targets.try_recv()?];
-    targets.sort();
+    let targets = [targets.try_recv()?, targets.try_recv()?];
 
     assert_eq!(
         targets,
         [
-            "errors.example.invalid:443",
+            "telemetry.example.invalid:443",
             "telemetry.example.invalid:443",
         ]
     );
