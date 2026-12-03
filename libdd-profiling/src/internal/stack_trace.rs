@@ -26,7 +26,7 @@ impl Item for StackTrace {
 /// 1-based `LocationId`s in a single byte slab (`data`), indexed by end offsets
 /// (`ends`) and deduplicated by exact byte equality via `table`.
 #[derive(Default)]
-pub struct StackTraceStore {
+pub(crate) struct StackTraceStore {
     data: Vec<u8>,
     ends: Vec<u32>,
     table: HashTable<u32>,
@@ -76,17 +76,16 @@ fn push_u32_varint(mut v: u32, out: &mut Vec<u8>) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[inline]
+fn slice_at<'a>(data: &'a [u8], ends: &[u32], i: usize) -> &'a [u8] {
+    let start = if i == 0 { 0 } else { ends[i - 1] as usize };
+    let end = ends[i] as usize;
+    &data[start..end]
+}
+
 impl StackTraceStore {
     /// Maximum frames encoded on the stack without heap allocation.
     const STACK_FRAMES_LIMIT: usize = 256;
-
-    #[inline]
-    fn bytes_at(&self, idx: u32) -> &[u8] {
-        let i = idx as usize;
-        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
-        let end = self.ends[i] as usize;
-        &self.data[start..end]
-    }
 
     /// Interns a canonical packed-varint stack trace slice by exact byte equality.
     fn intern_packed(&mut self, packed: &[u8], max_loc: u32) -> anyhow::Result<StackTraceId> {
@@ -95,17 +94,16 @@ impl StackTraceStore {
         // Ensure spare capacity only on a miss when full, so cache hits never grow or OOM,
         // and ordinary misses do a single probe via `entry`.
         if self.table.len() == self.table.capacity() {
-            if let Some(&idx) = self.table.find(hash, |&i| self.bytes_at(i) == packed) {
-                return Ok(StackTraceId::from_offset(idx as usize));
-            }
             let data = &self.data;
             let ends = &self.ends;
+            if let Some(&idx) = self
+                .table
+                .find(hash, |&i| slice_at(data, ends, i as usize) == packed)
+            {
+                return Ok(StackTraceId(idx));
+            }
             self.table
-                .try_reserve(1, |&i| {
-                    let i = i as usize;
-                    let start = if i == 0 { 0 } else { ends[i - 1] as usize };
-                    hash_bytes(&data[start..ends[i] as usize])
-                })
+                .try_reserve(1, |&i| hash_bytes(slice_at(data, ends, i as usize)))
                 .map_err(|e| anyhow::anyhow!("failed to reserve stack trace table: {e}"))?;
         }
 
@@ -113,20 +111,12 @@ impl StackTraceStore {
         let ends = &self.ends;
         let entry = self.table.entry(
             hash,
-            |&i| {
-                let i = i as usize;
-                let start = if i == 0 { 0 } else { ends[i - 1] as usize };
-                &data[start..ends[i] as usize] == packed
-            },
-            |&i| {
-                let i = i as usize;
-                let start = if i == 0 { 0 } else { ends[i - 1] as usize };
-                hash_bytes(&data[start..ends[i] as usize])
-            },
+            |&i| slice_at(data, ends, i as usize) == packed,
+            |&i| hash_bytes(slice_at(data, ends, i as usize)),
         );
 
         match entry {
-            Entry::Occupied(occ) => Ok(StackTraceId::from_offset(*occ.get() as usize)),
+            Entry::Occupied(occ) => Ok(StackTraceId(*occ.get())),
             Entry::Vacant(vac) => {
                 let idx = u32::try_from(self.ends.len())
                     .context("stack trace count exceeded u32::MAX")?;
@@ -147,7 +137,7 @@ impl StackTraceStore {
                     self.max_location_id = max_loc;
                 }
                 vac.insert(idx);
-                Ok(StackTraceId::from_offset(idx as usize))
+                Ok(StackTraceId(idx))
             }
         }
     }
@@ -237,9 +227,7 @@ impl StackTraceStore {
             i < self.ends.len(),
             "StackTraceId {id:?} to exist in profile"
         );
-        let start = if i == 0 { 0 } else { self.ends[i - 1] as usize };
-        let end = self.ends[i] as usize;
-        Ok(&self.data[start..end])
+        Ok(slice_at(&self.data, &self.ends, i))
     }
 
     /// Returns the maximum 1-based `LocationId` across all interned stack traces (0 if none).
@@ -287,17 +275,19 @@ mod tests {
         assert_eq!(store.max_location_id(), 0);
 
         let locs = vec![
-            LocationId::from_offset(0),       // 1 (1 byte)
-            LocationId::from_offset(126),     // 127 (1 byte)
-            LocationId::from_offset(127),     // 128 (2 bytes)
-            LocationId::from_offset(16383),   // 16384 (3 bytes)
-            LocationId::from_offset(2097151), // 2097152 (4 bytes)
+            LocationId::from_offset(0),           // 1 (1 byte)
+            LocationId::from_offset(126),         // 127 (1 byte)
+            LocationId::from_offset(127),         // 128 (2 bytes)
+            LocationId::from_offset(16383),       // 16384 (3 bytes)
+            LocationId::from_offset(2097151),     // 2097152 (4 bytes)
+            LocationId::from_offset(1 << 28),     // 5 bytes
+            LocationId::from_offset(0xFFFF_FFFE), // u32::MAX (5 bytes)
         ];
         let id1 = store.intern_slice(&locs).unwrap();
         let id2 = store.intern_slice(&locs).unwrap();
         assert_eq!(id1, id2);
         assert_ne!(id1, empty_id);
-        assert_eq!(store.max_location_id(), 2097152);
+        assert_eq!(store.max_location_id(), u32::MAX);
 
         let mut expected = Vec::new();
         libdd_profiling_protobuf::encode_packed_u32(
@@ -322,5 +312,44 @@ mod tests {
             store.get_packed(deep_id1).unwrap(),
             expected_deep.as_slice()
         );
+
+        // Out-of-bounds id returns Err instead of panicking.
+        assert!(store.get_packed(StackTraceId(999)).is_err());
+    }
+
+    #[test]
+    fn stack_trace_store_intern_generational_and_rehash() {
+        let mut store = StackTraceStore::default();
+        let gen1 = Generation::new();
+        let gen2 = Generation::new();
+
+        // Insert >16 unique stacks via intern_generational to exercise table rehash + fast path.
+        let mut ids = Vec::new();
+        for i in 0..32usize {
+            let locs = [
+                GenerationalId::new(LocationId::from_offset(i), gen1),
+                GenerationalId::new(LocationId::from_offset(128 + i), gen1),
+            ];
+            let id = store.intern_generational(&locs, gen1).unwrap();
+            assert_eq!(store.intern_generational(&locs, gen1).unwrap(), id);
+            ids.push(id);
+        }
+        assert_eq!(store.max_location_id(), 160);
+
+        // Mid-slice generation mismatch must return Err without mutating slab or max_location_id.
+        let bad = [
+            GenerationalId::new(LocationId::from_offset(9999), gen1),
+            GenerationalId::new(LocationId::from_offset(1), gen2),
+        ];
+        assert!(store.intern_generational(&bad, gen1).is_err());
+        assert_eq!(store.max_location_id(), 160);
+
+        // > STACK_FRAMES_LIMIT fallback path for intern_generational.
+        let deep: Vec<_> = (0..260)
+            .map(|i| GenerationalId::new(LocationId::from_offset(i), gen1))
+            .collect();
+        let deep_id = store.intern_generational(&deep, gen1).unwrap();
+        assert_eq!(store.intern_generational(&deep, gen1).unwrap(), deep_id);
+        assert_eq!(store.max_location_id(), 260);
     }
 }
