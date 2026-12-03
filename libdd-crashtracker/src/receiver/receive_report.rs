@@ -1190,6 +1190,7 @@ mod tests {
 
     #[tokio::test]
     #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "OS detection can spawn a process")]
     async fn empty_collector_emitted_crashing_stack_uses_final_primary() {
         let config = CrashtrackerConfiguration::builder()
             .collect_all_threads(true)

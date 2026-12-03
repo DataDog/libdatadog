@@ -38,7 +38,7 @@ pub struct CapturedThreadContext {
 pub enum PtraceError {
     /// Failed to enumerate threads from /proc filesystem
     Enumeration(std::io::Error),
-    /// Failed to attach to a thread
+    /// Failed to attach to a thread, or the thread exited before stopping
     Attach(libc::pid_t, i32),
     /// Failed to stop a seized thread
     Stop(libc::pid_t, i32),
@@ -215,13 +215,12 @@ fn wait_for_stop(tid: libc::pid_t, deadline: Instant) -> Result<(), PtraceError>
         // has not yet stopped. __WALL observes stops on CLONE_THREAD threads
         // regardless of whether the tracer is the thread's parent.
         let ret = unsafe { libc::waitpid(tid, &mut status, libc::__WALL | libc::WNOHANG) };
-        if ret == tid as libc::pid_t {
-            // Got a status event for this thread.
+        if ret == tid {
             if libc::WIFSTOPPED(status) {
                 return Ok(());
             }
-            // Got an event but it wasn't a stop (the thread exited).
-            return Err(PtraceError::Stop(tid, unsafe { *libc::__errno_location() }));
+            // With WCONTINUED omitted, the only other status is a terminal one.
+            return Err(PtraceError::Attach(tid, libc::ESRCH));
         } else if ret == 0 {
             // Thread not yet stopped; check deadline before sleeping.
             if Instant::now() >= deadline {
@@ -285,7 +284,6 @@ pub(crate) fn attach_thread(tid: libc::pid_t, stop_deadline: Instant) -> Result<
         return Err(PtraceError::Stop(tid, errno));
     }
 
-    // wait_for_stop returns PtraceError::Stop on failure; don't detach.
     wait_for_stop(tid, stop_deadline)?;
 
     // On older kernels, the register state may not be
@@ -790,6 +788,43 @@ mod tests {
     fn enumerate_rejects_nonexistent_pid() {
         // PID 0 is not a real process.
         assert!(enumerate_threads(0).is_err());
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn wait_for_stop_treats_tracee_exit_as_gone() {
+        for signaled in [false, true] {
+            let mut child = std::process::Command::new("cat")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            let tid = libc::pid_t::try_from(child.id()).unwrap();
+            let attached = seize_thread(tid);
+            if signaled {
+                child.kill().unwrap();
+            }
+            drop(child.stdin.take());
+
+            if let Err(error) = attached {
+                child.wait().unwrap();
+                if matches!(error, PtraceError::Attach(_, libc::EPERM)) {
+                    eprintln!("skipping ptrace test (ptrace unavailable): {error}");
+                    return;
+                }
+                panic!("{error}");
+            }
+
+            let result = wait_for_stop(tid, Instant::now() + Duration::from_secs(5));
+            let error = child
+                .wait()
+                .expect_err("wait_for_stop should reap the child");
+            assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+            assert!(
+                matches!(result, Err(PtraceError::Attach(exited_tid, libc::ESRCH)) if exited_tid == tid),
+                "expected exited tracee {tid}, got {result:?}"
+            );
+        }
     }
 
     #[test]
