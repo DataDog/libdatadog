@@ -13,6 +13,9 @@ in the C distribution. This also selects the required library and header in
 a build with default features disabled. The release builder deduplicates
 shared types across the installed headers and defines `DDOG_HAS_CONFIG_CORE`
 in `library-config.h`.
+Use `ddog_config_core_new_portable` to select the same parsing rules as the
+WASI reactor. `ddog_config_core_new` accepts explicit compatibility policies
+for legacy tracer clients.
 The caller owns the resolver and releases it with `ddog_config_core_drop`.
 Each request borrows its input and returns an owned string or error. Use the
 corresponding `common.h` drop function after consuming the result.

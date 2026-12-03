@@ -33,8 +33,7 @@ pub use transforms::{
     Transform, TransformContext, TransformFn, TransformRegistry, TransformResult,
 };
 pub use value::{
-    ArraySyntax, BooleanSyntax, Infinity, MapSyntax, Number, NumberSyntax, ParsePolicy, Value,
-    ValueKind,
+    ArraySyntax, BooleanSyntax, Infinity, Number, NumberSyntax, ParsePolicy, Value, ValueKind,
 };
 
 #[derive(Debug, thiserror::Error)]

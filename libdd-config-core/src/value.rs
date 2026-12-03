@@ -184,13 +184,10 @@ pub enum ArraySyntax {
     Python,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum MapSyntax {
-    #[default]
+#[derive(Clone, Copy, Debug)]
+enum MapSyntax {
     Colon,
     ColonOrSpaceSeparated,
-    Equals,
     EqualsPercentDecoded,
     /// Python tag strings use commas or literal spaces and Python's whitespace rules.
     Python,
@@ -209,14 +206,40 @@ pub struct ParsePolicy {
     pub coerce_code: bool,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Clone, Copy, Debug)]
 pub struct ParseOptions {
-    pub(crate) preserve_empty_items: bool,
-    pub(crate) map_syntax: MapSyntax,
+    preserve_empty_items: bool,
+    map_syntax: MapSyntax,
+}
+
+impl ParseOptions {
+    pub(crate) fn for_setting(name: &str, policy: ParsePolicy) -> Self {
+        let map_syntax = match (name, policy.arrays) {
+            ("DD_TAGS" | "DD_SERVICE_MAPPING" | "DD_TRACE_HEADER_TAGS", ArraySyntax::Python) => {
+                MapSyntax::Python
+            }
+            ("DD_TAGS", ArraySyntax::Ruby) => MapSyntax::RubyTags,
+            ("DD_TRACE_PEER_SERVICE_MAPPING", ArraySyntax::Ruby) => MapSyntax::Ruby,
+            ("DD_TAGS", _) => MapSyntax::ColonOrSpaceSeparated,
+            (name, _) if name.starts_with("OTEL_") => MapSyntax::EqualsPercentDecoded,
+            _ => MapSyntax::Colon,
+        };
+        Self {
+            preserve_empty_items: name == "DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS",
+            map_syntax,
+        }
+    }
 }
 
 impl ParsePolicy {
+    /// The shared tracer parser used by the portable resolver.
+    pub const PORTABLE: Self = Self {
+        numbers: NumberSyntax::EcmaScript,
+        booleans: BooleanSyntax::TrueFalse,
+        arrays: ArraySyntax::EcmaScript,
+        coerce_code: true,
+    };
+
     pub(crate) fn parse(
         self,
         kind: ValueKind,
@@ -536,7 +559,6 @@ fn parse_map(input: &str, syntax: MapSyntax) -> Option<IndexMap<String, String>>
         MapSyntax::Colon | MapSyntax::ColonOrSpaceSeparated => {
             parse_map_entries(input.split(','), ':', trim, false)
         }
-        MapSyntax::Equals => parse_map_entries(input.split(','), '=', trim, false),
         MapSyntax::EqualsPercentDecoded => parse_map_entries(input.split(','), '=', trim, true),
         MapSyntax::Python => {
             let delimiter = if input.contains(',') { ',' } else { ' ' };

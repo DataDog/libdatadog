@@ -1,7 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use core::mem;
+use core::{borrow::Borrow, mem};
 
 use indexmap::{IndexMap, map::Entry as MapEntry};
 use serde::{Deserialize, Serialize};
@@ -27,7 +27,27 @@ pub enum Origin {
 #[serde(untagged)]
 pub enum InputValue {
     Raw(String),
-    Typed(Value),
+    Typed(#[serde(deserialize_with = "deserialize_input_value")] Value),
+}
+
+fn deserialize_input_value<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Value, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Input {
+        Tagged(Value),
+        Boolean(bool),
+        Number(crate::Number),
+        Null(()),
+    }
+
+    Ok(match Input::deserialize(deserializer)? {
+        Input::Tagged(value) => value,
+        Input::Boolean(value) => Value::Boolean(value),
+        Input::Number(value) => Value::Number(value),
+        Input::Null(()) => Value::Json("null".to_owned()),
+    })
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -102,6 +122,8 @@ pub struct Diagnostic {
     pub input_name: Option<String>,
     pub origin: Origin,
     pub problem: DiagnosticKind,
+    #[serde(skip)]
+    pub(crate) source_index: Option<usize>,
 }
 
 #[derive(Debug, Serialize)]
@@ -124,24 +146,45 @@ pub struct SourceEvent {
 #[derive(Debug)]
 pub struct ResolvedConfig {
     schema: ConfigSchema,
-    values: Vec<Option<ResolvedValue>>,
+    values: Vec<Option<WrittenValue>>,
+    writes: usize,
     diagnostics: Vec<Diagnostic>,
     sources: Vec<SourceEvent>,
 }
 
+#[derive(Clone, Debug)]
+struct WrittenValue {
+    value: ResolvedValue,
+    order: usize,
+}
+
 impl ResolvedConfig {
+    pub(crate) fn has_value_at(&self, slot: usize) -> bool {
+        self.values[slot].is_some()
+    }
+
     /// Return the value for a canonical setting name or raw alias.
     ///
     /// Canonical programmatic names take precedence over raw aliases.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&ResolvedValue> {
+        self.values[self.setting_slot(name)?]
+            .as_ref()
+            .map(|entry| &entry.value)
+    }
+
+    pub(crate) fn rule(&self, name: &str) -> Option<&Rule> {
+        self.setting_slot(name)
+            .map(|slot| &self.schema.0.rules[slot])
+    }
+
+    fn setting_slot(&self, name: &str) -> Option<usize> {
         let schema = &self.schema.0;
-        let slot = schema
+        schema
             .programmatic_names
             .get(name)
             .copied()
-            .or_else(|| schema.names.get(name).map(|binding| binding.slot))?;
-        self.values[slot].as_ref()
+            .or_else(|| schema.names.get(name).map(|binding| binding.slot))
     }
 
     #[must_use = "iterate over the settings to read the resolved values"]
@@ -154,8 +197,32 @@ impl ResolvedConfig {
             .map(|(rule, value)| Setting {
                 name: &rule.name,
                 property: &rule.property,
-                resolved: value.as_ref(),
+                resolved: value.as_ref().map(|entry| &entry.value),
             })
+    }
+
+    pub(crate) fn properties_in_write_order(&self) -> Vec<(usize, Setting<'_>)> {
+        let mut properties = IndexMap::<&str, (usize, Setting<'_>)>::new();
+        for (rule, value) in self.schema.0.rules.iter().zip(&self.values) {
+            let Some(value) = value else { continue };
+            let setting = Setting {
+                name: &rule.name,
+                property: &rule.property,
+                resolved: Some(&value.value),
+            };
+            match properties.entry(&rule.property) {
+                MapEntry::Vacant(entry) => {
+                    entry.insert((value.order, setting));
+                }
+                MapEntry::Occupied(mut entry) if entry.get().0 < value.order => {
+                    entry.insert((value.order, setting));
+                }
+                MapEntry::Occupied(_) => {}
+            }
+        }
+        let mut winners: Vec<_> = properties.into_values().collect();
+        winners.sort_unstable_by_key(|(order, _)| *order);
+        winners
     }
 
     pub(crate) fn sensitive_settings(&self) -> impl Iterator<Item = Setting<'_>> {
@@ -171,7 +238,7 @@ impl ResolvedConfig {
                 Some(Setting {
                     name: &rule.name,
                     property: &rule.property,
-                    resolved: Some(value.as_ref()?),
+                    resolved: Some(&value.as_ref()?.value),
                 })
             })
     }
@@ -241,6 +308,29 @@ struct Decision {
 }
 
 impl PendingResolution {
+    fn new(schema: &ConfigSchema, previous: Option<ResolvedConfig>, report_sources: bool) -> Self {
+        Self {
+            snapshot: previous.unwrap_or_else(|| ResolvedConfig {
+                schema: schema.clone(),
+                values: vec![None; schema.0.rules.len()],
+                writes: 0,
+                diagnostics: Vec::new(),
+                sources: Vec::new(),
+            }),
+            requests: Vec::new(),
+            deferred: Vec::new(),
+            report_sources,
+        }
+    }
+
+    fn finish(self) -> Resolution {
+        if self.requests.is_empty() {
+            Resolution::Complete(self.snapshot)
+        } else {
+            Resolution::Pending(self)
+        }
+    }
+
     #[must_use]
     pub fn requests(&self) -> &[TransformRequest] {
         &self.requests
@@ -302,6 +392,8 @@ impl PendingResolution {
                 input_name: input_name.cloned(),
                 origin: write.origin,
                 problem,
+                source_index: (self.report_sources && !rule.sensitive)
+                    .then_some(self.snapshot.sources.len()),
             });
         }
 
@@ -318,12 +410,16 @@ impl PendingResolution {
         }
 
         if let Some(value) = value {
-            self.snapshot.values[write.slot] = Some(ResolvedValue {
-                value,
-                origin: write.origin,
-                input_name: write.input_name,
-                config_id: write.config_id,
+            self.snapshot.values[write.slot] = Some(WrittenValue {
+                value: ResolvedValue {
+                    value,
+                    origin: write.origin,
+                    input_name: write.input_name,
+                    config_id: write.config_id,
+                },
+                order: self.snapshot.writes,
             });
+            self.snapshot.writes += 1;
         }
     }
 }
@@ -342,17 +438,7 @@ impl ConfigSchema {
         inputs: ResolveInputs,
         previous: Option<ResolvedConfig>,
     ) -> Result<Resolution, Error> {
-        let mut pending = PendingResolution {
-            snapshot: previous.unwrap_or_else(|| ResolvedConfig {
-                schema: self.clone(),
-                values: vec![None; self.0.rules.len()],
-                diagnostics: Vec::new(),
-                sources: Vec::new(),
-            }),
-            requests: Vec::new(),
-            deferred: Vec::new(),
-            report_sources: inputs.report_sources,
-        };
+        let mut pending = PendingResolution::new(self, previous, inputs.report_sources);
 
         if !inputs.skip_defaults {
             for (slot, rule) in self.0.rules.iter().enumerate() {
@@ -393,35 +479,105 @@ impl ConfigSchema {
                             input_name: None,
                             origin: layer.origin,
                             problem: DiagnosticKind::UnknownOption,
+                            source_index: None,
                         });
                     }
                 }
             } else {
-                for (slot, (_, entry)) in self.select_environment_entries(layer) {
+                for (slot, (_, entry)) in self.select_environment_entries(
+                    layer.entries,
+                    layer.skip_empty,
+                    layer.alias_order,
+                ) {
                     self.resolve_entry(slot, origin, entry, &mut pending)?;
                 }
             }
         }
 
-        if pending.requests.is_empty() {
-            Ok(Resolution::Complete(pending.snapshot))
-        } else {
-            Ok(Resolution::Pending(pending))
-        }
+        Ok(pending.finish())
     }
 
-    pub(crate) fn select_environment_entries(
+    pub(crate) fn lookup_entries(
         &self,
-        layer: Layer,
-    ) -> IndexMap<usize, (usize, Entry)> {
+        name: &str,
+        layers: Vec<Layer>,
+    ) -> (Option<usize>, Vec<(Origin, Entry)>) {
+        let slot = self.0.names.get(name).map(|binding| binding.slot);
+        let mut entries = Vec::new();
+        for layer in layers {
+            if !matches!(
+                layer.origin,
+                Origin::FleetStableConfig | Origin::EnvVar | Origin::LocalStableConfig
+            ) {
+                continue;
+            }
+            let entry = layer
+                .entries
+                .into_iter()
+                .filter_map(|entry| {
+                    if layer.skip_empty
+                        && matches!(&entry.value, InputValue::Raw(value) if value.is_empty())
+                    {
+                        return None;
+                    }
+                    let rank = self.lookup_rank(name, &entry.name)?;
+                    Some((rank, entry))
+                })
+                .min_by_key(|(rank, _)| *rank);
+            if let Some((_, entry)) = entry {
+                entries.push((layer.origin, entry));
+            }
+        }
+        entries.sort_by_key(|(origin, _)| match origin {
+            Origin::FleetStableConfig => 0,
+            Origin::EnvVar => 1,
+            _ => 2,
+        });
+        (slot, entries)
+    }
+
+    pub(crate) fn lookup_rank(&self, name: &str, candidate: &str) -> Option<usize> {
+        if name == candidate {
+            return Some(0);
+        }
+        let binding = self.0.names.get(name)?;
+        if binding.alias_rank != 0 {
+            return None;
+        }
+        self.0.rules[binding.slot]
+            .aliases
+            .iter()
+            .position(|alias| alias == candidate)
+            .map(|rank| rank + 1)
+    }
+
+    pub(crate) fn resolve_lookup_entry(
+        &self,
+        entry: Option<(usize, Origin, Entry)>,
+        previous: Option<ResolvedConfig>,
+        report_sources: bool,
+    ) -> Result<Resolution, Error> {
+        let mut pending = PendingResolution::new(self, previous, report_sources);
+        if let Some((slot, origin, entry)) = entry {
+            self.resolve_entry(slot, origin, entry, &mut pending)?;
+        }
+        Ok(pending.finish())
+    }
+
+    pub(crate) fn select_environment_entries<E: Borrow<Entry>>(
+        &self,
+        entries: impl IntoIterator<Item = E>,
+        skip_empty: bool,
+        alias_order: AliasOrder,
+    ) -> IndexMap<usize, (usize, E)> {
         let mut selected = IndexMap::new();
-        for entry in layer.entries {
-            if layer.skip_empty
-                && matches!(&entry.value, InputValue::Raw(value) if value.is_empty())
+        for entry in entries {
+            if skip_empty
+                && matches!(&entry.borrow().value, InputValue::Raw(value) if value.is_empty())
             {
                 continue;
             }
-            if let Some(name) = self.0.names.get(&entry.name) {
+            if let Some(name) = self.0.names.get(&entry.borrow().name) {
                 let rank = name.alias_rank;
                 match selected.entry(name.slot) {
                     MapEntry::Vacant(position) => {
@@ -429,8 +585,7 @@ impl ConfigSchema {
                     }
                     MapEntry::Occupied(mut position) => {
                         if rank == 0
-                            || (layer.alias_order == AliasOrder::AsDeclared
-                                && rank < position.get().0)
+                            || (alias_order == AliasOrder::AsDeclared && rank < position.get().0)
                         {
                             position.insert((rank, entry));
                         }

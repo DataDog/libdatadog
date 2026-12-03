@@ -71,7 +71,7 @@ fn resolves_manifest_environment_code_and_stable_paths() -> TestResult<()> {
 }
 
 #[test]
-fn rejects_fleet_overrides_without_losing_local_values() -> TestResult<()> {
+fn replaces_local_values_before_validating_fleet_overrides() -> TestResult<()> {
     let (directory, request) = request()?;
     fs::write(
         directory.path().join("local.yaml"),
@@ -85,18 +85,16 @@ fn rejects_fleet_overrides_without_losing_local_values() -> TestResult<()> {
     let result = resolve_startup(request, &TransformRegistry::with_builtins(), |_| {
         panic!("no host transform expected")
     })?;
-    let level = result
-        .config
-        .get("DD_TRACE_LOG_LEVEL")
-        .ok_or("missing log level")?;
-    assert_eq!(level.value, Value::String("info".to_owned()));
-    assert_eq!(level.origin, Origin::LocalStableConfig);
-    assert_eq!(level.config_id.as_deref(), Some("local-policy"));
+    assert!(result.config.get("DD_TRACE_LOG_LEVEL").is_none());
     assert_eq!(
         result.config.diagnostics()[0].origin,
         Origin::FleetStableConfig
     );
-    assert_eq!(result.stable_config.entries.len(), 2);
+    assert_eq!(result.stable_config.entries.len(), 1);
+    assert_eq!(
+        result.stable_config.entries[0].config_id.as_deref(),
+        Some("fleet-policy")
+    );
     Ok(())
 }
 

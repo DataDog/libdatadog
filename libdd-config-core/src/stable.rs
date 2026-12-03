@@ -72,17 +72,14 @@ pub fn read_startup(
         language: process.language.into_bytes(),
     };
     let reader = StableReader::default();
-    let configurator = Configurator::new(false);
-    let mut entries = Vec::new();
-    let mut parse_warnings = Vec::new();
-    // The merged library result would discard a local value before the tracer's
-    // schema can reject an invalid fleet override.
-    for (local, fleet) in [(local, ""), ("", fleet)] {
-        match configurator
-            .get_config_from_reader(&reader, local, fleet, &process_info)
-            .data()
-        {
-            Ok(source) => entries.extend(source.into_iter().map(|entry| StableSetting {
+    let configuration = Configurator::new(false)
+        .get_config_from_reader(&reader, local, fleet, &process_info)
+        .data();
+    let mut warnings = reader.warnings.into_inner();
+    let entries = match configuration {
+        Ok(configuration) => configuration
+            .into_iter()
+            .map(|entry| StableSetting {
                 name: entry.name,
                 value: entry.value,
                 origin: match entry.source {
@@ -90,14 +87,13 @@ pub fn read_startup(
                     LibraryConfigSource::FleetStableConfig => Origin::FleetStableConfig,
                 },
                 config_id: entry.config_id,
-            })),
-            Err(error) => {
-                parse_warnings.push(format!("Error parsing configuration from file: {error}"));
-            }
+            })
+            .collect(),
+        Err(error) => {
+            warnings.push(format!("Error parsing configuration from file: {error}"));
+            Vec::new()
         }
-    }
-    let mut warnings = reader.warnings.into_inner();
-    warnings.extend(parse_warnings);
+    };
     StableSettings { entries, warnings }
 }
 

@@ -550,7 +550,7 @@ fn validates_the_allowed_regexp_input_type() {
 fn parses_space_separated_tags_and_preserves_values_when_comma_separated() {
     let schema = ConfigSchema::from_bytes(
         br#"{"version":"2","supportedConfigurations":{
-            "DD_TAGS":[{"type":"map","parse":{"mapSyntax":"colon_or_space_separated"}}],
+            "DD_TAGS":[{"type":"map"}],
             "DD_MODE":[{"type":"string","default":"test","transform":"toUpperCase"}]
         }}"#,
         ParsePolicy::default(),

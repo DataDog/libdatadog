@@ -133,7 +133,6 @@ const numericManifest = {
 const numericInputs = {
   operation: 'initialize',
   manifest: { kind: 'json', value: JSON.stringify(numericManifest) },
-  policy: { numbers: 'ecma_script', coerce_code: true },
   inputs: {
     layers: [
       { origin: 'env_var', entries: [] },

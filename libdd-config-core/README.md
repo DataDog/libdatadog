@@ -9,7 +9,7 @@ resolve multiple independent snapshots.
 use libdd_config_core::{ConfigSchema, ParsePolicy, Resolution, ResolveInputs, TransformRegistry};
 
 let registry = TransformRegistry::with_builtins();
-let schema = ConfigSchema::from_path("supported-configurations.json", ParsePolicy::default(), &registry)?;
+let schema = ConfigSchema::from_path("supported-configurations.json", ParsePolicy::PORTABLE, &registry)?;
 let Resolution::Complete(config) = schema.resolve(ResolveInputs::default())? else {
     unreachable!("this registry has no host transforms");
 };
@@ -32,6 +32,14 @@ Put settings that only take defaults and code inputs in the optional
 `configurationNames` and omits `aliases` and `aliasOnly`. Setting names are
 unique across both sections. The resolver binds these entries only in code layers.
 
+The portable parser keeps empty positions in ATR buckets, accepts space-separated
+`DD_TAGS` when there are no commas, and percent-decodes `key=value` pairs in
+`OTEL_` maps. Other maps use `key:value` pairs. Rust selects these rules from
+the setting name and type.
+
+Legacy tracer clients can select a compatibility policy through the direct Rust
+API or the configurable FFI resolver.
+
 For Ruby's standard boolean settings, set `policy.booleans` to `ruby`.
 The parser trims ASCII whitespace and NUL bytes from both ends and accepts
 `true` (case insensitive) and `1` as true. All other strings resolve to false.
@@ -52,7 +60,8 @@ range as invalid. It also reports integer input longer than 640 bytes after
 trimming as invalid so the caller can apply Python's configured digit limit.
 [Python integer conversion limits](https://docs.python.org/3.11/library/stdtypes.html#integer-string-conversion-length-limitation)
 
-Set `parse.mapSyntax` to `python` for Python tag maps. The parser splits
+The Python array policy also selects Python syntax for tags, service mappings,
+and trace header tags. The map parser splits
 entries on commas when present and on literal spaces otherwise. It splits
 each pair at the first colon and trims keys and values with Python's
 whitespace rules. Bare keys get an empty value. Empty keys are ignored.
@@ -60,21 +69,24 @@ whitespace rules. Bare keys get an empty value. Empty keys are ignored.
 Set `policy.arrays` to `python` to trim each list entry with Python's whitespace rules.
 
 Set `policy.arrays` to `ruby` for Ruby option lists. The parser splits on
-commas, trims ASCII whitespace, and drops empty entries. Set `parse.mapSyntax`
-to `ruby` for Ruby option maps. Each entry is trimmed before splitting at the
+commas, trims ASCII whitespace, and drops empty entries. This policy also selects
+Ruby syntax for peer service mappings. Each entry is trimmed before splitting at the
 first colon, so spaces next to the colon stay in the key or value. The resolver
 reports bare entries as invalid so Ruby can preserve their `nil` values.
 
-Set `parse.mapSyntax` to `ruby_tags` for Ruby global tags. The parser splits on
+The Ruby array policy selects Ruby syntax for global tags. The parser splits on
 commas when present and on ASCII whitespace otherwise. It accepts a colon or
 an equals sign between each key and value. It applies OpenTelemetry's service,
 version, and deployment environment aliases as each tag is read.
 
 `allowed` describes a regexp for the complete parsed scalar value. It accepts
 strings, booleans, and numbers. The object form
-accepts `pattern`, `ignoreCase`, and `validateDefault`. The resolver binds
-registered transforms by input kind before startup. Callers can register a
-Rust function or a host slot with `TransformRegistry::register`. Host
+accepts `pattern`, `ignoreCase`, and `validateDefault`. Set
+`syntax` to `ecma_script` for supported ECMAScript patterns with ASCII
+case folding. The resolver binds registered transforms by input kind before
+startup. Callers can register a Rust function or a host slot with
+`TransformRegistry::register`. A wire host binding marked `fallback`
+defers to an available built-in binding for its name and kind. Host
 transforms return a pending resolution containing ordered requests. Feed
 back the result for each request in order to finish the snapshot.
 
@@ -97,6 +109,8 @@ materialized by the caller.
 Use `resolve_startup` with the effective manifest path, raw environment,
 programmatic options, and process facts. Supply local and fleet Stable Config
 paths or let the core select platform defaults. Omit Stable Config to disable it.
+The Stable Config reader combines the two files by raw key before validation.
+When both files supply a key, the fleet entry replaces the local entry.
 The result contains the resolved settings, provenance, and diagnostics.
 Use `configuration_telemetry` on the returned configuration to obtain records
 in source order. Request source reporting to produce those records.
@@ -107,6 +121,31 @@ startup observations, which preserve warnings before a live environment or
 programmatic option read. Each observation supplies new source telemetry and
 the effective sensitive settings for recovery. Sensitive settings are
 configuration data and stay out of source events and telemetry records.
+
+Use `compile` to install the schema and retrieve its input catalog. The
+catalog describes canonical settings, aliases, and the nested programmatic
+option paths. Later `resolve_startup` requests can omit the manifest to use
+the installed schema. A startup request with a manifest can set
+`retain_schema` to install it for later requests. Startup lookups can take
+the same environment and Stable Config inputs with a `lookup` option name.
+Set `settings_by_property` to receive one winning
+setting per property in write order. Source events retain their original
+order for diagnostics and telemetry. In this projection an observed
+startup yields each diagnostic and source record once across the replies.
+
+Set `report_to_host` to receive validation warnings and telemetry
+records in place of the detailed diagnostic and source arrays. Enable
+`report_sources` to include the original or parsed warning values.
+The host invokes its logger and supplies original JavaScript objects
+or host transform results where the report calls for them. Sensitive values
+are redacted in warnings and omitted from telemetry.
+
+For an early lookup, pass `lookup` with an environment variable name to
+`initialize`, `resolve_once`, or `resolve`. The core tries Fleet Config,
+the process environment, and Local Stable Config in that order. Use
+`resolved_only` to receive only the winning setting. The result includes the
+supplied alias in `input_name`. Defaults are omitted for lookups. If a host
+transform rejects a value, the core tries the next source.
 
 ## Direct Node.js proof of concept
 
@@ -123,14 +162,29 @@ node scripts/release/prepare-core-config.js
 ./node_modules/.bin/mocha packages/dd-trace/test/config/direct-core.spec.js
 ```
 
-The bundle links the native configuration FFI. The tracer passes the
-prepared manifest path and calls back into Node for host transforms.
-The optional `stable-config` feature adds a `read_stable_config` request
-to the native resolver. It uses libdatadog to read and evaluate the local
-and fleet files. Responses include the selected values, origins, policy
-IDs, and file diagnostics. The tracer uses its existing configuration
-resolver through the WebAssembly transport if the native bundle is absent
-or Node's permission model is active.
+The bundle links the native configuration FFI. The Node and WebAssembly
+bindings use the portable parsing policy selected in Rust. The tracer passes
+the prepared manifest path and calls back into Node for host transforms.
+With the `stable-config` feature, send `read_stable_config` with
+`retain: true` before the first lookup. The reply contains file warnings
+and the names that can occur in later lookups. Send
+`use_stable_config: true` with subsequent startup and lookup requests.
+The entries stay in the resolver, and resolved settings carry their
+origins and policy IDs. A nested lookup can share these entries while the
+outer request waits for a host callback.
+
+`project_environment` selects environment keys by index so the host can
+keep the original values. The resolver supplies deprecation codes and
+messages for this operation and for startup environment reads with
+`report_to_host` enabled. Node emits the warnings through its own
+deprecation mechanism.
+
+Programmatic options can use JSON scalars. The portable resolver treats plain
+option strings as typed values and replaces unpaired escaped surrogates before
+validation. Node retains
+the original strings for config values and host transformers. The tracer
+uses the WebAssembly transport when the native bundle is absent or Node's
+permission model is active.
 
 ## WebAssembly without WASI
 

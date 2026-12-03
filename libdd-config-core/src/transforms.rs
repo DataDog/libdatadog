@@ -125,7 +125,7 @@ impl TransformRegistry {
             })
     }
 
-    fn builtin(&self, label: &str, kind: ValueKind) -> Option<Transform> {
+    pub(crate) fn builtin(&self, label: &str, kind: ValueKind) -> Option<Transform> {
         if !self.include_builtins {
             return None;
         }

@@ -13,14 +13,16 @@ const SUCCESS: u32 = 0;
 const BAD_BUFFER: u32 = 1;
 const BAD_RESPONSE: u32 = 2;
 
-#[derive(Default)]
 struct Reactor {
     resolver: WireResolver,
     buffers: HashMap<u32, Box<[u8]>>,
 }
 
 thread_local! {
-    static REACTOR: RefCell<Reactor> = RefCell::default();
+    static REACTOR: RefCell<Reactor> = RefCell::new(Reactor {
+        resolver: WireResolver::portable(),
+        buffers: HashMap::new(),
+    });
 }
 
 #[cfg(target_os = "unknown")]

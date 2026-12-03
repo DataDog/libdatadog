@@ -28,7 +28,7 @@ static napi_value new_resolver(napi_env env, napi_callback_info info) {
         return fail(env, "JsConfigResolver requires new");
     }
 
-    struct ddog_CoreConfigResolver *resolver = ddog_config_core_new();
+    struct ddog_CoreConfigResolver *resolver = ddog_config_core_new_portable();
     if (napi_wrap(env, self, resolver, drop_resolver, NULL, NULL) != napi_ok) {
         ddog_config_core_drop(resolver);
         return fail(env, "Could not attach the configuration resolver");

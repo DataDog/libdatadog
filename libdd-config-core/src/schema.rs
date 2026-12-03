@@ -10,7 +10,7 @@ use std::{
 use indexmap::IndexMap;
 use libdd_regex::full::{Error as RegexError, Regex, RegexBuilder};
 use regex_syntax::ast::parse::Parser;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use crate::{
@@ -27,7 +27,8 @@ pub struct Schema {
     pub(crate) rules: Vec<Rule>,
     pub(crate) names: HashMap<String, Name>,
     pub(crate) programmatic_names: HashMap<String, usize>,
-    pub(crate) options: HashMap<String, usize>,
+    pub(crate) options: IndexMap<String, usize>,
+    deprecations: IndexMap<String, Deprecation>,
 }
 
 #[derive(Debug)]
@@ -42,6 +43,52 @@ pub struct Rule {
     pub(crate) transform: Option<Transform>,
     pub(crate) code_transform: Option<Transform>,
     pub(crate) sensitive: bool,
+    pub(crate) aliases: Vec<String>,
+    transform_name: Option<String>,
+    programmatic_only: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Deprecation {
+    Message(String),
+    Flag(bool),
+}
+
+#[derive(Serialize)]
+pub struct DeprecationWarning {
+    code: String,
+    message: String,
+}
+
+#[derive(Serialize)]
+pub struct Catalog<'a> {
+    settings: IndexMap<&'a str, CatalogSetting<'a>>,
+    properties: IndexMap<&'a str, &'a str>,
+    options: IndexMap<&'a str, CatalogOption<'a>>,
+    env_aliases: IndexMap<&'a str, &'a str>,
+    fallbacks: IndexMap<&'a str, &'a str>,
+    deprecations: &'a IndexMap<String, Deprecation>,
+}
+
+#[derive(Serialize)]
+struct CatalogSetting<'a> {
+    property: &'a str,
+    kind: ValueKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    transform: Option<&'a str>,
+    #[serde(skip_serializing_if = "<[String]>::is_empty")]
+    aliases: &'a [String],
+    sensitive: bool,
+    programmatic_only: bool,
+}
+
+#[derive(Default, Serialize)]
+struct CatalogOption<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setting: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    children: Vec<&'a str>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -152,13 +199,12 @@ struct Definition {
     namespace: Option<String>,
     transform: Option<String>,
     code_transform: Option<String>,
+    deprecated: Option<Deprecation>,
     allowed: Option<Allowed>,
     #[serde(default)]
     sensitive: bool,
     #[serde(default)]
     alias_only: bool,
-    #[serde(default)]
-    parse: ParseOptions,
 }
 
 #[derive(Deserialize)]
@@ -171,10 +217,143 @@ enum Allowed {
         ignore_case: bool,
         #[serde(default, rename = "validateDefault")]
         validate_default: bool,
+        #[serde(default)]
+        syntax: PatternSyntax,
     },
 }
 
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum PatternSyntax {
+    #[default]
+    Rust,
+    EcmaScript,
+}
+
 impl ConfigSchema {
+    pub(crate) fn environment_deprecations<'a>(
+        &self,
+        names: impl Iterator<Item = &'a String>,
+    ) -> Vec<DeprecationWarning> {
+        if self.0.deprecations.is_empty() {
+            return Vec::new();
+        }
+        names
+            .filter_map(|name| {
+                let deprecated = self.0.deprecations.get(name)?;
+                let message = match self.0.names.get(name) {
+                    Some(binding) if binding.alias_rank != 0 => {
+                        format!("Please use {} instead.", self.0.rules[binding.slot].name)
+                    }
+                    _ => match deprecated {
+                        Deprecation::Message(message) => message.clone(),
+                        Deprecation::Flag(false) => return None,
+                        Deprecation::Flag(true) => String::new(),
+                    },
+                };
+                let mut warning = format!("The environment variable {name} is deprecated.");
+                if !message.is_empty() {
+                    warning.push(' ');
+                    warning.push_str(&message);
+                }
+                Some(DeprecationWarning {
+                    code: format!("DATADOG_{name}"),
+                    message: warning,
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn project_environment<'a>(
+        &'a self,
+        environment: &'a IndexMap<String, bool>,
+        internal_only: bool,
+    ) -> IndexMap<&'a str, usize> {
+        let mut entries = IndexMap::<&str, usize>::new();
+        for (index, name) in environment.keys().enumerate() {
+            match self.0.names.get(name) {
+                Some(binding) => {
+                    let rule = &self.0.rules[binding.slot];
+                    let canonical = rule.name.as_str();
+                    if binding.alias_rank == 0
+                        || (!entries
+                            .get(canonical)
+                            .is_some_and(|index| environment[*index])
+                            && rule
+                                .aliases
+                                .iter()
+                                .any(|alias| environment.get(alias) == Some(&true)))
+                    {
+                        entries.insert(canonical, index);
+                    }
+                }
+                None if !internal_only
+                    && !name.starts_with("DD_")
+                    && !name.starts_with("OTEL_") =>
+                {
+                    entries.insert(name.as_str(), index);
+                }
+                None => {}
+            }
+        }
+        entries
+    }
+
+    pub(crate) fn catalog(&self) -> Catalog<'_> {
+        let schema = &self.0;
+        let mut catalog = Catalog {
+            settings: IndexMap::with_capacity(schema.rules.len()),
+            properties: IndexMap::new(),
+            options: IndexMap::new(),
+            env_aliases: IndexMap::new(),
+            fallbacks: IndexMap::new(),
+            deprecations: &schema.deprecations,
+        };
+        for rule in &schema.rules {
+            let name = rule.name.as_str();
+            let property = rule.property.as_str();
+            catalog.settings.insert(
+                name,
+                CatalogSetting {
+                    property,
+                    kind: rule.kind,
+                    transform: rule.transform_name.as_deref(),
+                    aliases: &rule.aliases,
+                    sensitive: rule.sensitive,
+                    programmatic_only: rule.programmatic_only,
+                },
+            );
+            if property != name {
+                catalog.properties.insert(property, name);
+            }
+            for alias in &rule.aliases {
+                if let Some(target) = schema.names.get(alias) {
+                    if target.alias_rank == 0 {
+                        catalog
+                            .fallbacks
+                            .insert(property, &schema.rules[target.slot].property);
+                    } else {
+                        catalog.env_aliases.insert(alias, name);
+                    }
+                }
+            }
+        }
+        for (option, slot) in &schema.options {
+            let mut parts = option.match_indices('.');
+            let mut parent = parts.next().map(|(end, _)| end);
+            while let Some(end) = parent {
+                parent = parts.next().map(|(next, _)| next);
+                let child = &option[end + 1..parent.unwrap_or(option.len())];
+                let children = &mut catalog.options.entry(&option[..end]).or_default().children;
+                if !children.contains(&child) {
+                    children.push(child);
+                }
+            }
+            catalog.options.entry(option).or_default().setting = Some(&schema.rules[*slot].name);
+        }
+        catalog
+    }
+
     /// Read a prepared tracer manifest and bind its configuration rules.
     ///
     /// # Errors
@@ -230,13 +409,16 @@ impl ConfigSchema {
         let mut names = HashMap::with_capacity(manifest.supported_configurations.len());
         let mut programmatic_names =
             HashMap::with_capacity(manifest.programmatic_configurations.len());
-        let mut aliases = Vec::new();
-        let mut options = HashMap::new();
+        let mut options = IndexMap::new();
+        let mut deprecations = IndexMap::new();
         let mut patterns = HashMap::new();
         for (name, definitions, programmatic_only) in manifest.into_definitions() {
-            let [definition] = <[Definition; 1]>::try_from(definitions)
+            let [mut definition] = <[Definition; 1]>::try_from(definitions)
                 .map_err(|_| Error::AmbiguousDefinition(name.clone()))?;
             definition.validate(&name, programmatic_only)?;
+            if let Some(deprecated) = definition.deprecated.take() {
+                deprecations.insert(name.clone(), deprecated);
+            }
             if definition.alias_only {
                 continue;
             }
@@ -255,12 +437,13 @@ impl ConfigSchema {
                 .map(|allowed| allowed.compile(&name, &mut patterns))
                 .transpose()?
                 .unzip();
+            let parse_options = ParseOptions::for_setting(&name, policy);
             let default = if active_layers.is_none() {
                 read_default(
                     &name,
                     definition.default.as_deref(),
                     definition.kind,
-                    definition.parse,
+                    parse_options,
                     policy,
                 )?
             } else {
@@ -275,15 +458,6 @@ impl ConfigSchema {
             if programmatic_only {
                 programmatic_names.insert(name.clone(), slot);
             } else {
-                for (rank, alias) in definition.aliases.into_iter().enumerate() {
-                    aliases.push((
-                        alias,
-                        Name {
-                            slot,
-                            alias_rank: rank + 1,
-                        },
-                    ));
-                }
                 names.insert(
                     name.clone(),
                     Name {
@@ -296,25 +470,20 @@ impl ConfigSchema {
                 name,
                 property,
                 kind: definition.kind,
-                parse_options: definition.parse,
+                parse_options,
                 default,
                 validate_default: validate_default.unwrap_or_default(),
                 allowed,
                 transform,
                 code_transform,
                 sensitive: definition.sensitive,
+                aliases: definition.aliases,
+                transform_name: definition.transform,
+                programmatic_only,
             });
         }
 
-        for (alias, name) in aliases {
-            if let Some(&previous) = names.get(&alias) {
-                if previous.alias_rank != 0 && previous.slot != name.slot {
-                    return Err(Error::AmbiguousName(alias));
-                }
-            } else {
-                names.insert(alias, name);
-            }
-        }
+        register_aliases(&mut names, &rules)?;
 
         Ok(Self(Arc::new(Schema {
             policy,
@@ -322,8 +491,30 @@ impl ConfigSchema {
             names,
             programmatic_names,
             options,
+            deprecations,
         })))
     }
+}
+
+fn register_aliases(names: &mut HashMap<String, Name>, rules: &[Rule]) -> Result<(), Error> {
+    for (slot, rule) in rules.iter().enumerate() {
+        for (rank, alias) in rule.aliases.iter().enumerate() {
+            if let Some(previous) = names.get(alias) {
+                if previous.alias_rank != 0 && previous.slot != slot {
+                    return Err(Error::AmbiguousName(alias.clone()));
+                }
+            } else {
+                names.insert(
+                    alias.clone(),
+                    Name {
+                        slot,
+                        alias_rank: rank + 1,
+                    },
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 impl Definition {
@@ -369,7 +560,21 @@ impl Allowed {
                 pattern,
                 ignore_case,
                 validate_default,
-            } => (pattern, ignore_case, validate_default),
+                syntax,
+            } => {
+                let pattern = match syntax {
+                    PatternSyntax::Rust => pattern,
+                    PatternSyntax::EcmaScript => {
+                        ecma_script_pattern(&pattern).ok_or_else(|| Error::Regex {
+                            key: name.to_owned(),
+                            source: RegexError::Syntax(
+                                "unsupported ECMAScript allowed pattern".to_owned(),
+                            ),
+                        })?
+                    }
+                };
+                (pattern, ignore_case, validate_default)
+            }
         };
 
         let key = (pattern, ignore_case);
@@ -394,6 +599,25 @@ impl Allowed {
         patterns.insert(key, Arc::clone(&compiled));
         Ok((compiled, validate_default))
     }
+}
+
+fn ecma_script_pattern(pattern: &str) -> Option<String> {
+    if pattern == ".+" {
+        return Some(r"[^\r\n\x{2028}\x{2029}]+".to_owned());
+    }
+    let bytes = pattern.as_bytes();
+    for (index, &character) in bytes.iter().enumerate() {
+        let remaining = &bytes[index..];
+        if !character.is_ascii_graphic() && character != b' '
+            || (character == b'\\' && !matches!(remaining.get(1), Some(b'd' | b'.')))
+            || remaining.starts_with(b"[^")
+            || (remaining.starts_with(b"(?") && !remaining.starts_with(b"(?:"))
+            || (character == b'.' && (index == 0 || bytes[index - 1] != b'\\'))
+        {
+            return None;
+        }
+    }
+    Some(format!("(?i-u:{pattern})"))
 }
 
 fn read_default(

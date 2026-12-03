@@ -20,6 +20,13 @@ pub extern "C" fn ddog_config_core_new() -> Box<CoreConfigResolver> {
     Box::default()
 }
 
+/// Allocate a resolver with the portable parsing policy. The caller owns the returned handle.
+// allow(ffi-panic-boundary): Only allocates a resolver with empty schema and pending fields.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddog_config_core_new_portable() -> Box<CoreConfigResolver> {
+    Box::new(CoreConfigResolver(WireResolver::portable()))
+}
+
 /// Send a version 1 configuration request. The result owns its JSON or FFI error.
 ///
 /// # Safety
@@ -43,7 +50,7 @@ pub unsafe extern "C" fn ddog_config_core_request(
 ///
 /// # Safety
 ///
-/// A non-null handle must have come from `ddog_config_core_new` and must have no other users.
+/// A non-null handle must have come from a config-core constructor and must have no other users.
 // allow(ffi-panic-boundary): Drops owned configuration data without calling a host transform.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ddog_config_core_drop(_resolver: Option<Box<CoreConfigResolver>>) {}

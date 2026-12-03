@@ -305,6 +305,169 @@ fn python_policy_resolves_raw_scalars() {
 }
 
 #[test]
+fn host_report_carries_warning_values_and_only_reportable_telemetry() {
+    let mut resolver = WireResolver::default();
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_MODE":[{"type":"string","allowed":"red|green","aliases":["DD_OLD_MODE"]}],
+        "DD_PORT":[{"type":"int"}],
+        "DD_SECRET":[{"type":"int","sensitive":true}],
+        "DD_TAGS":[{"type":"map"}]
+    }}"#;
+    let reply = invoke(
+        &mut resolver,
+        json!({
+            "operation":"resolve_startup",
+            "manifest":{"kind":"json","value":manifest},
+            "report_sources":true,
+            "report_to_host":true,
+            "settings_by_property":true,
+            "environment":{
+                "DD_OLD_MODE":"blue", "DD_PORT":"missing", "DD_SECRET":"never send this",
+                "DD_TAGS":"team:tracing"
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(reply["status"], "complete");
+    assert!(reply.get("sources").is_none());
+    assert!(reply.get("diagnostics").is_none());
+    let warnings = reply["warnings"].as_array().unwrap();
+    assert!(warnings.contains(&json!({
+        "name":"DD_OLD_MODE","origin":"env_var","message":"Invalid value",
+        "value":{"kind":"string","value":"blue"}
+    })));
+    assert!(warnings.contains(&json!({
+        "name":"DD_PORT","origin":"env_var","message":"Invalid INT input","value":"missing"
+    })));
+    assert!(warnings.contains(&json!({
+        "name":"DD_SECRET","origin":"env_var","message":"Invalid INT input","value":"<redacted>"
+    })));
+    let telemetry = reply["telemetry"].as_array().unwrap();
+    assert_eq!(telemetry.len(), 2);
+    assert!(telemetry.contains(&json!({
+        "name":"DD_TAGS","origin":"env_var","value":"team:tracing"
+    })));
+    assert!(!reply.to_string().contains("never send this"));
+}
+
+#[test]
+fn compiled_schema_supplies_option_layout_and_startup_property_winners() {
+    let mut resolver = WireResolver::default();
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_MODE":[{"type":"string","internalPropertyName":"mode","aliases":["DD_OLD","DD_FALLBACK"],
+            "configurationNames":["runtime.mode","mode"]}],
+        "DD_FALLBACK":[{"type":"string","internalPropertyName":"fallback"}],
+        "DD_ALTERNATE":[{"type":"string","internalPropertyName":"mode","configurationNames":["runtime.alternate"]}],
+        "DD_FEATURE":[{"type":"boolean","configurationNames":["feature"]}],
+        "DD_OLD":[{"type":"string","aliasOnly":true,"deprecated":"Use DD_MODE."}]
+    }}"#;
+    let compile = invoke(
+        &mut resolver,
+        json!({"operation":"compile","manifest":{"kind":"json","value":manifest}}),
+    )
+    .unwrap();
+    assert_eq!(compile["status"], "schema");
+    let catalog = &compile["catalog"];
+    assert_eq!(catalog["env_aliases"]["DD_OLD"], "DD_MODE");
+    assert_eq!(catalog["deprecations"]["DD_OLD"], "Use DD_MODE.");
+    assert_eq!(catalog["fallbacks"]["mode"], "fallback");
+    assert_eq!(catalog["properties"]["mode"], "DD_ALTERNATE");
+    assert_eq!(
+        catalog["options"]["runtime"]["children"],
+        json!(["mode", "alternate"])
+    );
+    assert_eq!(catalog["options"]["runtime.mode"]["setting"], "DD_MODE");
+
+    let config = invoke(
+        &mut resolver,
+        json!({
+            "operation":"resolve_startup",
+            "settings_by_property":true,
+            "report_sources":true,
+            "options":[
+                {"name":"runtime.alternate","value":"earlier"},
+                {"name":"feature","value":"true"},
+                {"name":"runtime.mode","value":"winner"}
+            ]
+        }),
+    )
+    .unwrap();
+    assert_eq!(config["status"], "complete");
+    let [feature, mode] = config["settings"].as_array().unwrap().as_slice() else {
+        panic!("one winning setting per property");
+    };
+    assert_eq!(feature["property"], "feature");
+    assert_eq!(mode["name"], "DD_MODE");
+    assert_eq!(mode["resolved"]["value"]["value"], "winner");
+    assert_eq!(
+        config["telemetry"].as_array().unwrap().last().unwrap()["name"],
+        "DD_MODE"
+    );
+}
+
+#[test]
+fn lookup_stops_at_the_first_valid_source_and_preserves_its_alias() {
+    let mut resolver = WireResolver::default();
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_MODE":[{"type":"string","aliases":["DD_PRIMARY","DD_SECONDARY"],"transform":"fixture.mode"}],
+        "DD_PRIMARY":[{"type":"string"}]
+    }}"#;
+    let pending = invoke(
+        &mut resolver,
+        json!({
+            "operation": "initialize",
+            "resolved_only": true,
+            "lookup": "DD_MODE",
+            "manifest": {"kind": "json", "value": manifest},
+            "host_transforms": [{"name":"fixture.mode","input":"string","output":"string","slot":4}],
+            "inputs": {"report_sources":true,"layers":[
+                {"origin":"env_var","entries":[
+                    {"name":"DD_SECONDARY","value":"secondary"},
+                    {"name":"DD_PRIMARY","value":"environment"}
+                ]},
+                {"origin":"local_stable_config","entries":[{"name":"DD_MODE","value":"local"}]},
+                {"origin":"fleet_stable_config","entries":[{"name":"DD_MODE","value":"fleet","config_id":"fleet-1"}]}
+            ]}
+        }),
+    )
+    .unwrap();
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["requests"][0]["origin"], "fleet_stable_config");
+
+    let pending = invoke(
+        &mut resolver,
+        json!({"operation":"resume","outcomes":[{"status":"reject"}]}),
+    )
+    .unwrap();
+    assert_eq!(pending["status"], "pending");
+    assert_eq!(pending["requests"].as_array().unwrap().len(), 1);
+    assert_eq!(pending["requests"][0]["origin"], "env_var");
+    assert_eq!(pending["requests"][0]["value"]["value"], "environment");
+
+    let complete = invoke(
+        &mut resolver,
+        json!({"operation":"resume","outcomes":[
+            {"status":"accept","value":{"kind":"string","value":"environment"}}
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(complete["status"], "complete");
+    assert_eq!(complete["settings"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        complete["settings"][0]["resolved"]["input_name"],
+        "DD_PRIMARY"
+    );
+    assert_eq!(complete["settings"][0]["resolved"]["origin"], "env_var");
+    let [fleet, env] = complete["sources"].as_array().unwrap().as_slice() else {
+        panic!("expected only the attempted sources");
+    };
+    assert_eq!(fleet["config_id"], "fleet-1");
+    assert_eq!(env["input_name"], "DD_PRIMARY");
+    assert_eq!(complete["diagnostics"][0]["origin"], "fleet_stable_config");
+}
+
+#[test]
 fn retained_schema_projects_resolved_settings_across_host_resume() {
     let mut resolver = WireResolver::default();
     let initialized = invoke(
@@ -594,7 +757,7 @@ fn rejects_the_same_setting_in_both_catalogs() {
 #[test]
 fn python_map_policy_preserves_tag_parsing() {
     let manifest = r#"{"version":"2","supportedConfigurations":{
-        "DD_TAGS":[{"type":"map","parse":{"mapSyntax":"python"},"configurationNames":["tags"]}]
+        "DD_TAGS":[{"type":"map","configurationNames":["tags"]}]
     }}"#;
     for (raw, expected) in [
         (
@@ -608,12 +771,14 @@ fn python_map_policy_preserves_tag_parsing() {
         ("\u{001c}\u{0085}:\u{0085}", json!({})),
         ("", json!({})),
     ] {
-        let reply = initialize(
-            manifest,
-            &json!({"layers":[
-                {"origin":"env_var","entries":[{"name":"DD_TAGS","value":raw}]}
-            ]}),
-            &json!([]),
+        let reply = invoke(
+            &mut WireResolver::default(),
+            json!({
+                "operation":"initialize",
+                "manifest":{"kind":"json","value":manifest},
+                "policy":{"arrays":"python","booleans":"python","numbers":"python"},
+                "inputs":{"layers":[{"origin":"env_var","entries":[{"name":"DD_TAGS","value":raw}]}]}
+            }),
         )
         .unwrap();
         assert_eq!(reply["status"], "complete", "{reply}");
@@ -631,15 +796,15 @@ fn ruby_collection_policies_preserve_types_and_tag_precedence() {
     let mut resolver = WireResolver::default();
     let manifest = r#"{"version":"2","supportedConfigurations":{
         "DD_LIST":[{"type":"array"}],
-        "DD_PEER":[{"type":"map","parse":{"mapSyntax":"ruby"}}],
-        "DD_TAGS":[{"type":"map","parse":{"mapSyntax":"ruby_tags"}}]
+        "DD_TRACE_PEER_SERVICE_MAPPING":[{"type":"map"}],
+        "DD_TAGS":[{"type":"map"}]
     }}"#;
     let reply = invoke(
         &mut resolver,
         json!({"operation":"initialize","manifest":{"kind":"json","value":manifest},
             "policy":{"arrays":"ruby"},"inputs":{"layers":[{"origin":"env_var","entries":[
             {"name":"DD_LIST","value":" \u{000b}one , \u{feff}two,\u{00a0}three, , "},
-            {"name":"DD_PEER","value":" first : second , :empty-key,blank:,\u{00a0}key:\u{00a0}value"},
+            {"name":"DD_TRACE_PEER_SERVICE_MAPPING","value":" first : second , :empty-key,blank:,\u{00a0}key:\u{00a0}value"},
             {"name":"DD_TAGS","value":"service.name:old,service:middle,SERVICE.NAME=last,DEPLOYMENT.ENVIRONMENT:old,deployment.environment.name=prod,deployment.environment:ignored,service.version:2,bare"}
         ]}]}}),
     )
@@ -667,14 +832,17 @@ fn ruby_collection_policies_preserve_types_and_tag_precedence() {
     let reply = invoke(
         &mut resolver,
         json!({"operation":"resolve","inputs":{"layers":[{"origin":"local_stable_config","entries":[
-            {"name":"DD_PEER","value":"bare"},
+            {"name":"DD_TRACE_PEER_SERVICE_MAPPING","value":"bare"},
             {"name":"DD_TAGS","value":" key:value\u{000b}other=one\u{0085}two\tservice.name:api"}
         ]}]}}),
     )
     .unwrap();
     assert_eq!(reply["status"], "complete", "{reply}");
     assert!(reply["settings"][1]["resolved"].is_null());
-    assert_eq!(reply["diagnostics"][0]["name"], "DD_PEER");
+    assert_eq!(
+        reply["diagnostics"][0]["name"],
+        "DD_TRACE_PEER_SERVICE_MAPPING"
+    );
     assert_eq!(
         reply["settings"][2]["resolved"]["value"],
         json!({"kind":"map","value":{"key":"value","other":"one\u{0085}two","service":"api"}})
@@ -686,19 +854,19 @@ fn applies_parser_policy_on_raw_and_typed_inputs() {
     let result = initialize(
         r#"{"version":"2","supportedConfigurations":{
             "DD_BOOL":[{"type":"boolean","default":"false"}],
-            "DD_ITEMS":[{"type":"array","parse":{"preserveEmptyItems":true}}],
-            "DD_MAP":[{"type":"map","parse":{"mapSyntax":"equals_percent_decoded"}}],
+            "DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS":[{"type":"array"}],
+            "OTEL_TEST_HEADERS":[{"type":"map"}],
             "DD_JSON":[{"type":"json","default":"{}"}],
             "DD_LIMIT":[{"type":"int","configurationNames":["limit"]}],
-            "DD_LITERAL_MAP":[{"type":"map","parse":{"mapSyntax":"equals"}}]
+            "DD_LITERAL_MAP":[{"type":"map"}]
         }}"#,
         &json!({"layers":[
             {"origin":"env_var","entries":[
                 {"name":"DD_BOOL","value":"t"},
-                {"name":"DD_ITEMS","value":"first, ,last,"},
-                {"name":"DD_MAP","value":"first%20key=a%2Fb,tag=on"},
+                {"name":"DD_CIVISIBILITY_DYNAMIC_ATR_BUCKETS","value":"first, ,last,"},
+                {"name":"OTEL_TEST_HEADERS","value":"first%20key=a%2Fb,tag=on"},
                 {"name":"DD_JSON","value":"[\"kept\"]"},
-                {"name":"DD_LITERAL_MAP","value":"first%20key=a%2Fb"}
+                {"name":"DD_LITERAL_MAP","value":"first%20key:a%2Fb"}
             ]},
             {"origin":"fleet_stable_config","skip_empty":true,"entries":[
                 {"name":"DD_BOOL","value":""},{"name":"DD_JSON","value":"{"}
