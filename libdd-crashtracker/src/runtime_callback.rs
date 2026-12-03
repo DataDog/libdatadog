@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use core::{
     ptr,
-    sync::atomic::{AtomicPtr, Ordering},
+    sync::atomic::{AtomicPtr, AtomicUsize, Ordering},
 };
 use thiserror::Error;
 
@@ -75,6 +75,39 @@ pub type RuntimeFrameCallback =
 /// - All C strings passed must be null-terminated and remain valid for the call duration
 pub type RuntimeStacktraceStringCallback =
     unsafe extern "C" fn(emit_stacktrace_string: unsafe extern "C" fn(*const c_char));
+
+/// What the crashtracker signal handler does after a signal filter callback returns.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignalFilterAction {
+    /// Not a recoverable signal: report the crash, then chain to the previous handler.
+    ReportCrash = 0,
+    /// Recoverable signal: do not report, chain to the previous handler (which recovers).
+    SkipAndChain = 1,
+    /// The callback recovered (for example by editing `ucontext`): do not report, do not chain,
+    /// return from the signal handler.
+    HandledReturnImmediately = 2,
+}
+
+/// Signal filter callback, called at the start of the crashtracker signal handler, before any
+/// crash handling state is touched.
+///
+/// # Safety
+/// It runs in a signal handler: it must be async-signal-safe.
+///
+/// cbindgen:ignore
+// The FFI crate exports its own `SignalFilterCallback`, with `void *sig_info`.
+#[cfg(unix)]
+pub type SignalFilterCallback = unsafe extern "C" fn(
+    signum: i32,
+    sig_info: *mut libc::siginfo_t,
+    ucontext: *mut core::ffi::c_void,
+) -> SignalFilterAction;
+
+/// Function pointer of the signal filter callback, or 0 if none is registered.
+/// An integer instead of a `Box` so that the signal handler reads it without allocation.
+#[cfg(unix)]
+static SIGNAL_FILTER_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 
 /// Runtime stack representation for JSON serialization
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -208,6 +241,46 @@ pub unsafe fn clear_runtime_callback() {
             let _ = Box::from_raw(old_ptr);
         }
     }
+}
+
+/// Registers the signal filter callback, replacing any previous one.
+#[cfg(unix)]
+pub fn register_signal_filter_callback(
+    callback: SignalFilterCallback,
+) -> Result<(), CallbackError> {
+    let raw = callback as usize;
+    if raw == 0 {
+        return Err(CallbackError::NullCallback);
+    }
+    SIGNAL_FILTER_CALLBACK.store(raw, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Returns true if a signal filter callback is registered.
+#[cfg(unix)]
+pub fn is_signal_filter_callback_registered() -> bool {
+    SIGNAL_FILTER_CALLBACK.load(Ordering::SeqCst) != 0
+}
+
+/// Clears the signal filter callback.
+///
+/// # Safety
+/// A signal handler running on another thread may still call the previous callback, so the
+/// callback code must stay valid (for example, its library must not be unloaded).
+#[cfg(unix)]
+pub unsafe fn clear_signal_filter_callback() {
+    SIGNAL_FILTER_CALLBACK.store(0, Ordering::SeqCst);
+}
+
+#[cfg(all(unix, feature = "collector"))]
+pub(crate) fn get_signal_filter_callback() -> Option<SignalFilterCallback> {
+    let raw = SIGNAL_FILTER_CALLBACK.load(Ordering::SeqCst);
+    if raw == 0 {
+        return None;
+    }
+    // SAFETY: a non-zero value was stored from a `SignalFilterCallback` by
+    // `register_signal_filter_callback`.
+    Some(unsafe { core::mem::transmute::<usize, SignalFilterCallback>(raw) })
 }
 
 /// Internal function to invoke the registered runtime callback with direct pipe writing
