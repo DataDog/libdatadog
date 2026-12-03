@@ -3,9 +3,9 @@
 
 # Excluded from the workspace; see the root Cargo.toml.
 [package]
-name = "libdd-profiling-ffi"
+name = "libdd-profiling-ffi-ng"
 version = "3.0.0"
-description = "C bindings for libdd-profiling 3, the next-generation rewrite"
+description = "C bindings for libdd-profiling-ng, the next-generation rewrite"
 repository = "https://github.com/DataDog/libdatadog"
 edition = "2024"
 rust-version = "1.91.1"
