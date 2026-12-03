@@ -74,6 +74,8 @@ jobs:
         uses: devops-actions/actionlint@c6744a34774e4e1c1df0ff66bdb07ec7ee480ca0 # 0.1.9
         with:
           shellcheck_opts: '-e SC2086'
+      - name: Test trace mappings provenance guard
+        run: node --test .github/scripts/check-trace-mappings.test.cjs
 
   # Structural / syntactic rules in .sg/rules. Cheap: no rustc, no matrix.
   # Same command as local: bash scripts/run-ast-grep.sh

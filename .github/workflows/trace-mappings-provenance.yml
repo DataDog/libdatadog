@@ -1,0 +1,26 @@
+name: Trace mappings provenance
+on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, synchronize, reopened, edited]
+
+permissions: {}
+
+jobs:
+  trace-mappings-provenance:
+    name: Trace mappings provenance
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      # Only execute trusted code; inspect the proposed tree through the API.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          script: |
+            const { verifyMappings } = require('./.github/scripts/check-trace-mappings.cjs');
+            await verifyMappings({ github, context });
