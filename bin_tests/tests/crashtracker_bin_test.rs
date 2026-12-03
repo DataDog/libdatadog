@@ -140,6 +140,9 @@ fn run_signal_filter_test(mode: TestMode, expect_null_deref: bool, expected_stat
             assert_siginfo_message(sig_info, "null_deref");
         } else {
             assert_siginfo_message(sig_info, "raise_sigsegv");
+            // On macOS, a SIGSEGV raised by a thread gets the si_code and si_addr of that thread's
+            // last fault (here the null deref), so only check this on other platforms.
+            #[cfg(not(target_os = "macos"))]
             assert!(
                 sig_info["si_code_human_readable"] != "SEGV_MAPERR"
                     && sig_info["si_code_human_readable"] != "SEGV_ACCERR",
@@ -179,7 +182,11 @@ fn test_crash_tracking_bin_signal_filter_handled_return() {
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_crash_tracking_bin_signal_filter_reentrant() {
-    run_signal_filter_test(TestMode::SignalFilterReentrant, false, "FILTER_CALLS=1");
+    run_signal_filter_test(
+        TestMode::SignalFilterReentrant,
+        false,
+        "FILTER_CALLS=1 IN_FILTER=1",
+    );
 }
 
 #[test]
