@@ -306,6 +306,18 @@ impl<'a, T: TraceData> PooledTraceChunks<'a, T> {
     }
 }
 
+impl<T: TraceData> AsRef<[TraceChunk<T>]> for PooledTraceChunks<'_, T> {
+    fn as_ref(&self) -> &[TraceChunk<T>] {
+        &self.chunks
+    }
+}
+
+impl<T: TraceData> AsMut<[TraceChunk<T>]> for PooledTraceChunks<'_, T> {
+    fn as_mut(&mut self) -> &mut [TraceChunk<T>] {
+        &mut self.chunks
+    }
+}
+
 impl<T: TraceData> Deref for PooledTraceChunks<'_, T> {
     type Target = Vec<TraceChunk<T>>;
 

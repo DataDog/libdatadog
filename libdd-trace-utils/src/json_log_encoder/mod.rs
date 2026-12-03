@@ -22,7 +22,7 @@
 mod span;
 mod span_v1;
 
-use crate::span::TraceData;
+use crate::span::{v1::Chunks, TraceData};
 use crate::span::v1::TracerPayload;
 use crate::span::v04::Span;
 use span::LogSpan;
@@ -159,7 +159,7 @@ pub fn encode_traces<T: TraceData>(
 /// Returns any [`std::io::Error`] produced while writing to `out`.
 // The per-span downgrade is done by `span_v1::LogSpanV1`.
 pub fn encode_traces_v1<T: TraceData>(
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
     out: &mut impl Write,
     max_line_size: usize,
 ) -> std::io::Result<EncodeStats> {
@@ -174,7 +174,7 @@ pub fn encode_traces_v1<T: TraceData>(
     line.extend_from_slice(TRACE_PREFIX);
     let mut line_span_count: usize = 0;
 
-    for chunk in &payload.chunks {
+    for chunk in payload.chunks.as_ref() {
         let ctx = ChunkContextV1::new(
             chunk,
             &payload.env,

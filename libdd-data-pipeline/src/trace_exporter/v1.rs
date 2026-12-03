@@ -281,11 +281,9 @@ impl<
         traces: &mut PooledTraceChunks<'_, T>,
         max_line_size: usize,
     ) -> Result<AgentResponse, TraceExporterError> {
-        let mut payload = self.take_into_v1_payload(traces);
+        let payload = self.make_v1_payload(traces);
         let result = write_log_traces_v1(&self.capabilities, &payload, max_line_size)
             .map_err(TraceExporterError::Io);
-        // Restore the chunks even on error so their allocations can be recycled into the pool.
-        **traces = std::mem::take(&mut payload.chunks);
         let stats = result?;
         debug!(
             spans_written = stats.spans_written,
@@ -396,7 +394,7 @@ impl<
             counts.chunks,
             self.agent_payload_response_version.as_ref(),
         );
-        let mut out_payload = self.take_into_v1_payload(traces);
+        let mut out_payload = self.make_v1_payload(traces);
         add_native_export_marker_v1(&mut out_payload.attributes);
 
         let mp_payload = if v1_supported {
@@ -404,9 +402,6 @@ impl<
         } else {
             msgpack_encoder::v04::to_vec_from_v1(&out_payload)
         };
-        // Give the chunks back to `traces` now that encoding is done, letting its `Drop` recycle
-        // them into the pool (if any) instead of dropping them outright.
-        **traces = std::mem::take(&mut out_payload.chunks);
 
         let endpoint = Endpoint {
             url: effective_format.add_path(&self.endpoint.url),
@@ -440,10 +435,10 @@ impl<
     /// this exporter's metadata, taking them via `std::mem::take` rather than `into_chunks()` so
     /// the caller can move them back into `traces` after encoding, letting `traces`' `Drop`
     /// recycle them into the pool (if any) instead of dropping them outright.
-    fn take_into_v1_payload<T: TraceData>(
-        &self,
-        traces: &mut PooledTraceChunks<'_, T>,
-    ) -> libdd_trace_utils::span::v1::TracerPayload<T> {
+    fn make_v1_payload<'pool, 'a, 'b, T: TraceData>(
+        &'a self,
+        traces: &'b mut PooledTraceChunks<'pool, T>,
+    ) -> libdd_trace_utils::span::v1::TracerPayload<T, &'b mut PooledTraceChunks<'pool, T>> {
         libdd_trace_utils::span::v1::TracerPayload {
             container_id: T::Text::from_owned(self.metadata.container_id.clone()),
             language_name: T::Text::from_owned(self.metadata.language.clone()),
@@ -456,7 +451,7 @@ impl<
             hostname: T::Text::from_owned(self.metadata.hostname.clone()),
             app_version: T::Text::from_owned(self.metadata.app_version.clone()),
             attributes: Default::default(),
-            chunks: std::mem::take(&mut **traces),
+            chunks: traces,
         }
     }
 }

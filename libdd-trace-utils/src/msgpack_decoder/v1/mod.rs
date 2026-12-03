@@ -198,7 +198,7 @@ pub fn from_slice(data: &[u8]) -> Result<(TracerPayloadSlice<'_>, usize), Decode
 /// Generic over the deserialization mode (owned `BytesData` or borrowed `SliceData`).
 pub fn from_buffer<T: DeserializableTraceData>(
     data: &mut Buffer<T>,
-) -> Result<(TracerPayload<T>, usize), DecodeError>
+) -> Result<(TracerPayload<T, Vec<TraceChunk<T>>>, usize), DecodeError>
 where
     T::Text: Clone,
 {
@@ -274,14 +274,14 @@ fn record_strings_in_value_ref<T: DeserializableTraceData>(
 fn decode_payload<T: DeserializableTraceData>(
     buf: &mut Buffer<T>,
     table: &mut StringTable<T>,
-) -> Result<TracerPayload<T>, DecodeError>
+) -> Result<TracerPayload<T, Vec<TraceChunk<T>>>, DecodeError>
 where
     T::Text: Clone,
 {
     let map_len = decode::read_map_len(buf.as_mut_slice())
         .map_err(|_| DecodeError::InvalidFormat("Unable to read V1 payload map len".to_owned()))?;
 
-    let mut payload = TracerPayload::<T>::default();
+    let mut payload = TracerPayload::<T, _>::default();
     let mut saw_chunks = false;
 
     for _ in 0..map_len {

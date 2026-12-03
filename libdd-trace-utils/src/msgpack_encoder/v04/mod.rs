@@ -1,10 +1,10 @@
 // Copyright 2021-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::span::TraceData;
 use crate::span::trace_utils::get_root_span_index;
 use crate::span::v1::TracerPayload;
 use crate::span::v04::Span;
+use crate::span::{TraceData, v1::Chunks};
 use libdd_common::ResultInfallibleExt;
 use rmp::encode::{ByteBuf, RmpWrite, ValueWriteError, write_array_len};
 
@@ -263,13 +263,13 @@ impl Default for V1DowngradeOptions {
 /// mapping table).
 fn encode_payload_from_v1<W: RmpWrite, T: TraceData>(
     writer: &mut W,
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
     opts: V1DowngradeOptions,
 ) -> Result<(), ValueWriteError<W::Error>> {
     use span_v1::{ChunkContext, encode_span};
 
-    write_array_len(writer, payload.chunks.len() as u32)?;
-    for chunk in &payload.chunks {
+    write_array_len(writer, payload.chunks.as_ref().len() as u32)?;
+    for chunk in payload.chunks.as_ref() {
         // `dropped_trace` is agent-owned and not mapped, see `TraceChunk::dropped_trace`.
         let ctx = ChunkContext::new(
             &chunk.trace_id,
@@ -297,13 +297,13 @@ fn encode_payload_from_v1<W: RmpWrite, T: TraceData>(
 /// The output is byte-compatible with [`to_vec_from_v04`] for equivalent data — chunk-level fields
 /// are propagated to every span and typed attributes are bucketed into the v0.4 `meta` /
 /// `metrics` / `meta_struct` maps per `span_v1`'s mapping table.
-pub fn to_vec_from_v1<T: TraceData>(payload: &TracerPayload<T>) -> Vec<u8> {
+pub fn to_vec_from_v1<T: TraceData>(payload: &TracerPayload<T, impl Chunks<T>>) -> Vec<u8> {
     to_vec_with_capacity_from_v1(payload, 0)
 }
 
 /// [`to_vec_from_v1`] with explicit [`V1DowngradeOptions`], e.g. to match the agent's `/info`.
 pub fn to_vec_from_v1_with<T: TraceData>(
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
     opts: V1DowngradeOptions,
 ) -> Vec<u8> {
     let mut buf = ByteBuf::new();
@@ -317,7 +317,7 @@ pub fn to_vec_from_v1_with<T: TraceData>(
 /// capacity. Use this when you can size the buffer up front (e.g. from
 /// [`to_encoded_byte_len_from_v1`]) to avoid reallocations.
 pub fn to_vec_with_capacity_from_v1<T: TraceData>(
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
     capacity: u32,
 ) -> Vec<u8> {
     let mut buf = ByteBuf::with_capacity(capacity as usize);
@@ -335,14 +335,14 @@ pub fn to_vec_with_capacity_from_v1<T: TraceData>(
 /// Returns any [`ValueWriteError`] from the underlying writer (typically buffer-too-small).
 pub fn write_to_slice_from_v1<T: TraceData>(
     slice: &mut &mut [u8],
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
 ) -> Result<(), ValueWriteError> {
     encode_payload_from_v1(slice, payload, V1DowngradeOptions::default())
 }
 
 /// Returns the exact number of bytes [`to_vec_from_v1`] would write for `payload`. Walks
 /// the payload through a counting writer without allocating an output buffer.
-pub fn to_encoded_byte_len_from_v1<T: TraceData>(payload: &TracerPayload<T>) -> u32 {
+pub fn to_encoded_byte_len_from_v1<T: TraceData>(payload: &TracerPayload<T, impl Chunks<T>>) -> u32 {
     let mut counter = super::CountLength(0);
     let _ = encode_payload_from_v1(&mut counter, payload, V1DowngradeOptions::default());
     counter.0

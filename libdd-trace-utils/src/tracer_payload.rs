@@ -42,7 +42,7 @@ pub enum TraceChunks<T: TraceData> {
     /// (possibly borrowed) span text.
     V05((SharedDictBytes, Vec<Vec<v05::Span>>)),
     /// Collection of v0.4 spans to be serialized as a V1 msgpack payload.
-    V1(Box<v1::TracerPayload<BytesData>>),
+    V1(Box<v1::TracerPayloadBytes>),
 }
 
 impl TraceChunks<BytesData> {
@@ -76,7 +76,7 @@ pub enum TracerPayloadCollection {
     /// Collection of TraceChunkSpan with de-duplicated strings.
     V05((SharedDictBytes, Vec<Vec<v05::Span>>)),
     // /// V0.4-shaped spans that must be serialized as a V1 msgpack payload on send.
-    V1(Box<v1::TracerPayload<BytesData>>),
+    V1(Box<v1::TracerPayloadBytes>),
 }
 
 impl TracerPayloadCollection {
@@ -323,10 +323,7 @@ pub fn decode_to_trace_chunks(
 /// use this to gate the merge: on a `false` return, append is skipped (no-op) and the two
 /// payloads stay separate. A debug message lists the diverging fields so the situation
 /// is observable rather than silent.
-fn metadata_matches_v1(
-    dest: &v1::TracerPayload<BytesData>,
-    src: &v1::TracerPayload<BytesData>,
-) -> bool {
+fn metadata_matches_v1(dest: &v1::TracerPayloadBytes, src: &v1::TracerPayloadBytes) -> bool {
     let fields = [
         ("container_id", dest.container_id == src.container_id),
         ("language_name", dest.language_name == src.language_name),
@@ -392,7 +389,7 @@ fn hash_attribute_value(value: &v1::AttributeValueBytes, hasher: &mut impl Hashe
     }
 }
 
-fn move_runtime_id_to_spans(payload: &mut v1::TracerPayload<BytesData>) {
+fn move_runtime_id_to_spans(payload: &mut v1::TracerPayloadBytes) {
     let runtime_id = std::mem::take(&mut payload.runtime_id);
     if runtime_id.is_empty() {
         return;

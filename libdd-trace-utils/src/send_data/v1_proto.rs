@@ -7,7 +7,7 @@
 use crate::msgpack_encoder::v1::normalize_span_start;
 use crate::span::TraceData;
 use crate::span::v1::{
-    AttributeValue, Span, SpanEvent, SpanKind, SpanLink, TraceChunk, TracerPayload,
+    AttributeValue, Chunks, Span, SpanEvent, SpanKind, SpanLink, TraceChunk, TracerPayload,
 };
 use crate::span::vec_map::VecMap;
 use libdd_trace_model::TraceText;
@@ -72,7 +72,7 @@ impl<'a> StringTable<'a> {
 ///
 /// Returns [`StringTableOverflow`] if the payload has more than `u32::MAX` distinct strings.
 pub(crate) fn to_idx_tracer_payload<T: TraceData>(
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
 ) -> Result<idx::TracerPayload, StringTableOverflow> {
     let mut table = StringTable::new();
     let container_id_ref = table.text(&payload.container_id)?;
@@ -86,6 +86,7 @@ pub(crate) fn to_idx_tracer_payload<T: TraceData>(
     let attributes = convert_attributes(&payload.attributes, &mut table)?;
     let chunks = payload
         .chunks
+        .as_ref()
         .iter()
         .map(|chunk| convert_chunk(chunk, &mut table))
         .collect::<Result<_, _>>()?;
@@ -246,7 +247,7 @@ fn convert_value<'a, T: TraceData>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::span::BytesData;
+    use crate::span::{v1::TracerPayloadBytes, BytesData};
     use idx::any_value::Value;
     use libdd_tinybytes::{Bytes, BytesString};
     use libdd_trace_model::SPAN_LINK_FLAGS_SET_SENTINEL;
@@ -282,7 +283,7 @@ mod tests {
     }
 
     /// Every string field has a distinct value, so a swapped ref is caught.
-    fn sample_payload(with_duplicates: bool) -> TracerPayload<BytesData> {
+    fn sample_payload(with_duplicates: bool) -> TracerPayloadBytes {
         let mut span_attrs = VecMap::new();
         span_attrs.insert(bs("http.method"), AttributeValue::String(bs("GET")));
         span_attrs.insert(bs("count"), AttributeValue::Int(1));
@@ -419,7 +420,7 @@ mod tests {
 
     #[test]
     fn applies_defaults_for_unset_and_invalid_values() {
-        let payload = TracerPayload::<BytesData> {
+        let payload = TracerPayloadBytes {
             chunks: vec![TraceChunk {
                 spans: vec![Span {
                     start: -1,

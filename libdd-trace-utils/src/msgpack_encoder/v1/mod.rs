@@ -4,9 +4,9 @@
 mod span_v04;
 mod span_v1;
 
-use crate::span::TraceData;
 use crate::span::v1::TracerPayload;
 use crate::span::v04::Span;
+use crate::span::{TraceData, v1::Chunks};
 use crate::tracer_metadata::TracerMetadata;
 use hashbrown::{DefaultHashBuilder, HashMap};
 use libdd_common::ResultInfallibleExt;
@@ -522,7 +522,7 @@ pub fn to_encoded_byte_len_from_v04<T: TraceData, S: AsRef<[Span<T>]>>(
 /// Encodes a [`TracerPayload`] (V1 data model) as a V1 msgpack payload.
 fn encode_payload_from_v1<W: RmpWrite, T: TraceData>(
     writer: &mut W,
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
 ) -> Result<(), ValueWriteError<W::Error>> {
     let mut table = StringTable::new();
 
@@ -542,8 +542,8 @@ fn encode_payload_from_v1<W: RmpWrite, T: TraceData>(
     write_map_len(writer, map_len)?;
 
     write_uint8(writer, trace_key::CHUNKS)?;
-    write_array_len(writer, payload.chunks.len() as u32)?;
-    for chunk in &payload.chunks {
+    write_array_len(writer, payload.chunks.as_ref().len() as u32)?;
+    for chunk in payload.chunks.as_ref() {
         encode_chunk_from_v1(writer, chunk, &mut table)?;
     }
 
@@ -668,7 +668,7 @@ fn encode_chunk_from_v1<'a, W: RmpWrite, T: TraceData>(
 ///
 /// assert!(!encoded.is_empty());
 /// ```
-pub fn to_vec_from_v1<T: TraceData>(payload: &TracerPayload<T>) -> Vec<u8> {
+pub fn to_vec_from_v1<T: TraceData>(payload: &TracerPayload<T, impl Chunks<T>>) -> Vec<u8> {
     to_vec_with_capacity_from_v1(payload, 0)
 }
 
@@ -698,7 +698,7 @@ pub fn to_vec_from_v1<T: TraceData>(payload: &TracerPayload<T>) -> Vec<u8> {
 /// assert!(encoded.capacity() >= 1024);
 /// ```
 pub fn to_vec_with_capacity_from_v1<T: TraceData>(
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
     capacity: u32,
 ) -> Vec<u8> {
     let mut buf = ByteBuf::with_capacity(capacity as usize);
@@ -740,7 +740,7 @@ pub fn to_vec_with_capacity_from_v1<T: TraceData>(
 /// ```
 pub fn write_to_slice_from_v1<T: TraceData>(
     slice: &mut &mut [u8],
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
 ) -> Result<(), ValueWriteError> {
     encode_payload_from_v1(slice, payload)
 }
@@ -772,7 +772,9 @@ pub fn write_to_slice_from_v1<T: TraceData>(
 ///
 /// assert!(encoded_len > 0);
 /// ```
-pub fn to_encoded_byte_len_from_v1<T: TraceData>(payload: &TracerPayload<T>) -> u32 {
+pub fn to_encoded_byte_len_from_v1<T: TraceData>(
+    payload: &TracerPayload<T, impl Chunks<T>>,
+) -> u32 {
     let mut counter = super::CountLength(0);
     let _ = encode_payload_from_v1(&mut counter, payload);
     counter.0

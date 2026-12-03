@@ -415,9 +415,17 @@ pub struct TraceChunk<T: TraceData> {
     pub spans: Vec<Span<T>>,
 }
 
+pub trait Chunks<T>: AsRef<[TraceChunk<T>]> + AsMut<[TraceChunk<T>]>
+where
+    T: TraceData,
+{
+}
+
+impl<T: TraceData, C: AsRef<[TraceChunk<T>]> + AsMut<[TraceChunk<T>]>> Chunks<T> for C {}
+
 /// A V1 tracer payload: tracer-level metadata and the trace chunks it carries.
-#[derive(Debug, Default)]
-pub struct TracerPayload<T: TraceData> {
+#[derive(Debug)]
+pub struct TracerPayload<T: TraceData, C: Chunks<T>> {
     pub container_id: T::Text,
     pub language_name: T::Text,
     pub language_version: T::Text,
@@ -427,7 +435,24 @@ pub struct TracerPayload<T: TraceData> {
     pub hostname: T::Text,
     pub app_version: T::Text,
     pub attributes: VecMap<T::Text, AttributeValue<T>>,
-    pub chunks: Vec<TraceChunk<T>>,
+    pub chunks: C,
+}
+
+impl<T: TraceData, C: Chunks<T> + Default> std::default::Default for TracerPayload<T, C> {
+    fn default() -> Self {
+        Self {
+            container_id: Default::default(),
+            language_name: Default::default(),
+            language_version: Default::default(),
+            tracer_version: Default::default(),
+            runtime_id: Default::default(),
+            env: Default::default(),
+            hostname: Default::default(),
+            app_version: Default::default(),
+            attributes: Default::default(),
+            chunks: Default::default(),
+        }
+    }
 }
 
 impl<T: TraceData> Span<T> {
@@ -475,7 +500,7 @@ fn for_each_map_in_value<T: TraceData>(v: &mut AttributeValue<T>, f: fn(&mut Att
     }
 }
 
-impl<T: TraceData> TracerPayload<T> {
+impl<T: TraceData, C: Chunks<T>> TracerPayload<T, C> {
     /// Applies `f` to every attribute map of the payload, including the `KeyValueList` maps nested
     /// in values, which [`Span::dedup`] leaves to `defensive_dedup`'s on-the-fly copy.
     fn for_each_attr_map(&mut self, f: fn(&mut AttributeMap<T>)) {
@@ -484,7 +509,7 @@ impl<T: TraceData> TracerPayload<T> {
             f(map);
         };
         apply(&mut self.attributes);
-        for chunk in &mut self.chunks {
+        for chunk in self.chunks.as_mut() {
             apply(&mut chunk.attributes);
             for span in &mut chunk.spans {
                 apply(&mut span.attributes);
@@ -515,14 +540,14 @@ pub type SpanLinkBytes = SpanLink<BytesData>;
 pub type SpanEventBytes = SpanEvent<BytesData>;
 pub type AttributeValueBytes = AttributeValue<BytesData>;
 pub type TraceChunkBytes = TraceChunk<BytesData>;
-pub type TracerPayloadBytes = TracerPayload<BytesData>;
+pub type TracerPayloadBytes = TracerPayload<BytesData, Vec<TraceChunk<BytesData>>>;
 
 pub type SpanSlice<'a> = Span<SliceData<'a>>;
 pub type SpanLinkSlice<'a> = SpanLink<SliceData<'a>>;
 pub type SpanEventSlice<'a> = SpanEvent<SliceData<'a>>;
 pub type AttributeValueSlice<'a> = AttributeValue<SliceData<'a>>;
 pub type TraceChunkSlice<'a> = TraceChunk<SliceData<'a>>;
-pub type TracerPayloadSlice<'a> = TracerPayload<SliceData<'a>>;
+pub type TracerPayloadSlice<'a> = TracerPayload<SliceData<'a>, Vec<TraceChunk<SliceData<'a>>>>;
 
 #[cfg(test)]
 mod tests {

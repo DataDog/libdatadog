@@ -453,6 +453,7 @@ where
 mod tests {
     use super::*;
     use crate::send_with_retry::{RetryBackoffType, RetryStrategy};
+    use crate::span::v1::TracerPayloadBytes;
     use crate::test_utils::create_test_no_alloc_span;
     use crate::trace_utils::{TracerPayloadTags, construct_trace_chunk, construct_tracer_payload};
     use crate::tracer_header_tags::{TracerGenericTags, TracerHeaderTags};
@@ -641,7 +642,7 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     #[tokio::test]
     async fn request_protobuf_v1() {
-        use crate::span::v1::{Span as V1Span, TraceChunk as V1Chunk, TracerPayload as V1Payload};
+        use crate::span::v1::{Span as V1Span, TraceChunk as V1Chunk};
         use libdd_tinybytes::BytesString;
         use prost::Message;
 
@@ -683,7 +684,7 @@ mod tests {
             })
             .await;
 
-        let payload = V1Payload::<crate::span::BytesData> {
+        let payload = TracerPayloadBytes {
             language_name: BytesString::from_static("test-lang"),
             chunks: vec![V1Chunk {
                 trace_id: [1; 16],

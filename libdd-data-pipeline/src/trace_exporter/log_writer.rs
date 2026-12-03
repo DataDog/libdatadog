@@ -12,6 +12,7 @@
 
 use libdd_capabilities::LogWriterCapability;
 use libdd_trace_utils::json_log_encoder::{EncodeStats, encode_traces, encode_traces_v1};
+use libdd_trace_utils::span::v1::Chunks;
 use libdd_trace_utils::span::{TraceData, v1::TracerPayload, v04::Span};
 
 /// Default maximum size of a single emitted log line, in bytes.
@@ -49,7 +50,7 @@ pub(crate) fn write_log_traces<C: LogWriterCapability + ?Sized, T: TraceData>(
 /// runtimes (e.g. AWS Lambda) where there is no shared async reactor to stall.
 pub(crate) fn write_log_traces_v1<C: LogWriterCapability + ?Sized, T: TraceData>(
     capabilities: &C,
-    payload: &TracerPayload<T>,
+    payload: &TracerPayload<T, impl Chunks<T>>,
     max_line_size: usize,
 ) -> std::io::Result<EncodeStats> {
     let mut buf: Vec<u8> = Vec::new();
@@ -63,8 +64,8 @@ pub(crate) fn write_log_traces_v1<C: LogWriterCapability + ?Sized, T: TraceData>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libdd_trace_utils::span::SliceData;
     use libdd_trace_utils::span::v04::Span;
+    use libdd_trace_utils::span::{SliceData, v1::TracerPayloadSlice};
     use std::sync::{Arc, Mutex};
 
     /// Test capability that captures written bytes instead of touching stdout.
@@ -115,7 +116,7 @@ mod tests {
     #[test]
     fn encodes_and_writes_through_capability_v1() {
         let cap = CapturingLog::default();
-        let payload = TracerPayload::<SliceData<'static>> {
+        let payload = TracerPayloadSlice {
             chunks: vec![
                 libdd_trace_utils::span::v1::TraceChunk::<SliceData<'static>> {
                     trace_id: [0u8; 16],
@@ -146,7 +147,7 @@ mod tests {
     #[test]
     fn empty_chunks_do_not_call_capability_v1() {
         let cap = CapturingLog::default();
-        let payload = TracerPayload::<SliceData<'static>>::default();
+        let payload = TracerPayloadSlice::default();
         let stats = write_log_traces_v1(&cap, &payload, DEFAULT_LOG_MAX_LINE_SIZE).expect("ok");
         assert_eq!(stats.spans_written, 0);
         assert!(cap.0.lock().expect("lock").is_empty());
