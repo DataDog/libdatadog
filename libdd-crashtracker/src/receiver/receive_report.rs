@@ -165,7 +165,8 @@ fn process_line(
             // threads it did deliver. Untrusted like every other line here: a malformed entry
             // ends the report rather than being guessed at.
             let mut thread: crate::crash_info::ThreadData = serde_json::from_str(line)?;
-            if thread.crashed {
+            // An empty crashing stack can use the final primary stack after the stream ends.
+            if thread.crashed && !thread.stack.frames.is_empty() {
                 recover_received_stack(builder, config.as_ref(), &mut thread.stack);
             }
             builder.with_thread(thread)?;
@@ -609,6 +610,24 @@ pub(crate) async fn receive_report_from_stream(
 
     attach_additional_files(&mut builder, &config, access, &debug_logger)?;
 
+    // A socket collector can send a symbolized primary stack after the thread records.
+    #[cfg(target_os = "linux")]
+    if let Some(primary) = builder
+        .error
+        .stack
+        .as_ref()
+        .filter(|stack| !stack.frames.is_empty())
+        && let Some(crashed) = builder
+            .error
+            .threads
+            .as_mut()
+            .and_then(|threads| threads.iter_mut().find(|thread| thread.crashed))
+        && crashed.stack.frames.is_empty()
+    {
+        crashed.stack.clone_from(primary);
+        crashed.stack.incomplete = true;
+    }
+
     // Keep any thread contexts gathered before the collection times out.
     // Skip this for restricted reports: libunwind opens mapped ELF/debug files without our path
     // checks, and a worker can replace those paths with aliases to host-held descriptors. The
@@ -892,14 +911,6 @@ fn recover_received_stack(
     let Some(collector) = builder.error.stack.as_ref() else {
         return;
     };
-    // When the received thread stack is empty (e.g. the collector skipped
-    // ptracing the crashing thread), use the collector's local backtrace
-    // as a fallback regardless of unwind_from_ucontext.
-    if stack.frames.is_empty() && !collector.frames.is_empty() {
-        stack.clone_from(collector);
-        stack.incomplete = true;
-        return;
-    }
     // When unwind_from_ucontext is on and the saved context is available,
     // append deeper caller frames from the collector's local unwind if the
     // remote unwind stopped short.
@@ -1163,10 +1174,9 @@ mod tests {
         assert_eq!(threads[1], sleeper);
     }
 
-    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
-    #[test]
+    #[tokio::test]
     #[cfg(target_os = "linux")]
-    fn empty_collector_emitted_crashing_stack_retains_collector_callers() {
+    async fn empty_collector_emitted_crashing_stack_uses_final_primary() {
         let config = CrashtrackerConfiguration::builder()
             .collect_all_threads(true)
             .resolve_frames(StacktraceCollection::EnabledWithSymbolsInReceiver)
@@ -1174,16 +1184,21 @@ mod tests {
             .build()
             .unwrap();
         let collector = stack_from_addresses(&["0x1000", "0x2000"], false);
+        let mut symbolized = collector.clone();
+        symbolized.frames[0].function = Some("crash".to_string());
         let crashed = ThreadData {
             crashed: true,
             name: "main".to_string(),
             stack: StackTrace::new_incomplete(),
             state: None,
         };
-        let (builder, _) = parse_test_lines(&[
+        let initial = [
             DD_CRASHTRACK_BEGIN_CONFIG,
             &serde_json::to_string(&config).unwrap(),
             DD_CRASHTRACK_END_CONFIG,
+            DD_CRASHTRACK_BEGIN_KIND,
+            &serde_json::to_string(&crate::ErrorKind::UnixSignal).unwrap(),
+            DD_CRASHTRACK_END_KIND,
             DD_CRASHTRACK_BEGIN_UCONTEXT,
             &serde_json::to_string(&Ucontext::test_instance(0)).unwrap(),
             DD_CRASHTRACK_END_UCONTEXT,
@@ -1193,13 +1208,41 @@ mod tests {
             DD_CRASHTRACK_BEGIN_THREADS,
             &serde_json::to_string(&crashed).unwrap(),
             DD_CRASHTRACK_END_THREADS,
-        ])
-        .unwrap();
+        ];
 
-        assert_eq!(builder.error.stack, Some(collector.clone()));
-        let mut expected = collector;
-        expected.incomplete = true;
-        assert_eq!(builder.error.threads.unwrap()[0].stack, expected);
+        let symbolized_json = serde_json::to_string(&symbolized).unwrap();
+        for primary_update in [None, Some(symbolized_json.as_str())] {
+            let mut lines = initial.to_vec();
+            if let Some(update) = primary_update {
+                lines.extend([
+                    DD_CRASHTRACK_BEGIN_WHOLE_STACKTRACE,
+                    update,
+                    DD_CRASHTRACK_END_WHOLE_STACKTRACE,
+                ]);
+            }
+            lines.extend([DD_CRASHTRACK_DONE, ""]);
+            let input = lines.join("\n");
+            let (_, report) = receive_report_from_stream(
+                Duration::from_secs(1),
+                &mut input.as_bytes(),
+                ReceiverFileAccess::Restricted {
+                    peer_pid: std::process::id(),
+                },
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+            let primary = if primary_update.is_some() {
+                &symbolized
+            } else {
+                &collector
+            };
+            assert_eq!(&report.error.stack, primary);
+            let mut expected = primary.clone();
+            expected.incomplete = true;
+            assert_eq!(report.error.threads.unwrap()[0].stack, expected);
+        }
     }
 
     fn stack_with_frames(ip: &str, function: Option<&str>) -> StackTrace {
