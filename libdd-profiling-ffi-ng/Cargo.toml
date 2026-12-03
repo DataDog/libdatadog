@@ -16,6 +16,7 @@ publish = false
 bench = false
 
 [dependencies]
+libdd-profiling-ng = { path = "../libdd-profiling-ng" }
 
 [lints]
 workspace = true
