@@ -1508,9 +1508,9 @@ impl TelemetryWorkerBuilder {
                 configurations: self.configurations,
                 endpoints: self.endpoints,
                 endpoints_is_first: true,
-                // Seeded products go out with app-started, so none of them are pending.
+                // Seeded products are pending until app-started is delivered.
+                products_pending: self.products.keys().cloned().collect(),
                 products: self.products,
-                products_pending: HashSet::new(),
                 logs: store::QueueHashMap::default(),
                 metric_contexts: contexts.clone(),
                 metric_buckets: MetricBuckets::default(),
@@ -2018,13 +2018,24 @@ mod tests {
             Some(&profiler)
         );
 
-        // Nothing is pending, so no app-product-change follows app-started.
+        // Until app-started is delivered, seeded products stay pending so a failed
+        // initial send is retried through app-product-change.
+        let batch = worker.build_app_events_batch();
+        assert!(
+            batch
+                .iter()
+                .any(|p| matches!(p, crate::data::Payload::AppProductChange(_))),
+            "undelivered seeded products must be pending, got {batch:?}",
+        );
+
+        // Once app-started is delivered, nothing is re-sent.
+        worker.payload_sent_success(&crate::data::Payload::AppStarted(app_started));
         let batch = worker.build_app_events_batch();
         assert!(
             !batch
                 .iter()
                 .any(|p| matches!(p, crate::data::Payload::AppProductChange(_))),
-            "seeded products must not be re-sent as app-product-change, got {batch:?}",
+            "seeded products must not be re-sent after app-started, got {batch:?}",
         );
     }
 
