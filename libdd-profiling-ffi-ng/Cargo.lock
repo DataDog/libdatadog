@@ -3,5 +3,5 @@
 version = 4
 
 [[package]]
-name = "libdd-profiling-ffi"
+name = "libdd-profiling-ffi-ng"
 version = "3.0.0"
