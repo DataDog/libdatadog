@@ -918,6 +918,7 @@ mod tests {
     use self::error::AgentErrorKind;
     use super::v04::add_native_export_marker;
     use super::*;
+    use crate::test_utils::build_test_exporter;
     use httpmock::MockServer;
     use httpmock::prelude::*;
     use libdd_capabilities_impl::NativeCapabilities;
@@ -1175,45 +1176,6 @@ mod tests {
             add_native_export_marker(&mut chunk[0]);
         }
         msgpack_encoder::v04::to_vec_from_v04(&marked).len()
-    }
-
-    pub(crate) fn build_test_exporter(
-        url: String,
-        dogstatsd_url: Option<String>,
-        input: TraceExporterInputFormat,
-        output: TraceExporterOutputFormat,
-        enable_telemetry: bool,
-        enable_health_metrics: bool,
-    ) -> TraceExporter<NativeCapabilities, ForkSafeRuntime> {
-        let mut builder = TraceExporterBuilder::default();
-        builder
-            .set_url(&url)
-            .set_service("test")
-            .set_env("staging")
-            .set_tracer_version("v0.1")
-            .set_language("nodejs")
-            .set_language_version("1.0")
-            .set_language_interpreter("v8")
-            .set_input_format(input)
-            .set_output_format(output);
-
-        if enable_health_metrics {
-            builder.enable_health_metrics();
-        }
-
-        if let Some(url) = dogstatsd_url {
-            builder.set_dogstatsd_url(&url);
-        };
-
-        if enable_telemetry {
-            #[cfg(feature = "telemetry")]
-            builder.enable_telemetry(TelemetryConfig {
-                heartbeat: 100,
-                ..Default::default()
-            });
-        }
-
-        builder.build::<NativeCapabilities>().unwrap()
     }
 
     // Capturing capabilities: delegate HTTP/sleep to the native impls, but capture
@@ -2063,7 +2025,7 @@ mod tests {
 mod telemetry_metrics_tests {
     use super::*;
     use crate::telemetry::TelemetryClientBuilder;
-    use crate::trace_exporter::tests::build_test_exporter;
+    use crate::test_utils::build_test_exporter;
     use httpmock::Mock;
     use httpmock::MockServer;
     use httpmock::prelude::*;
