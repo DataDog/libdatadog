@@ -30,14 +30,15 @@ use crate::hex::{hex_low_u64, hex_u64, hex_u128};
 use crate::span::v1;
 use crate::span::v04::{AttributeAnyValue, AttributeArrayValue, Span, SpanEvent, SpanLink};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
+use crate::stack_alloc::StackBump;
 use crate::tracer_metadata::TracerMetadata;
+use crate::v1_downgrade_attrs::{StackKeyBuf, dedup_first_wins_in, flatten_attr_into};
+use allocator_api2::vec::Vec as AllocVec;
 use serde::{
     Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
 };
 use std::borrow::{Borrow, Cow};
-use std::collections::HashSet;
-use std::fmt::Write as _;
 
 /// Maximum allowed size of a `meta` value before truncation.
 const MAX_META_VALUE_LEN: usize = 25_000;
@@ -508,92 +509,30 @@ fn span_kind_to_meta_v1(kind: v1::SpanKind) -> Option<&'static str> {
     }
 }
 
-/// Drops entries whose key was already seen, keeping the first occurrence: two distinct
-/// attributes can flatten to the same dotted key.
-fn dedup_first_wins_v1<'a, V>(leaves: &mut Vec<(Cow<'a, str>, V)>) {
-    let keep: Vec<bool> = {
-        let mut seen: HashSet<&str> = HashSet::with_capacity(leaves.len());
-        leaves
-            .iter()
-            .map(|(k, _)| seen.insert(k.as_ref()))
-            .collect()
-    };
-    let mut keep = keep.into_iter();
-    leaves.retain(|_| keep.next().unwrap_or(false));
-}
-
-/// Recursively flattens a `List`/`KeyValue` attribute into dotted-key leaf entries for `meta`,
-/// `metrics`, and `meta_struct`.
-///
-/// Only called for nested attributes, so the key is always freshly built and owned — unlike the
-/// top-level scalar fast path in [`collect_attrs_v1`], which borrows straight from the source.
-///
-/// `key` is a reused buffer: pushed to on the way down, truncated back on the way up, so it's
-/// unchanged once the call returns.
-///
-/// ## Examples
-/// ```text
-/// key="a",    v=KeyValue{b: "v"}           =>  meta_out    += ("a.b", "v")
-///
-/// key="list", v=List[String("x"), Int(2)]  =>  meta_out    += ("list.0", "x")
-///                                              metrics_out += ("list.1", 2.0)
-/// ```
-fn flatten_attr_into_v1<'a, T: TraceData>(
-    key: &mut String,
-    v: &'a v1::AttributeValue<T>,
-    meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
-    metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
-    bytes_out: &mut Vec<(Cow<'a, str>, T::Bytes)>,
-) {
-    match v {
-        v1::AttributeValue::String(s) => {
-            meta_out.push((Cow::Owned(key.clone()), Cow::Borrowed(s.borrow())))
-        }
-        v1::AttributeValue::Bool(b) => meta_out.push((
-            Cow::Owned(key.clone()),
-            Cow::Borrowed(if *b { "true" } else { "false" }),
-        )),
-        v1::AttributeValue::Int(i) => metrics_out.push((Cow::Owned(key.clone()), *i as f64)),
-        v1::AttributeValue::Float(f) => metrics_out.push((Cow::Owned(key.clone()), *f)),
-        v1::AttributeValue::Bytes(b) => bytes_out.push((Cow::Owned(key.clone()), b.clone())),
-        v1::AttributeValue::Array(items) => {
-            let base_len = key.len();
-            for (i, item) in items.iter().enumerate() {
-                key.push('.');
-                let _ = write!(key, "{i}");
-                flatten_attr_into_v1(key, item, meta_out, metrics_out, bytes_out);
-                key.truncate(base_len);
-            }
-        }
-        v1::AttributeValue::KeyValueList(map) => {
-            let base_len = key.len();
-            for (k, v) in map.defensive_dedup().iter() {
-                key.push('.');
-                key.push_str(k.borrow());
-                flatten_attr_into_v1(key, v, meta_out, metrics_out, bytes_out);
-                key.truncate(base_len);
-            }
-        }
-    }
-}
+/// Inline byte budget of the per-span [`StackBump`] scratch arena used during v1 → agentless
+/// JSON attribute lowering.
+const SPAN_SCRATCH_STACK_BYTES: usize = 8192;
 
 /// Leaves collected by [`collect_attrs_v1`]: `meta`, `metrics`, and `meta_struct` (`Bytes`)
-/// entries. Keys/values borrow from the source span/chunk attributes wherever possible (the
-/// common top-level scalar case); only entries produced by flattening a nested `List`/`KeyValue`
-/// need an owned, freshly built dotted key.
-struct CollectedAttrsV1<'a, T: TraceData> {
-    meta: Vec<(Cow<'a, str>, Cow<'a, str>)>,
-    metrics: Vec<(Cow<'a, str>, f64)>,
-    meta_struct: Vec<(Cow<'a, str>, T::Bytes)>,
+/// entries. All vectors and nested dotted keys live inside the caller's [`StackBump`] (spilling
+/// to the global allocator only if a span overflows [`SPAN_SCRATCH_STACK_BYTES`]).
+struct CollectedAttrsV1<'a, 's, const N: usize> {
+    meta: AllocVec<(Cow<'s, str>, Cow<'a, str>), &'s StackBump<N>>,
+    metrics: AllocVec<(Cow<'s, str>, f64), &'s StackBump<N>>,
+    meta_struct: AllocVec<(Cow<'s, str>, &'a [u8]), &'s StackBump<N>>,
 }
 
 /// Merges a span's attributes with its chunk's (span overrides chunk on key collision),
 /// drops attributes colliding with a [`PROMOTED_ATTR_KEYS_V1`] name, and splits the rest into
 /// `meta` leaves, `metrics` leaves, and `meta_struct` (`Bytes`) leaves.
-fn collect_attrs_v1<'a, T: TraceData>(
+fn collect_attrs_v1<'a, 's, T: TraceData, const N: usize>(
     span: &'a v1::Span<T>,
     chunk: &'a v1::TraceChunk<T>,
-) -> CollectedAttrsV1<'a, T> {
+    stack: &'s StackBump<N>,
+) -> CollectedAttrsV1<'a, 's, N>
+where
+    'a: 's,
+{
     let span_attrs_dd = span.attributes.defensive_dedup();
     let chunk_attrs_dd = chunk.attributes.defensive_dedup();
     let merged_attrs = span_attrs_dd
@@ -604,10 +543,15 @@ fn collect_attrs_v1<'a, T: TraceData>(
                 && !span_attrs_dd.iter().any(|(k2, _)| k2 == *k)
         }));
 
-    let mut meta_leaves: Vec<(Cow<'a, str>, Cow<'a, str>)> = Vec::new();
-    let mut metrics_leaves: Vec<(Cow<'a, str>, f64)> = Vec::new();
-    let mut bytes_leaves: Vec<(Cow<'a, str>, T::Bytes)> = Vec::new();
-    let mut key_buf = String::new();
+    let total_attrs = span_attrs_dd.len() + chunk_attrs_dd.len();
+    let mut meta_leaves: AllocVec<(Cow<'s, str>, Cow<'a, str>), _> =
+        AllocVec::with_capacity_in(total_attrs.min(32), stack);
+    let mut metrics_leaves: AllocVec<(Cow<'s, str>, f64), _> =
+        AllocVec::with_capacity_in((total_attrs / 2).min(16), stack);
+    let mut bytes_leaves: AllocVec<(Cow<'s, str>, &'a [u8]), _> = AllocVec::new_in(stack);
+    let mut key_buf = StackKeyBuf::new();
+    let mut had_nested = false;
+
     for (k, v) in merged_attrs {
         match v {
             // Common case: a top-level scalar attribute maps 1:1 onto a leaf, so its key/value
@@ -624,32 +568,37 @@ fn collect_attrs_v1<'a, T: TraceData>(
             }
             v1::AttributeValue::Float(f) => metrics_leaves.push((Cow::Borrowed(k.borrow()), *f)),
             v1::AttributeValue::Bytes(b) => {
-                bytes_leaves.push((Cow::Borrowed(k.borrow()), b.clone()))
+                bytes_leaves.push((Cow::Borrowed(k.borrow()), b.borrow()))
             }
-            // Nested case: the leaf key has to be built (`key.0`, `key.a.b`, ...), so it can no
-            // longer borrow the original attribute name alone.
+            // Nested case: the leaf key has to be built (`key.0`, `key.a.b`, ...), allocated in
+            // `stack` so it still avoids the global heap in the common case.
             v1::AttributeValue::Array(_) | v1::AttributeValue::KeyValueList(_) => {
-                key_buf.clear();
-                key_buf.push_str(k.borrow());
-                flatten_attr_into_v1(
+                had_nested = true;
+                key_buf.reset_to(k.borrow());
+                flatten_attr_into(
                     &mut key_buf,
                     v,
+                    stack,
                     &mut meta_leaves,
                     &mut metrics_leaves,
-                    &mut bytes_leaves,
+                    &mut |key, bytes, _| {
+                        bytes_leaves.push((key, bytes));
+                    },
                 );
             }
         }
     }
-    // A nested attribute can flatten into a promoted name (e.g. `span = {kind: "client"}` ->
-    // `span.kind`) even though its unflattened top-level key wasn't caught by the filter above
-    // — drop those too, so the dedicated field always wins as documented.
-    meta_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
-    metrics_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
 
-    dedup_first_wins_v1(&mut meta_leaves);
-    dedup_first_wins_v1(&mut metrics_leaves);
-    dedup_first_wins_v1(&mut bytes_leaves);
+    // Only nested attributes can flatten into a promoted name (e.g. `span = {kind: "client"}` ->
+    // `span.kind`) or collide with an existing key; scalar-only spans are already clean.
+    if had_nested {
+        meta_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
+        metrics_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
+
+        dedup_first_wins_in(&mut meta_leaves, stack);
+        dedup_first_wins_in(&mut metrics_leaves, stack);
+        dedup_first_wins_in(&mut bytes_leaves, stack);
+    }
 
     CollectedAttrsV1 {
         meta: meta_leaves,
@@ -790,16 +739,17 @@ fn encode_span_v1<'a, T: TraceData, S: Serializer>(
         map.serialize_entry("type", type_str)?;
     }
 
-    let collected = collect_attrs_v1(span, chunk);
-    let meta_leaves = &collected.meta;
-    let metrics_leaves = &collected.metrics;
-    let bytes_attrs = &collected.meta_struct;
+    let stack = StackBump::<SPAN_SCRATCH_STACK_BYTES>::new();
+    let collected = collect_attrs_v1(span, chunk, &stack);
+    let meta_leaves = collected.meta.as_slice();
+    let metrics_leaves = collected.metrics.as_slice();
+    let bytes_attrs = collected.meta_struct.as_slice();
     // `dropped_trace` is agent-owned, see `TraceChunk::dropped_trace`.
     let priority = chunk.priority;
 
     map.serialize_entry(
         "meta",
-        &ser_fn!(<T: TraceData> |ser, span: &'a v1::Span<T>, chunk: &'a v1::TraceChunk<T>, meta_leaves: &'a Vec<(Cow<'a, str>, Cow<'a, str>)>, is_first_in_trace: bool, trace_id_high: u64, client_side_stats: bool| {
+        &ser_fn!(<T: TraceData> |ser, span: &'a v1::Span<T>, chunk: &'a v1::TraceChunk<T>, meta_leaves: &'a [(Cow<'a, str>, Cow<'a, str>)], is_first_in_trace: bool, trace_id_high: u64, client_side_stats: bool| {
             let mut meta = ser.serialize_map(None)?;
 
             let env: &str = span.env.borrow();
@@ -860,7 +810,7 @@ fn encode_span_v1<'a, T: TraceData, S: Serializer>(
 
     map.serialize_entry(
         "metrics",
-        &ser_fn!(<T: TraceData> |ser, span: &'a v1::Span<T>, metrics_leaves: &'a Vec<(Cow<'a, str>, f64)>, priority: Option<i32>| {
+        &ser_fn!(<T: TraceData> |ser, span: &'a v1::Span<T>, metrics_leaves: &'a [(Cow<'a, str>, f64)], priority: Option<i32>| {
             let mut metrics = ser.serialize_map(None)?;
             let mut trace_root_seen = false;
             for (key, val) in metrics_leaves.iter() {
@@ -891,11 +841,9 @@ fn encode_span_v1<'a, T: TraceData, S: Serializer>(
     if !bytes_attrs.is_empty() {
         map.serialize_entry(
             "meta_struct",
-            &ser_fn!(<T: TraceData> |ser, span: &'a v1::Span<T>, bytes_attrs: &'a Vec<(Cow<'a, str>, T::Bytes)>| {
-                let _ = span;
+            &ser_fn!(|ser, bytes_attrs: &'a [(Cow<'a, str>, &'a [u8])]| {
                 let mut ms = ser.serialize_map(None)?;
-                for (k, v) in bytes_attrs.iter() {
-                    let raw: &[u8] = v.borrow();
+                for (k, raw) in bytes_attrs.iter() {
                     ms.serialize_entry(k, &MsgpackAsJson(raw))?;
                 }
                 ms.end()
@@ -1052,12 +1000,9 @@ fn encode_event_attr_value_v1<T: TraceData, S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match v {
         v1::AttributeValue::Array(items) => {
-            let scalars: Vec<_> = items
-                .iter()
-                .filter(|e| is_scalar_array_elem_v1(e))
-                .collect();
-            let mut seq = ser.serialize_seq(Some(scalars.len()))?;
-            for elem in scalars {
+            let count = items.iter().filter(|e| is_scalar_array_elem_v1(e)).count();
+            let mut seq = ser.serialize_seq(Some(count))?;
+            for elem in items.iter().filter(|e| is_scalar_array_elem_v1(e)) {
                 seq.serialize_element(
                     &ser_fn!(<T: TraceData> |ser, elem: &'a v1::AttributeValue<T>| {
                         encode_event_scalar_v1(ser, elem)

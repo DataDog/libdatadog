@@ -20,13 +20,18 @@
 use crate::span::v1::{AttributeValue, Span, SpanEvent, SpanKind, SpanLink, TraceChunk};
 use crate::span::vec_map::{DedupedVecMap, VecMap};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
+use crate::stack_alloc::StackBump;
+use crate::v1_downgrade_attrs::{StackKeyBuf, dedup_first_wins_in, flatten_attr_into};
+use allocator_api2::vec::Vec as AllocVec;
 use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
-use std::borrow::Borrow;
-use std::collections::HashSet;
-use std::fmt::Write as _;
+use std::borrow::{Borrow, Cow};
 
 use super::span::{HexTraceId, HexU64};
+
+/// Inline byte budget of the per-span [`StackBump`] scratch arena used during v1 → JSON log
+/// attribute lowering.
+const SPAN_SCRATCH_STACK_BYTES: usize = 8192;
 
 /// Reserved v0.4 `meta`/`metrics` key names written from dedicated typed fields (`env`,
 /// chunk `origin`, ...) rather than from the attribute map. The msgpack-side v0.4 downgrade
@@ -92,76 +97,18 @@ fn span_kind_to_meta(kind: SpanKind) -> Option<&'static str> {
     }
 }
 
-/// Drops entries whose key was already seen, keeping the first occurrence. See
-/// `crate::msgpack_encoder::v04::span_v1::dedup_first_wins` for why this is needed:
-/// two distinct attributes can flatten to the same dotted key.
-fn dedup_first_wins<V>(mut leaves: Vec<(String, V)>) -> Vec<(String, V)> {
-    let keep: Vec<bool> = {
-        let mut seen: HashSet<&str> = HashSet::with_capacity(leaves.len());
-        leaves
-            .iter()
-            .map(|(k, _)| seen.insert(k.as_str()))
-            .collect()
-    };
-    let mut keep = keep.into_iter();
-    leaves.retain(|_| keep.next().unwrap_or(false));
-    leaves
-}
-
-/// Recursively flattens a `List`/`KeyValue` attribute into dotted-key leaf entries for the
-/// `meta` (string-valued) and `metrics` (numeric) buckets, with the same dotted-key convention
-/// as `crate::msgpack_encoder::v04::span_v1::flatten_attr_into`. Unlike the v0.4 downgrade,
-/// JSON logs carry no `meta_struct`: composites under its roots are flattened like any other,
-/// top-level `Bytes` are dropped by the caller and nested ones are dropped here.
-fn flatten_attr_into<T: TraceData>(
-    key: &mut String,
-    v: &AttributeValue<T>,
-    meta_out: &mut Vec<(String, String)>,
-    metrics_out: &mut Vec<(String, f64)>,
-) {
-    match v {
-        AttributeValue::String(s) => meta_out.push((key.clone(), s.borrow().to_owned())),
-        AttributeValue::Bool(b) => {
-            meta_out.push((key.clone(), if *b { "true" } else { "false" }.to_owned()))
-        }
-        AttributeValue::Int(i) => metrics_out.push((key.clone(), *i as f64)),
-        AttributeValue::Float(f) => metrics_out.push((key.clone(), *f)),
-        AttributeValue::Bytes(_) => {
-            // No JSON log representation, like top-level `Bytes`.
-        }
-        AttributeValue::Array(items) => {
-            let base_len = key.len();
-            for (i, item) in items.iter().enumerate() {
-                key.push('.');
-                let _ = write!(key, "{i}");
-                flatten_attr_into(key, item, meta_out, metrics_out);
-                key.truncate(base_len);
-            }
-        }
-        AttributeValue::KeyValueList(map) => {
-            let base_len = key.len();
-            for (k, v) in map.defensive_dedup().iter() {
-                key.push('.');
-                key.push_str(k.borrow());
-                flatten_attr_into(key, v, meta_out, metrics_out);
-                key.truncate(base_len);
-            }
-        }
-    }
-}
-
 /// Serializes the `meta` object: promoted string fields, then flattened string/bool leaves.
-struct LogMetaV1<'a> {
+struct LogMetaV1<'a, 's> {
     env: &'a str,
     version: &'a str,
     component: &'a str,
     kind: Option<&'static str>,
     origin: &'a str,
     sampling_mechanism: Option<u32>,
-    leaves: &'a [(String, String)],
+    leaves: &'s [(Cow<'s, str>, Cow<'a, str>)],
 }
 
-impl Serialize for LogMetaV1<'_> {
+impl Serialize for LogMetaV1<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let count = !self.env.is_empty() as usize
             + !self.version.is_empty() as usize
@@ -192,7 +139,7 @@ impl Serialize for LogMetaV1<'_> {
             map.serialize_entry("_dd.p.dm", buf.format(-(mechanism as i64)))?;
         }
         for (k, v) in self.leaves {
-            map.serialize_entry(k, v)?;
+            map.serialize_entry(k.as_ref(), v.as_ref())?;
         }
         map.end()
     }
@@ -200,9 +147,9 @@ impl Serialize for LogMetaV1<'_> {
 
 /// Serializes the `metrics` object: the chunk's sampling priority, then flattened numeric
 /// leaves.
-struct LogMetricsV1<'a> {
+struct LogMetricsV1<'s> {
     priority: Option<i32>,
-    leaves: &'a [(String, f64)],
+    leaves: &'s [(Cow<'s, str>, f64)],
 }
 
 impl Serialize for LogMetricsV1<'_> {
@@ -213,7 +160,7 @@ impl Serialize for LogMetricsV1<'_> {
             map.serialize_entry("_sampling_priority_v1", &(priority as f64))?;
         }
         for (k, v) in self.leaves {
-            map.serialize_entry(k, v)?;
+            map.serialize_entry(k.as_ref(), v)?;
         }
         map.end()
     }
@@ -226,19 +173,19 @@ struct LogLinkAttrsV1<'a, T: TraceData>(&'a DedupedVecMap<'a, T::Text, Attribute
 
 impl<T: TraceData> Serialize for LogLinkAttrsV1<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let entries: Vec<_> = self
+        let count = self
             .0
             .iter()
             .filter(|(_, v)| matches!(v, AttributeValue::String(_) | AttributeValue::Bool(_)))
-            .collect();
-        let mut map = serializer.serialize_map(Some(entries.len()))?;
-        for (k, v) in entries {
+            .count();
+        let mut map = serializer.serialize_map(Some(count))?;
+        for (k, v) in self.0.iter() {
             match v {
                 AttributeValue::String(s) => map.serialize_entry(k, s)?,
                 AttributeValue::Bool(b) => {
                     map.serialize_entry(k, if *b { "true" } else { "false" })?
                 }
-                _ => unreachable!("filtered above"),
+                _ => {}
             }
         }
         map.end()
@@ -361,9 +308,9 @@ struct LogEventArrayValueV1<'a, T: TraceData>(&'a [AttributeValue<T>]);
 
 impl<T: TraceData> Serialize for LogEventArrayValueV1<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let scalars: Vec<_> = self.0.iter().filter(|e| is_scalar_array_elem(e)).collect();
-        let mut seq = serializer.serialize_seq(Some(scalars.len()))?;
-        for elem in scalars {
+        let count = self.0.iter().filter(|e| is_scalar_array_elem(e)).count();
+        let mut seq = serializer.serialize_seq(Some(count))?;
+        for elem in self.0.iter().filter(|e| is_scalar_array_elem(e)) {
             seq.serialize_element(&LogEventArrayElemV1(elem))?;
         }
         seq.end()
@@ -433,13 +380,13 @@ struct LogEventAttrsV1<'a, T: TraceData>(&'a DedupedVecMap<'a, T::Text, Attribut
 
 impl<T: TraceData> Serialize for LogEventAttrsV1<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let entries: Vec<_> = self
+        let count = self
             .0
             .iter()
             .filter(|(_, v)| is_supported_event_attr(v))
-            .collect();
-        let mut map = serializer.serialize_map(Some(entries.len()))?;
-        for (k, v) in entries {
+            .count();
+        let mut map = serializer.serialize_map(Some(count))?;
+        for (k, v) in self.0.iter().filter(|(_, v)| is_supported_event_attr(v)) {
             map.serialize_entry(k, &LogEventAttrValueV1(v))?;
         }
         map.end()
@@ -472,38 +419,74 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
         let chunk = self.1;
 
         let span_attrs_dd = span.attributes.defensive_dedup();
-        let span_keys: HashSet<&str> = span_attrs_dd.iter().map(|(k, _)| k.borrow()).collect();
-        let chunk_keys: HashSet<&str> = chunk.attrs_dd.iter().map(|(k, _)| k.borrow()).collect();
         // Precedence: span attributes override chunk attributes override payload
         // attributes. Attributes sharing a name with a "promoted" dedicated field are
         // dropped so the dedicated field always wins and each key is written at most once.
+        // Chunk/payload attribute maps are small enough in practice that linear checks against
+        // `span_attrs_dd` / `chunk.attrs_dd` are cheaper than allocating per-span `HashSet`s.
         let merged_attrs = span_attrs_dd
             .iter()
             .filter(|(k, _)| !PROMOTED_ATTR_KEYS.contains(&(*k).borrow()))
             .chain(chunk.attrs_dd.iter().filter(|(k, _)| {
-                !PROMOTED_ATTR_KEYS.contains(&(*k).borrow()) && !span_keys.contains((*k).borrow())
+                !PROMOTED_ATTR_KEYS.contains(&(*k).borrow())
+                    && !span_attrs_dd.iter().any(|(k2, _)| k2 == *k)
             }))
             .chain(chunk.payload_attrs_dd.iter().filter(|(k, _)| {
                 !PROMOTED_ATTR_KEYS.contains(&(*k).borrow())
-                    && !span_keys.contains((*k).borrow())
-                    && !chunk_keys.contains((*k).borrow())
+                    && !span_attrs_dd.iter().any(|(k2, _)| k2 == *k)
+                    && !chunk.attrs_dd.iter().any(|(k2, _)| k2 == *k)
             }));
 
-        let mut meta_leaves: Vec<(String, String)> = Vec::new();
-        let mut metrics_leaves: Vec<(String, f64)> = Vec::new();
-        let mut key_buf = String::new();
+        let stack = StackBump::<SPAN_SCRATCH_STACK_BYTES>::new();
+        let total_attrs = span_attrs_dd.len() + chunk.attrs_dd.len() + chunk.payload_attrs_dd.len();
+        let mut meta_leaves: AllocVec<(Cow<'_, str>, Cow<'_, str>), _> =
+            AllocVec::with_capacity_in(total_attrs.min(32), &stack);
+        let mut metrics_leaves: AllocVec<(Cow<'_, str>, f64), _> =
+            AllocVec::with_capacity_in((total_attrs / 2).min(16), &stack);
+        let mut key_buf = StackKeyBuf::new();
+        let mut had_nested = false;
+
         for (k, v) in merged_attrs {
-            if matches!(v, AttributeValue::Bytes(_)) {
-                // No JSON log representation; dropped (mirrors `meta_struct` never being
-                // emitted for v0.4 — see `super::span::LogSpan`'s doc comment).
-                continue;
+            let key: &str = k.borrow();
+            match v {
+                AttributeValue::String(s) => {
+                    meta_leaves.push((Cow::Borrowed(key), Cow::Borrowed(s.borrow())));
+                }
+                AttributeValue::Bool(b) => {
+                    meta_leaves.push((
+                        Cow::Borrowed(key),
+                        Cow::Borrowed(if *b { "true" } else { "false" }),
+                    ));
+                }
+                AttributeValue::Int(i) => {
+                    metrics_leaves.push((Cow::Borrowed(key), *i as f64));
+                }
+                AttributeValue::Float(f) => {
+                    metrics_leaves.push((Cow::Borrowed(key), *f));
+                }
+                AttributeValue::Bytes(_) => {
+                    // No JSON log representation; dropped (mirrors `meta_struct` never being
+                    // emitted for v0.4 — see `super::span::LogSpan`'s doc comment).
+                }
+                AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
+                    had_nested = true;
+                    key_buf.reset_to(key);
+                    // Nested `Bytes` have no JSON log representation either, so ignore them.
+                    flatten_attr_into(
+                        &mut key_buf,
+                        v,
+                        &stack,
+                        &mut meta_leaves,
+                        &mut metrics_leaves,
+                        &mut |_, _, _| {},
+                    );
+                }
             }
-            key_buf.clear();
-            key_buf.push_str(k.borrow());
-            flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
         }
-        let meta_leaves = dedup_first_wins(meta_leaves);
-        let metrics_leaves = dedup_first_wins(metrics_leaves);
+        if had_nested {
+            dedup_first_wins_in(&mut meta_leaves, &stack);
+            dedup_first_wins_in(&mut metrics_leaves, &stack);
+        }
 
         let kind_meta = span_kind_to_meta(span.span_kind);
         // `env`/`version` fall back to the payload-level value when the span doesn't set

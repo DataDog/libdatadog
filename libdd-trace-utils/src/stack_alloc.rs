@@ -17,6 +17,7 @@ use core::alloc::Layout;
 use core::cell::{Cell, UnsafeCell};
 use core::mem::MaybeUninit;
 use core::ptr::NonNull;
+use std::borrow::Cow;
 
 /// Inline storage. The buffer is minimally 8-aligned so we
 /// don't loose capacity when allocating pointers for instance.
@@ -109,6 +110,39 @@ impl<const N: usize> StackBump<N> {
         // for a zero-sized block, and recognized as inline by `is_inline`.
         let ptr = unsafe { NonNull::new_unchecked(self.base().add(start)) };
         Some(NonNull::slice_from_raw_parts(ptr, layout.size()))
+    }
+
+    /// Copies `s` into the inline stack buffer, returning a borrowed `&str` if it fits, or `None`
+    /// if the remaining inline capacity is insufficient.
+    ///
+    /// Unlike [`Allocator::allocate`], this never falls back to the global allocator, so the
+    /// returned `&str` needs no individual deallocation and cannot leak when `self` is dropped.
+    pub(crate) fn alloc_str_inline(&self, s: &str) -> Option<&str> {
+        if s.is_empty() {
+            return Some("");
+        }
+        let layout = Layout::from_size_align(s.len(), 1).ok()?;
+        let block = self.allocate_inline(layout)?;
+        let ptr = block.cast::<u8>().as_ptr();
+        // SAFETY: `allocate_inline` returned a unique, valid, writable slice of `s.len()` bytes
+        // inside `self.storage` that lives for `&self` (inline blocks are never recycled until
+        // `self` drops). `s.as_bytes()` is valid UTF-8, so the copied slice is valid UTF-8.
+        unsafe {
+            core::ptr::copy_nonoverlapping(s.as_ptr(), ptr, s.len());
+            let bytes = core::slice::from_raw_parts(ptr, s.len());
+            Some(core::str::from_utf8_unchecked(bytes))
+        }
+    }
+
+    /// Copies `s` into the inline stack buffer when space allows, returning `Cow::Borrowed`, or
+    /// falls back to a heap-allocated `Cow::Owned(String)` on overflow (which is freed normally
+    /// on drop).
+    #[inline]
+    pub(crate) fn alloc_cow_str(&self, s: &str) -> Cow<'_, str> {
+        match self.alloc_str_inline(s) {
+            Some(inline) => Cow::Borrowed(inline),
+            None => Cow::Owned(s.to_owned()),
+        }
     }
 }
 
@@ -363,5 +397,30 @@ mod tests {
             assert!(big.insert(i));
         }
         assert_eq!(big.len(), 1024);
+    }
+
+    #[test]
+    fn alloc_cow_str_serves_inline_then_falls_back() {
+        let bump = StackBump::<16>::new();
+
+        let empty = bump.alloc_cow_str("");
+        assert!(matches!(empty, Cow::Borrowed("")));
+        assert_eq!(bump.used_bytes(), 0);
+
+        let first = bump.alloc_cow_str("hello.0");
+        assert!(matches!(first, Cow::Borrowed("hello.0")));
+        assert_eq!(bump.used_bytes(), 7);
+
+        let utf8 = bump.alloc_cow_str("caf\u{00e9}");
+        assert!(matches!(utf8, Cow::Borrowed("caf\u{00e9}")));
+        assert_eq!(bump.used_bytes(), 12);
+
+        // 4 bytes remain; a 6-byte string must spill to `Cow::Owned` without moving the cursor.
+        let spilled = bump.alloc_cow_str("overflow");
+        assert!(matches!(spilled, Cow::Owned(ref s) if s == "overflow"));
+        assert_eq!(bump.used_bytes(), 12);
+        // Earlier inline borrows remain valid and untouched.
+        assert_eq!(first.as_ref(), "hello.0");
+        assert_eq!(utf8.as_ref(), "caf\u{00e9}");
     }
 }
