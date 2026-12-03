@@ -1,7 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use libdd_config_core::{ConfigSchema, ParsePolicy, TransformRegistry, WireResolver};
+use libdd_config_core::{ConfigSchema, ParsePolicy, TransformRegistry, WireDriver, WireResolver};
 use serde_json::{Value, json};
 
 fn initialize(
@@ -26,6 +26,59 @@ fn invoke(resolver: &mut WireResolver, mut request: Value) -> serde_json::Result
     request["version"] = 1.into();
     let bytes = serde_json::to_vec(&request)?;
     serde_json::from_slice(&resolver.request(&bytes)?)
+}
+
+#[test]
+fn drives_startup_and_keeps_nested_abort_local() {
+    let driver = WireDriver::portable();
+    let manifest = json!({"version":"2","supportedConfigurations":{
+        "DD_MODE":[{"type":"string","configurationNames":["mode"]}],
+        "DD_PATH":[{"type":"string","transform":"readPath"}]
+    }});
+    let load = json!({
+        "version":1,"operation":"load_tracer_manifest",
+        "manifest":{"kind":"json","value":manifest.to_string()}
+    });
+    let compiled = driver
+        .run_text(load.to_string().as_bytes(), |_| None)
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&compiled).unwrap()["status"],
+        "schema"
+    );
+    let startup = br#"{"version":1,"operation":"resolve_startup","skip_defaults":true,
+        "resolved_only":true,"environment":{"DD_PATH":"a.json","DD_MODE":"environment"}}"#;
+    let mut transforms = 0;
+    let reply = driver
+        .run_text(startup, |effect| {
+            let effect: Value = serde_json::from_slice(effect).unwrap();
+            transforms += 1;
+            assert_eq!(effect["status"], "pending");
+            assert_eq!(effect["requests"][0]["value"]["value"], "a.json");
+            let nested = br#"{"version":1,"operation":"resolve_startup","lookup":"DD_MODE",
+                "environment":{"DD_MODE":"nested"}}"#;
+            let value = driver.run_text(nested, |_| None).unwrap();
+            let value: Value = serde_json::from_str(&value).unwrap();
+            assert_eq!(value["settings"][0]["resolved"]["value"]["value"], "nested");
+            assert_eq!(driver.run_text(startup, |_| None).unwrap(), "null");
+            let input = json!([{"status":"accept","value":{"kind":"host","value":0}}]);
+            Some(serde_json::to_vec(&input).unwrap())
+        })
+        .unwrap();
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    assert_eq!(transforms, 1);
+    assert_eq!(
+        reply["settings"][0]["resolved"]["value"]["value"],
+        "environment"
+    );
+    assert_eq!(driver.run_text(startup, |_| None).unwrap(), "null");
+    let ready = br#"{"version":1,"operation":"resolve_startup","lookup":"DD_MODE",
+        "environment":{"DD_MODE":"after-abort"}}"#;
+    let ready: Value = serde_json::from_str(&driver.run_text(ready, |_| None).unwrap()).unwrap();
+    assert_eq!(
+        ready["settings"][0]["resolved"]["value"]["value"],
+        "after-abort"
+    );
 }
 
 #[test]
@@ -1326,11 +1379,10 @@ fn rejects_malformed_json_returned_by_a_host_transform() {
 }
 
 #[test]
-fn rejects_invalid_observed_resume_and_allows_a_fresh_startup() {
+fn rejects_invalid_resume_and_allows_a_fresh_startup() {
     let mut resolver = WireResolver::default();
     let startup = json!({
         "operation": "resolve_startup",
-        "observe": true,
         "manifest": {"kind":"json","value":r#"{"version":"2","supportedConfigurations":{
             "DD_TEST":[{"type":"string","default":"input","transform":"fixture.parse"}]
         }}"#},

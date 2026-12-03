@@ -6,9 +6,7 @@
 
 use std::fs;
 
-use libdd_config_core::{
-    Origin, StartupRequest, TransformRegistry, Value, WireResolver, resolve_startup,
-};
+use libdd_config_core::{Origin, StartupRequest, TransformRegistry, Value, resolve_startup};
 use serde_json::{Value as Json, json};
 
 type TestResult<T> = Result<T, Box<dyn core::error::Error>>;
@@ -94,45 +92,6 @@ fn replaces_local_values_before_validating_fleet_overrides() -> TestResult<()> {
     assert_eq!(
         result.stable_config.entries[0].config_id.as_deref(),
         Some("fleet-policy")
-    );
-    Ok(())
-}
-
-#[test]
-fn observes_local_diagnostics_before_reading_live_environment() -> TestResult<()> {
-    let (_directory, mut request) = request()?;
-    request["observe"] = json!(true);
-    let mut resolver = WireResolver::default();
-    let mut send = |request: Json| -> Result<Json, serde_json::Error> {
-        serde_json::from_str(&resolver.request_text(request.to_string().as_bytes())?)
-    };
-    let before_environment = send(request)?;
-    assert_eq!(before_environment["phase"], "environment");
-    assert_eq!(
-        before_environment["diagnostics"][0]["name"],
-        "DD_TRACE_LOG_LEVEL"
-    );
-    let before_options = send(json!({
-        "version": 1,
-        "operation": "continue_startup",
-        "phase": "environment",
-        "environment": { "DD_ENV": "after-warning" }
-    }))?;
-    assert_eq!(before_options["phase"], "options");
-    let complete = send(json!({
-        "version": 1,
-        "operation": "continue_startup",
-        "phase": "options",
-        "options": []
-    }))?;
-    assert_eq!(complete["status"], "complete");
-    assert_eq!(
-        complete["settings"][0]["resolved"]["value"]["value"],
-        "after-warning"
-    );
-    assert_eq!(
-        complete["settings"][1]["resolved"]["config_id"],
-        "fleet-policy"
     );
     Ok(())
 }

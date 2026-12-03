@@ -225,24 +225,6 @@ impl ResolvedConfig {
         winners
     }
 
-    pub(crate) fn sensitive_settings(&self) -> impl Iterator<Item = Setting<'_>> {
-        self.schema
-            .0
-            .rules
-            .iter()
-            .zip(&self.values)
-            .filter_map(|(rule, value)| {
-                if !rule.sensitive {
-                    return None;
-                }
-                Some(Setting {
-                    name: &rule.name,
-                    property: &rule.property,
-                    resolved: Some(&value.as_ref()?.value),
-                })
-            })
-    }
-
     #[must_use]
     pub fn diagnostics(&self) -> &[Diagnostic] {
         &self.diagnostics
@@ -433,15 +415,7 @@ impl ConfigSchema {
     /// # Errors
     /// Returns an error if a transform returns a value outside its declared output kind.
     pub fn resolve(&self, inputs: ResolveInputs) -> Result<Resolution, Error> {
-        self.resolve_with(inputs, None)
-    }
-
-    pub(crate) fn resolve_with(
-        &self,
-        inputs: ResolveInputs,
-        previous: Option<ResolvedConfig>,
-    ) -> Result<Resolution, Error> {
-        let mut pending = PendingResolution::new(self, previous, inputs.report_sources);
+        let mut pending = PendingResolution::new(self, None, inputs.report_sources);
 
         if !inputs.skip_defaults {
             for (slot, rule) in self.0.rules.iter().enumerate() {

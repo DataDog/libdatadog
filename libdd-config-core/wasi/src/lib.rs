@@ -6,7 +6,7 @@
 use core::cell::RefCell;
 use std::collections::HashMap;
 
-use libdd_config_core::WireResolver;
+use libdd_config_core::WireDriver;
 
 const DESCRIPTOR_LENGTH: usize = 8;
 const SUCCESS: u32 = 0;
@@ -14,15 +14,15 @@ const BAD_BUFFER: u32 = 1;
 const BAD_RESPONSE: u32 = 2;
 
 struct Reactor {
-    resolver: WireResolver,
-    buffers: HashMap<u32, Box<[u8]>>,
+    resolver: WireDriver,
+    buffers: RefCell<HashMap<u32, Box<[u8]>>>,
 }
 
 thread_local! {
-    static REACTOR: RefCell<Reactor> = RefCell::new(Reactor {
-        resolver: WireResolver::portable(),
-        buffers: HashMap::new(),
-    });
+    static REACTOR: Reactor = Reactor {
+        resolver: WireDriver::portable(),
+        buffers: RefCell::new(HashMap::new()),
+    };
 }
 
 #[cfg(target_os = "unknown")]
@@ -50,9 +50,6 @@ pub extern "C" fn config_v1_alloc(length: u32) -> u32 {
         return 0;
     }
     REACTOR.with(|reactor| {
-        let Ok(mut reactor) = reactor.try_borrow_mut() else {
-            return 0;
-        };
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(length as usize).is_err() {
             return 0;
@@ -66,10 +63,28 @@ pub extern "C" fn config_v1_alloc(length: u32) -> u32 {
 #[unsafe(no_mangle)]
 pub extern "C" fn config_v1_resolve(input: u32, length: u32, descriptor: u32) -> u32 {
     REACTOR.with(|reactor| {
-        let Ok(mut reactor) = reactor.try_borrow_mut() else {
-            return BAD_BUFFER;
-        };
-        reactor.resolve(input, length as usize, descriptor)
+        reactor.resolve(input, length as usize, descriptor, |request| {
+            reactor
+                .resolver
+                .request_text(request)
+                .ok()
+                .map(String::into_bytes)
+        })
+    })
+}
+
+#[cfg(target_os = "unknown")]
+// allow(ffi-panic-boundary): A panic in this Wasm guest traps to the host.
+#[unsafe(no_mangle)]
+pub extern "C" fn config_v2_run(input: u32, length: u32, descriptor: u32) -> u32 {
+    REACTOR.with(|reactor| {
+        reactor.resolve(input, length as usize, descriptor, |request| {
+            reactor
+                .resolver
+                .run_text(request, |effect| reactor.call_host(effect))
+                .ok()
+                .map(String::into_bytes)
+        })
     })
 }
 
@@ -77,10 +92,7 @@ pub extern "C" fn config_v1_resolve(input: u32, length: u32, descriptor: u32) ->
 #[unsafe(no_mangle)]
 pub extern "C" fn config_v1_free(pointer: u32) -> u32 {
     REACTOR.with(|reactor| {
-        let Ok(mut reactor) = reactor.try_borrow_mut() else {
-            return BAD_BUFFER;
-        };
-        if reactor.buffers.remove(&pointer).is_some() {
+        if reactor.buffers.borrow_mut().remove(&pointer).is_some() {
             SUCCESS
         } else {
             BAD_BUFFER
@@ -89,43 +101,67 @@ pub extern "C" fn config_v1_free(pointer: u32) -> u32 {
 }
 
 impl Reactor {
-    fn store(&mut self, bytes: Vec<u8>) -> u32 {
+    fn store(&self, bytes: Vec<u8>) -> u32 {
         let mut bytes = bytes.into_boxed_slice();
         let pointer = bytes.as_mut_ptr() as u32;
-        self.buffers.insert(pointer, bytes);
+        self.buffers.borrow_mut().insert(pointer, bytes);
         pointer
     }
 
-    fn resolve(&mut self, input: u32, length: usize, descriptor: u32) -> u32 {
-        let Some(descriptor_bytes) = self.buffers.get(&descriptor) else {
-            return BAD_BUFFER;
+    fn resolve(
+        &self,
+        input: u32,
+        length: usize,
+        descriptor: u32,
+        execute: impl FnOnce(&[u8]) -> Option<Vec<u8>>,
+    ) -> u32 {
+        // Keep active allocations out of the table while the host can call back into the reactor.
+        let (request, mut descriptor_bytes) = {
+            let mut buffers = self.buffers.borrow_mut();
+            if input == descriptor
+                || buffers
+                    .get(&descriptor)
+                    .is_none_or(|bytes| bytes.len() != DESCRIPTOR_LENGTH)
+                || buffers.get(&input).is_none_or(|bytes| bytes.len() < length)
+            {
+                return BAD_BUFFER;
+            }
+            let (Some(request), Some(descriptor_bytes)) =
+                (buffers.remove(&input), buffers.remove(&descriptor))
+            else {
+                return BAD_BUFFER;
+            };
+            (request, descriptor_bytes)
         };
-        if descriptor_bytes.len() != DESCRIPTOR_LENGTH || input == descriptor {
-            return BAD_BUFFER;
+        let response = execute(&request[..length]);
+        let status = if let Some(response) = response {
+            #[allow(
+                clippy::cast_possible_truncation,
+                reason = "The reactor uses 32-bit linear memory"
+            )]
+            let length = response.len() as u32;
+            let pointer = self.store(response);
+            descriptor_bytes[..4].copy_from_slice(&pointer.to_le_bytes());
+            descriptor_bytes[4..].copy_from_slice(&length.to_le_bytes());
+            SUCCESS
+        } else {
+            BAD_RESPONSE
+        };
+        let mut buffers = self.buffers.borrow_mut();
+        buffers.insert(input, request);
+        buffers.insert(descriptor, descriptor_bytes);
+        status
+    }
+
+    #[cfg(target_os = "unknown")]
+    fn call_host(&self, effect: &[u8]) -> Option<Vec<u8>> {
+        #[link(wasm_import_module = "datadog")]
+        unsafe extern "C" {
+            fn resolve_host(effect: *const u8, length: usize) -> u32;
         }
 
-        let Some(request) = self
-            .buffers
-            .get(&input)
-            .and_then(|bytes| bytes.get(..length))
-        else {
-            return BAD_BUFFER;
-        };
-        let Ok(response) = self.resolver.request(request) else {
-            return BAD_RESPONSE;
-        };
-
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "The reactor uses 32-bit linear memory"
-        )]
-        let length = response.len() as u32;
-        let pointer = self.store(response);
-        let Some(descriptor_bytes) = self.buffers.get_mut(&descriptor) else {
-            return BAD_BUFFER;
-        };
-        descriptor_bytes[..4].copy_from_slice(&pointer.to_le_bytes());
-        descriptor_bytes[4..].copy_from_slice(&length.to_le_bytes());
-        SUCCESS
+        // SAFETY: The effect is a live readable slice for the duration of the call.
+        let pointer = unsafe { resolve_host(effect.as_ptr(), effect.len()) };
+        self.buffers.borrow_mut().remove(&pointer).map(Vec::from)
     }
 }

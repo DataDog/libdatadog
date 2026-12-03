@@ -1,19 +1,17 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use alloc::{collections::VecDeque, sync::Arc, vec::IntoIter};
+use alloc::{sync::Arc, vec::IntoIter};
+use core::cell::{Cell, RefCell};
 
 use indexmap::IndexMap;
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeSeq};
+use serde::{Deserialize, Serialize, Serializer, de::DeserializeOwned, ser::SerializeSeq};
 
 #[cfg(feature = "stable-config")]
 use crate::stable::StableRequest;
-use crate::startup::{
-    TelemetryReport, Warning, collect_inputs, collect_layers, environment_entries, prepare_startup,
-    startup_layer,
-};
+use crate::startup::{TelemetryReport, Warning, collect_inputs, prepare_startup};
 use crate::{
-    ConfigSchema, ConfigurationRecord, Diagnostic, Entry, Error, Layer, ManifestSource, Origin,
+    ConfigSchema, ConfigurationRecord, Diagnostic, Entry, Error, ManifestSource, Origin,
     ParsePolicy, PendingResolution, Resolution, ResolveInputs, ResolvedConfig, SourceEvent,
     StableSettings, StartupInputs, StartupRequest, Transform, TransformRegistry, TransformRequest,
     TransformResult, ValueKind,
@@ -24,31 +22,26 @@ pub struct WireResolver {
     fixed_policy: Option<ParsePolicy>,
     schema: Option<ConfigSchema>,
     pending: Option<PendingReply>,
-    startup: Option<ObservedStartup>,
     stable_config: Option<Arc<StableSettings>>,
-    nested: Option<Box<Self>>,
 }
 
-struct ObservedStartup {
-    schema: ConfigSchema,
-    stable_config: Option<StableSettings>,
-    fleet: Option<Layer>,
-    snapshot: Option<ResolvedConfig>,
-    phase: Option<StartupPhase>,
-    waiting: Option<StartupPhase>,
-    entries: VecDeque<(Origin, Entry)>,
-    diagnostics: usize,
-    sources: usize,
-    projection: Projection,
-    report_sources: bool,
+/// Runs a configuration request to completion with synchronous host callbacks.
+/// Nested runs use the published schema and Stable Config in an independent resolver.
+#[derive(Default)]
+pub struct WireDriver {
+    resolver: RefCell<WireResolver>,
+    running: Cell<bool>,
 }
 
-#[derive(Clone, Copy, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum StartupPhase {
-    Environment,
-    Options,
-    Diagnostics,
+struct RunGuard<'a> {
+    running: &'a Cell<bool>,
+    nested: bool,
+}
+
+impl Drop for RunGuard<'_> {
+    fn drop(&mut self) {
+        self.running.set(self.nested);
+    }
 }
 
 struct PendingReply {
@@ -68,8 +61,6 @@ struct Lookup {
 #[derive(Deserialize)]
 struct Request {
     version: u32,
-    #[serde(default)]
-    depth: usize,
     #[serde(flatten)]
     projection: Projection,
     #[serde(flatten)]
@@ -100,7 +91,6 @@ enum Operation {
     Initialize(ManifestRequest),
     ResolveOnce(ManifestRequest),
     ResolveStartup(StartupManifestRequest),
-    ContinueStartup(StartupContinuation),
     Resolve {
         inputs: ResolveInputs,
         lookup: Option<String>,
@@ -142,8 +132,6 @@ struct StartupManifestRequest {
     #[serde(default)]
     host_transforms: Vec<HostTransform>,
     #[serde(default)]
-    observe: bool,
-    #[serde(default)]
     retain_schema: bool,
     #[serde(default)]
     use_stable_config: bool,
@@ -160,20 +148,6 @@ struct EnvironmentRequest {
     host_transforms: Vec<HostTransform>,
     names: IndexMap<String, bool>,
     internal_only: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "phase", rename_all = "snake_case")]
-enum StartupContinuation {
-    Diagnostics,
-    Environment {
-        environment: IndexMap<String, String>,
-    },
-    Options {
-        options: Vec<Entry>,
-        #[serde(default)]
-        more: bool,
-    },
 }
 
 #[derive(Deserialize)]
@@ -202,13 +176,6 @@ enum Reply<'a> {
     },
     Pending {
         requests: &'a [TransformRequest],
-    },
-    ObserveStartup {
-        phase: StartupPhase,
-        #[serde(flatten)]
-        report: Report<'a>,
-        #[serde(skip_serializing_if = "Vec::is_empty")]
-        sensitive_settings: Vec<crate::Setting<'a>>,
     },
     Cancelled,
     #[cfg(feature = "stable-config")]
@@ -255,27 +222,22 @@ enum Report<'a> {
 }
 
 impl Projection {
-    fn report(
-        self,
-        snapshot: &ResolvedConfig,
-        [diagnostics, sources]: [usize; 2],
-        include_telemetry: bool,
-    ) -> Report<'_> {
+    fn report(self, snapshot: &ResolvedConfig, include_telemetry: bool) -> Report<'_> {
         if self.report_to_host {
             return Report::Host {
-                warnings: snapshot.warnings(diagnostics, self.lookup).collect(),
+                warnings: snapshot.warnings(self.lookup).collect(),
                 telemetry: if include_telemetry {
-                    snapshot.telemetry_reports(sources).collect()
+                    snapshot.telemetry_reports().collect()
                 } else {
                     Vec::new()
                 },
             };
         }
         Report::Detailed {
-            diagnostics: &snapshot.diagnostics()[diagnostics..],
-            sources: &snapshot.source_events()[sources..],
+            diagnostics: snapshot.diagnostics(),
+            sources: snapshot.source_events(),
             telemetry: if include_telemetry {
-                snapshot.configuration_telemetry().skip(sources).collect()
+                snapshot.configuration_telemetry().collect()
             } else {
                 Vec::new()
             },
@@ -322,10 +284,75 @@ enum WireError {
     MissingPending,
     #[error("resume or cancel the pending configuration first")]
     Busy,
-    #[error("startup is waiting for a different input")]
-    StartupPhase,
     #[error(transparent)]
     Configuration(#[from] Error),
+}
+
+fn error_reply(error: &WireError) -> Result<String, serde_json::Error> {
+    serde_json::to_string(&Reply::Error {
+        message: error.to_string(),
+    })
+}
+
+impl WireDriver {
+    /// Use the core's portable parsing policy for every request.
+    #[must_use]
+    pub fn portable() -> Self {
+        Self {
+            resolver: RefCell::new(WireResolver::portable()),
+            running: Cell::new(false),
+        }
+    }
+
+    /// Send one version 1 request, leaving any continuation to the caller.
+    ///
+    /// # Errors
+    /// Returns an error if the reply cannot be serialized.
+    pub fn request_text(&self, request: &[u8]) -> Result<String, serde_json::Error> {
+        if self.running.get() {
+            return error_reply(&WireError::Busy);
+        }
+        let Ok(mut resolver) = self.resolver.try_borrow_mut() else {
+            return error_reply(&WireError::Busy);
+        };
+        resolver.request_text(request)
+    }
+
+    /// Resolve a request, asking the host for transform results when needed.
+    /// The callback receives a `pending` reply and returns a JSON array of transform results.
+    /// Returning `None` aborts the request and produces a JSON null reply.
+    ///
+    /// # Errors
+    /// Returns an error if the reply cannot be serialized.
+    pub fn run_text(
+        &self,
+        request: &[u8],
+        host: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<String, serde_json::Error> {
+        let mut frame = {
+            let Ok(resolver) = self.resolver.try_borrow() else {
+                return error_reply(&WireError::Busy);
+            };
+            if resolver.pending.is_some() {
+                return error_reply(&WireError::Busy);
+            }
+            resolver.fork()
+        };
+        let guard = RunGuard {
+            running: &self.running,
+            nested: self.running.replace(true),
+        };
+        match frame.drive(request, host) {
+            Ok(Some(reply)) => {
+                if !guard.nested {
+                    self.resolver.replace(frame);
+                }
+                Ok(reply)
+            }
+            Ok(None) => Ok("null".to_owned()),
+            Err(error) => error_reply(&error),
+        }
+    }
 }
 
 impl WireResolver {
@@ -361,44 +388,48 @@ impl WireResolver {
     pub fn request_text(&mut self, request: &[u8]) -> Result<String, serde_json::Error> {
         match self.handle(request) {
             Ok(response) => Ok(response),
-            Err(error) => serde_json::to_string(&Reply::Error {
-                message: error.to_string(),
-            }),
+            Err(error) => error_reply(&error),
         }
     }
 
+    fn fork(&self) -> Self {
+        Self {
+            fixed_policy: self.fixed_policy,
+            schema: self.schema.clone(),
+            stable_config: self.stable_config.clone(),
+            ..Self::default()
+        }
+    }
+
+    fn drive(
+        &mut self,
+        input: &[u8],
+        mut host: impl FnMut(&[u8]) -> Option<Vec<u8>>,
+    ) -> Result<Option<String>, WireError> {
+        let portable = self.fixed_policy.is_some();
+        let mut reply = self.handle(input)?;
+        while self.pending.is_some() {
+            let Some(response) = host(reply.as_bytes()) else {
+                return Ok(None);
+            };
+            reply = self.resume(parse_input(&response, portable)?)?;
+        }
+        Ok(Some(reply))
+    }
+
     fn handle(&mut self, request: &[u8]) -> Result<String, WireError> {
-        let request = parse_request(request, self.fixed_policy.is_some())?;
+        let request: Request = parse_input(request, self.fixed_policy.is_some())?;
         if request.version != 1 {
             return Err(WireError::Version(request.version));
         }
         self.dispatch(request)
     }
 
-    fn dispatch(&mut self, mut request: Request) -> Result<String, WireError> {
-        if request.depth > 0 {
-            request.depth -= 1;
-            if self.nested.is_none() {
-                if request.depth > 0 {
-                    return Err(WireError::Busy);
-                }
-                self.nested = Some(Box::new(Self {
-                    fixed_policy: self.fixed_policy,
-                    schema: self.schema.clone(),
-                    stable_config: self.stable_config.clone(),
-                    ..Self::default()
-                }));
-            }
-            return self
-                .nested
-                .as_mut()
-                .ok_or(WireError::Busy)?
-                .dispatch(request);
-        }
-        if (self.pending.is_some() || self.startup.is_some())
+    fn dispatch(&mut self, request: Request) -> Result<String, WireError> {
+        if self.pending.is_some()
             && !matches!(
                 request.operation,
-                Operation::Resume { .. } | Operation::ContinueStartup(_) | Operation::Cancel
+                Operation::Resume { .. } | Operation::Cancel
             )
         {
             return Err(WireError::Busy);
@@ -427,43 +458,20 @@ impl WireResolver {
                 }
                 self.resolve_startup(startup, request.projection)
             }
-            Operation::ContinueStartup(mut continuation) => {
-                if self.fixed_policy.is_some()
-                    && let StartupContinuation::Options { options, .. } = &mut continuation
-                {
-                    coerce_option_strings(options);
+            Operation::Resolve { mut inputs, lookup } => {
+                if self.fixed_policy.is_some() {
+                    for layer in &mut inputs.layers {
+                        if layer.origin == Origin::Code {
+                            coerce_option_strings(&mut layer.entries);
+                        }
+                    }
                 }
-                self.continue_startup(continuation)
-            }
-            Operation::Resolve { inputs, lookup } => {
                 let schema = self.schema.clone().ok_or(WireError::MissingSchema)?;
                 self.resolve_inputs(schema, inputs, lookup.as_deref(), request.projection)
             }
-            Operation::Resume { outcomes } => {
-                let pending = self.pending.take().ok_or(WireError::MissingPending)?;
-                let snapshot = match pending.resolution.resume(outcomes) {
-                    Ok(snapshot) => snapshot,
-                    Err(error) => {
-                        self.startup = None;
-                        return Err(error.into());
-                    }
-                };
-                if self.startup.is_some() {
-                    return self.observed_reply(Resolution::Complete(snapshot));
-                }
-                if let Some(lookup) = pending.lookup {
-                    return self.continue_lookup(lookup, Some(snapshot), pending.projection);
-                }
-                Ok(snapshot_reply(
-                    &snapshot,
-                    pending.projection,
-                    pending.stable_config.as_ref(),
-                    [0, 0],
-                )?)
-            }
+            Operation::Resume { outcomes } => self.resume(outcomes),
             Operation::Cancel => {
                 self.pending = None;
-                self.startup = None;
                 Ok(serde_json::to_string(&Reply::Cancelled)?)
             }
             #[cfg(feature = "stable-config")]
@@ -472,6 +480,19 @@ impl WireResolver {
             }
             Operation::ProjectEnvironment(request) => self.project_environment(request),
         }
+    }
+
+    fn resume(&mut self, outcomes: Vec<TransformResult>) -> Result<String, WireError> {
+        let pending = self.pending.take().ok_or(WireError::MissingPending)?;
+        let snapshot = pending.resolution.resume(outcomes)?;
+        if let Some(lookup) = pending.lookup {
+            return self.continue_lookup(lookup, Some(snapshot), pending.projection);
+        }
+        Ok(snapshot_reply(
+            &snapshot,
+            pending.projection,
+            pending.stable_config.as_ref(),
+        )?)
     }
 
     fn load_tracer_manifest(&mut self, manifest: ManifestSource) -> Result<String, WireError> {
@@ -497,7 +518,6 @@ impl WireResolver {
             catalog: &schema.catalog(),
         })?;
         self.schema = Some(schema);
-        self.nested = None;
         Ok(response)
     }
 
@@ -519,7 +539,6 @@ impl WireResolver {
                 .collect(),
             warnings: &settings.warnings,
         })?;
-        self.nested = None;
         self.stable_config = Some(Arc::new(settings));
         Ok(reply)
     }
@@ -555,7 +574,6 @@ impl WireResolver {
             let transforms = registry(startup.host_transforms)?;
             let policy = self.parse_policy(startup.policy);
             if !startup.retain_schema
-                && !startup.observe
                 && startup.lookup.is_none()
                 && !startup.use_stable_config
                 && !projection.report_to_host
@@ -594,16 +612,6 @@ impl WireResolver {
             } else {
                 self.resolve_inputs(schema.clone(), inputs, Some(&name), projection)?
             }
-        } else if startup.observe {
-            let flags = [startup.inputs.skip_defaults, startup.inputs.report_sources];
-            let (layers, stable) = collect_layers(startup.inputs, retained, |_| true)?;
-            self.begin_observed(
-                schema.clone(),
-                layers,
-                (!startup.use_stable_config).then_some(stable),
-                projection,
-                flags,
-            )?
         } else {
             let deprecations = if projection.report_to_host {
                 schema.environment_deprecations(startup.inputs.environment.keys())
@@ -624,134 +632,6 @@ impl WireResolver {
             self.schema = Some(schema);
         }
         Ok(response)
-    }
-
-    fn begin_observed(
-        &mut self,
-        schema: ConfigSchema,
-        layers: [Layer; 4],
-        stable_config: Option<StableSettings>,
-        projection: Projection,
-        [skip_defaults, report_sources]: [bool; 2],
-    ) -> Result<String, WireError> {
-        let [local, _, fleet, _] = layers;
-        let resolution = schema.resolve(ResolveInputs {
-            layers: Vec::new(),
-            report_sources,
-            skip_defaults,
-        })?;
-        let mut startup = ObservedStartup {
-            schema,
-            stable_config,
-            fleet: Some(fleet),
-            snapshot: None,
-            phase: Some(StartupPhase::Environment),
-            waiting: None,
-            entries: VecDeque::new(),
-            diagnostics: 0,
-            sources: 0,
-            projection,
-            report_sources,
-        };
-        startup.add_layer(local);
-        self.startup = Some(startup);
-        self.observed_reply(resolution)
-    }
-
-    fn continue_startup(&mut self, input: StartupContinuation) -> Result<String, WireError> {
-        let startup = self.startup.as_mut().ok_or(WireError::StartupPhase)?;
-        let phase = match &input {
-            StartupContinuation::Environment { .. } => StartupPhase::Environment,
-            StartupContinuation::Options { .. } => StartupPhase::Options,
-            StartupContinuation::Diagnostics => StartupPhase::Diagnostics,
-        };
-        if startup.waiting != Some(phase) || self.pending.is_some() {
-            return Err(WireError::StartupPhase);
-        }
-        let previous = startup.snapshot.take().ok_or(WireError::StartupPhase)?;
-        startup.waiting = None;
-        let mut deprecations = Vec::new();
-        match input {
-            StartupContinuation::Environment { environment } => {
-                if startup.projection.report_to_host {
-                    deprecations = startup.schema.environment_deprecations(environment.keys());
-                }
-                startup.phase = Some(StartupPhase::Options);
-                startup.add_layer(startup_layer(
-                    Origin::EnvVar,
-                    environment_entries(environment),
-                ));
-                let fleet = startup.fleet.take().ok_or(WireError::StartupPhase)?;
-                startup.add_layer(fleet);
-            }
-            StartupContinuation::Options { options, more } => {
-                startup.phase = more.then_some(StartupPhase::Options);
-                startup.add_layer(startup_layer(Origin::Code, options));
-            }
-            StartupContinuation::Diagnostics => {}
-        }
-        Ok(report_deprecations(
-            self.observed_reply(Resolution::Complete(previous))?,
-            &deprecations,
-        )?)
-    }
-
-    fn observed_reply(&mut self, mut resolution: Resolution) -> Result<String, WireError> {
-        loop {
-            let startup = self.startup.as_mut().ok_or(WireError::StartupPhase)?;
-            let Resolution::Complete(snapshot) = resolution else {
-                let projection = startup.projection;
-                return Ok(self.reply(resolution, projection, None, None)?);
-            };
-            let phase = if startup.entries.is_empty() {
-                startup.phase
-            } else if snapshot.diagnostics().len() > startup.diagnostics {
-                Some(StartupPhase::Diagnostics)
-            } else {
-                let (origin, entry) = startup.entries.pop_front().ok_or(WireError::StartupPhase)?;
-                resolution = startup.schema.resolve_with(
-                    ResolveInputs {
-                        layers: vec![startup_layer(origin, vec![entry])],
-                        report_sources: startup.report_sources,
-                        skip_defaults: true,
-                    },
-                    Some(snapshot),
-                )?;
-                continue;
-            };
-            if let Some(phase) = phase {
-                let output = serde_json::to_string(&Reply::ObserveStartup {
-                    phase,
-                    report: startup.projection.report(
-                        &snapshot,
-                        [startup.diagnostics, startup.sources],
-                        true,
-                    ),
-                    sensitive_settings: if startup.projection.settings_by_property {
-                        Vec::new()
-                    } else {
-                        snapshot.sensitive_settings().collect()
-                    },
-                })?;
-                startup.waiting = Some(phase);
-                startup.diagnostics = snapshot.diagnostics().len();
-                startup.sources = snapshot.source_events().len();
-                startup.snapshot = Some(snapshot);
-                return Ok(output);
-            }
-
-            let startup = self.startup.take().ok_or(WireError::StartupPhase)?;
-            return Ok(snapshot_reply(
-                &snapshot,
-                startup.projection,
-                startup.stable_config.as_ref(),
-                if startup.projection.settings_by_property {
-                    [startup.diagnostics, startup.sources]
-                } else {
-                    [0, 0]
-                },
-            )?);
-        }
     }
 
     fn resolve_manifest(
@@ -820,7 +700,7 @@ impl WireResolver {
             if let Some(snapshot) = previous.as_ref()
                 && snapshot.has_value_at(lookup.slot)
             {
-                return Ok(snapshot_reply(snapshot, projection, None, [0, 0])?);
+                return Ok(snapshot_reply(snapshot, projection, None)?);
             }
             let entry = lookup
                 .entries
@@ -835,7 +715,7 @@ impl WireResolver {
                     previous = Some(snapshot);
                 }
                 Resolution::Complete(snapshot) => {
-                    return Ok(snapshot_reply(&snapshot, projection, None, [0, 0])?);
+                    return Ok(snapshot_reply(&snapshot, projection, None)?);
                 }
                 pending @ Resolution::Pending(_) => {
                     return Ok(self.reply(pending, projection, None, Some(lookup))?);
@@ -853,7 +733,7 @@ impl WireResolver {
     ) -> Result<String, serde_json::Error> {
         match resolution {
             Resolution::Complete(snapshot) => {
-                snapshot_reply(&snapshot, projection, stable_config.as_ref(), [0, 0])
+                snapshot_reply(&snapshot, projection, stable_config.as_ref())
             }
             Resolution::Pending(pending) => {
                 let response = serde_json::to_string(&Reply::Pending {
@@ -879,7 +759,7 @@ fn coerce_option_strings(options: &mut [Entry]) {
     }
 }
 
-fn parse_request(bytes: &[u8], portable: bool) -> Result<Request, serde_json::Error> {
+fn parse_input<T: DeserializeOwned>(bytes: &[u8], portable: bool) -> Result<T, serde_json::Error> {
     match serde_json::from_slice(bytes) {
         Ok(request) => Ok(request),
         Err(error) => {
@@ -941,23 +821,6 @@ fn report_deprecations(
     serde_json::to_string(&reply)
 }
 
-impl ObservedStartup {
-    fn add_layer(&mut self, layer: Layer) {
-        let origin = layer.origin;
-        if origin == Origin::Code {
-            self.entries
-                .extend(layer.entries.into_iter().map(|entry| (origin, entry)));
-        } else {
-            self.entries.extend(
-                self.schema
-                    .select_environment_entries(layer.entries, layer.skip_empty, layer.alias_order)
-                    .into_values()
-                    .map(|(_, entry)| (origin, entry)),
-            );
-        }
-    }
-}
-
 fn registry(bindings: Vec<HostTransform>) -> Result<TransformRegistry, Error> {
     let mut transforms = TransformRegistry::with_builtins();
     for binding in bindings {
@@ -976,7 +839,6 @@ fn snapshot_reply(
     snapshot: &ResolvedConfig,
     projection: Projection,
     stable_config: Option<&StableSettings>,
-    offsets: [usize; 2],
 ) -> Result<String, serde_json::Error> {
     serde_json::to_string(&Reply::Complete {
         settings: Settings {
@@ -985,7 +847,6 @@ fn snapshot_reply(
         },
         report: projection.report(
             snapshot,
-            offsets,
             projection.startup || projection.settings_by_property,
         ),
         stable_config,

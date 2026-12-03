@@ -17,7 +17,7 @@ mod wire;
 
 use std::path::PathBuf;
 
-pub use wire::WireResolver;
+pub use wire::{WireDriver, WireResolver};
 
 pub use resolve::{
     AliasOrder, Diagnostic, DiagnosticKind, Entry, InputValue, Layer, Origin, PendingResolution,

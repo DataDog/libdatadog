@@ -194,59 +194,50 @@ impl ResolvedConfig {
             })
     }
 
-    pub(crate) fn warnings(
-        &self,
-        offset: usize,
-        lookup: bool,
-    ) -> impl Iterator<Item = Warning<'_>> {
-        self.diagnostics()[offset..]
-            .iter()
-            .filter_map(move |diagnostic| {
-                let rule = self.rule(&diagnostic.name)?;
-                let (message, raw) = match &diagnostic.problem {
-                    DiagnosticKind::InvalidValue => {
-                        let kind = if rule.kind == ValueKind::Integer {
-                            "INT".to_owned()
-                        } else {
-                            format!("{:?}", rule.kind).to_ascii_uppercase()
-                        };
-                        (Cow::Owned(format!("Invalid {kind} input")), true)
-                    }
-                    DiagnosticKind::DisallowedValue => (Cow::Borrowed("Invalid value"), lookup),
-                    DiagnosticKind::TransformWarning(message) if !lookup => {
-                        (Cow::Borrowed(message.as_str()), false)
-                    }
-                    _ => return None,
-                };
-                let event = diagnostic
-                    .source_index
-                    .map(|slot| &self.source_events()[slot]);
-                let value = if rule.sensitive {
-                    Some(ReportValue::Raw("<redacted>"))
-                } else if raw {
-                    event
-                        .and_then(|event| event.input.as_ref())
-                        .map(ReportValue::from)
-                } else {
-                    event
-                        .and_then(|event| event.parsed.as_ref())
-                        .map(ReportValue::Typed)
-                };
-                Some(Warning {
-                    name: diagnostic.input_name.as_deref().unwrap_or(&diagnostic.name),
-                    origin: diagnostic.origin,
-                    message,
-                    value,
-                    original_option: raw && diagnostic.origin == Origin::Code && !rule.sensitive,
-                })
+    pub(crate) fn warnings(&self, lookup: bool) -> impl Iterator<Item = Warning<'_>> {
+        self.diagnostics().iter().filter_map(move |diagnostic| {
+            let rule = self.rule(&diagnostic.name)?;
+            let (message, raw) = match &diagnostic.problem {
+                DiagnosticKind::InvalidValue => {
+                    let kind = if rule.kind == ValueKind::Integer {
+                        "INT".to_owned()
+                    } else {
+                        format!("{:?}", rule.kind).to_ascii_uppercase()
+                    };
+                    (Cow::Owned(format!("Invalid {kind} input")), true)
+                }
+                DiagnosticKind::DisallowedValue => (Cow::Borrowed("Invalid value"), lookup),
+                DiagnosticKind::TransformWarning(message) if !lookup => {
+                    (Cow::Borrowed(message.as_str()), false)
+                }
+                _ => return None,
+            };
+            let event = diagnostic
+                .source_index
+                .map(|slot| &self.source_events()[slot]);
+            let value = if rule.sensitive {
+                Some(ReportValue::Raw("<redacted>"))
+            } else if raw {
+                event
+                    .and_then(|event| event.input.as_ref())
+                    .map(ReportValue::from)
+            } else {
+                event
+                    .and_then(|event| event.parsed.as_ref())
+                    .map(ReportValue::Typed)
+            };
+            Some(Warning {
+                name: diagnostic.input_name.as_deref().unwrap_or(&diagnostic.name),
+                origin: diagnostic.origin,
+                message,
+                value,
+                original_option: raw && diagnostic.origin == Origin::Code && !rule.sensitive,
             })
+        })
     }
 
-    pub(crate) fn telemetry_reports(
-        &self,
-        offset: usize,
-    ) -> impl Iterator<Item = TelemetryReport<'_>> {
-        self.source_events()[offset..].iter().filter_map(|event| {
+    pub(crate) fn telemetry_reports(&self) -> impl Iterator<Item = TelemetryReport<'_>> {
+        self.source_events().iter().filter_map(|event| {
             let value = telemetry_value(event);
             let code = event.origin == Origin::Code;
             let host = if !code && value.is_none() {

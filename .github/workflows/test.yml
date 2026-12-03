@@ -564,10 +564,12 @@ jobs:
         run: cargo test -p libdd-wasm-tests --target wasm32-unknown-unknown
         env:
           CARGO_TARGET_WASM32_UNKNOWN_UNKNOWN_RUNNER: wasm-bindgen-test-runner
-      - name: Run WASI configuration tests
+      - name: Run WebAssembly configuration tests
         run: |
           cargo build --locked --target wasm32-wasip1 -p libdd-config-core-wasi
           node libdd-config-core/wasi/test/resolve.mjs target/wasm32-wasip1/debug/libdd_config_core_wasi.wasm
+          cargo build --locked --target wasm32-unknown-unknown -p libdd-config-core-wasi
+          node libdd-config-core/wasi/test/resolve.mjs target/wasm32-unknown-unknown/debug/libdd_config_core_wasi.wasm
       - name: "cargo check -p libdd-remote-config --target wasm32-unknown-unknown --features client,agentless"
         run: cargo check -p libdd-remote-config --target wasm32-unknown-unknown --no-default-features --features client,agentless
         env:

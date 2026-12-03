@@ -2,40 +2,78 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import assert from 'node:assert/strict'
+import { randomFillSync } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { WASI } from 'node:wasi'
 
-const wasi = new WASI({
-  version: 'preview1',
-  preopens: { '/config': fileURLToPath(new URL('../../tests/fixtures/', import.meta.url)) },
-})
+const fixtures = new URL('../../tests/fixtures/', import.meta.url)
+const manifestPath = '/config/supported-configurations.json'
 const wasm = new WebAssembly.Module(readFileSync(process.argv[2]))
-const instance = new WebAssembly.Instance(wasm, wasi.getImportObject())
-wasi.initialize(instance)
+const portable = WebAssembly.Module.imports(wasm).some(({ module }) => module === 'datadog')
+let host
+let instance
+if (portable) {
+  const manifest = readFileSync(new URL('supported-configurations.json', fixtures))
+  instance = new WebAssembly.Instance(wasm, {
+    datadog: {
+      read_file(pointer, length, maximum) {
+        if (view(pointer, length).toString() !== manifestPath) return -1
+        return manifest.length <= maximum ? manifest.length : -4
+      },
+      copy_file(pointer, length) {
+        if (length !== manifest.length) return -1
+        view(pointer, length).set(manifest)
+        return 0
+      },
+      random_fill(pointer, length) {
+        randomFillSync(view(pointer, length))
+        return 0
+      },
+      resolve_host(pointer, length) {
+        const result = host(JSON.parse(view(pointer, length)))
+        return result === undefined ? 0 : put(Buffer.from(JSON.stringify(result)))
+      },
+    },
+  })
+} else {
+  const wasi = new WASI({ version: 'preview1', preopens: { '/config': fileURLToPath(fixtures) } })
+  instance = new WebAssembly.Instance(wasm, wasi.getImportObject())
+  wasi.initialize(instance)
+}
 
 const {
   memory,
   config_v1_alloc: allocate,
-  config_v1_resolve: resolve,
+  config_v1_resolve: resolveRaw,
+  config_v2_run: run,
   config_v1_free: free,
 } = instance.exports
 
-function request(operation) {
+function view(pointer, length) {
+  return Buffer.from(memory.buffer, pointer, length)
+}
+
+function put(payload) {
+  const pointer = allocate(payload.length)
+  assert.ok(pointer)
+  view(pointer, payload.length).set(payload)
+  return pointer
+}
+
+function request(operation, resolve = resolveRaw) {
   const payload = Buffer.from(JSON.stringify({ version: 1, ...operation }))
-  const input = allocate(payload.length)
+  const input = put(payload)
   const descriptor = allocate(8)
-  assert.ok(input)
   assert.ok(descriptor)
-  new Uint8Array(memory.buffer, input, payload.length).set(payload)
   assert.equal(resolve(input, payload.length + 1, descriptor), 1)
   assert.equal(resolve(input, payload.length, descriptor), 0)
 
-  const view = new DataView(memory.buffer, descriptor, 8)
-  const pointer = view.getUint32(0, true)
-  const length = view.getUint32(4, true)
+  const descriptorView = new DataView(memory.buffer, descriptor, 8)
+  const pointer = descriptorView.getUint32(0, true)
+  const length = descriptorView.getUint32(4, true)
   try {
-    return JSON.parse(Buffer.from(memory.buffer, pointer, length))
+    return JSON.parse(view(pointer, length))
   } finally {
     assert.equal(free(pointer), 0)
     assert.equal(free(input), 0)
@@ -45,7 +83,7 @@ function request(operation) {
 
 const initialization = {
   operation: 'initialize',
-  manifest: { kind: 'path', value: '/config/supported-configurations.json' },
+  manifest: { kind: 'path', value: manifestPath },
   host_transforms: [{ name: 'fixture.read', input: 'string', output: 'string', slot: 12 }],
   inputs: {
     report_sources: true,
@@ -119,6 +157,27 @@ assert.equal(onceComplete.settings[1].resolved.value.value, 'one-time contents')
 assert.equal(onceComplete.sources.length, 2)
 assert.equal(onceComplete.sources[1].config_id, 'fleet-policy')
 assert.deepEqual(request({ operation: 'resolve', inputs: {} }), defaults)
+
+if (portable) {
+  assert.equal(typeof run, 'function')
+  let callbacks = 0
+  host = effect => {
+    callbacks++
+    assert.deepEqual(effect, first)
+    if (callbacks === 2) return
+    assert.equal(request(initialization, run), null)
+    assert.deepEqual(request({ operation: 'resolve', inputs: {} }, run), defaults)
+    return [{ status: 'accept', value: { kind: 'string', value: 'contents' } }]
+  }
+  assert.deepEqual(request(initialization, run), complete)
+  assert.equal(callbacks, 2)
+
+  host = () => []
+  assert.match(request(initialization, run).message, /host returned 0 transform results/)
+  host = () => undefined
+  assert.equal(request(initialization, run), null)
+  assert.deepEqual(request({ operation: 'resolve', inputs: {} }, run), defaults)
+}
 
 const typedNumber = 0.00037037037037037035
 const radixInteger = BigInt('0x1000000000000081')

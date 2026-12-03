@@ -116,11 +116,10 @@ Use `configuration_telemetry` on the returned configuration to obtain records
 in source order. Request source reporting to produce those records.
 
 Native and WASI callers use the same `resolve_startup` operation. Supply host
-transform outcomes in request order. The tracer adapter also handles optional
-startup observations, which preserve warnings before a live environment or
-programmatic option read. Each observation supplies new source telemetry and
-the effective sensitive settings for recovery. Sensitive settings are
-configuration data and stay out of source events and telemetry records.
+transform outcomes in request order. Node.js resolves a snapshot of environment
+and Stable Config inputs first. It then collects programmatic options and applies
+them through `resolve` with a `code` layer. Sensitive settings stay out of source
+events and telemetry records.
 
 Use `compile` to install the schema and retrieve its input catalog. The
 catalog describes canonical settings, aliases, and the nested programmatic
@@ -130,8 +129,7 @@ the installed schema. A startup request with a manifest can set
 the same environment and Stable Config inputs with a `lookup` option name.
 Set `settings_by_property` to receive one winning
 setting per property in write order. Source events retain their original
-order for diagnostics and telemetry. In this projection an observed
-startup yields each diagnostic and source record once across the replies.
+order for diagnostics and telemetry.
 
 Set `report_to_host` to receive validation warnings and telemetry
 records in place of the detailed diagnostic and source arrays. Enable
@@ -170,6 +168,13 @@ catalog. A missing file returns `manifest_missing` so a bundle can supply
 its included JSON. The core runs built-in transforms and passes other
 transform requests to Node with the setting key.
 
+`WireDriver::run_text` and `ddog_config_core_run` drive a version 1 request
+to completion with a synchronous host callback. The callback receives
+transform requests. It returns the corresponding outcomes, or aborts
+the run by returning no data. A nested run uses the
+published schema and Stable Config. Its pending work belongs to that
+run, so completing or aborting it leaves the enclosing run intact.
+
 With the `stable-config` feature, send `read_stable_config` with
 `retain: true` before the first lookup. The reply contains file warnings
 and the names that can occur in later lookups. Send
@@ -202,11 +207,16 @@ cargo build --locked --release --target wasm32-unknown-unknown -p libdd-config-c
 The Node package embeds these bytes in `config-core-wasm.json` with the
 libdatadog revision. This lets Node-target bundles carry the same reactor.
 
-This target imports three functions from the `datadog` module.
+This target imports four functions from the `datadog` module.
 
 - `read_file(path, length, maximum)` reads a UTF-8 path from guest memory and returns the size of the buffered file. Return `-1` for a missing file, `-2` for permission denied, `-3` for another read error, or `-4` if the file exceeds `maximum`.
 - `copy_file(destination, length)` copies the buffered file into guest memory and returns zero on success. The guest requests a copy only for nonempty files and expects exactly the length returned by `read_file`.
 - `random_fill(destination, length)` fills a guest slice with random bytes and returns zero on success. Stable Config uses this for sampling.
+- `resolve_host(effect, length)` receives a callback from `config_v2_run`. Return the pointer to an allocation from `config_v1_alloc` containing the reply, or zero to abort. The guest takes ownership of the reply allocation.
+
+`config_v2_run` uses the same input and output buffers as `config_v1_resolve`.
+Hosts that advance requests themselves use `config_v1_resolve` and can supply
+a `resolve_host` import that returns zero.
 
 ## WASI Preview 1
 

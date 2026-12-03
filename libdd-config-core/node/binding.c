@@ -37,36 +37,81 @@ static napi_value new_resolver(napi_env env, napi_callback_info info) {
     return self;
 }
 
-static napi_value request(napi_env env, napi_callback_info info) {
-    size_t count = 1;
-    napi_value input;
-    napi_value self;
+static bool read_bytes(napi_env env, napi_value input, ddog_ByteSlice *slice) {
     napi_value backing;
-    bool tagged;
     bool is_buffer;
     bool is_array_buffer;
-    void *resolver;
     void *bytes;
     size_t length;
-    if (napi_get_cb_info(env, info, &count, &input, &self, NULL) != napi_ok ||
-        count != 1 ||
+    if (napi_is_buffer(env, input, &is_buffer) != napi_ok || !is_buffer ||
+        napi_get_typedarray_info(env, input, NULL, NULL, NULL, &backing, NULL) != napi_ok ||
+        napi_is_arraybuffer(env, backing, &is_array_buffer) != napi_ok || !is_array_buffer ||
+        napi_get_buffer_info(env, input, &bytes, &length) != napi_ok || length > PTRDIFF_MAX) {
+        return false;
+    }
+    *slice = (ddog_ByteSlice){.ptr = bytes, .len = length};
+    return true;
+}
+
+struct host_callback {
+    napi_env env;
+    napi_value function;
+};
+
+static ddog_ByteSlice call_host(void *context, ddog_ByteSlice effect) {
+    const struct host_callback *host = context;
+    napi_env env = host->env;
+    napi_value receiver;
+    napi_value input;
+    napi_value reply;
+    napi_valuetype type;
+    if (napi_get_undefined(env, &receiver) != napi_ok ||
+        napi_create_buffer_copy(env, effect.len, effect.ptr, NULL, &input) != napi_ok ||
+        napi_call_function(env, receiver, host->function, 1, &input, &reply) != napi_ok ||
+        napi_typeof(env, reply, &type) != napi_ok || type == napi_undefined) {
+        return (ddog_ByteSlice){0};
+    }
+    ddog_ByteSlice bytes;
+    if (!read_bytes(env, reply, &bytes)) {
+        fail(env, "Expected an unshared configuration callback Buffer");
+        return (ddog_ByteSlice){0};
+    }
+    return bytes;
+}
+
+static napi_value request(napi_env env, napi_callback_info info) {
+    size_t count = 2;
+    napi_value args[2];
+    napi_value self;
+    bool tagged;
+    void *resolver;
+    ddog_ByteSlice bytes;
+    if (napi_get_cb_info(env, info, &count, args, &self, NULL) != napi_ok || count == 0 ||
         napi_check_object_type_tag(env, self, &resolver_tag, &tagged) != napi_ok ||
         !tagged ||
         napi_unwrap(env, self, &resolver) != napi_ok ||
-        napi_is_buffer(env, input, &is_buffer) != napi_ok ||
-        !is_buffer ||
-        napi_get_typedarray_info(env, input, NULL, NULL, NULL, &backing, NULL) != napi_ok ||
-        napi_is_arraybuffer(env, backing, &is_array_buffer) != napi_ok ||
-        !is_array_buffer ||
-        napi_get_buffer_info(env, input, &bytes, &length) != napi_ok ||
-        length > PTRDIFF_MAX) {
+        !read_bytes(env, args[0], &bytes)) {
         return fail(env, "Expected a config resolver and an unshared request Buffer");
     }
 
-    // An ArrayBuffer cannot be written by another worker while Rust borrows it.
-    struct ddog_StringWrapperResult reply =
-        ddog_config_core_request(resolver, (ddog_ByteSlice){.ptr = bytes, .len = length});
+    struct ddog_StringWrapperResult reply;
+    if (count == 1) {
+        reply = ddog_config_core_request(resolver, bytes);
+    } else {
+        napi_valuetype type;
+        if (napi_typeof(env, args[1], &type) != napi_ok || type != napi_function) {
+            return fail(env, "Expected a configuration callback");
+        }
+        struct host_callback host = {.env = env, .function = args[1]};
+        reply = ddog_config_core_run(resolver, bytes, call_host, &host);
+    }
+    bool pending = false;
+    napi_is_exception_pending(env, &pending);
     if (reply.tag == DDOG_STRING_WRAPPER_RESULT_OK) {
+        if (pending) {
+            ddog_StringWrapper_drop(&reply.ok);
+            return NULL;
+        }
         ddog_CharSlice payload = ddog_StringWrapper_message(&reply.ok);
         napi_value output;
         napi_status status = napi_create_buffer_copy(
@@ -78,6 +123,10 @@ static napi_value request(napi_env env, napi_callback_info info) {
         return output;
     }
 
+    if (pending) {
+        ddog_Error_drop(&reply.err);
+        return NULL;
+    }
     ddog_CharSlice reason = ddog_Error_message(&reply.err);
     napi_value message;
     napi_status status = napi_create_string_utf8(env, reason.ptr, reason.len, &message);
