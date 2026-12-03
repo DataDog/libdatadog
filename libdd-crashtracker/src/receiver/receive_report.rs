@@ -768,7 +768,7 @@ fn collect_and_add_thread_contexts(
     // Called while each thread is ptrace-stopped: read OTel TLS record.
     let mut while_stopped = |tid: libc::pid_t| {
         #[cfg(feature = "otel-thread-ctx")]
-        if collect_otel {
+        if collect_otel && otel_contexts.last().is_none_or(|ctx| ctx.tid != tid) {
             let ctx = try_read_otel_context(
                 tid,
                 otel_resolution,
