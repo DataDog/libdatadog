@@ -1,15 +1,14 @@
 # Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 # SPDX-License-Identifier: Apache-2.0
 
-# Excluded from the workspace; see the root Cargo.toml.
 [package]
 name = "libdd-profiling-ng"
-version = "3.0.0"
+version = "1.0.0"
 description = "Continuous profiling library supporting pprof and OTLP formats"
 repository = "https://github.com/DataDog/libdatadog"
-edition = "2024"
-rust-version = "1.91.1"
-license = "Apache-2.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 # Not ready for release.
 publish = false
 
@@ -17,3 +16,6 @@ publish = false
 bench = false
 
 [dependencies]
+
+[lints]
+workspace = true
