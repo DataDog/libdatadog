@@ -236,5 +236,24 @@ mod tests {
 
                 assert_eq!(expected, actual);
             });
+
+        // Deterministic worst-case 59-byte buffer watermark (all fields max-width varints).
+        let max_loc = Location {
+            id: Record::from(u64::MAX),
+            mapping_id: Record::from(u64::MAX),
+            address: Record::from(u64::MAX),
+            line: Record::from(Line {
+                function_id: Record::from(u64::MAX),
+                lineno: Record::from(-1),
+            }),
+        };
+        let mut expected = Vec::new();
+        Record::<_, 4, NO_OPT_ZERO>::from(max_loc)
+            .encode(&mut expected)
+            .unwrap();
+        let mut actual = Vec::new();
+        max_loc.encode_record(&mut actual).unwrap();
+        assert_eq!(expected, actual);
+        assert_eq!(actual.len(), 59);
     }
 }
