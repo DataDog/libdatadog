@@ -572,15 +572,18 @@ impl Profile {
         out: &mut Vec<Label>,
     ) -> anyhow::Result<()> {
         out.clear();
-        let endpoint_label = if self.endpoints.mappings.is_empty() {
-            None
-        } else {
-            self.get_endpoint_for_label_set(label_set)?
-        };
-        // +1 for the optional timestamp label pushed by the caller
-        out.try_reserve(label_set.len() + usize::from(endpoint_label.is_some()) + 1)?;
+        // +1 for optional endpoint label, +1 for optional timestamp label
+        out.try_reserve(label_set.len() + 2)?;
+        let local_root_span_id_label = self.endpoints.local_root_span_id_label;
+        let mut endpoint_label: Option<Label> = None;
+        let mut saw_local_root_span_id = false;
         for l in label_set.iter() {
-            out.push(*self.get_label(*l)?);
+            let label = *self.get_label(*l)?;
+            if !saw_local_root_span_id && label.get_key() == local_root_span_id_label {
+                saw_local_root_span_id = true;
+                endpoint_label = self.get_endpoint_for_label(&label)?;
+            }
+            out.push(label);
         }
         if let Some(endpoint_label) = endpoint_label {
             out.push(endpoint_label);
@@ -626,6 +629,7 @@ impl Profile {
         let observations = std::mem::take(&mut self.observations);
         observations.try_for_each(|sample, timestamp, values| {
             if last_label_set != Some(sample.labels) {
+                last_label_set = None;
                 let off = sample.labels.to_offset();
                 let label_set = label_sets.get_index(off).ok_or_else(oob_label_set)?;
                 self.expand_label_set_into(label_set, &mut scratch_labels)?;
@@ -998,21 +1002,6 @@ impl Profile {
             .mappings
             .get(&local_root_span_id)
             .map(|v| Label::str(self.endpoints.endpoint_label, *v)))
-    }
-
-    fn get_endpoint_for_label_set(&self, label_set: &LabelSet) -> anyhow::Result<Option<Label>> {
-        if let Some(label) = label_set.iter().find_map(|id| {
-            if let Ok(label) = self.get_label(*id)
-                && label.get_key() == self.endpoints.local_root_span_id_label
-            {
-                return Some(label);
-            }
-            None
-        }) {
-            self.get_endpoint_for_label(label)
-        } else {
-            Ok(None)
-        }
     }
 
     fn get_label(&self, id: LabelId) -> anyhow::Result<&Label> {
@@ -3434,5 +3423,67 @@ mod api_tests {
                 .is_err(),
             "expected setter to reject non-custom sample type slots"
         );
+    }
+
+    #[test]
+    fn interned_string_local_root_span_id_fails_serialize_without_endpoint_mappings() {
+        let mut profile = Profile::new(&[api::SampleType::CpuSamples], None);
+        let key = profile.intern_string("local root span id").unwrap();
+        let val = profile.intern_string("not-a-number").unwrap();
+        let label = profile.intern_label_str(key, val).unwrap();
+        let labelset = profile.intern_labelset(&[label]).unwrap();
+        let stacktrace = profile.intern_stacktrace(&[]).unwrap();
+        profile
+            .intern_sample(stacktrace, &[1], labelset, None)
+            .unwrap();
+
+        let Err(err) = profile.serialize_into_compressed_pprof(None, None) else {
+            panic!("expected serialization to fail for string-valued local root span id");
+        };
+        assert!(
+            err.to_string()
+                .contains("local root span id label value must be sent as a number"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn shared_labelset_consecutive_timestamped_and_untimestamped_samples_do_not_leak_timestamps() {
+        let mut profile = Profile::new(&[api::SampleType::CpuSamples], None);
+        for (val, ts) in [
+            (1, Timestamp::new(100)),
+            (2, Timestamp::new(200)),
+            (3, None),
+        ] {
+            let key = profile.intern_string("thread").unwrap();
+            let s = profile.intern_string("t1").unwrap();
+            let label = profile.intern_label_str(key, s).unwrap();
+            let labelset = profile.intern_labelset(&[label]).unwrap();
+            let stacktrace = profile.intern_stacktrace(&[]).unwrap();
+            profile
+                .intern_sample(stacktrace, &[val], labelset, ts)
+                .unwrap();
+        }
+
+        let decoded = roundtrip_to_pprof(profile).unwrap();
+        let ts_key_idx = decoded
+            .string_table
+            .iter()
+            .position(|s| s == "end_timestamp_ns")
+            .unwrap() as i64;
+
+        let mut timestamps: Vec<Vec<i64>> = decoded
+            .samples
+            .iter()
+            .map(|s| {
+                s.labels
+                    .iter()
+                    .filter(|l| l.key == ts_key_idx)
+                    .map(|l| l.num)
+                    .collect()
+            })
+            .collect();
+        timestamps.sort();
+        assert_eq!(timestamps, vec![vec![], vec![100], vec![200]]);
     }
 }
