@@ -818,16 +818,34 @@ fn test_crash_tracking_sidecar_basic() {
     );
 }
 
-/// Tests that collect_all_threads works with a sidecar (Unix socket) receiver.
-/// This exercises the SO_PEERCRED path in crash_handler.rs that resolves the
-/// receiver PID for PR_SET_PTRACER when receiver.handle.pid is None.
-///
-/// Ignored because it needs an environment that permits ptrace attach. Our CI runners
-/// report `yama ptrace_scope = 2` at the moment.
+/// Exercise thread collection through a Unix socket receiver.
 #[test]
 #[cfg(target_os = "linux")]
 #[cfg_attr(miri, ignore)]
 fn test_crash_tracking_sidecar_multi_thread_collection() {
+    assert_sidecar_multi_thread_collection("receiver_symbols", false, false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_sidecar_multi_thread_without_primary_stack() {
+    assert_sidecar_multi_thread_collection("disabled", true, false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_sidecar_multi_thread_restricted_symbols() {
+    assert_sidecar_multi_thread_collection("receiver_symbols", true, true);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_sidecar_multi_thread_collection(
+    stacktrace_collection: &str,
+    restricted: bool,
+    unwind_from_ucontext: bool,
+) {
     const RECEIVER_TIMEOUT_MS: &str = "15000";
     const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -846,7 +864,11 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
     let socket_path_str = socket_path.to_str().unwrap();
 
     // Spawn the sidecar receiver listening on the Unix socket
-    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
+    let mut receiver = process::Command::new(&artifacts_map[&socket_receiver]);
+    if restricted {
+        receiver.env("DD_TEST_RESTRICTED_RECEIVER", "1");
+    }
+    let mut receiver_proc = receiver
         .arg(socket_path_str)
         .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
         .spawn()
@@ -866,7 +888,11 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
         .arg(CrashType::NullDeref.as_str())
         .env("DD_TEST_UNIX_SOCKET_PATH", socket_path_str)
         .env("DD_TEST_RECEIVER_PID", receiver_proc.id().to_string())
+        .env("DD_TEST_STACKTRACE_COLLECTION", stacktrace_collection)
         .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS);
+    if unwind_from_ucontext {
+        cmd.env("DD_TEST_UNWIND_FROM_UCONTEXT", "1");
+    }
 
     let mut child = cmd.spawn().unwrap();
     let exit_status = child.wait().unwrap();
@@ -909,8 +935,22 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
     let primary_frames = crash_payload["error"]["stack"]["frames"]
         .as_array()
         .expect("missing primary frames");
-    assert!(!primary_frames.is_empty());
-    assert_eq!(crashed["stack"]["frames"].as_array(), Some(primary_frames));
+    let crashed_frames = crashed["stack"]["frames"]
+        .as_array()
+        .expect("missing crashing thread frames");
+    if stacktrace_collection == "disabled" {
+        assert!(primary_frames.is_empty());
+        assert!(!crashed_frames.is_empty());
+    } else {
+        assert!(!primary_frames.is_empty());
+        assert_eq!(crashed_frames, primary_frames);
+        assert!(
+            crashed_frames.iter().any(|frame| frame["function"]
+                .as_str()
+                .is_some_and(|name| name.contains("cause_segfault"))),
+            "missing symbol for the crash site: {crashed_frames:?}"
+        );
+    }
     assert_eq!(crashed["stack"]["incomplete"], true);
 
     let thread_names: Vec<&str> = all_threads
@@ -925,7 +965,7 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
         );
     }
 
-    // Verify worker threads have non-empty stacks (proving SO_PEERCRED + PR_SET_PTRACER works)
+    // The collector unwinds the background threads for both socket receiver modes.
     for expected in ["ct_worker_0", "ct_worker_1"] {
         let worker = all_threads
             .iter()
@@ -946,8 +986,7 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
 
         assert!(
             !frames.is_empty(),
-            "{expected} should have non-empty stack frames (sidecar ptrace via SO_PEERCRED); \
-             got empty stack. This indicates PR_SET_PTRACER was not called correctly."
+            "{expected} should have a non-empty stack"
         );
 
         let worker_fn = if expected == "ct_worker_0" {
