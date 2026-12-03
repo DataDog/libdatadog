@@ -1,12 +1,8 @@
 # libdd-profiling-ng
 
-Version 3 of `libdd-profiling`, the next-generation ("ng") rewrite, under
-development. It's excluded from the
-workspace so that users who use git dependencies have both available, but
-you can't have the same crate twice in one workspace.
-
-Usually people will not specify a version when using git dependencies, but you
-may need to do so or cargo may "arbitrarily" select the one you didn't want.
+This is `libdd-profiling-ng`, the next-generation ("ng") rewrite of the
+profiling core. It's a separate crate so it can live beside `libdd-profiling`
+during the transition and projects can depend on either.
 
 Meant to pair with `libdd-profiling-ffi-ng`.
 
