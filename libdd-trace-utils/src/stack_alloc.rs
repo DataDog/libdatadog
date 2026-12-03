@@ -111,22 +111,121 @@ impl<const N: usize> StackBump<N> {
         let ptr = unsafe { NonNull::new_unchecked(self.base().add(start)) };
         Some(NonNull::slice_from_raw_parts(ptr, layout.size()))
     }
+}
 
-    /// Copies `s` into the inline stack buffer, returning a borrowed `&str` if it fits, or `None`
-    /// if the remaining inline capacity is insufficient.
+/// Alignment of [`ScratchBump`]'s heap slab so pointer-sized requests don't waste alignment
+/// padding at the start of the buffer.
+const SCRATCH_SLAB_ALIGN: usize = 8;
+
+/// A resettable bump allocator over a single heap-allocated slab, implementing `allocator_api2`
+/// [`Allocator`].
+///
+/// Unlike [`StackBump`], the backing slab lives on the heap (zero call-stack footprint — safe on
+/// small FFI/musl thread stacks), allocated once per payload and reused across every span via
+/// [`Self::reset`]. Taking `&mut self` on [`Self::reset`] statically guarantees via the borrow
+/// checker that every allocation borrowing `&self` has already been dropped before the cursor is
+/// rewound.
+///
+/// Requests that don't fit in the remaining slab transparently fall back to [`Global`] and are
+/// freed on deallocation.
+pub(crate) struct ScratchBump {
+    /// Base pointer of the heap slab, or `NonNull::dangling()` when `cap == 0`.
+    ptr: NonNull<u8>,
+    /// Capacity of the heap slab in bytes.
+    cap: usize,
+    /// Number of bytes handed out since creation or the last [`Self::reset`].
+    /// Invariant: `cursor <= cap`.
+    cursor: Cell<usize>,
+}
+
+impl ScratchBump {
+    /// Allocates a single `cap`-byte heap slab. If `cap == 0` or allocation fails, creates an
+    /// empty slab that delegates all requests to [`Global`].
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        if cap == 0 {
+            return Self {
+                ptr: NonNull::dangling(),
+                cap: 0,
+                cursor: Cell::new(0),
+            };
+        }
+        let Ok(layout) = Layout::from_size_align(cap, SCRATCH_SLAB_ALIGN) else {
+            return Self {
+                ptr: NonNull::dangling(),
+                cap: 0,
+                cursor: Cell::new(0),
+            };
+        };
+        match Global.allocate(layout) {
+            Ok(block) => Self {
+                ptr: block.cast::<u8>(),
+                cap,
+                cursor: Cell::new(0),
+            },
+            Err(_) => Self {
+                ptr: NonNull::dangling(),
+                cap: 0,
+                cursor: Cell::new(0),
+            },
+        }
+    }
+
+    /// Rewinds the bump cursor to 0 so the slab can be reused for the next scope (e.g. next span).
     ///
-    /// Unlike [`Allocator::allocate`], this never falls back to the global allocator, so the
-    /// returned `&str` needs no individual deallocation and cannot leak when `self` is dropped.
-    pub(crate) fn alloc_str_inline(&self, s: &str) -> Option<&str> {
+    /// Taking `&mut self` guarantees no `&self`-backed collections or borrowed slices remain live.
+    #[inline]
+    pub(crate) fn reset(&mut self) {
+        self.cursor.set(0);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn used_bytes(&self) -> usize {
+        self.cursor.get()
+    }
+
+    #[inline]
+    fn is_in_slab(&self, ptr: NonNull<u8>, layout: Layout) -> bool {
+        if self.cap == 0 {
+            return false;
+        }
+        let addr = ptr.as_ptr() as usize;
+        let end = addr.wrapping_add(layout.size());
+        let base = self.ptr.as_ptr() as usize;
+        addr >= base && end <= base.wrapping_add(self.cap)
+    }
+
+    /// Bump-allocate `layout` out of the slab, or `None` if it doesn't fit.
+    fn allocate_in_slab(&self, layout: Layout) -> Option<NonNull<[u8]>> {
+        if self.cap == 0 {
+            return None;
+        }
+        let align = layout.align();
+        let base = self.ptr.as_ptr() as usize;
+        let pad = base.wrapping_add(self.cursor.get()).wrapping_neg() & (align - 1);
+        let start = self.cursor.get().checked_add(pad)?;
+        let end = start.checked_add(layout.size())?;
+        if end > self.cap {
+            return None;
+        }
+        self.cursor.set(end);
+        // SAFETY: `start + layout.size() == end <= self.cap`, so the returned slice lies within
+        // the live heap slab owned by `self` (and `ptr` preserves full allocation provenance).
+        let ptr = unsafe { NonNull::new_unchecked(self.ptr.as_ptr().add(start)) };
+        Some(NonNull::slice_from_raw_parts(ptr, layout.size()))
+    }
+
+    /// Copies `s` into the heap slab, returning a borrowed `&str` if it fits, or `None` if the
+    /// remaining slab capacity is insufficient (never falling back to `Global`, so nothing can
+    /// leak on reset or drop).
+    pub(crate) fn alloc_str_in_slab(&self, s: &str) -> Option<&str> {
         if s.is_empty() {
             return Some("");
         }
         let layout = Layout::from_size_align(s.len(), 1).ok()?;
-        let block = self.allocate_inline(layout)?;
+        let block = self.allocate_in_slab(layout)?;
         let ptr = block.cast::<u8>().as_ptr();
-        // SAFETY: `allocate_inline` returned a unique, valid, writable slice of `s.len()` bytes
-        // inside `self.storage` that lives for `&self` (inline blocks are never recycled until
-        // `self` drops). `s.as_bytes()` is valid UTF-8, so the copied slice is valid UTF-8.
+        // SAFETY: `allocate_in_slab` returned a unique, valid, writable slice of `s.len()` bytes
+        // inside `self`'s slab, valid for `&self` (until `reset(&mut self)` or `drop`).
         unsafe {
             core::ptr::copy_nonoverlapping(s.as_ptr(), ptr, s.len());
             let bytes = core::slice::from_raw_parts(ptr, s.len());
@@ -134,15 +233,48 @@ impl<const N: usize> StackBump<N> {
         }
     }
 
-    /// Copies `s` into the inline stack buffer when space allows, returning `Cow::Borrowed`, or
-    /// falls back to a heap-allocated `Cow::Owned(String)` on overflow (which is freed normally
-    /// on drop).
+    /// Copies `s` into the heap slab when space allows (`Cow::Borrowed`), or falls back to an
+    /// owned `String` (`Cow::Owned`) on overflow so it is freed normally on drop.
     #[inline]
     pub(crate) fn alloc_cow_str(&self, s: &str) -> Cow<'_, str> {
-        match self.alloc_str_inline(s) {
-            Some(inline) => Cow::Borrowed(inline),
+        match self.alloc_str_in_slab(s) {
+            Some(slab_str) => Cow::Borrowed(slab_str),
             None => Cow::Owned(s.to_owned()),
         }
+    }
+}
+
+impl Drop for ScratchBump {
+    fn drop(&mut self) {
+        if self.cap > 0
+            && let Ok(layout) = Layout::from_size_align(self.cap, SCRATCH_SLAB_ALIGN)
+        {
+            // SAFETY: `self.ptr` was allocated from `Global` with this exact `layout` in
+            // `with_capacity`, and no `&self` borrows can survive past `Drop`.
+            unsafe { Global.deallocate(self.ptr, layout) };
+        }
+    }
+}
+
+// SAFETY: `allocate` hands out non-overlapping blocks from the slab (advancing `cursor`), and
+// `deallocate` never recycles slab memory while `&self` is borrowed (reclamation happens only in
+// `reset(&mut self)` or `Drop`). Fallback blocks are forwarded verbatim to `Global`.
+unsafe impl Allocator for &ScratchBump {
+    #[inline]
+    fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+        match self.allocate_in_slab(layout) {
+            Some(block) => Ok(block),
+            None => Global.allocate(layout),
+        }
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+        if self.is_in_slab(ptr, layout) {
+            return;
+        }
+        // SAFETY: `ptr` lies outside the slab so it came from `Global::allocate` with `layout`.
+        unsafe { Global.deallocate(ptr, layout) }
     }
 }
 
@@ -400,27 +532,50 @@ mod tests {
     }
 
     #[test]
-    fn alloc_cow_str_serves_inline_then_falls_back() {
-        let bump = StackBump::<16>::new();
+    fn scratch_bump_reuses_slab_across_resets_and_spills_safely() {
+        let mut scratch = ScratchBump::with_capacity(64);
+        assert_eq!(scratch.used_bytes(), 0);
 
-        let empty = bump.alloc_cow_str("");
-        assert!(matches!(empty, Cow::Borrowed("")));
-        assert_eq!(bump.used_bytes(), 0);
+        {
+            let empty = scratch.alloc_cow_str("");
+            assert!(matches!(empty, Cow::Borrowed("")));
+            assert_eq!(scratch.used_bytes(), 0);
 
-        let first = bump.alloc_cow_str("hello.0");
-        assert!(matches!(first, Cow::Borrowed("hello.0")));
-        assert_eq!(bump.used_bytes(), 7);
+            let mut v: AllocVec<u64, &ScratchBump> = AllocVec::with_capacity_in(4, &scratch);
+            v.extend([1, 2, 3, 4]);
+            let s = scratch.alloc_cow_str("a.b.c");
+            assert!(matches!(s, Cow::Borrowed("a.b.c")));
+            let utf8 = scratch.alloc_cow_str("caf\u{00e9}");
+            assert!(matches!(utf8, Cow::Borrowed("caf\u{00e9}")));
+            assert!(scratch.used_bytes() >= 42);
 
-        let utf8 = bump.alloc_cow_str("caf\u{00e9}");
-        assert!(matches!(utf8, Cow::Borrowed("caf\u{00e9}")));
-        assert_eq!(bump.used_bytes(), 12);
+            // Exceeding remaining slab capacity falls back to Global without corrupting earlier
+            // allocations.
+            let spilled = scratch.alloc_cow_str(&"x".repeat(40));
+            assert!(matches!(spilled, Cow::Owned(_)));
+            let mut big: AllocVec<u64, &ScratchBump> = AllocVec::with_capacity_in(32, &scratch);
+            big.extend(0..32u64);
+            assert_eq!(big.len(), 32);
+            assert_eq!(v.as_slice(), &[1, 2, 3, 4]);
+            assert_eq!(s.as_ref(), "a.b.c");
+            assert_eq!(utf8.as_ref(), "caf\u{00e9}");
+        }
 
-        // 4 bytes remain; a 6-byte string must spill to `Cow::Owned` without moving the cursor.
-        let spilled = bump.alloc_cow_str("overflow");
-        assert!(matches!(spilled, Cow::Owned(ref s) if s == "overflow"));
-        assert_eq!(bump.used_bytes(), 12);
-        // Earlier inline borrows remain valid and untouched.
-        assert_eq!(first.as_ref(), "hello.0");
-        assert_eq!(utf8.as_ref(), "caf\u{00e9}");
+        // Rewind and reuse the exact same slab for a second scope.
+        scratch.reset();
+        assert_eq!(scratch.used_bytes(), 0);
+        {
+            let s = scratch.alloc_cow_str("reused");
+            assert!(matches!(s, Cow::Borrowed("reused")));
+            assert_eq!(scratch.used_bytes(), 6);
+        }
+
+        // Zero-capacity slab delegates cleanly to Global.
+        let empty = ScratchBump::with_capacity(0);
+        let mut v: AllocVec<u32, &ScratchBump> = AllocVec::with_capacity_in(8, &empty);
+        v.extend(0..8);
+        assert_eq!(v.len(), 8);
+        let owned = empty.alloc_cow_str("heap");
+        assert!(matches!(owned, Cow::Owned(ref s) if s == "heap"));
     }
 }

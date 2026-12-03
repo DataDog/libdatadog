@@ -30,15 +30,16 @@ use crate::hex::{hex_low_u64, hex_u64, hex_u128};
 use crate::span::v1;
 use crate::span::v04::{AttributeAnyValue, AttributeArrayValue, Span, SpanEvent, SpanLink};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
-use crate::stack_alloc::StackBump;
+use crate::stack_alloc::ScratchBump;
 use crate::tracer_metadata::TracerMetadata;
-use crate::v1_downgrade_attrs::{StackKeyBuf, dedup_first_wins_in, flatten_attr_into};
+use crate::v1_downgrade_attrs::{V1DowngradeScratch, dedup_first_wins_in, flatten_attr_into};
 use allocator_api2::vec::Vec as AllocVec;
 use serde::{
     Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
 };
 use std::borrow::{Borrow, Cow};
+use std::cell::RefCell;
 
 /// Maximum allowed size of a `meta` value before truncation.
 const MAX_META_VALUE_LEN: usize = 25_000;
@@ -509,30 +510,28 @@ fn span_kind_to_meta_v1(kind: v1::SpanKind) -> Option<&'static str> {
     }
 }
 
-/// Inline byte budget of the per-span [`StackBump`] scratch arena used during v1 → agentless
-/// JSON attribute lowering.
-const SPAN_SCRATCH_STACK_BYTES: usize = 8192;
-
 /// Leaves collected by [`collect_attrs_v1`]: `meta`, `metrics`, and `meta_struct` (`Bytes`)
-/// entries. All vectors and nested dotted keys live inside the caller's [`StackBump`] (spilling
-/// to the global allocator only if a span overflows [`SPAN_SCRATCH_STACK_BYTES`]).
-struct CollectedAttrsV1<'a, 's, const N: usize> {
-    meta: AllocVec<(Cow<'s, str>, Cow<'a, str>), &'s StackBump<N>>,
-    metrics: AllocVec<(Cow<'s, str>, f64), &'s StackBump<N>>,
-    meta_struct: AllocVec<(Cow<'s, str>, &'a [u8]), &'s StackBump<N>>,
+/// entries. All vectors and nested dotted keys live inside the payload's [`ScratchBump`]
+/// (spilling to the global allocator only if a span overflows the slab).
+struct CollectedAttrsV1<'a, 's> {
+    meta: AllocVec<(Cow<'s, str>, Cow<'a, str>), &'s ScratchBump>,
+    metrics: AllocVec<(Cow<'s, str>, f64), &'s ScratchBump>,
+    meta_struct: AllocVec<(Cow<'s, str>, &'a [u8]), &'s ScratchBump>,
 }
 
 /// Merges a span's attributes with its chunk's (span overrides chunk on key collision),
 /// drops attributes colliding with a [`PROMOTED_ATTR_KEYS_V1`] name, and splits the rest into
 /// `meta` leaves, `metrics` leaves, and `meta_struct` (`Bytes`) leaves.
-fn collect_attrs_v1<'a, 's, T: TraceData, const N: usize>(
+fn collect_attrs_v1<'a, 's, T: TraceData>(
     span: &'a v1::Span<T>,
     chunk: &'a v1::TraceChunk<T>,
-    stack: &'s StackBump<N>,
-) -> CollectedAttrsV1<'a, 's, N>
+    scratch: &'s mut V1DowngradeScratch,
+) -> CollectedAttrsV1<'a, 's>
 where
     'a: 's,
 {
+    scratch.reset();
+    let V1DowngradeScratch { bump, key_buf } = scratch;
     let span_attrs_dd = span.attributes.defensive_dedup();
     let chunk_attrs_dd = chunk.attributes.defensive_dedup();
     let merged_attrs = span_attrs_dd
@@ -545,11 +544,10 @@ where
 
     let total_attrs = span_attrs_dd.len() + chunk_attrs_dd.len();
     let mut meta_leaves: AllocVec<(Cow<'s, str>, Cow<'a, str>), _> =
-        AllocVec::with_capacity_in(total_attrs.min(32), stack);
+        AllocVec::with_capacity_in(total_attrs.min(32), &*bump);
     let mut metrics_leaves: AllocVec<(Cow<'s, str>, f64), _> =
-        AllocVec::with_capacity_in((total_attrs / 2).min(16), stack);
-    let mut bytes_leaves: AllocVec<(Cow<'s, str>, &'a [u8]), _> = AllocVec::new_in(stack);
-    let mut key_buf = StackKeyBuf::new();
+        AllocVec::with_capacity_in((total_attrs / 2).min(16), &*bump);
+    let mut bytes_leaves: AllocVec<(Cow<'s, str>, &'a [u8]), _> = AllocVec::new_in(&*bump);
     let mut had_nested = false;
 
     for (k, v) in merged_attrs {
@@ -571,14 +569,15 @@ where
                 bytes_leaves.push((Cow::Borrowed(k.borrow()), b.borrow()))
             }
             // Nested case: the leaf key has to be built (`key.0`, `key.a.b`, ...), allocated in
-            // `stack` so it still avoids the global heap in the common case.
+            // `bump` so it still avoids per-span heap traffic in the common case.
             v1::AttributeValue::Array(_) | v1::AttributeValue::KeyValueList(_) => {
                 had_nested = true;
-                key_buf.reset_to(k.borrow());
+                key_buf.clear();
+                key_buf.push_str(k.borrow());
                 flatten_attr_into(
-                    &mut key_buf,
+                    key_buf,
                     v,
-                    stack,
+                    &*bump,
                     &mut meta_leaves,
                     &mut metrics_leaves,
                     &mut |key, bytes, _| {
@@ -595,9 +594,9 @@ where
         meta_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
         metrics_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
 
-        dedup_first_wins_in(&mut meta_leaves, stack);
-        dedup_first_wins_in(&mut metrics_leaves, stack);
-        dedup_first_wins_in(&mut bytes_leaves, stack);
+        dedup_first_wins_in(&mut meta_leaves, &*bump);
+        dedup_first_wins_in(&mut metrics_leaves, &*bump);
+        dedup_first_wins_in(&mut bytes_leaves, &*bump);
     }
 
     CollectedAttrsV1 {
@@ -623,16 +622,18 @@ pub fn encode_payload_from_v1<T: TraceData>(
     client_side_stats: bool,
 ) -> Result<Vec<u8>, serde_json::Error> {
     let mut bytes = Vec::new();
+    let scratch_cell = RefCell::new(V1DowngradeScratch::new());
+    let scratch = &scratch_cell;
     let mut serializer = serde_json::Serializer::new(&mut bytes);
 
     let mut map_ser = serializer.serialize_map(Some(1))?;
     map_ser.serialize_entry(
         "traces",
-        &ser_fn!(<T: TraceData> |ser, chunks: &'a [v1::TraceChunk<T>], metadata: &'a TracerMetadata, client_side_stats: bool| {
+        &ser_fn!(<T: TraceData> |ser, chunks: &'a [v1::TraceChunk<T>], metadata: &'a TracerMetadata, client_side_stats: bool, scratch: &'a RefCell<V1DowngradeScratch>| {
             let mut traces_serializer = ser.serialize_seq(Some(chunks.len()))?;
             for chunk in chunks {
-                traces_serializer.serialize_element(&ser_fn!(<T: TraceData> |ser, chunk: &'a v1::TraceChunk<T>, metadata: &'a TracerMetadata, client_side_stats: bool| {
-                    encode_trace_v1(ser, chunk, metadata, client_side_stats)
+                traces_serializer.serialize_element(&ser_fn!(<T: TraceData> |ser, chunk: &'a v1::TraceChunk<T>, metadata: &'a TracerMetadata, client_side_stats: bool, scratch: &'a RefCell<V1DowngradeScratch>| {
+                    encode_trace_v1(ser, chunk, metadata, client_side_stats, scratch)
                 }))?;
             }
             traces_serializer.end()
@@ -647,6 +648,7 @@ fn encode_trace_v1<T: TraceData, S: Serializer>(
     chunk: &v1::TraceChunk<T>,
     metadata: &TracerMetadata,
     client_side_stats: bool,
+    scratch: &RefCell<V1DowngradeScratch>,
 ) -> Result<S::Ok, S::Error> {
     let container_id = libdd_host_identity::entity_id::get_container_id();
     let mutable_metadata = metadata.mutable_metadata.load();
@@ -681,12 +683,12 @@ fn encode_trace_v1<T: TraceData, S: Serializer>(
 
     map.serialize_entry(
         "spans",
-        &ser_fn!(<T: TraceData> |ser, chunk: &'a v1::TraceChunk<T>, client_side_stats: bool| {
+        &ser_fn!(<T: TraceData> |ser, chunk: &'a v1::TraceChunk<T>, client_side_stats: bool, scratch: &'a RefCell<V1DowngradeScratch>| {
             let mut seq = ser.serialize_seq(Some(chunk.spans.len()))?;
             for (i, span) in chunk.spans.iter().enumerate() {
                 let is_first = i == 0;
-                seq.serialize_element(&ser_fn!(<T: TraceData> |ser, chunk: &'a v1::TraceChunk<T>, span: &'a v1::Span<T>, is_first: bool, client_side_stats: bool| {
-                    encode_span_v1(ser, chunk, span, is_first, client_side_stats)
+                seq.serialize_element(&ser_fn!(<T: TraceData> |ser, chunk: &'a v1::TraceChunk<T>, span: &'a v1::Span<T>, is_first: bool, client_side_stats: bool, scratch: &'a RefCell<V1DowngradeScratch>| {
+                    encode_span_v1(ser, chunk, span, is_first, client_side_stats, scratch)
                 }))?;
             }
             seq.end()
@@ -702,6 +704,7 @@ fn encode_span_v1<'a, T: TraceData, S: Serializer>(
     span: &'a v1::Span<T>,
     is_first_in_trace: bool,
     client_side_stats: bool,
+    scratch: &RefCell<V1DowngradeScratch>,
 ) -> Result<S::Ok, S::Error> {
     let mut map = ser.serialize_map(None)?;
 
@@ -739,8 +742,8 @@ fn encode_span_v1<'a, T: TraceData, S: Serializer>(
         map.serialize_entry("type", type_str)?;
     }
 
-    let stack = StackBump::<SPAN_SCRATCH_STACK_BYTES>::new();
-    let collected = collect_attrs_v1(span, chunk, &stack);
+    let mut scratch = scratch.borrow_mut();
+    let collected = collect_attrs_v1(span, chunk, &mut scratch);
     let meta_leaves = collected.meta.as_slice();
     let metrics_leaves = collected.metrics.as_slice();
     let bytes_attrs = collected.meta_struct.as_slice();
