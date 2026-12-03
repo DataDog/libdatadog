@@ -16,14 +16,15 @@ Custom memory allocators for specialized allocation patterns.
 
 ## Formal verification
 
-The allocators have [Kani](https://github.com/model-checking/kani) proofs, in a
-`#[cfg(kani)] mod kani_proofs` at the bottom of each source file. `LinearAllocator` and
-`ChainAllocator` each have an `is_valid()` invariant. The proofs show that construction establishes
-it and that `allocate` preserves it for any layout: for `LinearAllocator` from any valid state, and
-for `ChainAllocator` from any state reachable with one allocation (an empty chain, or one node with
-any fill level). `allocate` either returns a correct block or fails without side effects, and drop
-returns every underlying block exactly once. `VirtualAllocator`'s page-size arithmetic is proven
-for all inputs. The fuzz tests also check `is_valid()` after every operation.
+The allocators have [Kani](https://github.com/model-checking/kani) proofs, in a `#[cfg(kani)] mod
+kani_proofs` at the bottom of each source file. `LinearAllocator` and `ChainAllocator` each have an
+`is_valid()` invariant. The proofs show that construction establishes it and that `allocate`
+preserves it for any layout: for `LinearAllocator` from any valid state, and for `ChainAllocator`
+from any state reachable with one allocation (an empty chain, or one node with any fill level).
+`allocate` either returns a correct block or fails without side effects, and it never changes the
+bytes of blocks handed out earlier. Drop returns every underlying block exactly once.
+`VirtualAllocator`'s page-size arithmetic is proven for all inputs. The fuzz tests also check
+`is_valid()` after every operation.
 
 To run them (tested with Kani 0.68.0; takes about three minutes):
 

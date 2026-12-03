@@ -674,6 +674,19 @@ mod kani_proofs {
             let fits = chain.has_capacity_for(layout.pad_to_align());
             let (top_before, used_before) = top(&chain);
             let blocks_before = live_blocks();
+            // Caller data in a block handed out earlier: any byte between the top node's header
+            // and its old fill level, set to any value. Neither `allocate` nor writes to the new
+            // block may change it.
+            let header = ChainAllocator::<Stub>::CHAIN_NODE_OVERHEAD;
+            let old = (used_before > header).then(|| {
+                // SAFETY: the fill level is above zero, so there is a top node.
+                let base = unsafe { &*top_before }.linear.base_ptr();
+                let i = kani::any_where(|i: &usize| header <= *i && *i < used_before);
+                let byte: u8 = kani::any();
+                // SAFETY: `i < used_before`, so this is inside the top node's reservation.
+                unsafe { base.add(i).write(byte) };
+                (base, i, byte)
+            });
             let refusals_before = get(&STATE.refusals);
 
             let result = chain.allocate(layout);
@@ -708,6 +721,7 @@ mod kani_proofs {
                         assert!(start >= base + used_before);
                     }
                     kani::cover!(grew && !top_before.is_null(), "grew a non-empty chain");
+                    kani::cover!(old.is_some(), "allocated after earlier data");
 
                     // The caller owns the block: writing any byte anywhere in it must leave the
                     // node headers intact (checked by `is_valid()` below and by the drop).
@@ -727,6 +741,10 @@ mod kani_proofs {
                         "refused on a non-empty chain"
                     );
                 }
+            }
+            if let Some((base, i, byte)) = old {
+                // SAFETY: as above; the node is still alive.
+                assert_eq!(unsafe { base.add(i).read() }, byte);
             }
             assert!(chain.is_valid());
         }

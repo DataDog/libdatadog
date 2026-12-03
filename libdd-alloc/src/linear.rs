@@ -513,6 +513,15 @@ mod kani_proofs {
             let base = linear.base_ptr() as usize;
             let used_before = linear.used_bytes();
             let fits = linear.has_capacity_for(layout);
+            // Caller data in memory handed out earlier: any byte below the old fill level, set to
+            // any value. Neither `allocate` nor writes to the new block may change it.
+            let old = (used_before > 0).then(|| {
+                let i = kani::any_where(|i: &usize| *i < used_before);
+                let byte: u8 = kani::any();
+                // SAFETY: `i < used_before <= reserved`, so this is inside the reservation.
+                unsafe { linear.base_ptr().add(i).write(byte) };
+                (i, byte)
+            });
 
             match linear.allocate(layout) {
                 Ok(block) => {
@@ -526,6 +535,7 @@ mod kani_proofs {
                     // SAFETY: Kani reports any byte written outside a live allocation.
                     unsafe { start.write_bytes(kani::any(), block.len()) };
                     kani::cover!(addr > base + used_before, "padding before the block");
+                    kani::cover!(old.is_some(), "allocated after earlier data");
                 }
                 Err(_) => {
                     assert!(!fits || layout.size() == 0);
@@ -535,6 +545,10 @@ mod kani_proofs {
                         "request larger than any reservation"
                     );
                 }
+            }
+            if let Some((i, byte)) = old {
+                // SAFETY: as above.
+                assert_eq!(unsafe { linear.base_ptr().add(i).read() }, byte);
             }
             assert!(linear.is_valid());
         }
