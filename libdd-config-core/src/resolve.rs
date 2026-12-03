@@ -386,6 +386,7 @@ impl PendingResolution {
     fn apply(&mut self, write: Write, Decision { value, diagnostic }: Decision) {
         let rule = &self.snapshot.schema.0.rules[write.slot];
         let input_name = write.input_name.as_ref().filter(|name| **name != rule.name);
+        let has_diagnostic = diagnostic.is_some();
         if let Some(problem) = diagnostic {
             self.snapshot.diagnostics.push(Diagnostic {
                 name: rule.name.clone(),
@@ -404,7 +405,9 @@ impl PendingResolution {
                 origin: write.origin,
                 config_id: write.config_id.clone(),
                 input: write.input,
-                parsed: write.parsed.filter(|parsed| Some(parsed) != value.as_ref()),
+                parsed: write
+                    .parsed
+                    .filter(|parsed| has_diagnostic || Some(parsed) != value.as_ref()),
                 value: value.clone(),
             });
         }

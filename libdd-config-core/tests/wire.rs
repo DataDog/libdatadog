@@ -351,6 +351,79 @@ fn host_report_carries_warning_values_and_only_reportable_telemetry() {
 }
 
 #[test]
+fn startup_reports_telemetry_with_retained_stable_config() {
+    let manifest = r#"{"version":"2","supportedConfigurations":{"DD_MODE":[{"type":"string"}]}}"#;
+    for report_to_host in [false, true] {
+        let reply = invoke(
+            &mut WireResolver::default(),
+            json!({
+                "operation":"resolve_startup",
+                "manifest":{"kind":"json","value":manifest},
+                "use_stable_config":true,
+                "skip_defaults":true,
+                "report_sources":true,
+                "report_to_host":report_to_host,
+                "environment":{"DD_MODE":"debug"}
+            }),
+        )
+        .unwrap();
+        assert!(reply.get("stable_config").is_none());
+        let record = &reply["telemetry"][0];
+        assert_eq!(record["name"], "DD_MODE");
+        assert_eq!(record["origin"], "env_var");
+        assert_eq!(
+            record["value"],
+            if report_to_host {
+                json!("debug")
+            } else {
+                json!({"kind":"string","value":"debug"})
+            }
+        );
+    }
+}
+
+#[test]
+fn host_transform_warnings_report_the_input_even_when_the_value_is_unchanged() {
+    let manifest = r#"{"version":"2","supportedConfigurations":{
+        "DD_MODE":[{"type":"string","transform":"mode"}]
+    }}"#;
+    for output in ["debug", "info"] {
+        let mut resolver = WireResolver::default();
+        let pending = invoke(
+            &mut resolver,
+            json!({
+                "operation":"resolve_startup",
+                "manifest":{"kind":"json","value":manifest},
+                "report_sources":true,
+                "report_to_host":true,
+                "host_transforms":[{"name":"mode","input":"string","output":"string","slot":0}],
+                "environment":{"DD_MODE":"debug"}
+            }),
+        )
+        .unwrap();
+        assert_eq!(pending["status"], "pending");
+        let complete = invoke(
+            &mut resolver,
+            json!({"operation":"resume","outcomes":[
+                {"status":"accept","value":{"kind":"string","value":output},"warning":"Using supplied value"}
+            ]}),
+        )
+        .unwrap();
+        assert_eq!(
+            complete["settings"][0]["resolved"]["value"]["value"],
+            output
+        );
+        assert_eq!(
+            complete["warnings"][0],
+            json!({
+                "name":"DD_MODE","origin":"env_var","message":"Using supplied value",
+                "value":{"kind":"string","value":"debug"}
+            })
+        );
+    }
+}
+
+#[test]
 fn compiled_schema_supplies_option_layout_and_startup_property_winners() {
     let mut resolver = WireResolver::default();
     let manifest = r#"{"version":"2","supportedConfigurations":{

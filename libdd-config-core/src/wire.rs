@@ -85,6 +85,8 @@ struct Projection {
     #[serde(default)]
     report_to_host: bool,
     #[serde(skip)]
+    startup: bool,
+    #[serde(skip)]
     lookup: bool,
 }
 
@@ -513,6 +515,10 @@ impl WireResolver {
         startup: StartupManifestRequest,
         projection: Projection,
     ) -> Result<String, WireError> {
+        let projection = Projection {
+            startup: startup.lookup.is_none(),
+            ..projection
+        };
         let schema = if let Some(manifest) = startup.manifest {
             let transforms = registry(startup.host_transforms)?;
             let policy = self.parse_policy(startup.policy);
@@ -948,7 +954,7 @@ fn snapshot_reply(
         report: projection.report(
             snapshot,
             offsets,
-            stable_config.is_some() || projection.settings_by_property,
+            projection.startup || projection.settings_by_property,
         ),
         stable_config,
     })
