@@ -96,3 +96,26 @@ jobs:
         run: MIRIFLAGS="-Zmiri-disable-isolation" cargo miri nextest run ${{ needs.setup.outputs.crates }} --partition count:${{ matrix.partition }}/5 --no-tests=pass
       # We need to disable isolation because
       # "unsupported operation: `clock_gettime` with `REALTIME` clocks not available when isolation is enabled"
+
+  # Each Cargo.lock change on main saves a new ~3 GB Miri cache under a new key, and older ones
+  # linger until GitHub evicts them (7 days unused, or when the repo's cache budget is full).
+  # Keep only the newest. This runs after every partition, so after rust-cache's post-job save.
+  cleanup-miri-cache:
+    needs: run-miri
+    if: ${{ always() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      actions: write
+    steps:
+      - name: Delete superseded Miri caches
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # All Miri caches saved from main, newest first; skip the first (newest) one.
+          STALE=$(gh cache list --key v0-rust-miri- --ref refs/heads/main --sort created_at \
+            --order desc --limit 100 --json id --jq '.[1:][].id')
+          for id in $STALE; do
+            echo "Deleting cache $id"
+            gh cache delete "$id"
+          done

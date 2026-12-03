@@ -117,6 +117,7 @@ const FFI_FEATURES: &[&str] = &[
     "ddsketch",
     "ffe",
     "http-client",
+    "otel-thread-ctx",
 ];
 
 fn skip_examples() -> &'static HashMap<&'static str, &'static str> {

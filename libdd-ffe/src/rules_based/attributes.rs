@@ -1,7 +1,7 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use std::{borrow::Cow, sync::Arc};
+use std::{borrow::Cow, fmt::Write, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
@@ -53,11 +53,58 @@ impl Attribute {
         }
     }
 
+    /// Calls `f` with the string that [`Self::coerce_to_string`] returns, without allocating for
+    /// a number whose string fits [`NUMBER_BUFFER_LEN`] bytes.
+    pub(crate) fn with_coerced_string<R>(&self, f: impl FnOnce(&str) -> R) -> Option<R> {
+        match &self.0 {
+            AttributeImpl::Number(v) => {
+                let mut buffer = NumberBuffer::default();
+                match write!(buffer, "{v}") {
+                    Ok(()) => Some(f(buffer.as_str())),
+                    Err(_) => Some(f(&v.to_string())),
+                }
+            }
+            _ => self.coerce_to_string().map(|s| f(&s)),
+        }
+    }
+
     pub(crate) fn as_str(&self) -> Option<&Str> {
         match self {
             Attribute(AttributeImpl::String(s)) => Some(s),
             _ => None,
         }
+    }
+}
+
+/// Holds the decimal string of integers up to 2^53 and of most numbers with a fraction; longer
+/// strings (such as `1e300`, which `Display` writes without an exponent) are allocated.
+const NUMBER_BUFFER_LEN: usize = 32;
+
+#[derive(Default)]
+struct NumberBuffer {
+    bytes: [u8; NUMBER_BUFFER_LEN],
+    len: usize,
+}
+
+impl NumberBuffer {
+    fn as_str(&self) -> &str {
+        // `write_str` only appends whole `&str`s, so the bytes are valid UTF-8.
+        self.bytes
+            .get(..self.len)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .unwrap_or_default()
+    }
+}
+
+impl std::fmt::Write for NumberBuffer {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(std::fmt::Error)?;
+        self.bytes
+            .get_mut(self.len..end)
+            .ok_or(std::fmt::Error)?
+            .copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
     }
 }
 
