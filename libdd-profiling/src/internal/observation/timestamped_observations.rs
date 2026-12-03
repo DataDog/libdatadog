@@ -57,6 +57,12 @@ impl<C: ObservationCodec> TimestampedObservationsImpl<C> {
     }
 
     pub fn add(&mut self, sample: Sample, ts: Timestamp, values: &[i64]) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            values.len() == self.sample_types_len,
+            "expected {} sample values, got {}",
+            self.sample_types_len,
+            values.len()
+        );
         // We explicitly turn the data into a stream of bytes, feeding it to the compressor.
         // @ivoanjo: I played with introducing a structure to serialize it all-at-once, but it seems
         // to be a lot of boilerplate (of which cost I'm not sure) to basically do the same
@@ -164,5 +170,53 @@ impl<C: ObservationCodec> Iterator for TimestampedObservationsIterImpl<C> {
         let mut values = Vec::with_capacity(self.sample_types_len);
         let (sample, ts) = self.next_into(&mut values)?;
         Some((sample, ts, values))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roundtrip_boundary_value_counts_and_bufreader_refill() {
+        for num_values in [0usize, 8, 9] {
+            let mut obs = TimestampedObservations::try_new(num_values).unwrap();
+            let bad = vec![0i64; num_values + 1];
+            let s0 = Sample {
+                stacktrace: StackTraceId::from_offset(0),
+                labels: LabelSetId::from_offset(0),
+            };
+            assert!(obs.add(s0, Timestamp::new(1).unwrap(), &bad).is_err());
+
+            // Emit enough records to exceed DECODER_BUF_SIZE (32 KiB) and straddle refill boundaries.
+            let record_bytes = 16 + num_values * 8;
+            let count = (DECODER_BUF_SIZE / record_bytes) + 25;
+            for i in 0..count {
+                let sample = Sample {
+                    stacktrace: StackTraceId::from_offset(i),
+                    labels: LabelSetId::from_offset(i + 1),
+                };
+                let ts = Timestamp::new((i as i64) + 1).unwrap();
+                let vals: Vec<i64> = (0..num_values)
+                    .map(|j| (i as i64) * 100 + (j as i64) - 50)
+                    .collect();
+                obs.add(sample, ts, &vals).unwrap();
+            }
+
+            let mut iter = obs.try_into_iter().unwrap();
+            let mut buf = Vec::with_capacity(num_values);
+            let mut seen = 0usize;
+            while let Some((sample, ts)) = iter.next_into(&mut buf) {
+                assert_eq!(sample.stacktrace, StackTraceId::from_offset(seen));
+                assert_eq!(sample.labels, LabelSetId::from_offset(seen + 1));
+                assert_eq!(ts, Timestamp::new((seen as i64) + 1).unwrap());
+                let expected: Vec<i64> = (0..num_values)
+                    .map(|j| (seen as i64) * 100 + (j as i64) - 50)
+                    .collect();
+                assert_eq!(buf, expected);
+                seen += 1;
+            }
+            assert_eq!(seen, count);
+        }
     }
 }
