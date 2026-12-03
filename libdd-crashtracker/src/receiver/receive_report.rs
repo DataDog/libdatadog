@@ -888,19 +888,27 @@ fn recover_received_stack(
     config: Option<&CrashtrackerConfiguration>,
     stack: &mut StackTrace,
 ) {
-    let saved_context = config.is_some_and(CrashtrackerConfiguration::unwind_from_ucontext)
+    let Some(collector) = builder.error.stack.as_ref() else {
+        return;
+    };
+    // When the received thread stack is empty (e.g. the collector skipped
+    // ptracing the crashing thread), use the collector's local backtrace
+    // as a fallback regardless of unwind_from_ucontext.
+    if stack.frames.is_empty() && !collector.frames.is_empty() {
+        stack.clone_from(collector);
+        stack.incomplete = true;
+        return;
+    }
+    // When unwind_from_ucontext is on and the saved context is available,
+    // append deeper caller frames from the collector's local unwind if the
+    // remote unwind stopped short.
+    let has_saved_context = config.is_some_and(CrashtrackerConfiguration::unwind_from_ucontext)
         && builder
             .ucontext
             .as_ref()
             .and_then(crash_site_registers)
             .is_some();
-    let Some(collector) = builder.error.stack.as_ref().filter(|_| saved_context) else {
-        return;
-    };
-    if stack.frames.is_empty() && !collector.frames.is_empty() {
-        stack.clone_from(collector);
-        stack.incomplete = true;
-    } else {
+    if has_saved_context {
         recover_collector_callers(stack, collector);
     }
 }
