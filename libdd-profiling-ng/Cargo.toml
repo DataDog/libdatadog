@@ -3,7 +3,7 @@
 
 # Excluded from the workspace; see the root Cargo.toml.
 [package]
-name = "libdd-profiling"
+name = "libdd-profiling-ng"
 version = "3.0.0"
 description = "Continuous profiling library supporting pprof and OTLP formats"
 repository = "https://github.com/DataDog/libdatadog"
