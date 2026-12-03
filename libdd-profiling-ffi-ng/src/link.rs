@@ -1,6 +1,8 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+//! C bindings for [`libdd_profiling_ng::link::Link`].
+
 use libdd_profiling_ng::link::Link;
 
 /// Create a link from u64 parts.
