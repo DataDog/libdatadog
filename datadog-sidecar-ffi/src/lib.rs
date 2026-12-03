@@ -497,6 +497,7 @@ pub unsafe extern "C" fn ddog_sidecar_telemetry_addEndpoint(
     path: CharSlice,
     operation_name: CharSlice,
     resource_name: CharSlice,
+    r#type: CharSlice,
 ) -> MaybeError {
     let endpoint = TelemetryActions::AddEndpoint(libdd_telemetry::data::Endpoint {
         method: Some(method),
@@ -506,6 +507,14 @@ pub unsafe extern "C" fn ddog_sidecar_telemetry_addEndpoint(
         request_body_type: None,
         response_body_type: None,
         response_code: None,
+        r#type: {
+            let r#type = r#type.to_utf8_lossy();
+            if r#type.is_empty() {
+                None
+            } else {
+                Some(r#type.into_owned())
+            }
+        },
     });
 
     try_c!(blocking::enqueue_actions(
