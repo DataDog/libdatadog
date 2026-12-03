@@ -136,11 +136,15 @@ fn parse_unbracketed_ip(s: &str) -> Option<(&str, &str)> {
 ///   `[` or `]`. The host must then start with a valid IPv4, which may be followed by a suffix.
 fn parse_bracketed_ip(s: &str) -> Option<(&str, &str, &str)> {
     let (host, tail) = s.split_once(']')?;
+    // A zone can contain any character, but not a second `[`
+    if host.contains('[') {
+        return None;
+    }
     if is_ip_v6(host) {
         return Some((host, "", tail));
     }
     let port = tail.strip_prefix(':')?;
-    if host.contains('[') || port.contains([':', '[', ']']) {
+    if port.contains([':', '[', ']']) {
         return None;
     }
     let (ip, suffix) = parse_unbracketed_ip(host)?;
@@ -392,7 +396,16 @@ mod tests {
             quantize_peer_ip_addresses("fe80::1%eth0,fe80::2%eth1,foo.dog"),
             "blocked-ip-address,foo.dog"
         );
+        // As for other bracketed IPv6, the port is optional
+        assert_eq!(
+            quantize_peer_ip_addresses("[fe80::1%eth0]"),
+            "blocked-ip-address"
+        );
         // Invalid zones
+        assert_eq!(
+            quantize_peer_ip_addresses("[fe80::1%[x]:80"),
+            "[fe80::1%[x]:80"
+        );
         assert_eq!(quantize_peer_ip_addresses("fe80::1%"), "fe80::1%");
         assert_eq!(quantize_peer_ip_addresses("%eth0"), "%eth0");
         assert_eq!(quantize_peer_ip_addresses("[fe80::1%]:80"), "[fe80::1%]:80");
@@ -431,6 +444,10 @@ mod tests {
         assert_eq!(
             quantize_peer_ip_addresses("[1.2.3.4%eth0]:80"),
             "blocked-ip-address%eth0:80"
+        );
+        assert_eq!(
+            quantize_peer_ip_addresses("[1.2.3.4:5]:80"),
+            "blocked-ip-address:5:80"
         );
         assert_eq!(
             quantize_peer_ip_addresses("[1.2.3.4]:80x"),
