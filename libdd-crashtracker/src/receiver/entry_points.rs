@@ -17,104 +17,141 @@ use tokio::{
 /// Wraps stdin as a pollable async reader.
 ///
 /// When stdin is a socket or pipe, this struct dups the fd, sets it nonblocking,
-/// and wraps it in the appropriate tokio type. On drop (or via `restore()`),
-/// the original fd's blocking mode is restored.
+/// and wraps it in the appropriate tokio type. On drop (or with `restore()`),
+/// the original fd's nonblocking state is restored.
+///
+/// `dup()` creates a new fd pointing to the same open file description.
+/// `O_NONBLOCK` is a property of the open file description (not the fd), so
+/// setting it on the dup'd fd also affects the original.
 #[cfg(unix)]
 struct PollableStdin {
-    /// The original stdin fd
     original_fd: std::os::unix::io::RawFd,
-    /// Whether we changed the fd to nonblocking and need to restore it
+    /// Whether stdin was already nonblocking before we touched it.
+    was_nonblocking: bool,
+    /// Whether we changed flags and need to restore on drop.
     needs_restore: bool,
 }
 
 #[cfg(unix)]
 impl PollableStdin {
     fn new() -> Self {
+        let flags = unsafe { libc::fcntl(0, libc::F_GETFL) };
         Self {
-            original_fd: 0, // stdin
+            original_fd: 0,
+            was_nonblocking: flags >= 0 && (flags & libc::O_NONBLOCK) != 0,
             needs_restore: false,
         }
     }
 
-    /// Try to make stdin pollable. Returns a tokio BufReader over stdin.
-    ///
-    /// If stdin is a socket, dups it and wraps in `tokio::net::UnixStream`.
-    /// If stdin is a pipe, dups it and wraps in `tokio::net::unix::pipe::Receiver`.
-    /// Otherwise falls back to `tokio::io::stdin()`.
+    /// Tokio stdin fallback
+    fn fallback() -> BufReader<Box<dyn tokio::io::AsyncRead + Unpin>> {
+        BufReader::new(Box::new(tokio::io::stdin()) as Box<dyn tokio::io::AsyncRead + Unpin>)
+    }
+
+    /// Dup the fd and set `O_NONBLOCK`. Returns the dup'd fd or logs and
+    /// returns `None` on failure.
+    fn dup_nonblocking(fd: std::os::unix::io::RawFd) -> Option<std::os::unix::io::RawFd> {
+        let dup_fd = unsafe { libc::dup(fd) };
+        if dup_fd < 0 {
+            eprintln!(
+                "crashtracker receiver: dup(stdin) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            return None;
+        }
+        let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFL) };
+        if flags < 0 {
+            eprintln!(
+                "crashtracker receiver: fcntl(F_GETFL) on dup'd stdin failed: {}",
+                std::io::Error::last_os_error()
+            );
+            unsafe { libc::close(dup_fd) };
+            return None;
+        }
+        if unsafe { libc::fcntl(dup_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            eprintln!(
+                "crashtracker receiver: fcntl(F_SETFL, O_NONBLOCK) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            unsafe { libc::close(dup_fd) };
+            return None;
+        }
+        Some(dup_fd)
+    }
+
+    /// Try to wrap stdin as a pollable tokio reader. Falls back to
+    /// `tokio::io::stdin()` if stdin is not a socket or pipe, or if any
+    /// syscall fails.
     fn into_reader(
         mut self,
     ) -> anyhow::Result<(Self, BufReader<Box<dyn tokio::io::AsyncRead + Unpin>>)> {
         use std::os::unix::io::FromRawFd;
 
         let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        let ret = unsafe { libc::fstat(self.original_fd, &mut stat) };
-        if ret != 0 {
-            // fstat failed, fall back to tokio stdin
-            let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(tokio::io::stdin());
-            return Ok((self, BufReader::new(reader)));
+        if unsafe { libc::fstat(self.original_fd, &mut stat) } != 0 {
+            eprintln!(
+                "crashtracker receiver: fstat(stdin) failed: {}",
+                std::io::Error::last_os_error()
+            );
+            return Ok((self, Self::fallback()));
         }
 
         let mode = stat.st_mode & libc::S_IFMT;
-        if mode == libc::S_IFSOCK {
-            // Socket: dup, set nonblocking, wrap in UnixStream
-            let dup_fd = unsafe { libc::dup(self.original_fd) };
-            if dup_fd < 0 {
-                let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(tokio::io::stdin());
-                return Ok((self, BufReader::new(reader)));
-            }
-            // Set nonblocking on the dup'd fd
-            let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFL) };
-            if flags >= 0 {
-                unsafe { libc::fcntl(dup_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-            }
+
+        if mode == libc::S_IFSOCK
+            && let Some(dup_fd) = Self::dup_nonblocking(self.original_fd)
+        {
+            // dup_nonblocking set O_NONBLOCK on the shared file description;
+            // mark for restore even if the tokio conversion fails below.
+            self.needs_restore = true;
             let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(dup_fd) };
             match tokio::net::UnixStream::from_std(std_stream) {
                 Ok(stream) => {
-                    self.needs_restore = true;
                     let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(stream);
                     return Ok((self, BufReader::new(reader)));
                 }
-                Err(_) => {
-                    // Failed to convert, fall through
+                Err(e) => {
+                    eprintln!("crashtracker receiver: UnixStream::from_std failed: {e}");
                 }
             }
-        } else if mode == libc::S_IFIFO {
-            // Pipe: dup, set nonblocking, wrap in pipe::Receiver
-            let dup_fd = unsafe { libc::dup(self.original_fd) };
-            if dup_fd < 0 {
-                let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(tokio::io::stdin());
-                return Ok((self, BufReader::new(reader)));
-            }
-            let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFL) };
-            if flags >= 0 {
-                unsafe { libc::fcntl(dup_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) };
-            }
-            let std_fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup_fd) };
-            match tokio::net::unix::pipe::Receiver::from_owned_fd(std_fd) {
+        } else if mode == libc::S_IFIFO
+            && let Some(dup_fd) = Self::dup_nonblocking(self.original_fd)
+        {
+            self.needs_restore = true;
+            let owned_fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup_fd) };
+            match tokio::net::unix::pipe::Receiver::from_owned_fd(owned_fd) {
                 Ok(receiver) => {
-                    self.needs_restore = true;
                     let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(receiver);
                     return Ok((self, BufReader::new(reader)));
                 }
-                Err(_) => {
-                    // Failed to convert, fall through
+                Err(e) => {
+                    eprintln!("crashtracker receiver: pipe::Receiver::from_owned_fd failed: {e}");
                 }
             }
         }
 
-        // Fallback: use tokio's stdin wrapper
-        let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(tokio::io::stdin());
-        Ok((self, BufReader::new(reader)))
+        Ok((self, Self::fallback()))
     }
 
     fn restore(&mut self) {
-        if self.needs_restore {
-            // Restore blocking mode on the original fd
-            let flags = unsafe { libc::fcntl(self.original_fd, libc::F_GETFL) };
-            if flags >= 0 {
-                unsafe { libc::fcntl(self.original_fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) };
-            }
-            self.needs_restore = false;
+        if !self.needs_restore {
+            return;
+        }
+        self.needs_restore = false;
+        // Restore the original nonblocking state. Because dup'd fds share the
+        // open file description, our O_NONBLOCK change affected the original fd
+        // too, so we need to restore
+        let flags = unsafe { libc::fcntl(self.original_fd, libc::F_GETFL) };
+        if flags < 0 {
+            return;
+        }
+        let new_flags = if self.was_nonblocking {
+            flags | libc::O_NONBLOCK
+        } else {
+            flags & !libc::O_NONBLOCK
+        };
+        if new_flags != flags {
+            unsafe { libc::fcntl(self.original_fd, libc::F_SETFL, new_flags) };
         }
     }
 }
@@ -331,7 +368,11 @@ fn resolve_frames(
     // and assumes ELF binaries. Both are Linux-specific; macOS has no procfs and
     // uses Mach-O binaries.
     #[cfg(target_os = "linux")]
-    if config.resolve_frames() == StacktraceCollection::EnabledWithSymbolsInReceiver {
+    if matches!(
+        config.resolve_frames(),
+        StacktraceCollection::EnabledWithSymbolsInReceiver
+            | StacktraceCollection::EnabledWithInprocessSymbols
+    ) {
         let pid = crash_info
             .proc_info
             .as_ref()
