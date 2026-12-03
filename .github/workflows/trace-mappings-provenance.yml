@@ -13,6 +13,7 @@ jobs:
     permissions:
       contents: read
       pull-requests: read
+      id-token: write
     steps:
       # Only execute trusted code; inspect the proposed tree through the API.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
@@ -20,7 +21,24 @@ jobs:
           ref: main
           persist-credentials: false
       - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        id: mappings
+        with:
+          script: |
+            const { mappingDigest } = require('./.github/scripts/check-trace-mappings.cjs');
+            core.setOutput('digest', await mappingDigest({ github, context }) || '');
+      - uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
+        if: steps.mappings.outputs.digest != ''
+        with:
+          role-to-assume: arn:aws:iam::486234852809:role/libdatadog-trace-mappings-proof-reader
+          aws-region: us-east-1
+          role-duration-seconds: 900
+          allowed-account-ids: '486234852809'
+          unset-current-credentials: true
+      - uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        if: steps.mappings.outputs.digest != ''
+        env:
+          MAPPINGS_DIGEST: ${{ steps.mappings.outputs.digest }}
         with:
           script: |
             const { verifyMappings } = require('./.github/scripts/check-trace-mappings.cjs');
-            await verifyMappings({ github, context });
+            await verifyMappings({ github, context, digest: process.env.MAPPINGS_DIGEST });

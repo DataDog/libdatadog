@@ -4,14 +4,20 @@
 const assert = require('node:assert/strict');
 const { createHash } = require('node:crypto');
 const { test } = require('node:test');
-const { verifyMappings } = require('./check-trace-mappings.cjs');
+const { access, writeFile } = require('node:fs/promises');
+const { mappingDigest, verifyMappings, readPublishedProof } = require('./check-trace-mappings.cjs');
+
+async function runGuard(f) {
+    const digest = await mappingDigest(f);
+    if (digest) await verifyMappings({ ...f, digest });
+}
 
 function fixture() {
     const content = Buffer.from('{"concepts":{"http.method":{}},"version":"v1"}\n');
     const digest = createHash('sha256').update(content).digest('hex');
     const state = {
         before: 'old-blob', after: 'new-blob', mode: '100644', proof: `${digest}\n`,
-        status: 200, head: 'head', requests: [], truncated: false, encoding: 'base64',
+        head: 'head', requests: [], truncated: false, encoding: 'base64',
     };
     const context = {
         repo: { owner: 'DataDog', repo: 'libdatadog' }, eventName: 'pull_request_target',
@@ -39,34 +45,31 @@ function fixture() {
             } }),
         },
     } };
-    const fetch = async (url, options) => {
-        state.requests.push({ url, options });
-        return { status: state.status, text: async () => state.proof };
+    const readProof = async (key) => {
+        state.requests.push(key);
+        return state.proof;
     };
-    return { state, digest, context, github, fetch };
+    return { state, digest, context, github, readProof };
 }
 
-test('accepts only an exact published digest at the fixed trusted endpoint', async () => {
+test('accepts only an exact published digest', async () => {
     const f = fixture();
-    await verifyMappings(f);
-    assert.equal(f.state.requests[0].url,
-        `https://dd-semantic-core.s3.amazonaws.com/libdatadog-mappings/sha256/${f.digest}`);
-    assert.equal(f.state.requests[0].options.redirect, 'error');
-    assert.equal(f.state.requests[0].options.headers, undefined);
+    await runGuard(f);
+    assert.deepEqual(f.state.requests, [f.digest]);
 });
 
 test('unrelated changes require no published proof', async () => {
     const f = fixture();
     f.state.after = f.state.before;
-    await verifyMappings(f);
+    assert.equal(await mappingDigest(f), undefined);
     assert.equal(f.state.requests.length, 0);
 });
 
-for (const status of [301, 403, 404, 500]) {
-    test(`fails closed when the proof endpoint returns ${status}`, async () => {
+for (const error of ['AccessDenied', 'NoSuchKey', 'network unavailable']) {
+    test(`fails closed on ${error}`, async () => {
         const f = fixture();
-        f.state.status = status;
-        await assert.rejects(verifyMappings(f), /published proof/);
+        f.readProof = async () => { throw new Error(error); };
+        await assert.rejects(runGuard(f), new RegExp(error));
     });
 }
 
@@ -74,49 +77,49 @@ for (const proof of ['', 'some-other-digest\n', '{"verified":true}']) {
     test(`rejects invalid proof ${JSON.stringify(proof)}`, async () => {
         const f = fixture();
         f.state.proof = proof;
-        await assert.rejects(verifyMappings(f), /published proof/);
+        await assert.rejects(runGuard(f), /published proof/);
     });
 }
 
 test('rejects removal or renaming away of the protected file', async () => {
     const f = fixture();
     f.state.after = null;
-    await assert.rejects(verifyMappings(f), /removed/);
+    await assert.rejects(runGuard(f), /removed/);
 });
 
 for (const mode of ['120000', '160000', '100755']) {
     test(`rejects protected file mode ${mode}`, async () => {
         const f = fixture();
         f.state.mode = mode;
-        await assert.rejects(verifyMappings(f), /regular file/);
+        await assert.rejects(runGuard(f), /regular file/);
     });
 }
 
 test('does not silently skip a truncated tree response', async () => {
     const f = fixture();
     f.state.truncated = true;
-    await assert.rejects(verifyMappings(f), /truncated/);
+    await assert.rejects(runGuard(f), /truncated/);
 });
 
 test('rejects a head that changed before inspection', async () => {
     const f = fixture();
     f.state.head = 'replacement';
-    await assert.rejects(verifyMappings(f), /head changed/);
+    await assert.rejects(runGuard(f), /head changed/);
     assert.equal(f.state.requests.length, 0);
 });
 
 test('rejects a head that changed during proof verification', async () => {
     const f = fixture();
-    const fetch = f.fetch;
-    f.fetch = async (...args) => { f.state.head = 'replacement'; return fetch(...args); };
-    await assert.rejects(verifyMappings(f), /head changed/);
+    const readProof = f.readProof;
+    f.readProof = async (...args) => { f.state.head = 'replacement'; return readProof(...args); };
+    await assert.rejects(runGuard(f), /head changed/);
 });
 
 test('does not trust a merge-queue push workflow as provenance enforcement', async () => {
     const f = fixture();
     f.context.eventName = 'push';
     f.context.payload = { ref: 'refs/heads/mq-working-branch-main-123' };
-    await assert.rejects(verifyMappings(f), /Unexpected event/);
+    await assert.rejects(runGuard(f), /Unexpected event/);
 });
 
 test('refuses unexpected repositories and events', async () => {
@@ -124,12 +127,50 @@ test('refuses unexpected repositories and events', async () => {
         const f = fixture();
         if (field === 'repository') f.context.repo.owner = 'someone-else';
         else f.context.eventName = 'workflow_dispatch';
-        await assert.rejects(verifyMappings(f), /Unexpected/);
+        await assert.rejects(runGuard(f), /Unexpected/);
     }
 });
 
-test('propagates network failure rather than approving without proof', async () => {
+test('rejects a head changed between inspection and AWS authentication', async () => {
     const f = fixture();
-    f.fetch = async () => { throw new Error('network unavailable'); };
-    await assert.rejects(verifyMappings(f), /network unavailable/);
+    const digest = await mappingDigest(f);
+    f.state.head = 'replacement';
+    await assert.rejects(verifyMappings({ ...f, digest }), /head changed/);
+    assert.equal(f.state.requests.length, 0);
+});
+
+test('reads a bounded proof using authenticated AWS CLI and cleans up', async () => {
+    const { digest } = fixture();
+    let output;
+    const proof = await readPublishedProof(digest, async (command, args, options) => {
+        output = args.at(-1);
+        assert.equal(command, 'aws');
+        assert.deepEqual(args.slice(0, -1), [
+            's3api', 'get-object', '--bucket', 'dd-semantic-core-libdatadog-proofs',
+            '--key', `sha256/${digest}`, '--range', 'bytes=0-65',
+            '--expected-bucket-owner', '486234852809', '--region', 'us-east-1', '--no-cli-pager',
+        ]);
+        assert.equal(options.timeout, 20000);
+        await writeFile(output, `${digest}\n`);
+    });
+    assert.equal(proof, `${digest}\n`);
+    await assert.rejects(access(output), { code: 'ENOENT' });
+});
+
+test('cleans up after an authenticated proof read fails', async () => {
+    let output;
+    await assert.rejects(readPublishedProof(fixture().digest, async (_command, args) => {
+        output = args.at(-1);
+        await writeFile(output, 'partial');
+        throw new Error('AccessDenied');
+    }), /AccessDenied/);
+    await assert.rejects(access(output), { code: 'ENOENT' });
+});
+
+test('rejects malformed digest before requesting proof', async () => {
+    for (const digest of ['', '../other-key', 'A'.repeat(64), '0'.repeat(63)]) {
+        await assert.rejects(readPublishedProof(digest, async () => {
+            assert.fail('must not invoke AWS');
+        }), /Invalid mappings digest/);
+    }
 });

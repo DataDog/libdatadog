@@ -2,25 +2,33 @@
 // SPDX-License-Identifier: Apache-2.0
 
 const { createHash } = require('node:crypto');
+const { execFile } = require('node:child_process');
+const { mkdtemp, readFile, rm } = require('node:fs/promises');
+const { tmpdir } = require('node:os');
+const { join } = require('node:path');
+const { promisify } = require('node:util');
 
 function requireCondition(condition, message) {
     if (!condition) throw new Error(message);
 }
 
-async function verifyMappings({ github, context, fetch = globalThis.fetch }) {
+async function checkHead(github, context) {
     const { owner, repo } = context.repo;
     requireCondition(owner === 'DataDog' && repo === 'libdatadog', 'Unexpected repository');
     requireCondition(context.eventName === 'pull_request_target', 'Unexpected event');
     const request = { owner, repo };
     const pull_number = context.payload.pull_request.number;
     const head = context.payload.pull_request.head.sha;
-    async function checkHead() {
-        const { data: pr } = await github.rest.pulls.get({ ...request, pull_number });
-        requireCondition(pr.state === 'open' && pr.head.sha === head, 'PR head changed; rerun the guard');
-        requireCondition(pr.base.ref === 'main', 'Unexpected PR base');
-        return pr.base.sha;
-    }
-    const base = await checkHead();
+    const { data: pr } = await github.rest.pulls.get({ ...request, pull_number });
+    requireCondition(pr.state === 'open' && pr.head.sha === head, 'PR head changed; rerun the guard');
+    requireCondition(pr.base.ref === 'main', 'Unexpected PR base');
+    return pr.base.sha;
+}
+
+async function mappingDigest({ github, context }) {
+    const base = await checkHead(github, context);
+    const request = context.repo;
+    const head = context.payload.pull_request.head.sha;
 
     const { data: comparison } = await github.rest.repos.compareCommits({
         ...request, base, head, per_page: 1,
@@ -42,7 +50,7 @@ async function verifyMappings({ github, context, fetch = globalThis.fetch }) {
     const previous = await mapping(comparison.merge_base_commit.sha);
     const candidate = await mapping(head);
     if (previous?.sha === candidate?.sha && previous?.mode === candidate?.mode) {
-        await checkHead();
+        await checkHead(github, context);
         return;
     }
     requireCondition(candidate, 'Protected mappings file was removed');
@@ -53,13 +61,34 @@ async function verifyMappings({ github, context, fetch = globalThis.fetch }) {
         'Unexpected mappings blob encoding or size');
     const content = Buffer.from(blob.content, 'base64');
     requireCondition(content.length === blob.size, 'Incomplete mappings blob');
-    const digest = createHash('sha256').update(content).digest('hex');
-    const url = `https://dd-semantic-core.s3.amazonaws.com/libdatadog-mappings/sha256/${digest}`;
-    // This request is unauthenticated; never forward the GitHub token to S3.
-    const response = await fetch(url, { redirect: 'error', signal: AbortSignal.timeout(15000) });
-    requireCondition(response.status === 200 && await response.text() === `${digest}\n`,
-        'No matching published proof from Semantic Core for these mappings');
-    await checkHead();
+    await checkHead(github, context);
+    return createHash('sha256').update(content).digest('hex');
 }
 
-module.exports = { verifyMappings };
+async function readPublishedProof(digest, run = promisify(execFile)) {
+    requireCondition(/^[a-f0-9]{64}$/.test(digest), 'Invalid mappings digest');
+    const directory = await mkdtemp(join(tmpdir(), 'trace-mappings-proof-'));
+    try {
+        const output = join(directory, 'proof');
+        // Read one extra byte so trailing data cannot be accepted as a valid proof.
+        await run('aws', [
+            's3api', 'get-object', '--bucket', 'dd-semantic-core-libdatadog-proofs',
+            '--key', `sha256/${digest}`, '--range', 'bytes=0-65',
+            '--expected-bucket-owner', '486234852809', '--region', 'us-east-1', '--no-cli-pager',
+            output,
+        ], { timeout: 20000, maxBuffer: 64 * 1024 });
+        return await readFile(output, 'utf8');
+    } finally {
+        await rm(directory, { recursive: true, force: true });
+    }
+}
+
+async function verifyMappings({ github, context, digest, readProof = readPublishedProof }) {
+    requireCondition(/^[a-f0-9]{64}$/.test(digest), 'Invalid mappings digest');
+    await checkHead(github, context);
+    requireCondition(await readProof(digest) === `${digest}\n`,
+        'No matching published proof from Semantic Core for these mappings');
+    await checkHead(github, context);
+}
+
+module.exports = { mappingDigest, verifyMappings, readPublishedProof };
