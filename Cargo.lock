@@ -3103,6 +3103,7 @@ dependencies = [
  "faststr",
  "flate2",
  "futures-util",
+ "hashbrown 0.17.1",
  "http 1.1.0",
  "http-body-util",
  "httpdate",

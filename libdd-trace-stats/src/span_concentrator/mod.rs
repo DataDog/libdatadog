@@ -4,7 +4,7 @@
 mod aggregation;
 pub mod cardinality_limit_telemetry;
 
-use std::collections::HashMap;
+use hashbrown::HashMap;
 use std::time::Duration;
 use tracing::{debug, warn};
 // std::time::SystemTime panics on wasm32.
@@ -150,9 +150,11 @@ fn check_span_eligibility(
     let eligible = (top_level
         || is_measured(markers)
         || (!span_kinds_stats_computed.is_empty()
-            && span
-                .span_kind()
-                .is_some_and(|kind| span_kinds_stats_computed.contains(&kind.to_lowercase()))))
+            && span.span_kind().is_some_and(|kind| {
+                span_kinds_stats_computed
+                    .iter()
+                    .any(|k| k.eq_ignore_ascii_case(kind))
+            })))
         && !is_partial_snapshot(markers);
     if eligible {
         Eligibility::Eligible {
