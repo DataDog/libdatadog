@@ -202,6 +202,9 @@ impl TelemetryCrashUploader {
                     ..Default::default()
                 });
                 let _ = cfg.set_endpoint_uri(endpoint.url.clone());
+                // An API key means we submit directly to the intake, which uses a different
+                // path than the agent proxy.
+                cfg.set_direct_submission_enabled(endpoint.api_key.is_some())?;
             }
         }
 
