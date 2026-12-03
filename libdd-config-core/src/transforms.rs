@@ -111,7 +111,13 @@ impl TransformRegistry {
         Ok(())
     }
 
-    pub(crate) fn bind(&self, key: &str, label: &str, kind: ValueKind) -> Result<Transform, Error> {
+    pub(crate) fn bind(
+        &self,
+        key: &str,
+        label: &str,
+        kind: ValueKind,
+        host_fallback: bool,
+    ) -> Result<Transform, Error> {
         self.builtin(label, kind)
             .or_else(|| {
                 self.bindings
@@ -119,6 +125,7 @@ impl TransformRegistry {
                     .and_then(|entries| entries.iter().find(|transform| transform.input == kind))
                     .copied()
             })
+            .or_else(|| host_fallback.then(|| Transform::host(kind, ValueKind::Host, 0)))
             .ok_or_else(|| Error::UnboundTransform {
                 key: key.to_owned(),
                 name: label.to_owned(),

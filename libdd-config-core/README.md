@@ -163,8 +163,13 @@ node scripts/release/prepare-core-config.js
 ```
 
 The bundle links the native configuration FFI. The Node and WebAssembly
-bindings use the portable parsing policy selected in Rust. The tracer passes
-the prepared manifest path and calls back into Node for host transforms.
+bindings use the portable parsing policy selected in Rust. The tracer sends
+`load_tracer_manifest` with the path to `supported-configurations.json` or
+its inline JSON. The resolver retains the compiled schema and returns the
+catalog. A missing file returns `manifest_missing` so a bundle can supply
+its included JSON. The core runs built-in transforms and passes other
+transform requests to Node with the setting key.
+
 With the `stable-config` feature, send `read_stable_config` with
 `retain: true` before the first lookup. The reply contains file warnings
 and the names that can occur in later lookups. Send

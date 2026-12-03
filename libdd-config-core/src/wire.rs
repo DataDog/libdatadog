@@ -94,6 +94,9 @@ struct Projection {
 #[serde(tag = "operation", rename_all = "snake_case")]
 enum Operation {
     Compile(ManifestRequest),
+    LoadTracerManifest {
+        manifest: ManifestSource,
+    },
     Initialize(ManifestRequest),
     ResolveOnce(ManifestRequest),
     ResolveStartup(StartupManifestRequest),
@@ -189,6 +192,7 @@ enum Reply<'a> {
     Schema {
         catalog: &'a crate::schema::Catalog<'a>,
     },
+    ManifestMissing,
     Complete {
         settings: Settings<'a>,
         #[serde(flatten)]
@@ -348,6 +352,10 @@ impl WireResolver {
 
     /// Send a version 1 request and receive the reply as UTF-8 JSON text.
     ///
+    /// `load_tracer_manifest` reads a manifest from `manifest` and retains the compiled schema.
+    /// Bare `allowed` patterns use ECMAScript syntax. Built-in transforms run in the core,
+    /// and the host handles other named transforms and opaque programmatic values.
+    ///
     /// # Errors
     /// Returns an error if the reply cannot be serialized.
     pub fn request_text(&mut self, request: &[u8]) -> Result<String, serde_json::Error> {
@@ -404,12 +412,9 @@ impl WireResolver {
                     &transforms,
                     None,
                 )?;
-                let response = serde_json::to_string(&Reply::Schema {
-                    catalog: &schema.catalog(),
-                })?;
-                self.schema = Some(schema);
-                Ok(response)
+                self.retain_schema(schema)
             }
+            Operation::LoadTracerManifest { manifest } => self.load_tracer_manifest(manifest),
             Operation::Initialize(manifest) => {
                 self.resolve_manifest(manifest, true, request.projection)
             }
@@ -467,6 +472,33 @@ impl WireResolver {
             }
             Operation::ProjectEnvironment(request) => self.project_environment(request),
         }
+    }
+
+    fn load_tracer_manifest(&mut self, manifest: ManifestSource) -> Result<String, WireError> {
+        let bytes = match manifest {
+            ManifestSource::Json(json) => json.into_bytes(),
+            ManifestSource::Path(path) => match crate::filesystem::read(&path) {
+                Ok(bytes) => bytes,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    return Ok(serde_json::to_string(&Reply::ManifestMissing)?);
+                }
+                Err(source) => return Err(Error::Read { path, source }.into()),
+            },
+        };
+        let schema = ConfigSchema::compile_tracer_manifest(
+            &bytes,
+            self.parse_policy(ParsePolicy::PORTABLE),
+        )?;
+        self.retain_schema(schema)
+    }
+
+    fn retain_schema(&mut self, schema: ConfigSchema) -> Result<String, WireError> {
+        let response = serde_json::to_string(&Reply::Schema {
+            catalog: &schema.catalog(),
+        })?;
+        self.schema = Some(schema);
+        self.nested = None;
+        Ok(response)
     }
 
     #[cfg(feature = "stable-config")]

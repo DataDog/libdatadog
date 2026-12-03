@@ -29,6 +29,77 @@ fn invoke(resolver: &mut WireResolver, mut request: Value) -> serde_json::Result
 }
 
 #[test]
+fn loads_a_tracer_manifest_with_implicit_host_transforms() {
+    let mut resolver = WireResolver::portable();
+    let directory = tempfile::tempdir().expect("manifest directory");
+    let path = directory.path().join("supported-configurations.json");
+    let load = json!({
+        "operation": "load_tracer_manifest",
+        "manifest": {"kind": "path", "value": path},
+    });
+    assert_eq!(
+        invoke(&mut resolver, load.clone()).unwrap()["status"],
+        "manifest_missing"
+    );
+    std::fs::write(
+        &path,
+        br#"{
+        "version":"2",
+        "supportedConfigurations":{
+            "DD_MODE":[{"type":"string","aliases":["DD_LEGACY_MODE"],"transform":"toLowerCase"}],
+            "DD_LEGACY_MODE":[{"type":"string","aliases":["DD_MODE"],"deprecated":true}],
+            "DD_LIMIT":[{"type":"int","allowed":"\\d+","transform":"convert"}],
+            "DD_STATIC":[{"type":"boolean","default":"false"}]
+        },
+        "programmaticConfigurations":{
+            "callback":[{"type":"host","configurationNames":["callback"]}]
+        }
+    }"#,
+    )
+    .expect("write manifest");
+    let catalog = invoke(&mut resolver, load).unwrap();
+    assert_eq!(catalog["status"], "schema");
+    assert_eq!(
+        catalog["catalog"]["env_aliases"]["DD_LEGACY_MODE"],
+        "DD_MODE"
+    );
+    let settings = &catalog["catalog"]["settings"];
+    assert_eq!(
+        settings["DD_STATIC"]["default"],
+        json!({"kind":"boolean","value":false})
+    );
+    assert!(settings["DD_LIMIT"].get("default").is_none());
+
+    let pending = invoke(
+        &mut resolver,
+        json!({
+            "operation": "resolve_startup",
+            "environment": {"DD_LEGACY_MODE": "DEBUG", "DD_LIMIT": "12"},
+            "options": [{"name": "callback", "value": {"kind": "host", "value": 7}}],
+            "resolved_only": true,
+        }),
+    )
+    .unwrap();
+    let requests = pending["requests"].as_array().expect("host transforms");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["key"], "DD_LIMIT");
+    assert_eq!(requests[1]["key"], "callback");
+    let result = invoke(
+        &mut resolver,
+        json!({
+            "operation": "resume",
+            "outcomes": [
+                {"status": "accept", "value": {"kind": "host", "value": 1}},
+                {"status": "accept", "value": {"kind": "host", "value": 7}}
+            ],
+        }),
+    )
+    .unwrap();
+    assert_eq!(result["status"], "complete");
+    assert_eq!(result["settings"][0]["resolved"]["value"]["value"], "debug");
+}
+
+#[test]
 fn envier_boolean_policy_preserves_descriptor_coercion() {
     let mut resolver = WireResolver::default();
     let manifest = r#"{"version":"2","supportedConfigurations":{

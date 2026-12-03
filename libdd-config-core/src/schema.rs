@@ -76,6 +76,8 @@ struct CatalogSetting<'a> {
     property: &'a str,
     kind: ValueKind,
     #[serde(skip_serializing_if = "Option::is_none")]
+    default: Option<&'a Option<Value>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     transform: Option<&'a str>,
     #[serde(skip_serializing_if = "<[String]>::is_empty")]
     aliases: &'a [String],
@@ -207,6 +209,30 @@ struct Definition {
     alias_only: bool,
 }
 
+impl Definition {
+    fn prepare_tracer_manifest(&mut self) {
+        let validate_default = self.transform.is_some();
+        if self.transform.as_deref() == Some("iastRequestSampling") {
+            self.transform = None;
+        }
+        self.alias_only |= !self.aliases.is_empty()
+            && match &self.deprecated {
+                Some(Deprecation::Flag(value)) => *value,
+                Some(Deprecation::Message(message)) => !message.is_empty(),
+                None => false,
+            };
+        self.allowed = self.allowed.take().map(|allowed| match allowed {
+            Allowed::Pattern(pattern) => Allowed::Options {
+                pattern,
+                ignore_case: false,
+                validate_default,
+                syntax: PatternSyntax::EcmaScript,
+            },
+            allowed @ Allowed::Options { .. } => allowed,
+        });
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum Allowed {
@@ -317,6 +343,10 @@ impl ConfigSchema {
                 CatalogSetting {
                     property,
                     kind: rule.kind,
+                    default: (!rule.sensitive
+                        && rule.transform.is_none()
+                        && !rule.validate_default)
+                        .then_some(&rule.default),
                     transform: rule.transform_name.as_deref(),
                     aliases: &rule.aliases,
                     sensitive: rule.sensitive,
@@ -397,6 +427,29 @@ impl ConfigSchema {
         transforms: &TransformRegistry,
         active_layers: Option<&[Layer]>,
     ) -> Result<Self, Error> {
+        Self::compile_manifest(bytes, policy, transforms, active_layers, false)
+    }
+
+    pub(crate) fn compile_tracer_manifest(
+        bytes: &[u8],
+        policy: ParsePolicy,
+    ) -> Result<Self, Error> {
+        Self::compile_manifest(
+            bytes,
+            policy,
+            &TransformRegistry::with_builtins(),
+            None,
+            true,
+        )
+    }
+
+    fn compile_manifest(
+        bytes: &[u8],
+        policy: ParsePolicy,
+        transforms: &TransformRegistry,
+        active_layers: Option<&[Layer]>,
+        tracer_manifest: bool,
+    ) -> Result<Self, Error> {
         let mut manifest: Manifest = serde_json::from_slice(bytes)?;
         manifest.validate()?;
         if let Some(layers) = active_layers {
@@ -415,6 +468,9 @@ impl ConfigSchema {
         for (name, definitions, programmatic_only) in manifest.into_definitions() {
             let [mut definition] = <[Definition; 1]>::try_from(definitions)
                 .map_err(|_| Error::AmbiguousDefinition(name.clone()))?;
+            if tracer_manifest {
+                definition.prepare_tracer_manifest();
+            }
             definition.validate(&name, programmatic_only)?;
             if let Some(deprecated) = definition.deprecated.take() {
                 deprecations.insert(name.clone(), deprecated);
@@ -427,11 +483,16 @@ impl ConfigSchema {
             let property = definition.property(&name);
             let bind = |label: Option<&str>, kind| {
                 label
-                    .map(|label| transforms.bind(&name, label, kind))
+                    .map(|label| transforms.bind(&name, label, kind, tracer_manifest))
                     .transpose()
             };
             let transform = bind(definition.transform.as_deref(), definition.kind)?;
-            let code_transform = bind(definition.code_transform.as_deref(), ValueKind::Host)?;
+            let code_transform = bind(definition.code_transform.as_deref(), ValueKind::Host)?
+                .or_else(|| {
+                    (tracer_manifest
+                        && (programmatic_only || !definition.configuration_names.is_empty()))
+                    .then(|| Transform::host(ValueKind::Host, ValueKind::Host, 0))
+                });
             let (allowed, validate_default) = definition
                 .allowed
                 .map(|allowed| allowed.compile(&name, &mut patterns))
