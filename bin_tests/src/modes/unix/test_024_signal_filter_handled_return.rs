@@ -7,8 +7,8 @@
 // 1. setup() installs this test's SIGSEGV handler (chained by crashtracker).
 // 2. post() registers the filter, then raises SIGSEGV: the filter returns
 //    `HandledReturnImmediately`, so the chained handler is not called.
-// 3. The app then does a null deref: the filter returns `ReportCrash`, crashtracker reports it,
-//    and the chained handler exits.
+// 3. The app then does a null deref: the filter returns `ReportCrash`, crashtracker reports it, and
+//    the chained handler exits.
 //
 // The integration test checks that the report is for the null deref (not the raised SIGSEGV),
 // and that the status file is "FILTER_CALLS=2 CHAINED_CALLS=1".
