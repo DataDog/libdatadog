@@ -365,6 +365,30 @@ fn home_bucket_stays_in_range() {
 }
 
 #[test]
+fn high_half_reduction_matches_mask_and_scale() {
+    let mask = (1_u64 << GROUP_BITS) - 1;
+    for count in [0, 1, 16, 48, 1808, 2048, usize::MAX] {
+        for h in [
+            0,
+            1,
+            (1 << 46) - 1,
+            1 << 46,
+            hash(1),
+            mask - 1,
+            mask,
+            u64::MAX,
+        ] {
+            let expected = (u128::from(h & mask) * count as u128) >> GROUP_BITS;
+            assert_eq!(
+                home_bucket(h, count),
+                usize::try_from(expected).unwrap(),
+                "{h:#x} into {count}"
+            );
+        }
+    }
+}
+
+#[test]
 fn tag_and_home_bucket_use_disjoint_bits() {
     let top = 0x7f_u64 << GROUP_BITS;
     let low = (1_u64 << GROUP_BITS) - 1;

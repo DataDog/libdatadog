@@ -526,10 +526,12 @@ const fn tag(hash: u64) -> u8 {
 /// Maps the low 57 bits of `hash` onto `0..buckets` without division.
 #[inline]
 fn home_bucket(hash: u64, buckets: usize) -> usize {
-    // usize is at most 64 bits on supported targets, so the product fits in
-    // u128. The shifted result is less than buckets when buckets is nonzero.
-    let low = hash & ((1 << GROUP_BITS) - 1);
-    let scaled = u128::from(low).wrapping_mul(buckets as u128) >> GROUP_BITS;
+    // Left-align the low 57 bits, discarding the tag. Taking the high half
+    // of the product is then equivalent to (low57 * buckets) >> 57, but
+    // lets the compiler use a high-half multiply directly.
+    let fraction = hash << (u64::BITS - GROUP_BITS);
+    // Both operands are at most 64 bits, so the product fits in u128.
+    let scaled = u128::from(fraction).wrapping_mul(buckets as u128) >> u64::BITS;
     usize::try_from(scaled).unwrap_or(0)
 }
 
