@@ -33,6 +33,42 @@ The crate uses a custom reference counting implementation optimized for its spec
 - `bytes_string`: Enable the `BytesString` UTF-8 validated string type
 - `serialization`: Enable serde support for serialization
 
+## Formal verification
+
+`Bytes` and `BytesString` have [Kani](https://github.com/model-checking/kani) proofs, in a
+`#[cfg(kani)] mod kani_proofs` in `src/lib.rs` and `src/bytes_string.rs`. For buffers of up to 4
+bytes (up to two chars for UTF-8), any symbolic contents, any view of them, and any range or
+subset, they show that:
+
+- `slice` returns exactly `std`'s `get(range)` without copying, and panics whenever `get` returns
+  `None`;
+- `slice_ref`/`try_from_bytes_slice` return `Some` exactly for empty or contained subsets, and
+  `from_bytes_slice` panics otherwise;
+- for any sequence of up to 3 clones, slices and drops over 3 handles, the reference count equals
+  the number of handles and the owner is dropped exactly once, when its last handle goes; from any
+  starting count below `isize::MAX`, a clone or non-empty slice adds one and a drop subtracts one;
+- `into_raw` then `from_raw`, at any offset into the view, keeps the owner and its count, and
+  `copy_from_slice` copies into a fresh owner;
+- `BytesString::from_bytes` accepts a view of UTF-8 text exactly when it starts and ends on char
+  boundaries (UTF-8 validation itself is `std::str::from_utf8`), and the other constructors keep
+  the text;
+- `==`, `cmp` and `hash` agree with those of `[u8]` (and `str` for `BytesString`), as `Borrow`
+  requires.
+
+With `--memory-leak-check`, they also show that every owner is freed, not just dropped. Kani runs
+a single thread, so the reference count is checked, not its atomic orderings. The helpers that
+other crates' proofs also use are in `tools/kani/helpers.rs`.
+
+To run them (tested with Kani 0.68.0; takes about 5 minutes):
+
+```bash
+cargo kani -p libdd-tinybytes --features bytes_string,serialization -Z unstable-options \
+  --harness-timeout 4m -j 2 --output-format terse --cbmc-args --memory-leak-check
+```
+
+Every `kani::cover!` must be reached: each proof must print `N of N cover properties satisfied`,
+and CI checks it.
+
 ## License
 
 Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/
