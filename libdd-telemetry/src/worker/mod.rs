@@ -1,13 +1,13 @@
 // Copyright 2021-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod builder;
 pub mod http_client;
 pub mod metric_ring;
 mod scheduler;
 pub mod store;
 
 use crate::{
-    config::Config,
     data::{
         self, Application, Dependency, Endpoint, Host, Integration, Log, Payload, ProductState,
         Telemetry,
@@ -16,6 +16,12 @@ use crate::{
 };
 
 use crate::worker::metric_ring::MetricRing;
+use builder::options::WorkerOptions;
+pub use builder::{
+    DEFAULT_ENDPOINTS_MESSAGE_LIMIT, DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
+    DEFAULT_HEARTBEAT_INTERVAL, MAX_ITEMS, PROD_INTAKE_SUBDOMAIN, TelemetryEndpoint,
+    TelemetryWorkerBuilder, TelemetryWorkerFlavor,
+};
 
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -48,11 +54,11 @@ use std::sync::{Condvar, Mutex};
 use crate::metrics::MetricBucketStats;
 use futures::channel::oneshot;
 use http::{HeaderValue, header};
-use libdd_common::mutable_metadata::{MutableMetadata, MutableMetadataHandle};
+use libdd_common::mutable_metadata::MutableMetadataHandle;
 use serde::{Deserialize, Serialize};
-use tokio::sync::mpsc;
 #[cfg(not(target_arch = "wasm32"))]
-use tokio::{runtime, task::JoinHandle};
+use tokio::runtime;
+use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
@@ -151,7 +157,7 @@ struct TelemetryWorkerData {
 /// (`NativeCapabilities` on native, `WasmCapabilities` on wasm).
 pub struct TelemetryWorker<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> {
     flavor: TelemetryWorkerFlavor,
-    config: Config,
+    config: WorkerOptions,
     mailbox: mpsc::Receiver<TelemetryActions>,
     cancellation_token: CancellationToken,
     seq_id: AtomicU64,
@@ -951,25 +957,26 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> Tel
 
         telemetry_worker_log!(self, DEBUG, "Prepared payload: {:?}", tel);
 
-        let req = http_client::request_builder(&self.config)?
-            .method(http::Method::POST)
-            .header(header::CONTENT_TYPE, serialize::CONTENT_TYPE_VALUE)
-            .header(
-                http_client::header::REQUEST_TYPE,
-                HeaderValue::from_static(payload.request_type()),
-            )
-            .header(
-                http_client::header::API_VERSION,
-                HeaderValue::from_static(data::ApiVersion::V2.to_str()),
-            )
-            .header(
-                http_client::header::LIBRARY_LANGUAGE,
-                tel.application.language_name.clone(),
-            )
-            .header(
-                http_client::header::LIBRARY_VERSION,
-                tel.application.tracer_version.clone(),
-            );
+        let req =
+            http_client::request_builder(self.config.endpoint.as_ref(), self.config.debug_enabled)?
+                .method(http::Method::POST)
+                .header(header::CONTENT_TYPE, serialize::CONTENT_TYPE_VALUE)
+                .header(
+                    http_client::header::REQUEST_TYPE,
+                    HeaderValue::from_static(payload.request_type()),
+                )
+                .header(
+                    http_client::header::API_VERSION,
+                    HeaderValue::from_static(data::ApiVersion::V2.to_str()),
+                )
+                .header(
+                    http_client::header::LIBRARY_LANGUAGE,
+                    tel.application.language_name.clone(),
+                )
+                .header(
+                    http_client::header::LIBRARY_VERSION,
+                    tel.application.tracer_version.clone(),
+                );
         let req = http_client::add_instrumentation_session_headers(
             req,
             metadata
@@ -1381,211 +1388,10 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>
     }
 }
 
-/// How many dependencies/integrations/configs we keep in memory at most
-pub const MAX_ITEMS: usize = 5000;
-
-#[derive(Debug, Default, Clone, Copy)]
-pub enum TelemetryWorkerFlavor {
-    /// Send all telemetry messages including lifecycle events like app-started, heartbeats,
-    /// dependencies and configurations
-    #[default]
-    Full,
-    /// Only send telemetry data not tied to the lifecycle of the app like logs and metrics
-    MetricsLogs,
-}
-
-pub struct TelemetryWorkerBuilder {
-    pub host: Host,
-    pub application: Application,
-    pub runtime_id: Option<String>,
-    /// When provided, overrides `runtime_id`.
-    pub mutable_metadata: Option<MutableMetadataHandle>,
-    pub dependencies: store::Store<data::Dependency, data::DependencyKey>,
-    pub integrations: store::Store<data::Integration>,
-    pub configurations: store::Store<data::Configuration>,
-    pub endpoints: store::Store<data::Endpoint>,
-    pub native_deps: bool,
-    pub rust_shared_lib_deps: bool,
-    pub config: Config,
-    pub flavor: TelemetryWorkerFlavor,
-    pub install_signature: Option<data::InstallSignature>,
-}
-
-impl TelemetryWorkerBuilder {
-    /// Creates a new telemetry worker builder and infer host information automatically
-    pub fn new_fetch_host(
-        service_name: String,
-        language_name: String,
-        language_version: String,
-        tracer_version: String,
-    ) -> Self {
-        Self {
-            host: crate::build_host(),
-            ..Self::new(
-                String::new(),
-                service_name,
-                language_name,
-                language_version,
-                tracer_version,
-            )
-        }
-    }
-
-    /// Creates a new telemetry worker builder with the given hostname
-    pub fn new(
-        hostname: String,
-        service_name: String,
-        language_name: String,
-        language_version: String,
-        tracer_version: String,
-    ) -> Self {
-        Self {
-            host: Host {
-                hostname,
-                ..Default::default()
-            },
-            application: Application {
-                service_name,
-                language_name,
-                language_version,
-                tracer_version,
-                ..Default::default()
-            },
-            runtime_id: None,
-            mutable_metadata: None,
-            dependencies: store::Store::new(MAX_ITEMS),
-            integrations: store::Store::new(MAX_ITEMS),
-            configurations: store::Store::new(MAX_ITEMS),
-            endpoints: store::Store::new(10000),
-            native_deps: true,
-            rust_shared_lib_deps: false,
-            config: Config::default(),
-            flavor: TelemetryWorkerFlavor::default(),
-            install_signature: None,
-        }
-    }
-
-    /// Build the corresponding worker and its handle.
-    pub fn build_worker<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>(
-        self,
-        #[cfg(not(target_arch = "wasm32"))] tokio_runtime: Option<runtime::Handle>,
-    ) -> (TelemetryWorkerHandle<C>, TelemetryWorker<C>) {
-        let (tx, mailbox) = mpsc::channel(5000);
-        #[cfg(not(target_arch = "wasm32"))]
-        let shutdown = Arc::new(InnerTelemetryShutdown {
-            is_shutdown: Mutex::new(false),
-            condvar: Condvar::new(),
-        });
-        let contexts = MetricContexts::default();
-        let metric_ring = Arc::new(MetricRing::new());
-        let token = CancellationToken::new();
-        let config = self.config;
-        let telemetry_heartbeat_interval = config.telemetry_heartbeat_interval;
-        let telemetry_extended_heartbeat_interval = config.telemetry_extended_heartbeat_interval;
-        let capabilities = C::new_periodic();
-
-        let metrics_flush_interval =
-            telemetry_heartbeat_interval.min(MetricBuckets::METRICS_FLUSH_INTERVAL);
-
-        let mutable_metadata = self.mutable_metadata.unwrap_or_else(|| {
-            let mut metadata = MutableMetadata::default();
-            metadata.runtime_id = self
-                .runtime_id
-                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-            metadata.into()
-        });
-        let worker = TelemetryWorker {
-            flavor: self.flavor,
-            data: TelemetryWorkerData {
-                started: false,
-                dependencies: self.dependencies,
-                integrations: self.integrations,
-                configurations: self.configurations,
-                endpoints: self.endpoints,
-                endpoints_is_first: true,
-                products: data::Products::default(),
-                products_pending: HashSet::new(),
-                logs: store::QueueHashMap::default(),
-                metric_contexts: contexts.clone(),
-                metric_buckets: MetricBuckets::default(),
-                host: self.host,
-                app: self.application,
-                install_signature: self.install_signature,
-            },
-            config,
-            mailbox,
-            seq_id: AtomicU64::new(1),
-            mutable_metadata,
-            capabilities,
-            metrics_flush_interval,
-            deadlines: scheduler::Scheduler::new(vec![
-                (metrics_flush_interval, LifecycleAction::FlushMetricAggr),
-                (telemetry_heartbeat_interval, LifecycleAction::FlushData),
-                (
-                    telemetry_extended_heartbeat_interval,
-                    LifecycleAction::ExtendedHeartbeat,
-                ),
-            ]),
-            cancellation_token: token.clone(),
-            next_action: None,
-            stopped: false,
-            metric_ring: metric_ring.clone(),
-        };
-
-        (
-            TelemetryWorkerHandle {
-                sender: tx,
-                #[cfg(not(target_arch = "wasm32"))]
-                shutdown,
-                cancellation_token: token,
-                #[cfg(not(target_arch = "wasm32"))]
-                runtime: tokio_runtime,
-                contexts,
-                metric_ring,
-                _phantom: PhantomData,
-            },
-            worker,
-        )
-    }
-
-    /// Spawns a telemetry worker task in the current tokio runtime.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn spawn<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>(
-        self,
-    ) -> (TelemetryWorkerHandle<C>, JoinHandle<()>) {
-        let tokio_runtime = tokio::runtime::Handle::current();
-
-        let (worker_handle, worker) = self.build_worker::<C>(Some(tokio_runtime.clone()));
-
-        let join_handle = tokio_runtime.spawn(async move { worker.run_loop().await });
-
-        (worker_handle, join_handle)
-    }
-
-    /// Spawns a telemetry worker in a new thread and returns a handle to interact with it.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn run<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>(
-        self,
-    ) -> anyhow::Result<TelemetryWorkerHandle<C>> {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()?;
-        let (handle, worker) = self.build_worker::<C>(Some(runtime.handle().clone()));
-        let notify_shutdown = handle.shutdown.clone();
-        std::thread::spawn(move || {
-            runtime.block_on(worker.run_loop());
-            runtime.shutdown_background();
-            notify_shutdown.shutdown_finished();
-        });
-
-        Ok(handle)
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use crate::config::TelemetryEndpoint;
     use crate::data::Payload;
+    use crate::worker::TelemetryEndpoint;
     use crate::worker::http_client::header::{
         DD_PARENT_SESSION_ID, DD_ROOT_SESSION_ID, DD_SESSION_ID,
     };
@@ -2099,7 +1905,7 @@ mod tests {
         #[cfg_attr(miri, ignore)]
         #[test]
         fn fork_child_starts_a_new_sequence_without_resetting_the_parent() {
-            use crate::config::TelemetryEndpoint;
+            use crate::worker::TelemetryEndpoint;
             use httpmock::prelude::*;
             use libdd_common::mutable_metadata::InstrumentationSession;
             use libdd_shared_runtime::{BlockingRuntime, ForkSafeRuntime, SharedRuntime};
@@ -2623,8 +2429,8 @@ mod tests {
 
     mod fork_lifecycle {
         use super::super::*;
-        use crate::config::TelemetryEndpoint;
         use crate::data::{Configuration, ConfigurationOrigin};
+        use crate::worker::TelemetryEndpoint;
         use httpmock::prelude::*;
         use libdd_capabilities_impl::NativeCapabilities;
         use libdd_common::mutable_metadata::InstrumentationSession;

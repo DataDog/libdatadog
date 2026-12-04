@@ -14,7 +14,6 @@
 extern crate alloc;
 
 #[cfg(feature = "std")]
-pub mod config;
 pub mod data;
 #[cfg(feature = "std")]
 pub mod info;

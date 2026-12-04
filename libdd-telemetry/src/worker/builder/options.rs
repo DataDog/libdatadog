@@ -1,13 +1,18 @@
 // Copyright 2021-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+//! Options of a [`TelemetryWorkerBuilder`](super::TelemetryWorkerBuilder), handed over to the
+//! [`TelemetryWorker`](super::TelemetryWorker) when it is built.
+
+use super::{
+    DEFAULT_ENDPOINTS_MESSAGE_LIMIT, DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
+    DEFAULT_HEARTBEAT_INTERVAL, PROD_INTAKE_SUBDOMAIN, TelemetryEndpoint,
+};
 use http::{Uri, uri::PathAndQuery};
 use libdd_common::{Endpoint, parse_uri};
 use std::{borrow::Cow, time::Duration};
 
-pub const DEFAULT_DD_SITE: &str = "datadoghq.com";
-pub const PROD_INTAKE_SUBDOMAIN: &str = "instrumentation-telemetry-intake";
-
+const DEFAULT_DD_SITE: &str = "datadoghq.com";
 const DIRECT_TELEMETRY_URL_PATH: &str = "/api/v2/apmtelemetry";
 const AGENT_TELEMETRY_URL_PATH: &str = "/telemetry/proxy/api/v2/apmtelemetry";
 
@@ -17,71 +22,39 @@ const TRACE_SOCKET_PATH: &str = "/var/run/datadog/apm.socket";
 const DEFAULT_AGENT_HOST: &str = "localhost";
 const DEFAULT_AGENT_PORT: u16 = 8126;
 
-const DEFAULT_HEARTBEAT_INTERVAL: u64 = 60; // seconds
-const DEFAULT_HEARTBEAT_EXTENDED_INTERVAL: u64 =
-    DEFAULT_HEARTBEAT_INTERVAL * DEFAULT_HEARTBEAT_INTERVAL * 24;
-
-/// Partial endpoint configuration applied through [`Config::set_endpoint`].
-///
-/// A `None` (or, for `timeout_ms`, `0`) field leaves the corresponding endpoint
-/// value untouched, so the struct doubles as a patch. `use_system_resolver` is
-/// always applied.
-#[derive(Debug, Default)]
-pub struct TelemetryEndpoint {
-    pub url: Option<String>,
-    pub api_key: Option<String>,
-    pub timeout_ms: u64,
-    /// Sets X-Datadog-Test-Session-Token header on any request
-    pub test_token: Option<String>,
-    /// Use the system DNS resolver when building the HTTP client. If false, the default
-    /// in-process resolver is used.
-    pub use_system_resolver: bool,
-}
-
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub struct Config {
+/// Resolved worker options (internal state of the worker and its builder). Crate-internal: callers
+/// configure the worker through [`TelemetryWorkerBuilder`](crate::worker::TelemetryWorkerBuilder).
+#[derive(Clone, Debug)]
+pub(in crate::worker) struct WorkerOptions {
     /// Endpoint to send the data to
     /// This is private and should be interacted with through the set_endpoint function
     /// to ensure the url path is properly set
-    pub(crate) endpoint: Option<Endpoint>,
+    pub(in crate::worker) endpoint: Option<Endpoint>,
     /// Enables debug logging
-    pub telemetry_debug_logging_enabled: bool,
-    pub telemetry_heartbeat_interval: Duration,
-    pub telemetry_extended_heartbeat_interval: Duration,
-    pub direct_submission_enabled: bool,
+    pub(in crate::worker) telemetry_debug_logging_enabled: bool,
+    pub(in crate::worker) telemetry_heartbeat_interval: Duration,
+    pub(in crate::worker) telemetry_extended_heartbeat_interval: Duration,
+    pub(in crate::worker) direct_submission_enabled: bool,
     /// Prevents LifecycleAction::Stop from terminating the worker (except if the WorkerHandle is
     /// dropped)
-    pub restartable: bool,
+    pub(in crate::worker) restartable: bool,
 
-    pub debug_enabled: bool,
+    pub(in crate::worker) debug_enabled: bool,
 
-    #[serde(default)]
-    pub session_id: Option<String>,
-    #[serde(default)]
-    pub parent_session_id: Option<String>,
-    #[serde(default)]
-    pub root_session_id: Option<String>,
+    pub(in crate::worker) session_id: Option<String>,
+    pub(in crate::worker) parent_session_id: Option<String>,
+    pub(in crate::worker) root_session_id: Option<String>,
 
     /// Whether to emit the `app-started`/`app-closing` lifecycle payloads.
     /// Forked processes may not be required to emit these. A worker reset after fork
     /// (`Worker::reset` in the child) turns this off, so a worker kept across fork
     /// emits neither event in the child.
-    #[serde(default = "default_true")]
-    pub emit_app_lifecycle: bool,
+    pub(in crate::worker) emit_app_lifecycle: bool,
 
     /// Maximum number of endpoints serialized into one payload
     /// (`DD_API_SECURITY_ENDPOINT_COLLECTION_MESSAGE_LIMIT` in the tracers).
     /// Endpoints sending is batched per heartbeat interval.
-    #[serde(default = "default_endpoints_message_limit")]
-    pub endpoints_message_limit: u32,
-}
-
-fn default_true() -> bool {
-    true
-}
-
-fn default_endpoints_message_limit() -> u32 {
-    300
+    pub(in crate::worker) endpoints_message_limit: u32,
 }
 
 fn endpoint_with_telemetry_path(
@@ -107,73 +80,40 @@ fn endpoint_with_telemetry_path(
     Ok(endpoint)
 }
 
-/// Explicit settings used to derive a [`Config`] through [`Config::from_settings`].
+/// Inputs used to auto-detect the agent endpoint, set through the
+/// [`TelemetryWorkerBuilder`](crate::worker::TelemetryWorkerBuilder) setters.
 ///
 /// This crate never reads the process environment: callers fill in these fields
 /// (for instance from their own configuration or environment variables).
-/// `agent_uds_socket_found` can be filled with [`Settings::detect_agent_uds_socket`].
-#[derive(Debug)]
-pub struct Settings {
-    pub agent_host: Option<String>,
-    pub trace_agent_port: Option<u16>,
-    pub trace_agent_url: Option<String>,
-    pub trace_pipe_name: Option<String>,
-    pub direct_submission_enabled: bool,
-    pub api_key: Option<String>,
-    pub site: Option<String>,
-    pub telemetry_dd_url: Option<String>,
-    pub telemetry_heartbeat_interval: Duration,
-    pub telemetry_extended_heartbeat_interval: Duration,
-    pub endpoints_message_limit: u32,
-    pub shared_lib_debug: bool,
-
+#[derive(Debug, Default, Clone)]
+pub(in crate::worker) struct AgentSettings {
+    pub(in crate::worker) agent_host: Option<String>,
+    pub(in crate::worker) trace_agent_port: Option<u16>,
+    pub(in crate::worker) trace_agent_url: Option<String>,
+    pub(in crate::worker) trace_pipe_name: Option<String>,
+    pub(in crate::worker) api_key: Option<String>,
+    pub(in crate::worker) site: Option<String>,
+    pub(in crate::worker) telemetry_dd_url: Option<String>,
     // Filesystem check
-    pub agent_uds_socket_found: bool,
+    pub(in crate::worker) agent_uds_socket_found: bool,
 }
 
-impl Settings {
-    /// Checks on the filesystem whether the agent's default Unix socket exists.
-    /// Always `false` on non-Unix platforms.
-    pub fn detect_agent_uds_socket() -> bool {
-        #[cfg(unix)]
-        return std::fs::metadata(TRACE_SOCKET_PATH).is_ok();
-        #[cfg(not(unix))]
-        return false;
-    }
+/// Checks on the filesystem whether the agent's default Unix socket exists.
+/// Always `false` on non-Unix platforms.
+pub(in crate::worker) fn detect_agent_uds_socket() -> bool {
+    #[cfg(unix)]
+    return std::fs::metadata(TRACE_SOCKET_PATH).is_ok();
+    #[cfg(not(unix))]
+    return false;
 }
 
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            agent_host: None,
-            trace_agent_port: None,
-            trace_agent_url: None,
-            trace_pipe_name: None,
-            direct_submission_enabled: false,
-            api_key: None,
-            site: None,
-            telemetry_dd_url: None,
-            telemetry_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL),
-            telemetry_extended_heartbeat_interval: Duration::from_secs(
-                DEFAULT_HEARTBEAT_EXTENDED_INTERVAL,
-            ),
-            endpoints_message_limit: default_endpoints_message_limit(),
-            shared_lib_debug: false,
-
-            agent_uds_socket_found: false,
-        }
-    }
-}
-
-impl Default for Config {
+impl Default for WorkerOptions {
     fn default() -> Self {
         Self {
             endpoint: None,
             telemetry_debug_logging_enabled: false,
-            telemetry_heartbeat_interval: Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL),
-            telemetry_extended_heartbeat_interval: Duration::from_secs(
-                DEFAULT_HEARTBEAT_EXTENDED_INTERVAL,
-            ),
+            telemetry_heartbeat_interval: DEFAULT_HEARTBEAT_INTERVAL,
+            telemetry_extended_heartbeat_interval: DEFAULT_EXTENDED_HEARTBEAT_INTERVAL,
             direct_submission_enabled: false,
             restartable: false,
             debug_enabled: false,
@@ -181,28 +121,15 @@ impl Default for Config {
             parent_session_id: None,
             root_session_id: None,
             emit_app_lifecycle: true,
-            endpoints_message_limit: default_endpoints_message_limit(),
+            endpoints_message_limit: DEFAULT_ENDPOINTS_MESSAGE_LIMIT,
         }
     }
 }
 
-impl Config {
-    /// Config targeting the default local agent: the APM Unix socket if it
-    /// exists, otherwise `http://localhost:8126`.
-    ///
-    /// Unlike [`Config::default`], the endpoint is already set. This never
-    /// reads environment variables; its only side effect is one filesystem
-    /// probe for the agent socket ([`Settings::detect_agent_uds_socket`]).
-    pub fn with_default_agent() -> Self {
-        Self::from_settings(&Settings {
-            agent_uds_socket_found: Settings::detect_agent_uds_socket(),
-            ..Default::default()
-        })
-    }
-
+impl WorkerOptions {
     // Implemented following
     // https://github.com/DataDog/architecture/blob/master/rfcs/apm/integrations/trace-autodetect-agent-config/rfc.md
-    fn trace_agent_url_from_setting(settings: &Settings) -> String {
+    fn trace_agent_url_from_setting(settings: &AgentSettings) -> String {
         None.or_else(|| {
             settings
                 .trace_agent_url
@@ -242,20 +169,23 @@ impl Config {
         .unwrap_or_else(|| format!("http://{DEFAULT_AGENT_HOST}:{DEFAULT_AGENT_PORT}"))
     }
 
-    fn api_key_from_settings(settings: &Settings) -> Option<Cow<'static, str>> {
-        if !settings.direct_submission_enabled {
+    fn api_key_from_settings(
+        settings: &AgentSettings,
+        direct_submission_enabled: bool,
+    ) -> Option<Cow<'static, str>> {
+        if !direct_submission_enabled {
             return None;
         }
         settings.api_key.clone().map(Cow::Owned)
     }
 
-    pub fn endpoint(&self) -> Option<&Endpoint> {
+    pub(in crate::worker) fn endpoint(&self) -> Option<&Endpoint> {
         self.endpoint.as_ref()
     }
 
     /// Rewrites the endpoint path to the telemetry path appropriate for the
     /// current scheme, API key and direct-submission setting. Called by
-    /// [`Config::set_endpoint`] after the endpoint fields have been updated.
+    /// [`WorkerOptions::set_endpoint`] after the endpoint fields have been updated.
     fn apply_telemetry_path(&mut self, direct_submission_enabled: bool) -> anyhow::Result<()> {
         if let Some(endpoint) = &self.endpoint {
             // Rewrite a copy so a failure leaves `self.endpoint` intact.
@@ -270,9 +200,12 @@ impl Config {
     /// Applies a [`TelemetryEndpoint`] patch to the endpoint, then rewrites the
     /// path to the telemetry path appropriate for the resulting scheme and API
     /// key. This accepts original, human-facing URL strings; callers that
-    /// already hold a parsed [`Uri`] must use [`Config::set_endpoint_uri`] to
+    /// already hold a parsed [`Uri`] must use [`WorkerOptions::set_endpoint_uri`] to
     /// avoid re-parsing encoded `file`, `unix`, or `windows` URIs.
-    pub fn set_endpoint(&mut self, endpoint: TelemetryEndpoint) -> anyhow::Result<()> {
+    pub(in crate::worker) fn set_endpoint(
+        &mut self,
+        endpoint: TelemetryEndpoint,
+    ) -> anyhow::Result<()> {
         // Parse the URL before touching `self.endpoint` so a parse error leaves
         // the existing endpoint untouched.
         let url = endpoint.url.as_deref().map(parse_uri).transpose()?;
@@ -305,25 +238,30 @@ impl Config {
     /// [`TelemetryEndpoint`]. It is intended for integrations that already hold
     /// a parsed URI and therefore must not pass its string representation back
     /// through [`parse_uri`]. Other endpoint properties remain unchanged.
-    pub fn set_endpoint_uri(&mut self, uri: Uri) -> anyhow::Result<()> {
+    pub(in crate::worker) fn set_endpoint_uri(&mut self, uri: Uri) -> anyhow::Result<()> {
         self.endpoint.get_or_insert_with(Endpoint::default).url = uri;
         self.apply_telemetry_path(self.direct_submission_enabled)
     }
 
     /// Sets (or, with `None`, clears) the `X-Datadog-Test-Session-Token` header
-    /// sent with requests. Unlike [`Config::set_endpoint`], `None` clears the
+    /// sent with requests. Unlike [`WorkerOptions::set_endpoint`], `None` clears the
     /// token rather than leaving it unchanged, and an absent endpoint is left
     /// absent (no default is inserted).
-    pub fn set_endpoint_test_token<T: Into<Cow<'static, str>>>(&mut self, test_token: Option<T>) {
+    pub(in crate::worker) fn set_endpoint_test_token<T: Into<Cow<'static, str>>>(
+        &mut self,
+        test_token: Option<T>,
+    ) {
         if let Some(endpoint) = &mut self.endpoint {
             endpoint.test_token = test_token.map(|token| token.into());
         }
     }
 
-    pub fn from_settings(settings: &Settings) -> Self {
-        let api_key = Self::api_key_from_settings(settings);
+    /// Sets the endpoint from agent auto-detection (or the intake, when direct submission
+    /// is enabled and an API key is available). Replaces any previous endpoint.
+    pub(in crate::worker) fn resolve_agent_endpoint(&mut self, settings: &AgentSettings) {
+        let api_key = Self::api_key_from_settings(settings, self.direct_submission_enabled);
 
-        let url = if settings.direct_submission_enabled && settings.api_key.is_some() {
+        let url = if self.direct_submission_enabled && settings.api_key.is_some() {
             if let Some(ref telemetry_dd_url) = settings.telemetry_dd_url {
                 telemetry_dd_url.clone()
             } else {
@@ -334,56 +272,47 @@ impl Config {
             Self::trace_agent_url_from_setting(settings)
         };
 
-        let mut this = Self {
-            endpoint: None,
-            telemetry_debug_logging_enabled: settings.shared_lib_debug,
-            telemetry_heartbeat_interval: settings.telemetry_heartbeat_interval,
-            telemetry_extended_heartbeat_interval: settings.telemetry_extended_heartbeat_interval,
-            direct_submission_enabled: settings.direct_submission_enabled,
-            restartable: false,
-            debug_enabled: false,
-            session_id: None,
-            parent_session_id: None,
-            root_session_id: None,
-            emit_app_lifecycle: true,
-            endpoints_message_limit: settings.endpoints_message_limit,
-        };
-
-        _ = this.set_endpoint(TelemetryEndpoint {
+        self.endpoint = None;
+        _ = self.set_endpoint(TelemetryEndpoint {
             url: Some(url),
             api_key: api_key.map(Cow::into_owned),
             ..Default::default()
         });
-        this
     }
 
     /// Sets the interval between heartbeats.
-    pub fn set_heartbeat_interval(&mut self, interval: Duration) -> &mut Self {
+    pub(in crate::worker) fn set_heartbeat_interval(&mut self, interval: Duration) -> &mut Self {
         self.telemetry_heartbeat_interval = interval;
         self
     }
 
     /// Sets the interval between extended heartbeats.
-    pub fn set_extended_heartbeat_interval(&mut self, interval: Duration) -> &mut Self {
+    pub(in crate::worker) fn set_extended_heartbeat_interval(
+        &mut self,
+        interval: Duration,
+    ) -> &mut Self {
         self.telemetry_extended_heartbeat_interval = interval;
         self
     }
 
     /// Sets the maximum number of endpoints serialized into one payload.
-    pub fn set_endpoints_message_limit(&mut self, limit: u32) -> &mut Self {
+    pub(in crate::worker) fn set_endpoints_message_limit(&mut self, limit: u32) -> &mut Self {
         self.endpoints_message_limit = limit;
         self
     }
 
     /// Enables or disables the telemetry debug logging.
-    pub fn set_debug_logging_enabled(&mut self, enabled: bool) -> &mut Self {
+    pub(in crate::worker) fn set_debug_logging_enabled(&mut self, enabled: bool) -> &mut Self {
         self.telemetry_debug_logging_enabled = enabled;
         self
     }
 
     /// Enables or disables direct submission to the intake. The endpoint path is
     /// rewritten accordingly.
-    pub fn set_direct_submission_enabled(&mut self, enabled: bool) -> anyhow::Result<()> {
+    pub(in crate::worker) fn set_direct_submission_enabled(
+        &mut self,
+        enabled: bool,
+    ) -> anyhow::Result<()> {
         self.apply_telemetry_path(enabled)?;
         self.direct_submission_enabled = enabled;
         Ok(())
@@ -401,16 +330,9 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn with_default_agent_sets_endpoint() {
-        let cfg = Config::with_default_agent();
-        assert!(cfg.endpoint().is_some());
-        assert!(!cfg.direct_submission_enabled);
-    }
-
     /// Test helper mirroring the old `set_host_from_url`: set only the URL and
     /// let `set_endpoint` resolve the telemetry path.
-    fn set_host_from_url(cfg: &mut Config, host_url: &str) -> anyhow::Result<()> {
+    fn set_host_from_url(cfg: &mut WorkerOptions, host_url: &str) -> anyhow::Result<()> {
         cfg.set_endpoint(TelemetryEndpoint {
             url: Some(host_url.to_owned()),
             ..Default::default()
@@ -430,7 +352,7 @@ mod tests {
             ),
         ];
         for (trace_agent_url, expected) in cases {
-            let settings = Settings {
+            let settings = AgentSettings {
                 trace_agent_url: Some(trace_agent_url.to_owned()),
                 agent_host: Some("example.org".to_owned()),
                 trace_agent_port: Some(1),
@@ -438,7 +360,8 @@ mod tests {
                 agent_uds_socket_found: true,
                 ..Default::default()
             };
-            let cfg = Config::from_settings(&settings);
+            let mut cfg = WorkerOptions::default();
+            cfg.resolve_agent_endpoint(&settings);
             assert_eq!(cfg.endpoint.unwrap().url.to_string(), expected);
         }
     }
@@ -463,7 +386,7 @@ mod tests {
             ),
         ];
         for (agent_host, trace_agent_port, expected) in cases {
-            let settings = Settings {
+            let settings = AgentSettings {
                 trace_agent_url: None,
                 agent_host: agent_host.map(ToString::to_string),
                 trace_agent_port,
@@ -471,7 +394,8 @@ mod tests {
                 agent_uds_socket_found: true,
                 ..Default::default()
             };
-            let cfg = Config::from_settings(&settings);
+            let mut cfg = WorkerOptions::default();
+            cfg.resolve_agent_endpoint(&settings);
             assert_eq!(cfg.endpoint.unwrap().url.to_string(), expected);
         }
     }
@@ -479,7 +403,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_agent_host_detection_socket_found() {
-        let settings = Settings {
+        let settings = AgentSettings {
             trace_agent_url: None,
             agent_host: None,
             trace_agent_port: None,
@@ -487,7 +411,8 @@ mod tests {
             agent_uds_socket_found: true,
             ..Default::default()
         };
-        let cfg = Config::from_settings(&settings);
+        let mut cfg = WorkerOptions::default();
+        cfg.resolve_agent_endpoint(&settings);
         assert_eq!(
             cfg.endpoint.unwrap().url.to_string(),
             "unix://2f7661722f72756e2f64617461646f672f61706d2e736f636b6574/telemetry/proxy/api/v2/apmtelemetry"
@@ -496,7 +421,7 @@ mod tests {
 
     #[test]
     fn test_agent_host_detection_fallback() {
-        let settings = Settings {
+        let settings = AgentSettings {
             trace_agent_url: None,
             agent_host: None,
             trace_agent_port: None,
@@ -505,7 +430,8 @@ mod tests {
             ..Default::default()
         };
 
-        let cfg = Config::from_settings(&settings);
+        let mut cfg = WorkerOptions::default();
+        cfg.resolve_agent_endpoint(&settings);
         assert_eq!(
             cfg.endpoint.unwrap().url.to_string(),
             "http://localhost:8126/telemetry/proxy/api/v2/apmtelemetry"
@@ -514,7 +440,7 @@ mod tests {
 
     #[test]
     fn test_config_set_url() {
-        let mut cfg = Config::default();
+        let mut cfg = WorkerOptions::default();
 
         set_host_from_url(&mut cfg, "http://example.com/any_path_will_be_ignored").unwrap();
 
@@ -537,7 +463,7 @@ mod tests {
         ];
 
         for (input, expected) in cases {
-            let mut cfg = Config::default();
+            let mut cfg = WorkerOptions::default();
             set_host_from_url(&mut cfg, input).unwrap();
 
             assert_eq!(
@@ -559,7 +485,7 @@ mod tests {
 
     #[test]
     fn test_config_set_parsed_file_uri_does_not_reencode_path() {
-        let mut cfg = Config::default();
+        let mut cfg = WorkerOptions::default();
         let uri = libdd_common::parse_uri("file:///absolute/path").unwrap();
 
         cfg.set_endpoint_uri(uri).unwrap();
@@ -574,7 +500,7 @@ mod tests {
     #[test]
     #[cfg(unix)]
     fn test_config_set_url_unix_socket() {
-        let mut cfg = Config::default();
+        let mut cfg = WorkerOptions::default();
 
         set_host_from_url(&mut cfg, "unix:///compatiliby/path").unwrap();
         assert_eq!(
@@ -591,7 +517,7 @@ mod tests {
 
     #[test]
     fn test_config_set_url_windows_pipe() {
-        let mut cfg = Config::default();
+        let mut cfg = WorkerOptions::default();
 
         set_host_from_url(&mut cfg, "windows:C:\\system32\\foo").unwrap();
         assert_eq!(
@@ -607,35 +533,10 @@ mod tests {
     }
 
     #[test]
-    fn test_from_settings_propagates_extended_heartbeat_interval() {
-        use std::time::Duration;
-
-        let custom_interval = Duration::from_secs(120);
-        let settings = Settings {
-            telemetry_extended_heartbeat_interval: custom_interval,
-            ..Default::default()
-        };
-        let cfg = Config::from_settings(&settings);
-        assert_eq!(cfg.telemetry_extended_heartbeat_interval, custom_interval);
-    }
-
-    #[test]
-    fn test_from_settings_default_extended_heartbeat_interval() {
-        use std::time::Duration;
-
-        let settings = Settings::default();
-        let cfg = Config::from_settings(&settings);
-        assert_eq!(
-            cfg.telemetry_extended_heartbeat_interval,
-            Duration::from_secs(DEFAULT_HEARTBEAT_EXTENDED_INTERVAL)
-        );
-    }
-
-    #[test]
     fn test_setters() {
         use std::time::Duration;
 
-        let mut cfg = Config::default();
+        let mut cfg = WorkerOptions::default();
         cfg.set_heartbeat_interval(Duration::from_secs(1))
             .set_extended_heartbeat_interval(Duration::from_secs(2))
             .set_endpoints_message_limit(3)
@@ -651,7 +552,7 @@ mod tests {
 
     #[test]
     fn test_set_direct_submission_enabled_rewrites_path() {
-        let mut cfg = Config::default();
+        let mut cfg = WorkerOptions::default();
         cfg.set_endpoint(TelemetryEndpoint {
             url: Some("https://example.org".to_owned()),
             api_key: Some("key".to_owned()),

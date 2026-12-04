@@ -15,7 +15,7 @@ mod macros {
         telemetry_builder: &mut TelemetryWorkerBuilder,
         param: ffi::CharSlice,
     ) -> ffi::MaybeError {
-        telemetry_builder.application.service_version =
+        telemetry_builder.set_service_version(
             match (|s: ffi::CharSlice| -> Result<_, String> {
                 Ok(Some(s.to_utf8_lossy().into_owned()))
             })(param)
@@ -26,7 +26,8 @@ mod macros {
                         ({ std::fmt::format(format_args!("{0:?}", e)) }),
                     ));
                 }
-            };
+            },
+        );
         ffi::MaybeError::None
     }
     #[unsafe(no_mangle)]
@@ -34,17 +35,19 @@ mod macros {
         telemetry_builder: &mut TelemetryWorkerBuilder,
         param: ffi::CharSlice,
     ) -> ffi::MaybeError {
-        telemetry_builder.application.env = match (|s: ffi::CharSlice| -> Result<_, String> {
-            Ok(Some(s.to_utf8_lossy().into_owned()))
-        })(param)
-        {
-            Ok(o) => o,
-            Err(e) => {
-                return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                    ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                ));
-            }
-        };
+        telemetry_builder.set_env(
+            match (|s: ffi::CharSlice| -> Result<_, String> {
+                Ok(Some(s.to_utf8_lossy().into_owned()))
+            })(param)
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                        ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                    ));
+                }
+            },
+        );
         ffi::MaybeError::None
     }
     #[unsafe(no_mangle)]
@@ -52,7 +55,7 @@ mod macros {
         telemetry_builder: &mut TelemetryWorkerBuilder,
         param: ffi::CharSlice,
     ) -> ffi::MaybeError {
-        telemetry_builder.application.runtime_name =
+        telemetry_builder.set_runtime_name(
             match (|s: ffi::CharSlice| -> Result<_, String> {
                 Ok(Some(s.to_utf8_lossy().into_owned()))
             })(param)
@@ -63,7 +66,8 @@ mod macros {
                         ({ std::fmt::format(format_args!("{0:?}", e)) }),
                     ));
                 }
-            };
+            },
+        );
         ffi::MaybeError::None
     }
     #[unsafe(no_mangle)]
@@ -71,7 +75,7 @@ mod macros {
         telemetry_builder: &mut TelemetryWorkerBuilder,
         param: ffi::CharSlice,
     ) -> ffi::MaybeError {
-        telemetry_builder.application.runtime_version =
+        telemetry_builder.set_runtime_version(
             match (|s: ffi::CharSlice| -> Result<_, String> {
                 Ok(Some(s.to_utf8_lossy().into_owned()))
             })(param)
@@ -82,7 +86,8 @@ mod macros {
                         ({ std::fmt::format(format_args!("{0:?}", e)) }),
                     ));
                 }
-            };
+            },
+        );
         ffi::MaybeError::None
     }
     #[unsafe(no_mangle)]
@@ -90,7 +95,7 @@ mod macros {
         telemetry_builder: &mut TelemetryWorkerBuilder,
         param: ffi::CharSlice,
     ) -> ffi::MaybeError {
-        telemetry_builder.application.runtime_patches =
+        telemetry_builder.set_runtime_patches(
             match (|s: ffi::CharSlice| -> Result<_, String> {
                 Ok(Some(s.to_utf8_lossy().into_owned()))
             })(param)
@@ -101,7 +106,8 @@ mod macros {
                         ({ std::fmt::format(format_args!("{0:?}", e)) }),
                     ));
                 }
-            };
+            },
+        );
         ffi::MaybeError::None
     }
     #[unsafe(no_mangle)]
@@ -109,133 +115,7 @@ mod macros {
         telemetry_builder: &mut TelemetryWorkerBuilder,
         param: ffi::CharSlice,
     ) -> ffi::MaybeError {
-        telemetry_builder.host.container_id = match (|s: ffi::CharSlice| -> Result<_, String> {
-            Ok(Some(s.to_utf8_lossy().into_owned()))
-        })(param)
-        {
-            Ok(o) => o,
-            Err(e) => {
-                return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                    ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                ));
-            }
-        };
-        ffi::MaybeError::None
-    }
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_host_os(
-        telemetry_builder: &mut TelemetryWorkerBuilder,
-        param: ffi::CharSlice,
-    ) -> ffi::MaybeError {
-        telemetry_builder.host.os = match (|s: ffi::CharSlice| -> Result<_, String> {
-            Ok(Some(s.to_utf8_lossy().into_owned()))
-        })(param)
-        {
-            Ok(o) => o,
-            Err(e) => {
-                return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                    ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                ));
-            }
-        };
-        ffi::MaybeError::None
-    }
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_host_kernel_name(
-        telemetry_builder: &mut TelemetryWorkerBuilder,
-        param: ffi::CharSlice,
-    ) -> ffi::MaybeError {
-        telemetry_builder.host.kernel_name = match (|s: ffi::CharSlice| -> Result<_, String> {
-            Ok(Some(s.to_utf8_lossy().into_owned()))
-        })(param)
-        {
-            Ok(o) => o,
-            Err(e) => {
-                return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                    ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                ));
-            }
-        };
-        ffi::MaybeError::None
-    }
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_host_kernel_release(
-        telemetry_builder: &mut TelemetryWorkerBuilder,
-        param: ffi::CharSlice,
-    ) -> ffi::MaybeError {
-        telemetry_builder.host.kernel_release = match (|s: ffi::CharSlice| -> Result<_, String> {
-            Ok(Some(s.to_utf8_lossy().into_owned()))
-        })(param)
-        {
-            Ok(o) => o,
-            Err(e) => {
-                return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                    ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                ));
-            }
-        };
-        ffi::MaybeError::None
-    }
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_host_kernel_version(
-        telemetry_builder: &mut TelemetryWorkerBuilder,
-        param: ffi::CharSlice,
-    ) -> ffi::MaybeError {
-        telemetry_builder.host.kernel_version = match (|s: ffi::CharSlice| -> Result<_, String> {
-            Ok(Some(s.to_utf8_lossy().into_owned()))
-        })(param)
-        {
-            Ok(o) => o,
-            Err(e) => {
-                return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                    ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                ));
-            }
-        };
-        ffi::MaybeError::None
-    }
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_runtime_id(
-        telemetry_builder: &mut TelemetryWorkerBuilder,
-        param: ffi::CharSlice,
-    ) -> ffi::MaybeError {
-        telemetry_builder.runtime_id = match (|s: ffi::CharSlice| -> Result<_, String> {
-            Ok(Some(s.to_utf8_lossy().into_owned()))
-        })(param)
-        {
-            Ok(o) => o,
-            Err(e) => {
-                return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                    ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                ));
-            }
-        };
-        ffi::MaybeError::None
-    }
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_session_id(
-        telemetry_builder: &mut TelemetryWorkerBuilder,
-        param: ffi::CharSlice,
-    ) -> ffi::MaybeError {
-        telemetry_builder.config.session_id = match (|s: ffi::CharSlice| -> Result<_, String> {
-            Ok(Some(s.to_utf8_lossy().into_owned()))
-        })(param)
-        {
-            Ok(o) => o,
-            Err(e) => {
-                return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                    ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                ));
-            }
-        };
-        ffi::MaybeError::None
-    }
-    #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_parent_session_id(
-        telemetry_builder: &mut TelemetryWorkerBuilder,
-        param: ffi::CharSlice,
-    ) -> ffi::MaybeError {
-        telemetry_builder.config.parent_session_id =
+        telemetry_builder.set_container_id(
             match (|s: ffi::CharSlice| -> Result<_, String> {
                 Ok(Some(s.to_utf8_lossy().into_owned()))
             })(param)
@@ -246,15 +126,136 @@ mod macros {
                         ({ std::fmt::format(format_args!("{0:?}", e)) }),
                     ));
                 }
-            };
+            },
+        );
         ffi::MaybeError::None
     }
     #[unsafe(no_mangle)]
-    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_root_session_id(
+    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_host_os(
         telemetry_builder: &mut TelemetryWorkerBuilder,
         param: ffi::CharSlice,
     ) -> ffi::MaybeError {
-        telemetry_builder.config.root_session_id = match (|s: ffi::CharSlice| -> Result<_, String> {
+        telemetry_builder.set_os(
+            match (|s: ffi::CharSlice| -> Result<_, String> {
+                Ok(Some(s.to_utf8_lossy().into_owned()))
+            })(param)
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                        ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                    ));
+                }
+            },
+        );
+        ffi::MaybeError::None
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_host_kernel_name(
+        telemetry_builder: &mut TelemetryWorkerBuilder,
+        param: ffi::CharSlice,
+    ) -> ffi::MaybeError {
+        telemetry_builder.set_kernel_name(
+            match (|s: ffi::CharSlice| -> Result<_, String> {
+                Ok(Some(s.to_utf8_lossy().into_owned()))
+            })(param)
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                        ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                    ));
+                }
+            },
+        );
+        ffi::MaybeError::None
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_host_kernel_release(
+        telemetry_builder: &mut TelemetryWorkerBuilder,
+        param: ffi::CharSlice,
+    ) -> ffi::MaybeError {
+        telemetry_builder.set_kernel_release(
+            match (|s: ffi::CharSlice| -> Result<_, String> {
+                Ok(Some(s.to_utf8_lossy().into_owned()))
+            })(param)
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                        ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                    ));
+                }
+            },
+        );
+        ffi::MaybeError::None
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_host_kernel_version(
+        telemetry_builder: &mut TelemetryWorkerBuilder,
+        param: ffi::CharSlice,
+    ) -> ffi::MaybeError {
+        telemetry_builder.set_kernel_version(
+            match (|s: ffi::CharSlice| -> Result<_, String> {
+                Ok(Some(s.to_utf8_lossy().into_owned()))
+            })(param)
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                        ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                    ));
+                }
+            },
+        );
+        ffi::MaybeError::None
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_runtime_id(
+        telemetry_builder: &mut TelemetryWorkerBuilder,
+        param: ffi::CharSlice,
+    ) -> ffi::MaybeError {
+        telemetry_builder.set_runtime_id(
+            match (|s: ffi::CharSlice| -> Result<_, String> {
+                Ok(Some(s.to_utf8_lossy().into_owned()))
+            })(param)
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                        ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                    ));
+                }
+            },
+        );
+        ffi::MaybeError::None
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_session_id(
+        telemetry_builder: &mut TelemetryWorkerBuilder,
+        param: ffi::CharSlice,
+    ) -> ffi::MaybeError {
+        telemetry_builder.set_session_id(
+            match (|s: ffi::CharSlice| -> Result<_, String> {
+                Ok(Some(s.to_utf8_lossy().into_owned()))
+            })(param)
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                        ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                    ));
+                }
+            },
+        );
+        ffi::MaybeError::None
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_parent_session_id(
+        telemetry_builder: &mut TelemetryWorkerBuilder,
+        param: ffi::CharSlice,
+    ) -> ffi::MaybeError {
+        telemetry_builder.set_parent_session_id(match (|s: ffi::CharSlice| -> Result<_, String> {
             Ok(Some(s.to_utf8_lossy().into_owned()))
         })(param)
         {
@@ -264,7 +265,27 @@ mod macros {
                     ({ std::fmt::format(format_args!("{0:?}", e)) }),
                 ));
             }
-        };
+        });
+        ffi::MaybeError::None
+    }
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ddog_telemetry_builder_with_str_root_session_id(
+        telemetry_builder: &mut TelemetryWorkerBuilder,
+        param: ffi::CharSlice,
+    ) -> ffi::MaybeError {
+        telemetry_builder.set_root_session_id(
+            match (|s: ffi::CharSlice| -> Result<_, String> {
+                Ok(Some(s.to_utf8_lossy().into_owned()))
+            })(param)
+            {
+                Ok(o) => o,
+                Err(e) => {
+                    return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                        ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                    ));
+                }
+            },
+        );
         ffi::MaybeError::None
     }
     #[repr(C)]
@@ -328,7 +349,7 @@ mod macros {
         use TelemetryWorkerBuilderStrProperty::*;
         match property {
             ApplicationServiceVersion => {
-                telemetry_builder.application.service_version =
+                telemetry_builder.set_service_version(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -339,10 +360,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             ApplicationEnv => {
-                telemetry_builder.application.env =
+                telemetry_builder.set_env(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -353,10 +375,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             ApplicationRuntimeName => {
-                telemetry_builder.application.runtime_name =
+                telemetry_builder.set_runtime_name(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -367,10 +390,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             ApplicationRuntimeVersion => {
-                telemetry_builder.application.runtime_version =
+                telemetry_builder.set_runtime_version(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -381,10 +405,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             ApplicationRuntimePatches => {
-                telemetry_builder.application.runtime_patches =
+                telemetry_builder.set_runtime_patches(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -395,10 +420,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             HostContainerId => {
-                telemetry_builder.host.container_id =
+                telemetry_builder.set_container_id(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -409,23 +435,26 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             HostOs => {
-                telemetry_builder.host.os = match (|s: ffi::CharSlice| -> Result<_, String> {
-                    Ok(Some(s.to_utf8_lossy().into_owned()))
-                })(param)
-                {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                            ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                        ));
-                    }
-                };
+                telemetry_builder.set_os(
+                    match (|s: ffi::CharSlice| -> Result<_, String> {
+                        Ok(Some(s.to_utf8_lossy().into_owned()))
+                    })(param)
+                    {
+                        Ok(o) => o,
+                        Err(e) => {
+                            return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                                ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                            ));
+                        }
+                    },
+                );
             }
             HostKernelName => {
-                telemetry_builder.host.kernel_name =
+                telemetry_builder.set_kernel_name(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -436,10 +465,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             HostKernelRelease => {
-                telemetry_builder.host.kernel_release =
+                telemetry_builder.set_kernel_release(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -450,10 +480,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             HostKernelVersion => {
-                telemetry_builder.host.kernel_version =
+                telemetry_builder.set_kernel_version(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -464,10 +495,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             RuntimeId => {
-                telemetry_builder.runtime_id = match (|s: ffi::CharSlice| -> Result<_, String> {
+                telemetry_builder.set_runtime_id(match (|s: ffi::CharSlice| -> Result<_, String> {
                     Ok(Some(s.to_utf8_lossy().into_owned()))
                 })(param)
                 {
@@ -477,24 +509,23 @@ mod macros {
                             ({ std::fmt::format(format_args!("{0:?}", e)) }),
                         ));
                     }
-                };
+                });
             }
             SessionId => {
-                telemetry_builder.config.session_id =
-                    match (|s: ffi::CharSlice| -> Result<_, String> {
-                        Ok(Some(s.to_utf8_lossy().into_owned()))
-                    })(param)
-                    {
-                        Ok(o) => o,
-                        Err(e) => {
-                            return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                                ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                            ));
-                        }
-                    };
+                telemetry_builder.set_session_id(match (|s: ffi::CharSlice| -> Result<_, String> {
+                    Ok(Some(s.to_utf8_lossy().into_owned()))
+                })(param)
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                            ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                        ));
+                    }
+                });
             }
             ParentSessionId => {
-                telemetry_builder.config.parent_session_id =
+                telemetry_builder.set_parent_session_id(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -505,10 +536,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             RootSessionId => {
-                telemetry_builder.config.root_session_id =
+                telemetry_builder.set_root_session_id(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -519,7 +551,8 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
         }
         ffi::MaybeError::None
@@ -574,7 +607,7 @@ mod macros {
         };
         match property {
             "application.service_version" => {
-                telemetry_builder.application.service_version =
+                telemetry_builder.set_service_version(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -585,10 +618,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "application.env" => {
-                telemetry_builder.application.env =
+                telemetry_builder.set_env(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -599,10 +633,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "application.runtime_name" => {
-                telemetry_builder.application.runtime_name =
+                telemetry_builder.set_runtime_name(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -613,10 +648,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "application.runtime_version" => {
-                telemetry_builder.application.runtime_version =
+                telemetry_builder.set_runtime_version(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -627,10 +663,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "application.runtime_patches" => {
-                telemetry_builder.application.runtime_patches =
+                telemetry_builder.set_runtime_patches(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -641,10 +678,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "host.container_id" => {
-                telemetry_builder.host.container_id =
+                telemetry_builder.set_container_id(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -655,23 +693,26 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "host.os" => {
-                telemetry_builder.host.os = match (|s: ffi::CharSlice| -> Result<_, String> {
-                    Ok(Some(s.to_utf8_lossy().into_owned()))
-                })(param)
-                {
-                    Ok(o) => o,
-                    Err(e) => {
-                        return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                            ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                        ));
-                    }
-                };
+                telemetry_builder.set_os(
+                    match (|s: ffi::CharSlice| -> Result<_, String> {
+                        Ok(Some(s.to_utf8_lossy().into_owned()))
+                    })(param)
+                    {
+                        Ok(o) => o,
+                        Err(e) => {
+                            return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                                ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                            ));
+                        }
+                    },
+                );
             }
             "host.kernel_name" => {
-                telemetry_builder.host.kernel_name =
+                telemetry_builder.set_kernel_name(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -682,10 +723,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "host.kernel_release" => {
-                telemetry_builder.host.kernel_release =
+                telemetry_builder.set_kernel_release(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -696,10 +738,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "host.kernel_version" => {
-                telemetry_builder.host.kernel_version =
+                telemetry_builder.set_kernel_version(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -710,10 +753,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "runtime_id" => {
-                telemetry_builder.runtime_id = match (|s: ffi::CharSlice| -> Result<_, String> {
+                telemetry_builder.set_runtime_id(match (|s: ffi::CharSlice| -> Result<_, String> {
                     Ok(Some(s.to_utf8_lossy().into_owned()))
                 })(param)
                 {
@@ -723,24 +767,23 @@ mod macros {
                             ({ std::fmt::format(format_args!("{0:?}", e)) }),
                         ));
                     }
-                };
+                });
             }
             "session_id" => {
-                telemetry_builder.config.session_id =
-                    match (|s: ffi::CharSlice| -> Result<_, String> {
-                        Ok(Some(s.to_utf8_lossy().into_owned()))
-                    })(param)
-                    {
-                        Ok(o) => o,
-                        Err(e) => {
-                            return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
-                                ({ std::fmt::format(format_args!("{0:?}", e)) }),
-                            ));
-                        }
-                    };
+                telemetry_builder.set_session_id(match (|s: ffi::CharSlice| -> Result<_, String> {
+                    Ok(Some(s.to_utf8_lossy().into_owned()))
+                })(param)
+                {
+                    Ok(o) => o,
+                    Err(e) => {
+                        return ffi::MaybeError::Some(libdd_common_ffi::Error::from(
+                            ({ std::fmt::format(format_args!("{0:?}", e)) }),
+                        ));
+                    }
+                });
             }
             "parent_session_id" => {
-                telemetry_builder.config.parent_session_id =
+                telemetry_builder.set_parent_session_id(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -751,10 +794,11 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             "root_session_id" => {
-                telemetry_builder.config.root_session_id =
+                telemetry_builder.set_root_session_id(
                     match (|s: ffi::CharSlice| -> Result<_, String> {
                         Ok(Some(s.to_utf8_lossy().into_owned()))
                     })(param)
@@ -765,7 +809,8 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             _ => return ffi::MaybeError::None,
         }
@@ -776,7 +821,7 @@ mod macros {
         telemetry_builder: &mut TelemetryWorkerBuilder,
         param: bool,
     ) -> ffi::MaybeError {
-        telemetry_builder.config.telemetry_debug_logging_enabled =
+        telemetry_builder.set_debug_logging_enabled(
             match (|b: bool| -> Result<_, String> { Ok(b) })(param) {
                 Ok(o) => o,
                 Err(e) => {
@@ -784,7 +829,8 @@ mod macros {
                         ({ std::fmt::format(format_args!("{0:?}", e)) }),
                     ));
                 }
-            };
+            },
+        );
         ffi::MaybeError::None
     }
     #[repr(C)]
@@ -809,7 +855,7 @@ mod macros {
         use TelemetryWorkerBuilderBoolProperty::*;
         match property {
             ConfigTelemetryDebugLoggingEnabled => {
-                telemetry_builder.config.telemetry_debug_logging_enabled =
+                telemetry_builder.set_debug_logging_enabled(
                     match (|b: bool| -> Result<_, String> { Ok(b) })(param) {
                         Ok(o) => o,
                         Err(e) => {
@@ -817,7 +863,8 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
         }
         ffi::MaybeError::None
@@ -846,7 +893,7 @@ mod macros {
         };
         match property {
             "config.telemetry_debug_logging_enabled" => {
-                telemetry_builder.config.telemetry_debug_logging_enabled =
+                telemetry_builder.set_debug_logging_enabled(
                     match (|b: bool| -> Result<_, String> { Ok(b) })(param) {
                         Ok(o) => o,
                         Err(e) => {
@@ -854,7 +901,8 @@ mod macros {
                                 ({ std::fmt::format(format_args!("{0:?}", e)) }),
                             ));
                         }
-                    };
+                    },
+                );
             }
             _ => return ffi::MaybeError::None,
         }

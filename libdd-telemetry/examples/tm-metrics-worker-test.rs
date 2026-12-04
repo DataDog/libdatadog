@@ -32,18 +32,16 @@ fn main() -> Result<(), Box<dyn Error>> {
         "1.56".into(),
         "none".into(),
     );
-    builder.config = libdd_telemetry::config::Config::default();
-    builder.config.telemetry_debug_logging_enabled = true;
+    builder.set_debug_logging_enabled(true);
     builder
-        .config
-        .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+        .set_endpoint(libdd_telemetry::worker::TelemetryEndpoint {
             url: Some("file://./tm-metrics-worker-test.output".to_owned()),
             ..Default::default()
         })
         .unwrap();
-    builder.config.telemetry_heartbeat_interval = Duration::from_secs(1);
-    builder.config.debug_enabled = true;
-    builder.flavor = worker::TelemetryWorkerFlavor::MetricsLogs;
+    builder.set_heartbeat_interval(Duration::from_secs(1));
+    builder.set_debug_enabled(true);
+    builder.set_flavor(worker::TelemetryWorkerFlavor::MetricsLogs);
 
     let handle = builder.run::<libdd_capabilities_impl::NativeCapabilities>()?;
 

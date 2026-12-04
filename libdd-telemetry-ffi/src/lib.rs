@@ -18,7 +18,7 @@ macro_rules! c_setters {
         property_type_name_snakecase => $property_type_name_snakecase:ident,
         property_type_name_camel_case => $property_type_name_camel_case:ident,
         convert_fn => $convert_fn:expr,
-        SETTERS { $($path:ident $(. $path_rest:ident)*),+ $(,)? }
+        SETTERS { $($path:ident $(. $path_rest:ident)* => $setter:ident),+ $(,)? }
     ) => {
         paste::paste! {
             $(
@@ -28,7 +28,7 @@ macro_rules! c_setters {
                     $object_name: &mut $object_ty,
                     param: $property_type,
                 ) -> ffi::MaybeError {
-                    $object_name . $path $(.  $path_rest)* = crate::try_c!($convert_fn (param));
+                    $object_name . $setter (crate::try_c!($convert_fn (param)));
                     ffi::MaybeError::None
                 }
             )+
@@ -55,7 +55,7 @@ macro_rules! c_setters {
                 match property {
                     $(
                         [< $path:camel $($path_rest:camel)* >] => {
-                            $object_name . $path $(.  $path_rest)* = crate::try_c!($convert_fn (param));
+                            $object_name . $setter (crate::try_c!($convert_fn (param)));
                         }
                     )+
                 }
@@ -80,7 +80,7 @@ macro_rules! c_setters {
                 match property {
                     $(
                         stringify!($path $(. $path_rest)*) => {
-                            $object_name . $path $(.  $path_rest)* = crate::try_c!($convert_fn (param));
+                            $object_name . $setter (crate::try_c!($convert_fn (param)));
                         }
                     )+
                     // TODO this is an error
@@ -180,7 +180,7 @@ mod tests {
                 ),
                 MaybeError::None,
             );
-            assert_eq!(builder.runtime_id.as_deref(), Some("abcd"));
+            assert_eq!(builder.runtime_id(), Some("abcd"));
 
             assert_eq!(
                 ddog_telemetry_builder_with_str_named_property(
@@ -190,7 +190,7 @@ mod tests {
                 ),
                 MaybeError::None,
             );
-            assert_eq!(builder.application.runtime_name.as_deref(), Some("rust"));
+            assert_eq!(builder.application().runtime_name.as_deref(), Some("rust"));
 
             assert_eq!(
                 ddog_telemetry_builder_with_str_named_property(
@@ -200,7 +200,7 @@ mod tests {
                 ),
                 MaybeError::None,
             );
-            assert_eq!(builder.host.kernel_version.as_deref(), Some("ダタドグ"));
+            assert_eq!(builder.host().kernel_version.as_deref(), Some("ダタドグ"));
 
             assert!(
                 ddog_telemetry_builder_with_str_named_property(
@@ -239,7 +239,7 @@ mod tests {
                 ),
                 MaybeError::None,
             );
-            assert_eq!(builder.runtime_id.as_deref(), Some("abcd"));
+            assert_eq!(builder.runtime_id(), Some("abcd"));
 
             assert_eq!(
                 ddog_telemetry_builder_with_property_str(
@@ -249,7 +249,7 @@ mod tests {
                 ),
                 MaybeError::None,
             );
-            assert_eq!(builder.config.session_id.as_deref(), Some("sess-1"));
+            assert_eq!(builder.session_id(), Some("sess-1"));
             assert_eq!(
                 ddog_telemetry_builder_with_property_str(
                     &mut builder,
@@ -258,7 +258,7 @@ mod tests {
                 ),
                 MaybeError::None,
             );
-            assert_eq!(builder.config.root_session_id.as_deref(), Some("root-9"));
+            assert_eq!(builder.root_session_id(), Some("root-9"));
             assert_eq!(
                 ddog_telemetry_builder_with_property_str(
                     &mut builder,
@@ -267,10 +267,7 @@ mod tests {
                 ),
                 MaybeError::None,
             );
-            assert_eq!(
-                builder.config.parent_session_id.as_deref(),
-                Some("parent-2")
-            );
+            assert_eq!(builder.parent_session_id(), Some("parent-2"));
 
             assert_eq!(
                 ddog_telemetry_builder_with_property_str(
@@ -280,7 +277,7 @@ mod tests {
                 ),
                 MaybeError::None,
             );
-            assert_eq!(builder.application.runtime_name.as_deref(), Some("rust"));
+            assert_eq!(builder.application().runtime_name.as_deref(), Some("rust"));
 
             assert_eq!(
                 ddog_telemetry_builder_with_property_str(
@@ -290,7 +287,7 @@ mod tests {
                 ),
                 MaybeError::None,
             );
-            assert_eq!(builder.host.kernel_version.as_deref(), Some("ダタドグ"));
+            assert_eq!(builder.host().kernel_version.as_deref(), Some("ダタドグ"));
         }
     }
 
