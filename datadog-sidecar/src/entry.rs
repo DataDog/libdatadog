@@ -149,7 +149,13 @@ where
         });
     }
 
-    let server = SidecarServer::default()
+    let (watchdog_shutdown_tx, watchdog_shutdown_rx) = mpsc::channel::<()>(1);
+    let mut watchdog = Watchdog::from_receiver(watchdog_shutdown_rx);
+    if config.max_memory != 0 {
+        watchdog.max_memory_usage_bytes = config.max_memory;
+    }
+
+    let server = SidecarServer::new(watchdog.max_memory_usage_bytes)
         .with_cdn_fetching(loop_config.enable_cdn_fetching)
         .with_liveness_watch(loop_config.allow_liveness_watch);
     if loop_config.init_shm_eagerly {
@@ -173,12 +179,7 @@ where
     tokio::spawn(telemetry_action_receiver_task(server.clone(), telemetry_rx));
 
     let (shutdown_complete_tx, mut shutdown_complete_rx) = mpsc::channel::<()>(1);
-    let (watchdog_shutdown_tx, watchdog_shutdown_rx) = mpsc::channel::<()>(1);
 
-    let mut watchdog = Watchdog::from_receiver(watchdog_shutdown_rx);
-    if config.max_memory != 0 {
-        watchdog.max_memory_usage_bytes = config.max_memory;
-    }
     let watchdog_handle = watchdog.spawn_watchdog(server.clone());
     let telemetry_handle = self_telemetry(server.clone(), watchdog_handle.clone());
 

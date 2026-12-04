@@ -363,14 +363,16 @@ mod tests {
         /// and hard descriptor limits if given, or `None` in the sidecar process itself, which
         /// has then served as the sidecar and never returns.
         fn start(test: &str, nofile: Option<(libc::rlim_t, libc::rlim_t)>) -> Option<Self> {
-            Self::start_with(test, nofile, None)
+            Self::start_with(test, nofile, None, &[])
         }
 
-        /// [`Self::start`], logging to `stderr` rather than to a file if given.
+        /// [`Self::start`], logging to `stderr` rather than to a file if given, with `env` added
+        /// to the environment of the sidecar.
         fn start_with(
             test: &str,
             nofile: Option<(libc::rlim_t, libc::rlim_t)>,
             stderr: Option<std::process::Stdio>,
+            env: &[(&str, &str)],
         ) -> Option<Self> {
             use std::os::unix::process::CommandExt;
             use std::time::Duration;
@@ -393,7 +395,8 @@ mod tests {
                     "_DD_DEBUG_SIDECAR_LOG_METHOD",
                     format!("file://{}", log.display()),
                 )
-                .env("_DD_DEBUG_SIDECAR_LOG_LEVEL", "info");
+                .env("_DD_DEBUG_SIDECAR_LOG_LEVEL", "info")
+                .envs(env.iter().copied());
             if let Some((soft, hard)) = nofile {
                 let limit = libc::rlimit {
                     rlim_cur: soft,
@@ -539,6 +542,16 @@ mod tests {
     #[cfg(target_os = "linux")]
     const TEST_SIDECAR_PASSED_FD: RawFd = 100;
 
+    /// A trace handle holding `payload`, created as datadog-sidecar-ffi does: sized for the
+    /// largest payload, here 50 MiB, a default limit, of which a payload fills a few pages.
+    #[cfg(target_os = "linux")]
+    fn producer_shm(payload: &[u8]) -> libdd_ipc::platform::ShmHandle {
+        use libdd_ipc::platform::{FileBackedHandle, ShmHandle};
+        let mut mapped = ShmHandle::new(50 << 20).unwrap().map().unwrap();
+        mapped.as_slice_mut()[..payload.len()].copy_from_slice(payload);
+        mapped.into()
+    }
+
     /// A queued payload must not hold the descriptor of its shared memory: payloads queue up
     /// while the agent is slow, and the sidecar ran out of descriptors.
     #[test]
@@ -546,7 +559,6 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn queued_shm_traces_hold_no_descriptors() {
         use crate::service::{InstanceId, SerializedTracerHeaderTags, SessionConfig, blocking};
-        use libdd_ipc::platform::{FileBackedHandle, ShmHandle};
         use libdd_trace_utils::msgpack_encoder::v04::to_vec_from_v04;
         use libdd_trace_utils::test_utils::create_test_no_alloc_span;
         use libdd_trace_utils::trace_utils::TracerHeaderTags;
@@ -583,22 +595,294 @@ mod tests {
         let payload = to_vec_from_v04(&[vec![create_test_no_alloc_span(1, 2, 0, 3, true)]]);
         let before = open_fds(pid);
         for _ in 0..PAYLOADS {
-            let mut mapped = ShmHandle::new(payload.len()).unwrap().map().unwrap();
-            mapped.as_slice_mut()[..payload.len()].copy_from_slice(&payload);
             let headers = SerializedTracerHeaderTags::try_from(TracerHeaderTags {
                 lang: "php",
                 ..Default::default()
             })
             .unwrap();
-            blocking::send_trace_v04_shm(transport, mapped.into(), payload.len(), headers).unwrap();
+            let shm = producer_shm(&payload);
+            blocking::send_trace_v04_shm(transport, shm, payload.len(), headers).unwrap();
         }
         blocking::ping(transport).unwrap();
-        // Each payload is mapped by a task of its own.
+        // Mapped as received, then decoded and queued by the intake task.
         std::thread::sleep(Duration::from_secs(1));
         let after = open_fds(pid);
         assert!(
             after < before + PAYLOADS / 4,
             "{PAYLOADS} queued payloads took the sidecar from {before} to {after} descriptors"
+        );
+        // Queued indeed: a rejected payload holds no descriptor either.
+        let stats: serde_json::Value =
+            serde_json::from_str(&blocking::stats(transport).unwrap()).unwrap();
+        assert_eq!(
+            stats["trace_flusher"]["payloads_rejected"].as_u64(),
+            Some(0),
+            "{stats}"
+        );
+    }
+
+    /// Producers size a trace handle for the largest payload, and fill a few pages of it: charged
+    /// their length rather than their handle, small payloads all reach a healthy agent.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
+    fn trace_payloads_are_charged_their_length_rather_than_their_handle_size() {
+        use crate::service::{InstanceId, SerializedTracerHeaderTags, SessionConfig, blocking};
+        use libdd_tinybytes::BytesString;
+        use libdd_trace_utils::msgpack_encoder::v04::to_vec_from_v04;
+        use libdd_trace_utils::test_utils::create_test_no_alloc_span;
+        use libdd_trace_utils::trace_utils::TracerHeaderTags;
+        use libdd_types::Endpoint;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        use std::time::Duration;
+
+        /// Reads more of `stream` into `read`, or returns false once it ended.
+        fn fill(stream: &mut std::net::TcpStream, read: &mut Vec<u8>) -> bool {
+            let mut chunk = [0u8; 65536];
+            match stream.read(&mut chunk) {
+                Ok(n) if n > 0 => {
+                    read.extend_from_slice(&chunk[..n]);
+                    true
+                }
+                _ => false,
+            }
+        }
+
+        /// Answers the requests of `stream` with 200, keeping their bodies.
+        fn agent(mut stream: std::net::TcpStream, bodies: &Mutex<Vec<u8>>) {
+            let mut read = Vec::new();
+            loop {
+                let end = loop {
+                    if let Some(end) = read.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break end + 4;
+                    }
+                    if !fill(&mut stream, &mut read) {
+                        return;
+                    }
+                };
+                let headers = String::from_utf8_lossy(&read[..end]).to_lowercase();
+                let len: usize = headers
+                    .lines()
+                    .find_map(|line| line.strip_prefix("content-length:"))
+                    .map_or(0, |len| len.trim().parse().unwrap());
+                while read.len() < end + len {
+                    if !fill(&mut stream, &mut read) {
+                        return;
+                    }
+                }
+                bodies
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&read[end..end + len]);
+                read.drain(..end + len);
+                let ok = b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                           content-length: 2\r\n\r\n{}";
+                if stream.write_all(ok).is_err() {
+                    return;
+                }
+            }
+        }
+
+        const PAYLOADS: usize = 20;
+        let Some(mut sidecar) = TestSidecar::start(
+            "trace_payloads_are_charged_their_length_rather_than_their_handle_size",
+            None,
+        ) else {
+            return;
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let bodies = Arc::new(Mutex::new(Vec::new()));
+        std::thread::spawn({
+            let bodies = bodies.clone();
+            move || {
+                for stream in listener.incoming().flatten() {
+                    let bodies = bodies.clone();
+                    std::thread::spawn(move || agent(stream, &bodies));
+                }
+            }
+        });
+        let transport = sidecar.transport.as_mut().unwrap();
+        blocking::set_connection_config(
+            transport,
+            InstanceId::new("session", "runtime"),
+            SessionConfig {
+                endpoint: Endpoint::from_url(url.parse().unwrap()),
+                flush_interval: Duration::from_millis(1001),
+                ..SessionConfig::for_test()
+            },
+        )
+        .unwrap();
+        let service = |i: usize| format!("service-{i:02}");
+        for i in 0..PAYLOADS {
+            let mut span = create_test_no_alloc_span(1, 2, 0, 3, true);
+            span.service = BytesString::from_slice(service(i).as_bytes()).unwrap();
+            let payload = to_vec_from_v04(&[vec![span]]);
+            let headers = SerializedTracerHeaderTags::try_from(TracerHeaderTags {
+                lang: "php",
+                ..Default::default()
+            })
+            .unwrap();
+            let shm = producer_shm(&payload);
+            blocking::send_trace_v04_shm(transport, shm, payload.len(), headers).unwrap();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        blocking::ping(transport).unwrap();
+        let arrived = || {
+            let bodies = bodies.lock().unwrap();
+            (0..PAYLOADS)
+                .filter(|&i| {
+                    let service = service(i);
+                    bodies
+                        .windows(service.len())
+                        .any(|w| w == service.as_bytes())
+                })
+                .count()
+        };
+        let started = Instant::now();
+        while arrived() < PAYLOADS && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let stats: serde_json::Value =
+            serde_json::from_str(&blocking::stats(transport).unwrap()).unwrap();
+        let rejected = &stats["trace_flusher"]["payloads_rejected"];
+        assert_eq!(
+            arrived(),
+            PAYLOADS,
+            "payloads reached a healthy agent, payloads_rejected={rejected}: {}",
+            sidecar.log()
+        );
+    }
+
+    /// While the agent hangs, received trace payloads, each holding a mapping until sent, must not
+    /// pile up: past the bound, the sidecar rejects them at once. Once the agent answers again, the
+    /// payloads that were kept are sent and new ones are accepted.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
+    fn trace_payloads_beyond_the_queue_bound_are_rejected_until_the_agent_recovers() {
+        use crate::service::{InstanceId, SerializedTracerHeaderTags, SessionConfig, blocking};
+        use httpmock::Method::POST;
+        use libdd_tinybytes::BytesString;
+        use libdd_trace_utils::msgpack_encoder::v04::to_vec_from_v04;
+        use libdd_trace_utils::test_utils::create_test_no_alloc_span;
+        use libdd_trace_utils::trace_utils::TracerHeaderTags;
+        use libdd_types::Endpoint;
+        use std::time::Duration;
+
+        const TEST: &str =
+            "trace_payloads_beyond_the_queue_bound_are_rejected_until_the_agent_recovers";
+        // An eighth of it holds 31 payloads of 512 KiB.
+        const WATCHDOG_MAX_MEMORY: usize = 128 << 20;
+        const PAYLOADS: usize = 96;
+        const PADDING: usize = 512 << 10;
+        let Some(mut sidecar) = TestSidecar::start_with(
+            TEST,
+            None,
+            None,
+            &[(
+                "_DD_SIDECAR_WATCHDOG_MAX_MEMORY",
+                &WATCHDOG_MAX_MEMORY.to_string(),
+            )],
+        ) else {
+            return;
+        };
+        let agent = httpmock::MockServer::start();
+        let mut hung = agent.mock(|when, then| {
+            when.method(POST).path("/v0.4/traces");
+            then.status(200).delay(Duration::from_secs(600));
+        });
+
+        let mappings = |pid| {
+            std::fs::read_to_string(format!("/proc/{pid}/maps"))
+                .unwrap()
+                .lines()
+                .filter(|line| line.contains("memfd:anon-handle"))
+                .count()
+        };
+        let pid = sidecar.pid();
+        let transport = sidecar.transport.as_mut().unwrap();
+        blocking::set_connection_config(
+            transport,
+            InstanceId::new("session", "runtime"),
+            SessionConfig {
+                endpoint: Endpoint::from_url(agent.url("/").parse().unwrap()).with_timeout(2000),
+                flush_interval: Duration::from_millis(100),
+                retry_interval: Duration::from_millis(10),
+                ..SessionConfig::for_test()
+            },
+        )
+        .unwrap();
+        let send = |transport: &mut blocking::SidecarTransport, service: &str, padding: usize| {
+            let mut span = create_test_no_alloc_span(1, 2, 0, 3, true);
+            span.service = BytesString::from_slice(service.as_bytes()).unwrap();
+            span.meta.insert(
+                BytesString::from_slice(b"padding").unwrap(),
+                BytesString::from_slice("x".repeat(padding).as_bytes()).unwrap(),
+            );
+            let payload = to_vec_from_v04(&[vec![span]]);
+            let headers = SerializedTracerHeaderTags::try_from(TracerHeaderTags {
+                lang: "php",
+                ..Default::default()
+            })
+            .unwrap();
+            let shm = producer_shm(&payload);
+            blocking::send_trace_v04_shm(transport, shm, payload.len(), headers).unwrap();
+        };
+        for _ in 0..PAYLOADS {
+            send(transport, "before-recovery", PADDING);
+        }
+        blocking::ping(transport).unwrap();
+        std::thread::sleep(Duration::from_secs(1));
+        let kept = mappings(pid);
+        assert!(
+            (30..=32).contains(&kept),
+            "{kept} of {PAYLOADS} payloads stay mapped while the agent hangs, not 31"
+        );
+        let log = sidecar.log();
+        assert!(
+            log.contains("Rejected a trace payload"),
+            "the rejections were not logged: {log}"
+        );
+        let transport = sidecar.transport.as_mut().unwrap();
+        let stats: serde_json::Value =
+            serde_json::from_str(&blocking::stats(transport).unwrap()).unwrap();
+        let rejected = stats["trace_flusher"]["payloads_rejected"].as_u64();
+        assert!(
+            rejected.is_some_and(|rejected| rejected >= (PAYLOADS - 32) as u64),
+            "rejections counted: {rejected:?} in {stats}"
+        );
+
+        hung.delete();
+        let recovered = agent.mock(|when, then| {
+            when.method(POST)
+                .path("/v0.4/traces")
+                .body_includes("after-recovery");
+            then.status(200);
+        });
+        agent.mock(|when, then| {
+            when.method(POST)
+                .path("/v0.4/traces")
+                .body_excludes("after-recovery");
+            then.status(200);
+        });
+        let started = Instant::now();
+        while mappings(pid) > 0 && started.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(mappings(pid), 0, "the kept payloads were never sent");
+        send(transport, "after-recovery", 16);
+        blocking::ping(transport).unwrap();
+        let started = Instant::now();
+        while recovered.calls() == 0 && started.elapsed() < Duration::from_secs(10) {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            recovered.calls(),
+            1,
+            "a payload sent once the agent answers again was not accepted: {}",
+            sidecar.log()
         );
     }
 
@@ -892,6 +1176,7 @@ mod tests {
             "sigterm_ends_the_sidecar_despite_a_stalled_log",
             None,
             Some(log.into()),
+            &[],
         ) else {
             return;
         };
