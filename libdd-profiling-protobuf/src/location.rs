@@ -10,6 +10,7 @@ use std::io::{self, Write};
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct Location {
     /// Unique nonzero id for the location. A profile could use instruction
     /// addresses or any integer sequence as ids.
@@ -31,6 +32,7 @@ pub struct Location {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct Line {
     /// The id of the corresponding profile.Function for this line.
     pub function_id: Record<u64, 1, OPT_ZERO>,
@@ -151,5 +153,41 @@ mod tests {
     #[test]
     fn roundtrip() {
         bolero::check!().with_type::<Location>().for_each(test);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_proofs::check_len_matches_encode;
+
+    /// `Line::proto_len` matches the bytes `encode` writes, for every field value, and is 0
+    /// exactly for the default line.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn line_len_matches_encode() {
+        let line: Line = kani::any();
+        check_len_matches_encode(&line);
+        // Every field is `OPT_ZERO`, so an empty encoding means the default, which lets an
+        // `OPT_ZERO` record of it drop it.
+        assert_eq!(line.proto_len() == 0, line == Line::default());
+        kani::cover!(line == Line::default());
+        kani::cover!(line.function_id.value != 0 && line.lineno.value != 0);
+    }
+
+    /// `Location::proto_len` matches the bytes `encode` writes, for every field value, including
+    /// the nested, length-prefixed `Line`.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn location_len_matches_encode() {
+        let location: Location = kani::any();
+        check_len_matches_encode(&location);
+        kani::cover!(location == Location::default());
+        kani::cover!(
+            location.mapping_id.value != 0
+                && location.address.value != 0
+                && location.line.value.function_id.value != 0
+                && location.line.value.lineno.value != 0
+        );
     }
 }
