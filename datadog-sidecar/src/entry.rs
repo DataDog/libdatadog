@@ -31,6 +31,11 @@ use crate::service::{init_telemetry_sender, telemetry_action_receiver_task};
 use crate::watchdog::Watchdog;
 use crate::{ddog_daemon_entry_point, setup_daemon_process};
 
+#[cfg(test)]
+tokio::task_local! {
+    static SIMULATED_STARTUP_DELAY: Duration;
+}
+
 /// Configuration for main_loop behavior
 pub struct MainLoopConfig {
     pub enable_ctrl_c_handler: bool,
@@ -80,25 +85,7 @@ where
     Fut: Future<Output = io::Result<()>>,
     C: Fn() + Sync + Send + 'static,
 {
-    let connections = Arc::new(ConnectionActivity::default());
     let config = Config::get();
-    let max_idle_linger_time = config.idle_linger_time;
-
-    let idle_shutdown = tokio::spawn({
-        let cancel = cancel.clone();
-        let connections = connections.clone();
-        async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-
-                if connections.is_idle_for(max_idle_linger_time) {
-                    cancel();
-                    tracing::info!("No active connections - shutting down");
-                    break;
-                }
-            }
-        }
-    });
 
     if let Some(shutdown_rx) = loop_config.external_shutdown_rx {
         let cancel = cancel.clone();
@@ -152,6 +139,31 @@ where
     }
     let watchdog_handle = watchdog.spawn_watchdog(server.clone());
     let telemetry_handle = self_telemetry(server.clone(), watchdog_handle);
+
+    #[cfg(test)]
+    if let Ok(delay) = SIMULATED_STARTUP_DELAY.try_with(|delay| *delay) {
+        tokio::time::sleep(delay).await;
+    }
+
+    // Start the idle clock only once the listener can accept: an idle shutdown during setup
+    // drops the connection the spawning process has already queued.
+    let connections = Arc::new(ConnectionActivity::default());
+    let max_idle_linger_time = config.idle_linger_time;
+    let idle_shutdown = tokio::spawn({
+        let cancel = cancel.clone();
+        let connections = connections.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+
+                if connections.is_idle_for(max_idle_linger_time) {
+                    cancel();
+                    tracing::info!("No active connections - shutting down");
+                    break;
+                }
+            }
+        }
+    });
 
     let authorizer = loop_config.authorizer;
     let drain_only_own_process = loop_config.drain_only_own_process;
@@ -443,6 +455,7 @@ pub fn start_or_connect_to_sidecar_with_entrypoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn monitor(connections: &Arc<ConnectionActivity>) -> tokio::task::JoinHandle<()> {
         let connections = connections.clone();
@@ -533,5 +546,56 @@ mod tests {
         assert_eq!(connections.active.load(Ordering::Acquire), 1);
         drop(connection);
         assert_eq!(connections.active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "the watchdog thread aborts on miri's slow wall clock")]
+    async fn idle_linger_starts_when_listener_starts() {
+        let linger = Config::get().idle_linger_time;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = {
+            let cancelled = cancelled.clone();
+            move || cancelled.store(true, Ordering::SeqCst)
+        };
+        let cancelled_before_listening = Arc::new(AtomicBool::new(true));
+        let idle_wait = Arc::new(AtomicCell::new(Duration::ZERO));
+        let listener = {
+            let cancelled = cancelled.clone();
+            let cancelled_before_listening = cancelled_before_listening.clone();
+            let idle_wait = idle_wait.clone();
+            move |_handler: Box<dyn Fn(IpcClient)>| async move {
+                cancelled_before_listening
+                    .store(cancelled.load(Ordering::SeqCst), Ordering::SeqCst);
+                let listening = TokioInstant::now();
+                while !cancelled.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                idle_wait.store(listening.elapsed());
+                Ok(())
+            }
+        };
+        let loop_config = MainLoopConfig {
+            enable_ctrl_c_handler: false,
+            init_shm_eagerly: false,
+            ..Default::default()
+        };
+
+        SIMULATED_STARTUP_DELAY
+            .scope(
+                linger + Duration::from_secs(1),
+                main_loop(listener, Arc::new(cancel), loop_config),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !cancelled_before_listening.load(Ordering::SeqCst),
+            "idle shutdown fired before the listener started"
+        );
+        assert!(
+            idle_wait.load() >= linger,
+            "idle shutdown fired {:?} after listening, before the {linger:?} linger",
+            idle_wait.load()
+        );
     }
 }
