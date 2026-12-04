@@ -112,41 +112,28 @@ fn find_quoted_string_end(bytes: &[u8], start: usize) -> Option<usize> {
 /// is missing, in which case the string runs to the end of the input.
 ///
 /// Like the Agent's legacy tokenizer, the tag is everything up to the next `$`, so it may hold
-/// spaces, symbols or newlines. Unlike it, the closing tag is matched on whole bytes, so a
+/// spaces, symbols or newlines. Unlike it, the closing tag is matched on whole characters, so a
 /// non-ASCII tag such as `$é$...$é$` closes.
-fn find_dollar_quote_end(bytes: &[u8], start: usize) -> Option<(usize, usize, usize)> {
-    let n = bytes.len();
-    if start >= n || bytes[start] != b'$' {
-        return None;
-    }
-    let mut tag_end = start + 1;
-    while tag_end < n && bytes[tag_end] != b'$' {
-        tag_end += 1;
-    }
-    if tag_end >= n {
-        return None;
-    }
-    // tag is bytes[start..=tag_end], e.g. $func$ or $$
-    let tag = &bytes[start..=tag_end];
-    let inner_start = tag_end + 1;
+fn find_dollar_quote_end(s: &str, start: usize) -> Option<(usize, usize, usize)> {
+    let tag_len = s.get(start + 1..)?.find('$')? + 2;
+    find_closing_dollar_tag(s, start, tag_len)
+}
 
-    // Search for closing tag
-    let mut i = inner_start;
-    while i + tag.len() <= n {
-        if bytes[i] == b'$' && bytes[i..].starts_with(tag) {
-            return Some((inner_start, i, i + tag.len()));
-        }
-        i += 1;
-    }
-    None
+/// Find the closing tag of the dollar-quoted string whose opening tag is `s[start..start +
+/// tag_len]`. Returns (`inner_start`, `inner_end`, `outer_end`), or None when it never closes.
+fn find_closing_dollar_tag(s: &str, start: usize, tag_len: usize) -> Option<(usize, usize, usize)> {
+    let inner_start = start + tag_len;
+    let tag = s.get(start..inner_start)?;
+    let inner_end = inner_start + s.get(inner_start..)?.find(tag)?;
+    Some((inner_start, inner_end, inner_end + tag_len))
 }
 
 /// The tag of the dollar-quoted strings whose body `dollar_quoted_func` obfuscates as SQL.
+///
+/// Only these bodies are obfuscated recursively, and a body ends at the first `$func$`, so it
+/// cannot hold another one: the recursion is never more than one level deep. Recursing into any
+/// other dollar-quoted string would let nested strings (`$a$$b$...$b$$a$`) overflow the stack.
 const DOLLAR_QUOTED_FUNC_TAG: &str = "$func$";
-
-/// Maximum recursion depth for `$func$` bodies. A body ends at the first `$func$`, so it cannot
-/// nest another one; this bounds the recursion regardless.
-const MAX_DOLLAR_QUOTE_DEPTH: usize = 64;
 
 /// go-sqllexer's `isLetter`: an ASCII letter, `_`, or a non-ASCII letter.
 fn is_sqllexer_letter(c: char) -> bool {
@@ -168,8 +155,6 @@ struct Tokenizer<'a> {
     result: String,
     dbms: DbmsKind,
     config: &'a SqlConfig,
-    // Nesting depth of dollar-quote recursion; see MAX_DOLLAR_QUOTE_DEPTH.
-    dollar_recursion_depth: usize,
     // For alias stripping: length of result before we emitted the most recent ' AS' segment
     before_as_len: Option<usize>,
     // After SAVEPOINT keyword, next token should become ?
@@ -185,12 +170,7 @@ struct Tokenizer<'a> {
 }
 
 impl<'a> Tokenizer<'a> {
-    fn new(
-        s: &'a str,
-        config: &'a SqlConfig,
-        dbms: DbmsKind,
-        dollar_recursion_depth: usize,
-    ) -> Self {
+    fn new(s: &'a str, config: &'a SqlConfig, dbms: DbmsKind) -> Self {
         Self {
             s,
             bytes: s.as_bytes(),
@@ -198,7 +178,6 @@ impl<'a> Tokenizer<'a> {
             result: String::with_capacity(s.len()),
             dbms,
             config,
-            dollar_recursion_depth,
             before_as_len: None,
             pending_savepoint: false,
             last_was_placeholder: false,
@@ -598,30 +577,17 @@ impl<'a> Tokenizer<'a> {
     /// A `$` that is not a positional parameter in the default (`Unspecified`) mode, which mirrors
     /// the Agent's legacy tokenizer: every such `$` opens a dollar-quoted string whose tag runs up
     /// to the next `$`, and one that never closes (e.g. in a truncated query) is an error.
-    ///
-    /// The string becomes `?`, except that with `dollar_quoted_func` the body of a `$func$` string
-    /// (case-sensitive) is obfuscated as SQL. A body that fails to obfuscate, or obfuscates to
-    /// nothing, becomes `?` like any other string.
+    /// Otherwise the string is emitted as [`Self::emit_dollar_quoted`] says, unless it is an alias
+    /// after `AS`, which is dropped.
     fn legacy_dollar_quote(&mut self) -> Result<(), SqlObfuscationError> {
         let start = self.pos;
-        let Some((inner_start, inner_end, outer_end)) = find_dollar_quote_end(self.bytes, start)
-        else {
+        let Some((inner_start, inner_end, outer_end)) = find_dollar_quote_end(self.s, start) else {
             return Err(SqlObfuscationError::UnterminatedDollarQuote);
         };
         self.pos = outer_end;
-        if self.maybe_consume_alias_next() {
-            return Ok(());
+        if !self.maybe_consume_alias_next() {
+            self.emit_dollar_quoted(start, inner_start, inner_end);
         }
-        if self.config.dollar_quoted_func && &self.s[start..inner_start] == DOLLAR_QUOTED_FUNC_TAG {
-            match self.obfuscate_dollar_quoted_func_body(&self.s[inner_start..inner_end]) {
-                Some(Ok(body)) if !body.is_empty() => {
-                    self.emit_dollar_quoted_func(&body);
-                    return Ok(());
-                }
-                _ => {}
-            }
-        }
-        self.emit_placeholder();
         Ok(())
     }
 
@@ -631,10 +597,9 @@ impl<'a> Tokenizer<'a> {
     /// The tag is ASCII letters, digits, `_` and non-ASCII characters (see
     /// [`is_dollar_tag_char`]); a `$` not followed by such a tag and a second `$` does not open a
     /// dollar-quoted string, and is lexed as a `$identifier` or a lone `$`. A dollar-quoted string
-    /// with no closing tag (e.g. in a truncated query) runs to the end of the input. Strings
-    /// become `?`, except that the body of a `$func$` string is obfuscated as SQL with
-    /// `dollar_quoted_func`. `NormalizeOnly` keeps strings as sent, normalizing only the body
-    /// of a closed `$func$` string.
+    /// with no closing tag (e.g. in a truncated query) runs to the end of the input and becomes
+    /// `?`, or is kept as sent in `NormalizeOnly`. A closed one is emitted as
+    /// [`Self::emit_dollar_quoted`] says.
     fn sqllexer_dollar(&mut self) {
         let start = self.pos;
         let rest = &self.s[start + 1..];
@@ -657,9 +622,9 @@ impl<'a> Tokenizer<'a> {
         }
         // go-sqllexer does not drop a string that follows `AS`.
         self.before_as_len = None;
-        let tag = &self.s[start..=tag_end];
-        let inner_start = tag_end + 1;
-        let Some(inner_len) = self.s[inner_start..].find(tag) else {
+        let Some((inner_start, inner_end, outer_end)) =
+            find_closing_dollar_tag(self.s, start, tag_end + 1 - start)
+        else {
             // Unterminated: the string runs to the end of the input.
             self.pos = self.bytes.len();
             if self.is_normalize_only() {
@@ -669,36 +634,33 @@ impl<'a> Tokenizer<'a> {
             }
             return;
         };
-        let inner = &self.s[inner_start..inner_start + inner_len];
-        self.pos = inner_start + inner_len + tag.len();
-        if tag == DOLLAR_QUOTED_FUNC_TAG
-            && (self.is_normalize_only() || self.config.dollar_quoted_func)
+        self.pos = outer_end;
+        self.emit_dollar_quoted(start, inner_start, inner_end);
+    }
+
+    /// Emits the closed dollar-quoted string `s[start..self.pos]` whose body is
+    /// `s[inner_start..inner_end]`. It becomes `?`, or is kept as sent in `NormalizeOnly`, except
+    /// that with `dollar_quoted_func`, or in `NormalizeOnly`, the body of a `$func$` string
+    /// (case-sensitive) is obfuscated as SQL with the same configuration (see
+    /// [`DOLLAR_QUOTED_FUNC_TAG`]). A body that fails to obfuscate becomes `?`, as does one that
+    /// obfuscates to nothing in the default mode, as in the Agent's legacy tokenizer.
+    fn emit_dollar_quoted(&mut self, start: usize, inner_start: usize, inner_end: usize) {
+        let s = self.s;
+        let normalize_only = self.is_normalize_only();
+        if &s[start..inner_start] == DOLLAR_QUOTED_FUNC_TAG
+            && (normalize_only || self.config.dollar_quoted_func)
         {
-            match self.obfuscate_dollar_quoted_func_body(inner) {
-                Some(Ok(body)) => self.emit_dollar_quoted_func(&body),
+            match obfuscate_sql_inner(&s[inner_start..inner_end], self.config, self.dbms) {
+                Ok(body) if !(body.is_empty() && self.is_unspecified_obfuscate_mode()) => {
+                    self.emit_dollar_quoted_func(&body);
+                }
                 _ => self.emit_placeholder(),
             }
-        } else if self.is_normalize_only() {
-            self.emit(&self.s[start..self.pos]);
+        } else if normalize_only {
+            self.emit(&s[start..self.pos]);
         } else {
             self.emit_placeholder();
         }
-    }
-
-    /// Obfuscates the body of a `$func$` dollar-quoted string with the same configuration, or
-    /// returns `None` past [`MAX_DOLLAR_QUOTE_DEPTH`].
-    fn obfuscate_dollar_quoted_func_body(
-        &self,
-        body: &str,
-    ) -> Option<Result<String, SqlObfuscationError>> {
-        (self.dollar_recursion_depth + 1 < MAX_DOLLAR_QUOTE_DEPTH).then(|| {
-            obfuscate_sql_at_depth(
-                body,
-                self.config,
-                self.dbms,
-                self.dollar_recursion_depth + 1,
-            )
-        })
     }
 
     fn emit_dollar_quoted_func(&mut self, body: &str) {
@@ -2247,30 +2209,23 @@ pub fn obfuscate_sql(
     config: &SqlConfig,
     dbms: DbmsKind,
 ) -> Result<String, SqlObfuscationError> {
-    let obfuscated = obfuscate_sql_at_depth(s, config, dbms, 0)?;
+    let obfuscated = obfuscate_sql_inner(s, config, dbms)?;
     if obfuscated.is_empty() {
         return Err(SqlObfuscationError::EmptyResult);
     }
     Ok(obfuscated)
 }
 
-/// Same as `obfuscate_sql`, tracking recursion depth for `$func$` bodies. Once
-/// `MAX_DOLLAR_QUOTE_DEPTH` is reached, this returns the content unmodified rather than recursing
-/// further. Callers never get there: `Tokenizer::obfuscate_dollar_quoted_func_body` stops one level
-/// earlier, so the body is replaced instead.
-fn obfuscate_sql_at_depth(
+/// Same as `obfuscate_sql`, but an empty result is not an error. Also obfuscates `$func$` bodies.
+fn obfuscate_sql_inner(
     s: &str,
     config: &SqlConfig,
     dbms: DbmsKind,
-    dollar_recursion_depth: usize,
 ) -> Result<String, SqlObfuscationError> {
     if s.is_empty() {
         return Ok(String::new());
     }
-    if dollar_recursion_depth >= MAX_DOLLAR_QUOTE_DEPTH {
-        return Ok(s.to_string());
-    }
-    let mut tokenizer = Tokenizer::new(s, config, dbms, dollar_recursion_depth);
+    let mut tokenizer = Tokenizer::new(s, config, dbms);
     tokenizer.process()?;
     let raw = tokenizer.finalize();
     // collapse_grouped_values applies in legacy mode and obfuscate_and_normalize mode.
@@ -2503,41 +2458,38 @@ mod tests {
         }
     }
 
-    /// Past `MAX_DOLLAR_QUOTE_DEPTH`, a `$func$` body is replaced rather than obfuscated, so its
-    /// literals cannot leak.
+    /// Nested dollar-quoted strings with distinct tags, inside a `$func$` body, must not overflow
+    /// the stack: only `$func$` bodies are obfuscated recursively (see `DOLLAR_QUOTED_FUNC_TAG`).
+    #[cfg_attr(miri, ignore)] // huge input, prohibitively slow under Miri
     #[test]
-    fn test_dollar_quoted_func_past_depth_limit_does_not_leak_literal() {
-        for obfuscation_mode in [
-            SqlObfuscationMode::ObfuscateOnly,
-            SqlObfuscationMode::ObfuscateAndNormalize,
-            #[allow(deprecated)]
-            SqlObfuscationMode::Unspecified,
-        ] {
+    fn test_dollar_quote_nesting_does_not_overflow_stack() {
+        const NESTING: usize = 20_000;
+        let secret = "'123-45-6789'";
+        let mut sql = "SELECT $func$SELECT ".to_string();
+        for i in 0..NESTING {
+            let _ = write!(sql, "$t{i}$");
+        }
+        sql.push_str(secret);
+        for i in (0..NESTING).rev() {
+            let _ = write!(sql, "$t{i}$");
+        }
+        sql.push_str("$func$");
+        for (column, &(obfuscation_mode, dollar_quoted_func)) in
+            GO_DOLLAR_PARITY_CONFIGS.iter().enumerate()
+        {
             let config = SqlConfig {
+                dollar_quoted_func,
                 obfuscation_mode,
-                dollar_quoted_func: true,
                 ..Default::default()
             };
-            let input = "SELECT $func$SELECT '123-45-6789'$func$";
-            let got = super::obfuscate_sql_at_depth(
-                input,
-                &config,
-                DbmsKind::Postgresql,
-                super::MAX_DOLLAR_QUOTE_DEPTH - 1,
-            );
-            assert_eq!(got.as_deref(), Ok("SELECT ?"), "{obfuscation_mode:?}");
-            // One level up, the body is obfuscated as usual.
-            let got = super::obfuscate_sql_at_depth(
-                input,
-                &config,
-                DbmsKind::Postgresql,
-                super::MAX_DOLLAR_QUOTE_DEPTH - 2,
-            );
-            assert_eq!(
-                got.as_deref(),
-                Ok("SELECT $func$SELECT ?$func$"),
-                "{obfuscation_mode:?}"
-            );
+            let got = obfuscate_sql(&sql, &config, DbmsKind::Postgresql);
+            if column != NORMALIZE_ONLY && column != NORMALIZE_ONLY_DQF {
+                assert!(
+                    !got.as_ref().is_ok_and(|got| got.contains(secret)),
+                    "{obfuscation_mode:?} dollar_quoted_func={dollar_quoted_func}: the nested \
+                     literal leaked"
+                );
+            }
         }
     }
 
@@ -3606,7 +3558,7 @@ mod tests {
         let config = SqlConfig::default();
         let input = "SELECT * FROM public.table ( array [ ROW ( array [ 'magic', 'foo',";
         // First check raw (pre-collapse) output
-        let mut tok = super::Tokenizer::new(input, &config, DbmsKind::Generic, 0);
+        let mut tok = super::Tokenizer::new(input, &config, DbmsKind::Generic);
         tok.process().unwrap();
         let raw = tok.finalize();
         eprintln!("RAW: {raw:?}");
