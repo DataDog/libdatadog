@@ -38,9 +38,10 @@ jobs:
         ]'
         SELECTED=$(echo "$KANI_CRATES" | jq -c '.')
         if [[ "$CHANGED_CRATES_STATUS" == "success" ]]; then
-          # Pull request: only the affected crates, unless this workflow itself changed
-          # (crates-reporter fetched origin/$BASE_REF).
-          if git diff --quiet "origin/$BASE_REF...HEAD" -- .github/workflows/kani.yml; then
+          # Pull request: only the affected crates, unless this workflow or the shared proof
+          # helpers in tools/kani/ changed (crates-reporter fetched origin/$BASE_REF).
+          if git diff --quiet "origin/$BASE_REF...HEAD" -- .github/workflows/kani.yml \
+            tools/kani/; then
             SELECTED=$(echo "$KANI_CRATES" | jq -c --argjson affected "$AFFECTED_CRATES" \
               '[.[] | select(.crate | IN($affected[]))]')
           fi
