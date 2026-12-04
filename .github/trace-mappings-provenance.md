@@ -1,60 +1,73 @@
 # Trace mappings provenance
 
-The guard checks the exact bytes of `libdd-trace-semantics/mappings.json` against
-a digest published by Semantic Core after production publication. It reads Git
-trees at a pinned PR head, including deletions and file-mode changes. It never
-executes PR code. Unrelated PRs pass without acquiring AWS credentials or
-contacting S3.
+Changes to `libdd-trace-semantics/mappings.json` must include a detached OpenPGP
+signature in `libdd-trace-semantics/mappings.json.asc`. Semantic Core signs the
+exact production-published bytes with `gpg-vault`, using a dedicated,
+non-exportable Vault key. Only Semantic Core's `trusted-jobs` CI identity may use
+that key; its protected-ref registry must remain limited to `main`.
 
-Proof objects contain only a SHA-256 digest and newline, at
-`s3://dd-semantic-core-libdatadog-proofs/sha256/<digest>`. They contain no mappings
-or credentials. The bucket is private with all four Block Public Access settings
-enabled. The workflow obtains a 15-minute GitHub OIDC session for
-`arn:aws:iam::486234852809:role/libdatadog-trace-mappings-proof-reader`, restricted
-to `s3:GetObject` on 64-character proof keys. AWS CLI signs the read, verifies the
-bucket owner, and retrieves at most 66 bytes. A missing, unreadable, or mismatched
-proof fails the check; there is no anonymous fallback.
+The guard executes trusted `main` code and reads the proposed Git trees and blobs
+through GitHub's API at the event's pinned PR head. It never executes PR code.
+It checks both mappings and signature changes, rejects deletions and unsafe file
+modes, bounds blob sizes, and rechecks the PR head around verification.
 
-## Activation prerequisites
+Verification uses `gpg` and `gpgv` with an isolated temporary home and only the
+public key in `.github/trace-mappings-signing-key.asc` from trusted `main`.
+The PR cannot supply its own trusted key. No Vault/AWS credentials or proof-store
+reads are needed. Missing keys, missing signatures and invalid signatures fail
+closed. Unrelated PRs need no key or signature verification.
 
-Keep Semantic Core's `LIBDATADOG_MAPPINGS_ENABLED=false` until these are complete:
+## Activation
 
-1. Apply [cloud-inventory PR #4621](https://github.com/ddoghq/cloud-inventory/pull/4621),
-   which provisions the private bucket, trusted Semantic Core CI Identity, and
-   read-only GitHub OIDC role. The reader reuses libdatadog's existing main-branch
-   trust policy with audience `sts.amazonaws.com`; branch/fork refs are excluded.
-   Have the infrastructure owner verify the effective policies and trust.
-2. Update the producer in Semantic Core PR #1259 to use
-   `ci-identities-ci-job-client assume-role -- <command>` for proof publication
-   as `ci@ddoghq@semantic-core@trusted-jobs`. Its protected-ref registry must
-   remain restricted to main. Upload to the new bucket with `If-None-Match: *`
-   and no ACL. Direct GitLab web-identity authentication is not supported by
-   this broker-managed role. This producer integration remains a prerequisite.
-3. Verify main-pipeline creation and the guard's authenticated read, and reject
-   anonymous reads, non-main identities, overwrites, deletes, and other writers.
-4. After this workflow lands on libdatadog main, have a DataDog organization
-   administrator install [the ruleset](trace-mappings-ruleset.json), targeting
-   only libdatadog main. Use GitHub's **Require workflows to pass before merging**
-   rule, sourced from this workflow on `refs/heads/main`. Requiring a check name
-   alone permits another workflow to spoof that name. The JSON is an activation
-   payload; committing it does not install the ruleset.
-5. Verify an authorized mappings PR passes; a one-byte mutation, deletion, and a
-   PR that replaces the workflow with a passing no-op must remain unmergeable.
-   Reopen existing PRs if necessary to trigger the newly required workflow.
-   Then enable the producer.
+Keep Semantic Core's `LIBDATADOG_MAPPINGS_ENABLED=false` until:
 
-Verify Datadog's merge-queue path with the rule active before rollout: GitHub's
-required-workflow rule also blocks direct pushes. Do not give the queue a bypass
-that defeats this guard. The workflow does not use a candidate-controlled queue
-push workflow as its authority. Adding GitHub's native merge queue later requires
-supporting its `merge_group` event before enabling that queue.
+1. SDLC Security provisions `crypto/ci/keys/ddoghq_semantic-core_trusted-jobs_libdatadog-mappings`
+   in build-stable Vault as a non-exportable RSA-4096 key, verifies the existing
+   `ci-identities-crypto-sign` policy restricts access to the trusted Semantic Core
+   identity. The producer uses `ci-identities-ci-job-client vault env --` to
+   obtain a Vault token only for signing; it preserves legacy AWS artifact reads.
+   No Emissary routing or IAM role changes are needed. Broad legacy runner
+   permissions must not grant access to this key. No S3 proof infrastructure is needed.
+2. Export the real public key in an authorized environment with the same identity
+   metadata used by the producer:
 
-This proves that the proposed **content** was published by the trusted producer.
-It does not attest who opened the PR or prevent replay of an older published
-artifact. Semantic Core reconciles immutable PRs and closes superseded ones;
-normal review requirements still apply.
+   ```sh
+   export GPG_USER_ID='Semantic Core libdatadog mappings'
+   export GPG_USER_EMAIL='package@datadoghq.com'
+   export GPG_USER_COMMENT=''
+   gpg-vault export-public-key crypto/ci/keys/ddoghq_semantic-core_trusted-jobs_libdatadog-mappings \
+     > trace-mappings-signing-key.asc
+   ```
 
-Test locally with `node --test .github/scripts/check-trace-mappings.test.cjs`.
+   Verify its fingerprint with the key provisioner, then add it as
+   `.github/trace-mappings-signing-key.asc` through normal review. The production
+   key is deliberately absent until provisioned; no test key is trusted.
+3. Deploy Semantic Core's signed producer and this workflow on libdatadog main.
+   Have a DataDog organization administrator install `trace-mappings-ruleset.json`
+   targeting libdatadog main, using **Require workflows to pass before merging**,
+   sourced from `.github/workflows/trace-mappings-provenance.yml` on
+   `refs/heads/main`. Committing the JSON does not activate the rule. Requiring
+   only a check name permits another workflow to spoof it.
+4. Verify trusted CI can sign and untrusted jobs/legacy runner identities cannot.
+   Verify an authorized PR passes; a one-byte edit, signature replacement,
+   deletion, and a PR replacing the workflow or public key with its own must
+   remain unmergeable. Verify the actual Datadog merge-queue path without a bypass.
+   Reopen existing PRs if needed to trigger the required workflow. Close any
+   unsigned pre-rollout automation PRs before enabling distribution.
 
-References: [required workflows](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/available-rules-for-rulesets#require-workflows-to-pass-before-merging),
-[ruleset workflow events](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/troubleshooting-rules#supported-ruleset-workflow-events).
+Then enable the producer. Disable it to pause new proposals; keep enforcement.
+GitHub's native merge queue would require `merge_group` support before activation.
+
+## Rotation and scope
+
+Use a new dedicated Vault key for rotation. Add its independently verified public
+key to the trusted key file, switch the producer's key path, replace outstanding
+PRs as needed, and remove the old public key when it should no longer be accepted.
+For compromise, remove the old public key and rerun affected open PR checks;
+disabling signing in Vault alone does not revoke signatures verified offline.
+
+This verifies published content, not the identity of the PR author. Older valid
+signed mappings can be replayed; freshness enforcement is outside this check.
+Normal review requirements still apply.
+
+Test with `node --test .github/scripts/check-trace-mappings.test.cjs` (GnuPG required).
