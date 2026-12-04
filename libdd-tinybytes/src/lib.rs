@@ -514,6 +514,10 @@ pub use bytes_string::BytesString;
 mod test;
 
 #[cfg(kani)]
+#[path = "../../tools/kani/helpers.rs"]
+mod kani_helpers;
+
+#[cfg(kani)]
 mod kani_proofs {
     //! Kani proofs for `Bytes`, for buffers of up to `BUFFER_CAPACITY` symbolic bytes:
     //! 1. `from_static`, `from_underlying`, `copy_from_slice` and `from_raw` after `into_raw`
@@ -536,6 +540,7 @@ mod kani_proofs {
     //! atomic orderings that make it thread-safe.
 
     use super::*;
+    use crate::kani_helpers::{HashRecorder, unreachable_unless_panicked};
     use std::ops::{Bound, Range};
     use std::sync::atomic::Ordering;
 
@@ -546,6 +551,10 @@ mod kani_proofs {
     const _: () = if BUFFER_CAPACITY >= 5 {
         panic!("raise the unwind bound of the slicing proofs")
     };
+
+    /// Room for what `Hash` writes in the proofs of this crate: up to 12 bytes for `Bytes` and 9
+    /// for `BytesString`.
+    pub(crate) const RECORDER_CAPACITY: usize = 32;
 
     /// How many `Owner`s were dropped.
     static OWNER_DROPS: AtomicUsize = AtomicUsize::new(0);
@@ -592,16 +601,6 @@ mod kani_proofs {
                 drop(unsafe { Box::from_raw(bytes.as_ptr()) });
             }
         }
-    }
-
-    /// Ends a `#[kani::should_panic]` proof. On its own, `should_panic` passes as soon as *some*
-    /// path panics: a path that returns normally is not a failure. Reaching this is a failure that
-    /// is not a panic (undefined behavior), so the proof passes only if *every* path that is not
-    /// excluded by a `kani::assume` panics before getting here.
-    /// Checked with Kani 0.68.0: removing the panicking call makes the proof fail.
-    pub(crate) fn unreachable_unless_panicked() -> ! {
-        // SAFETY: deliberately unsound; only reached when the proof fails.
-        unsafe { std::hint::unreachable_unchecked() }
     }
 
     /// `is_valid()` for bytes made by `any_view_of` from a buffer of capacity `N`.
@@ -839,36 +838,6 @@ mod kani_proofs {
         kani::cover!(source.len() == BUFFER_CAPACITY, "full buffer");
     }
 
-    /// What was fed to a `Hasher`, `bytes[..len]`, to compare hashes without computing them.
-    #[derive(Default, Debug)]
-    pub(crate) struct HashInput {
-        bytes: [u8; 32],
-        len: usize,
-    }
-
-    impl PartialEq for HashInput {
-        fn eq(&self, other: &Self) -> bool {
-            self.bytes[..self.len] == other.bytes[..other.len]
-        }
-    }
-
-    impl hash::Hasher for HashInput {
-        fn write(&mut self, bytes: &[u8]) {
-            self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-            self.len += bytes.len();
-        }
-
-        fn finish(&self) -> u64 {
-            0
-        }
-    }
-
-    pub(crate) fn hash_input<T: hash::Hash + ?Sized>(value: &T) -> HashInput {
-        let mut hasher = HashInput::default();
-        value.hash(&mut hasher);
-        hasher
-    }
-
     /// `==`, `cmp`, `partial_cmp` and `hash` agree with `[u8]`'s for any two views, so that
     /// `Bytes` and `[u8]` keys behave the same in maps (the `Borrow<[u8]>` contract), whatever
     /// buffers the views come from.
@@ -881,7 +850,10 @@ mod kani_proofs {
         assert_eq!(a == b, a.as_ref() == b.as_ref());
         assert_eq!(a.cmp(&b), a.as_ref().cmp(b.as_ref()));
         assert_eq!(a.partial_cmp(&b), Some(a.cmp(&b)));
-        assert_eq!(hash_input(&a), hash_input(a.as_ref()));
+        assert_eq!(
+            HashRecorder::<RECORDER_CAPACITY>::hash_of(&a),
+            HashRecorder::hash_of(a.as_ref())
+        );
         kani::cover!(
             a == b && a.as_ptr() != b.as_ptr(),
             "equal, different buffers"

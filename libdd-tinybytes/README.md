@@ -56,7 +56,8 @@ subset, they show that:
   requires.
 
 With `--memory-leak-check`, they also show that every owner is freed, not just dropped. Kani runs
-a single thread, so the reference count is checked, not its atomic orderings.
+a single thread, so the reference count is checked, not its atomic orderings. The helpers that
+other crates' proofs also use are in `tools/kani/helpers.rs`.
 
 To run them (tested with Kani 0.68.0; takes about 5 minutes):
 

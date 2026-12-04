@@ -336,9 +336,9 @@ mod kani_proofs {
     //! 4. `==` and `hash` agree with `str`'s, as `Borrow<str>` requires.
 
     use super::*;
+    use crate::kani_helpers::{HashRecorder, any_utf8, unreachable_unless_panicked};
     use crate::kani_proofs::{
-        StaticBuffer, any_range, any_view_of, hash_input, is_valid_with,
-        unreachable_unless_panicked,
+        RECORDER_CAPACITY, StaticBuffer, any_range, any_view_of, is_valid_with,
     };
     use std::ops::Range;
 
@@ -355,22 +355,6 @@ mod kani_proofs {
         is_valid_with::<UTF8_BUFFER_CAPACITY>(bytes)
     }
 
-    /// Up to two chars, encoded: `buf[..len]`. Building UTF-8 from chars is much faster for CBMC
-    /// than assuming `from_utf8` on symbolic bytes.
-    fn any_utf8() -> ([u8; UTF8_BUFFER_CAPACITY], usize) {
-        let (first, second): (char, char) = (kani::any(), kani::any());
-        let mut buf = [0; UTF8_BUFFER_CAPACITY];
-        let first_len = first.encode_utf8(&mut buf).len();
-        let second_len = second.encode_utf8(&mut buf[first_len..]).len();
-        // Keep zero, one or both chars.
-        let len = match kani::any_where(|chars: &u8| *chars <= 2) {
-            0 => 0,
-            1 => first_len,
-            _ => first_len + second_len,
-        };
-        (buf, len)
-    }
-
     /// The text made by `any_utf8`.
     fn text((buf, len): &([u8; UTF8_BUFFER_CAPACITY], usize)) -> &str {
         // SAFETY: `any_utf8` returns UTF-8.
@@ -382,7 +366,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(9)]
     fn bytes_string_from_bytes_checks_utf8() {
-        let utf8 = any_utf8();
+        let utf8 = any_utf8::<UTF8_BUFFER_CAPACITY>();
         let (_static_buffer, _whole, view_range, view) = any_view_of(utf8.0, utf8.1);
         // An empty view is UTF-8 even inside a char.
         let utf8 = view.is_empty() || text(&utf8).get(view_range).is_some();
@@ -436,9 +420,9 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(9)]
     fn bytes_string_try_from_bytes_slice_finds_subsets() {
-        let utf8 = any_utf8();
+        let utf8 = any_utf8::<UTF8_BUFFER_CAPACITY>();
         let (_static_buffer, whole, view_range, view) = any_view_of(utf8.0, utf8.1);
-        let foreign = any_utf8();
+        let foreign = any_utf8::<UTF8_BUFFER_CAPACITY>();
         let subset = any_subset(&whole, &view_range, &foreign);
         match BytesString::try_from_bytes_slice(&view, subset.text) {
             Some(found) => {
@@ -470,9 +454,9 @@ mod kani_proofs {
     #[kani::unwind(9)]
     #[kani::should_panic]
     fn bytes_string_from_bytes_slice_panics_outside() {
-        let utf8 = any_utf8();
+        let utf8 = any_utf8::<UTF8_BUFFER_CAPACITY>();
         let (_static_buffer, whole, view_range, view) = any_view_of(utf8.0, utf8.1);
-        let foreign = any_utf8();
+        let foreign = any_utf8::<UTF8_BUFFER_CAPACITY>();
         let subset = any_subset(&whole, &view_range, &foreign);
         kani::assume(!subset.text.is_empty() && !subset.inside);
         kani::cover!(subset.same_buffer, "in the buffer but outside the view");
@@ -488,7 +472,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(9)]
     fn bytes_string_constructors_keep_utf8() {
-        let utf8 = any_utf8();
+        let utf8 = any_utf8::<UTF8_BUFFER_CAPACITY>();
         let text = text(&utf8);
 
         let (_static_buffer, static_bytes) = StaticBuffer::new(utf8.0);
@@ -540,7 +524,7 @@ mod kani_proofs {
 
     /// A string on any view of UTF-8 text that starts and ends on char boundaries.
     fn any_bytes_string() -> (StaticBuffer, BytesString) {
-        let utf8 = any_utf8();
+        let utf8 = any_utf8::<UTF8_BUFFER_CAPACITY>();
         let (static_buffer, _whole, view_range, view) = any_view_of(utf8.0, utf8.1);
         kani::assume(text(&utf8).get(view_range).is_some());
         // SAFETY: the view starts and ends on char boundaries of UTF-8 text.
@@ -560,7 +544,10 @@ mod kani_proofs {
         let (_b_static_buffer, b) = any_bytes_string();
         assert_eq!(a == b, a.as_str() == b.as_str());
         assert_eq!(a == b.as_str(), a.as_str() == b.as_str());
-        assert_eq!(hash_input(&a), hash_input(a.as_str()));
+        assert_eq!(
+            HashRecorder::<RECORDER_CAPACITY>::hash_of(&a),
+            HashRecorder::hash_of(a.as_str())
+        );
         kani::cover!(
             a == b && !a.is_empty() && a.as_str().as_ptr() != b.as_str().as_ptr(),
             "equal, different buffers"
