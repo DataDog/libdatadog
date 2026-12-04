@@ -352,3 +352,265 @@ async fn test_flush_client_side_stats_sends_otlp_metrics() {
     let point = single_data_point(&body_after);
     assert_eq!(point["count"], "1", "the flushed span must be counted");
 }
+
+fn data_points(body: &Value) -> Vec<&Value> {
+    body["resourceMetrics"][0]["scopeMetrics"][0]["metrics"][0]["histogram"]["dataPoints"]
+        .as_array()
+        .expect("histogram.dataPoints must be an array")
+        .iter()
+        .collect()
+}
+
+fn peer_tags_attribute(data_point: &Value) -> Vec<String> {
+    data_point["attributes"]
+        .as_array()
+        .expect("data point must carry attributes")
+        .iter()
+        .find(|attr| attr["key"] == "datadog.peer_tags")
+        .map(|attr| {
+            attr["value"]["arrayValue"]["values"]
+                .as_array()
+                .expect("datadog.peer_tags must be an arrayValue")
+                .iter()
+                .map(|v| {
+                    v["stringValue"]
+                        .as_str()
+                        .expect("peer tag entry must be a stringValue")
+                        .to_owned()
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+async fn run_otlp_peer_tags_case(
+    peer_tags: Option<Vec<String>>,
+    peer_tags_aggregation: Option<bool>,
+) -> Value {
+    let mock = MockHttpCapabilities::new();
+    mock.queue_response_for_path("/v1/traces", 200, "{}");
+    mock.queue_response_for_path("/v1/metrics", 200, "");
+
+    let mock_clone = mock.clone();
+    task::spawn_blocking(move || {
+        mock_clone.register_on_current_thread();
+
+        let mut client_span = make_root_span(1, Some(1.0), 0);
+        client_span.name = BytesString::from_static("db.query");
+        client_span.resource = BytesString::from_static("SELECT 1");
+        client_span.meta.insert(
+            BytesString::from_static("span.kind"),
+            BytesString::from_static("client"),
+        );
+        client_span.meta.insert(
+            BytesString::from_static("db.system"),
+            BytesString::from_static("postgres"),
+        );
+        client_span.meta.insert(
+            BytesString::from_static("custom.peer"),
+            BytesString::from_static("custom-val"),
+        );
+
+        let mut internal_span = make_root_span(2, Some(1.0), 0);
+        internal_span.name = BytesString::from_static("internal.op");
+        internal_span.resource = BytesString::from_static("work");
+        internal_span.meta.insert(
+            BytesString::from_static("span.kind"),
+            BytesString::from_static("internal"),
+        );
+        internal_span.meta.insert(
+            BytesString::from_static("_dd.base_service"),
+            BytesString::from_static("base-svc"),
+        );
+
+        let mut builder = TraceExporterBuilder::<ForkSafeRuntime>::new();
+        builder
+            .set_otlp_endpoint(TRACES_ENDPOINT)
+            .set_otlp_metrics_endpoint(METRICS_ENDPOINT)
+            .enable_stats(STATS_BUCKET)
+            .set_language("rust")
+            .set_tracer_version("0.0.0-test")
+            .set_env("integration-test")
+            .set_service("test-svc")
+            .set_hostname("test-host");
+        if let Some(tags) = peer_tags {
+            builder.set_peer_tags(tags);
+        }
+        if let Some(enabled) = peer_tags_aggregation {
+            builder.set_peer_tags_aggregation(enabled);
+        }
+
+        let exporter = builder
+            .build::<MockHttpCapabilities>()
+            .expect("build failed");
+
+        exporter
+            .send_trace_chunks(
+                PooledChunks::unpooled(vec![vec![client_span], vec![internal_span]]),
+                None,
+            )
+            .expect("send_trace_chunks failed");
+        exporter.shutdown(None).expect("shutdown failed");
+    })
+    .await
+    .expect("spawn_blocking panicked");
+
+    expect_metrics_request(&mock.captured_requests())
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn test_otlp_stats_default_peer_tags() {
+    let body = run_otlp_peer_tags_case(None, None).await;
+    let points = data_points(&body);
+
+    let db_point = points
+        .iter()
+        .find(|p| str_attribute(p, "datadog.operation.name") == "db.query")
+        .expect("db.query data point missing");
+    assert_eq!(peer_tags_attribute(db_point), vec!["db.system:postgres"]);
+
+    let internal_point = points
+        .iter()
+        .find(|p| str_attribute(p, "datadog.operation.name") == "internal.op")
+        .expect("internal.op data point missing");
+    assert_eq!(
+        peer_tags_attribute(internal_point),
+        vec!["_dd.base_service:base-svc"]
+    );
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn test_otlp_stats_merges_configured_peer_tags_with_defaults() {
+    let body = run_otlp_peer_tags_case(Some(vec!["custom.peer".to_string()]), None).await;
+    let points = data_points(&body);
+
+    let db_point = points
+        .iter()
+        .find(|p| str_attribute(p, "datadog.operation.name") == "db.query")
+        .expect("db.query data point missing");
+    assert_eq!(
+        peer_tags_attribute(db_point),
+        vec!["custom.peer:custom-val", "db.system:postgres"]
+    );
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn test_otlp_stats_peer_tags_aggregation_opt_out() {
+    let body = run_otlp_peer_tags_case(Some(vec!["custom.peer".to_string()]), Some(false)).await;
+    let points = data_points(&body);
+
+    let db_point = points
+        .iter()
+        .find(|p| str_attribute(p, "datadog.operation.name") == "db.query")
+        .expect("db.query data point missing");
+    assert!(
+        peer_tags_attribute(db_point).is_empty(),
+        "expected no datadog.peer_tags for db.query when peer_tags_aggregation is false; got {db_point:#?}"
+    );
+
+    let internal_point = points
+        .iter()
+        .find(|p| str_attribute(p, "datadog.operation.name") == "internal.op")
+        .expect("internal.op data point missing");
+    assert!(
+        peer_tags_attribute(internal_point).is_empty(),
+        "expected no datadog.peer_tags for internal.op when peer_tags_aggregation is false; got {internal_point:#?}"
+    );
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn test_otlp_stats_keeps_default_peer_tags_after_agent_info() {
+    use httpmock::prelude::*;
+    use libdd_capabilities_impl::NativeCapabilities;
+    use std::sync::{Arc, Mutex};
+
+    let server = MockServer::start_async().await;
+    let _info_mock = server.mock(|when, then| {
+        when.method(GET).path("/info");
+        then.status(200)
+            .header("content-type", "application/json")
+            .header("datadog-agent-state", "otlp-peer-tags-state")
+            .body(
+                r#"{"version":"1","client_drop_p0s":true,"endpoints":["/v0.6/stats"],"peer_tags":["agent.only"]}"#,
+            );
+    });
+    let _traces_mock = server.mock(|when, then| {
+        when.method(POST).path("/v1/traces");
+        then.status(200).body("{}");
+    });
+    let metrics_body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let metrics_body_clone = Arc::clone(&metrics_body);
+    let _metrics_mock = server.mock(move |when, then| {
+        when.method(POST).path("/v1/metrics").is_true(move |req| {
+            *metrics_body_clone.lock().unwrap() = Some(req.body().to_vec());
+            true
+        });
+        then.status(200).body("");
+    });
+
+    let agent_url = server.url("/");
+    let traces_url = server.url("/v1/traces");
+    let metrics_url = server.url("/v1/metrics");
+
+    task::spawn_blocking(move || {
+        let mut builder = TraceExporterBuilder::<ForkSafeRuntime>::new();
+        builder
+            .set_url(&agent_url)
+            .set_otlp_endpoint(&traces_url)
+            .set_otlp_metrics_endpoint(&metrics_url)
+            .enable_stats(STATS_BUCKET)
+            .set_language("rust")
+            .set_tracer_version("0.0.0-test")
+            .set_env("integration-test")
+            .set_service("test-svc")
+            .set_hostname("test-host");
+
+        let exporter = builder.build::<NativeCapabilities>().expect("build failed");
+
+        // Wait for the background info fetcher to populate the global agent info cache.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while libdd_data_pipeline::agent_info::get_agent_info().is_none() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for agent /info"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let mut span = make_root_span(1, Some(1.0), 0);
+        span.name = BytesString::from_static("db.query");
+        span.resource = BytesString::from_static("SELECT 1");
+        span.meta.insert(
+            BytesString::from_static("span.kind"),
+            BytesString::from_static("client"),
+        );
+        span.meta.insert(
+            BytesString::from_static("db.system"),
+            BytesString::from_static("postgres"),
+        );
+        span.meta.insert(
+            BytesString::from_static("agent.only"),
+            BytesString::from_static("ignored"),
+        );
+
+        exporter
+            .send_trace_chunks(PooledChunks::unpooled(vec![vec![span]]), None)
+            .expect("send_trace_chunks failed");
+        exporter.shutdown(None).expect("shutdown failed");
+    })
+    .await
+    .expect("spawn_blocking panicked");
+
+    let raw = metrics_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("expected a metrics export");
+    let body: Value = serde_json::from_slice(&raw).expect("valid OTLP metrics JSON");
+    let point = single_data_point(&body);
+    assert_eq!(peer_tags_attribute(point), vec!["db.system:postgres"]);
+}
