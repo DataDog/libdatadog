@@ -1,7 +1,7 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::{NO_OPT_ZERO, OPT_ZERO, Record, Value, WireType};
+use crate::{NO_OPT_ZERO, OPT_ZERO, Record, Value, WireType, varint};
 use std::io::{self, Write};
 
 /// Describes function and line table debug information. This only supports a
@@ -104,6 +104,74 @@ impl From<&Location> for crate::prost_impls::Location {
     }
 }
 
+impl Location {
+    /// Encodes `Record<Location, 4, NO_OPT_ZERO>` in a single pass via a stack buffer.
+    ///
+    /// Produces byte-for-byte identical wire output to
+    /// `Record::<Location, 4, NO_OPT_ZERO>::encode`.
+    pub fn encode_record<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        const LOC_TAG: u8 = ((4u32 << 3) | (WireType::LengthDelimited as u32)) as u8;
+        const ID_TAG: u8 = ((1u32 << 3) | (WireType::Varint as u32)) as u8;
+        const MAPPING_TAG: u8 = ((2u32 << 3) | (WireType::Varint as u32)) as u8;
+        const ADDR_TAG: u8 = ((3u32 << 3) | (WireType::Varint as u32)) as u8;
+        const LINE_TAG: u8 = ((4u32 << 3) | (WireType::LengthDelimited as u32)) as u8;
+        const FUNC_TAG: u8 = ((1u32 << 3) | (WireType::Varint as u32)) as u8;
+        const LINENO_TAG: u8 = ((2u32 << 3) | (WireType::Varint as u32)) as u8;
+
+        // Max body: 3 * (1 + 10) + (2 + 2 * (1 + 10)) = 57 bytes (< 128, 1-byte length prefix).
+        let mut buf = [0u8; 64];
+        buf[0] = LOC_TAG;
+        let mut pos = 2usize;
+
+        let mut vbuf = [0u8; 10];
+        // id (NO_OPT_ZERO)
+        buf[pos] = ID_TAG;
+        pos += 1;
+        let n = varint::encode_to_slice(self.id.value, &mut vbuf);
+        buf[pos..pos + n].copy_from_slice(&vbuf[..n]);
+        pos += n;
+
+        if self.mapping_id.value != 0 {
+            buf[pos] = MAPPING_TAG;
+            pos += 1;
+            let n = varint::encode_to_slice(self.mapping_id.value, &mut vbuf);
+            buf[pos..pos + n].copy_from_slice(&vbuf[..n]);
+            pos += n;
+        }
+        if self.address.value != 0 {
+            buf[pos] = ADDR_TAG;
+            pos += 1;
+            let n = varint::encode_to_slice(self.address.value, &mut vbuf);
+            buf[pos..pos + n].copy_from_slice(&vbuf[..n]);
+            pos += n;
+        }
+        let line = self.line.value;
+        if line != Line::default() {
+            buf[pos] = LINE_TAG;
+            let line_len_pos = pos + 1;
+            pos += 2;
+            let line_start = pos;
+            if line.function_id.value != 0 {
+                buf[pos] = FUNC_TAG;
+                pos += 1;
+                let n = varint::encode_to_slice(line.function_id.value, &mut vbuf);
+                buf[pos..pos + n].copy_from_slice(&vbuf[..n]);
+                pos += n;
+            }
+            if line.lineno.value != 0 {
+                buf[pos] = LINENO_TAG;
+                pos += 1;
+                let n = varint::encode_to_slice(line.lineno.value.cast_unsigned(), &mut vbuf);
+                buf[pos..pos + n].copy_from_slice(&vbuf[..n]);
+                pos += n;
+            }
+            buf[line_len_pos] = (pos - line_start) as u8;
+        }
+        buf[1] = (pos - 2) as u8;
+        writer.write_all(&buf[..pos])
+    }
+}
+
 #[cfg(feature = "prost_impls")]
 impl From<Location> for crate::prost_impls::Location {
     fn from(location: Location) -> Self {
@@ -151,5 +219,41 @@ mod tests {
     #[test]
     fn roundtrip() {
         bolero::check!().with_type::<Location>().for_each(test);
+    }
+
+    #[test]
+    fn encode_record_matches_record_encode_byte_for_byte() {
+        bolero::check!()
+            .with_type::<Location>()
+            .for_each(|location| {
+                let mut expected = Vec::new();
+                Record::<_, 4, NO_OPT_ZERO>::from(*location)
+                    .encode(&mut expected)
+                    .unwrap();
+
+                let mut actual = Vec::new();
+                location.encode_record(&mut actual).unwrap();
+
+                assert_eq!(expected, actual);
+            });
+
+        // Deterministic worst-case 59-byte buffer watermark (all fields max-width varints).
+        let max_loc = Location {
+            id: Record::from(u64::MAX),
+            mapping_id: Record::from(u64::MAX),
+            address: Record::from(u64::MAX),
+            line: Record::from(Line {
+                function_id: Record::from(u64::MAX),
+                lineno: Record::from(-1),
+            }),
+        };
+        let mut expected = Vec::new();
+        Record::<_, 4, NO_OPT_ZERO>::from(max_loc)
+            .encode(&mut expected)
+            .unwrap();
+        let mut actual = Vec::new();
+        max_loc.encode_record(&mut actual).unwrap();
+        assert_eq!(expected, actual);
+        assert_eq!(actual.len(), 59);
     }
 }
