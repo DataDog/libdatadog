@@ -6,32 +6,11 @@
 use std::fmt;
 #[cfg(unix)]
 use std::io;
-#[cfg(unix)]
-use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 use tracing::error;
-#[cfg(target_os = "linux")]
-use tracing::{info, warn};
-
-/// Below this soft limit a sidecar shared by a few hundred workers can run out of descriptors:
-/// 1024 did, with 160 PHP-FPM workers and a slow agent.
-#[cfg(target_os = "linux")]
-const LOW_SOFT_LIMIT: libc::rlim_t = 4096;
-
-/// The highest soft limit raised to: headroom, so that a descriptor leak still hits the limit and
-/// hands the clients over to a fresh sidecar.
-#[cfg(target_os = "linux")]
-const SOFT_LIMIT_CAP: libc::rlim_t = 100_000;
-
-// Otherwise every capped sidecar would warn of a low limit.
-#[cfg(target_os = "linux")]
-const _: () = assert!(LOW_SOFT_LIMIT <= SOFT_LIMIT_CAP);
-
-/// The limits before the raise: a PHP-spawned sidecar logs nothing at startup, so the exhaustion
-/// reports repeat them.
 #[cfg(unix)]
-static STARTUP_LIMITS: OnceLock<(libc::rlim_t, libc::rlim_t)> = OnceLock::new();
+use tracing::{info, warn};
 
 #[cfg(unix)]
 fn open_files_limit() -> io::Result<libc::rlimit> {
@@ -56,28 +35,34 @@ fn display(limit: libc::rlim_t) -> String {
     }
 }
 
-/// The current limits, and the startup ones if they differ, as logged.
+/// The current limits, as logged.
 #[cfg(unix)]
 pub(crate) fn describe_limits() -> String {
     match open_files_limit() {
-        Ok(limit) => {
-            let startup = match STARTUP_LIMITS.get() {
-                Some(&(soft, hard)) if (soft, hard) != (limit.rlim_cur, limit.rlim_max) => {
-                    format!(
-                        " (soft={} hard={} at startup)",
-                        display(soft),
-                        display(hard)
-                    )
-                }
-                _ => String::new(),
-            };
+        Ok(limit) => format!(
+            "RLIMIT_NOFILE soft={} hard={}",
+            display(limit.rlim_cur),
+            display(limit.rlim_max)
+        ),
+        Err(e) => format!("RLIMIT_NOFILE unavailable ({e})"),
+    }
+}
+
+/// `startup`, the limits at startup, if the current ones differ: the sidecar may have logged
+/// nothing then, below its log level, so its reports of exhaustion repeat them.
+#[cfg(unix)]
+pub(crate) fn startup_limits_if_changed(startup: Option<libc::rlimit>) -> String {
+    match (startup, open_files_limit()) {
+        (Some(startup), Ok(now))
+            if (startup.rlim_cur, startup.rlim_max) != (now.rlim_cur, now.rlim_max) =>
+        {
             format!(
-                "RLIMIT_NOFILE soft={} hard={}{startup}",
-                display(limit.rlim_cur),
-                display(limit.rlim_max)
+                "; RLIMIT_NOFILE soft={} hard={} at startup",
+                display(startup.rlim_cur),
+                display(startup.rlim_max)
             )
         }
-        Err(e) => format!("RLIMIT_NOFILE unavailable ({e})"),
+        _ => String::new(),
     }
 }
 
@@ -86,58 +71,82 @@ fn describe_limits() -> String {
     "RLIMIT_NOFILE unavailable".to_owned()
 }
 
-/// The soft limit to raise to, if any: the hard limit, at most [`SOFT_LIMIT_CAP`], and never a
-/// lower one. An unlimited hard limit is above the cap.
-#[cfg(target_os = "linux")]
-fn raised_soft_limit(limit: &libc::rlimit) -> Option<libc::rlim_t> {
-    let target = limit.rlim_max.min(SOFT_LIMIT_CAP);
-    (limit.rlim_cur < target).then_some(target)
-}
-
-/// The sidecar serves every client, yet inherits the soft limit of the one that spawned it,
-/// often 1024: raised as far as [`raised_soft_limit`] allows.
-#[cfg(target_os = "linux")]
-pub(crate) fn raise_open_files_limit() {
-    let mut limit = match open_files_limit() {
-        Ok(limit) => limit,
+/// Logs the inherited limits, left as they are, and returns them: the soft one is only raised as
+/// the sidecar runs out of descriptors, see [`raise_soft_limit`], so that a leak shows in its log.
+#[cfg(unix)]
+pub(crate) fn log_startup_limits() -> Option<libc::rlimit> {
+    match open_files_limit() {
+        Ok(limit) => {
+            info!("At startup, {}", describe_limits());
+            Some(limit)
+        }
         Err(e) => {
             warn!("Could not read RLIMIT_NOFILE: {e}");
-            return;
+            None
         }
+    }
+}
+
+/// The soft limit to raise to once out of descriptors, if any: twice the current one, at most the
+/// hard limit and `cap`, and never a lower one.
+#[cfg(unix)]
+fn raised_soft_limit(limit: &libc::rlimit, cap: libc::rlim_t) -> Option<libc::rlim_t> {
+    let target = limit
+        .rlim_cur
+        .saturating_mul(2)
+        .max(1)
+        .min(limit.rlim_max)
+        .min(cap);
+    (target > limit.rlim_cur).then_some(target)
+}
+
+/// What the soft limit may reach besides the hard limit: macOS refuses a soft limit above
+/// OPEN_MAX, from <sys/syslimits.h>, and its kernel caps it at kern.maxfilesperproc.
+#[cfg(target_os = "macos")]
+fn platform_cap() -> libc::rlim_t {
+    const OPEN_MAX: libc::rlim_t = 10240;
+    let mut per_process: libc::c_int = 0;
+    let mut len = size_of::<libc::c_int>();
+    // SAFETY: the name is NUL-terminated, and the value is an int, written to one of its size.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"kern.maxfilesperproc".as_ptr(),
+            (&raw mut per_process).cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    } == 0;
+    match libc::rlim_t::try_from(per_process) {
+        Ok(per_process) if read => per_process.min(OPEN_MAX),
+        _ => OPEN_MAX,
+    }
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+fn platform_cap() -> libc::rlim_t {
+    libc::RLIM_INFINITY
+}
+
+/// Raises the soft limit of a sidecar out of descriptors as [`raised_soft_limit`] says, returning
+/// it before and after, or `None` if it already is as high as it goes.
+#[cfg(unix)]
+pub(crate) fn raise_soft_limit() -> io::Result<Option<(libc::rlim_t, libc::rlim_t)>> {
+    let mut limit = open_files_limit()?;
+    let soft = limit.rlim_cur;
+    let Some(target) = raised_soft_limit(&limit, platform_cap()) else {
+        return Ok(None);
     };
-    _ = STARTUP_LIMITS.set((limit.rlim_cur, limit.rlim_max));
-    info!("At startup, {}", describe_limits());
-    if let Some(target) = raised_soft_limit(&limit) {
-        let soft = limit.rlim_cur;
-        limit.rlim_cur = target;
-        // SAFETY: setrlimit only reads `limit`.
-        if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } == 0 {
-            info!(
-                "Raised the RLIMIT_NOFILE soft limit from {soft} to {target}, capped at \
-                 {SOFT_LIMIT_CAP}"
-            );
-        } else {
-            warn!(
-                "Could not raise the RLIMIT_NOFILE soft limit from {soft} to {target}: {}",
-                io::Error::last_os_error()
-            );
-            limit.rlim_cur = soft;
-        }
-    } else {
-        info!(
-            "Left the RLIMIT_NOFILE soft limit at {}: already the hard limit, or at least \
-             {SOFT_LIMIT_CAP}",
-            display(limit.rlim_cur)
-        );
+    limit.rlim_cur = target;
+    // SAFETY: setrlimit only reads `limit`.
+    if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &limit) } != 0 {
+        let e = io::Error::last_os_error();
+        return Err(io::Error::new(
+            e.kind(),
+            format!("from {soft} to {target}: {e}"),
+        ));
     }
-    if limit.rlim_cur < LOW_SOFT_LIMIT {
-        warn!(
-            "The RLIMIT_NOFILE soft limit is {}, below {LOW_SOFT_LIMIT}: the sidecar may run out \
-             of descriptors with many clients. Raise the hard limit of the service that starts \
-             PHP, e.g. systemd LimitNOFILE",
-            display(limit.rlim_cur)
-        );
-    }
+    Ok(Some((soft, target)))
 }
 
 /// Logs `cause` at error level, with the limits and what fills the descriptor table.
@@ -196,8 +205,8 @@ impl Drop for FdDirectory {
     }
 }
 
-/// One readlink per descriptor: the table can hold [`SOFT_LIMIT_CAP`] of them, more if the
-/// inherited limit was higher.
+/// One readlink per descriptor: the table holds as many as the soft limit allows, which may have
+/// been raised far.
 #[cfg(target_os = "linux")]
 const SCAN_BUDGET: Duration = Duration::from_millis(100);
 
@@ -284,19 +293,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_soft_limit_is_raised_up_to_the_hard_limit_and_the_cap_never_lowered() {
-        let raised = |soft, hard| {
-            raised_soft_limit(&libc::rlimit {
-                rlim_cur: soft,
-                rlim_max: hard,
-            })
+    fn the_soft_limit_is_doubled_up_to_the_hard_limit_and_never_lowered() {
+        let raised = |soft, hard, cap| {
+            raised_soft_limit(
+                &libc::rlimit {
+                    rlim_cur: soft,
+                    rlim_max: hard,
+                },
+                cap,
+            )
         };
-        assert_eq!(raised(256, 1_048_576), Some(100_000));
-        assert_eq!(raised(256, 4096), Some(4096));
-        assert_eq!(raised(200_000, 1_048_576), None);
-        // Not settable for RLIMIT_NOFILE on Linux, which caps it at fs.nr_open.
-        assert_eq!(raised(256, libc::RLIM_INFINITY), Some(100_000));
-        assert_eq!(raised(4096, 4096), None);
-        assert_eq!(raised(libc::RLIM_INFINITY, libc::RLIM_INFINITY), None);
+        let unlimited = libc::RLIM_INFINITY;
+        assert_eq!(raised(1024, 1_048_576, unlimited), Some(2048));
+        assert_eq!(raised(3000, 4096, unlimited), Some(4096));
+        assert_eq!(raised(4096, 4096, unlimited), None);
+        assert_eq!(raised(0, 10, unlimited), Some(1));
+        assert_eq!(raised(0, 0, unlimited), None);
+        assert_eq!(raised(8000, 1_048_576, 10_240), Some(10_240));
+        // Above the cap already, as a soft limit inherited may be.
+        assert_eq!(raised(20_000, 1_048_576, 10_240), None);
+        assert_eq!(raised(unlimited, unlimited, unlimited), None);
+    }
+
+    /// Probing goes through every number below the soft limit, which may have been raised far: it
+    /// stops at its time budget all the same.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn probing_the_descriptors_stays_within_its_budget_at_a_high_limit() {
+        const TEST: &str =
+            "fd_limits::tests::probing_the_descriptors_stays_within_its_budget_at_a_high_limit";
+        if crate::test_util::is_rerun(TEST) {
+            let hard = open_files_limit().unwrap().rlim_max;
+            crate::test_util::set_soft_nofile(hard);
+            let started = Instant::now();
+            let complete = probe_descriptors(started, &mut DescriptorCounts::default());
+            let elapsed = started.elapsed();
+            let report = format!("soft={hard} complete={complete} elapsed={elapsed:?}\n");
+            // SAFETY: writes a live buffer, then leaves with the verdict.
+            unsafe {
+                libc::write(1, report.as_ptr().cast(), report.len());
+                libc::_exit(i32::from(
+                    elapsed >= SCAN_BUDGET + Duration::from_millis(50),
+                ))
+            }
+        }
+        let output = crate::test_util::rerun(TEST)
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "the probe overran its budget: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }

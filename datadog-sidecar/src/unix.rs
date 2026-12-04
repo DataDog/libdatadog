@@ -8,6 +8,7 @@ use crate::enter_listener_loop;
 use libdd_ipc::{SeqpacketConn, SeqpacketListener};
 use nix::fcntl::{F_GETFL, F_SETFL, OFlag, fcntl};
 use nix::sys::socket::{Shutdown, shutdown};
+use std::borrow::Cow;
 use std::io;
 use std::os::fd::RawFd;
 use std::os::unix::prelude::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
@@ -17,7 +18,7 @@ use std::time::{Duration, Instant};
 use tokio::select;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
-use tracing::{error, info};
+use tracing::{debug, error, info};
 
 #[cfg(target_os = "linux")]
 use crate::config::LogMethod;
@@ -42,8 +43,7 @@ pub extern "C" fn ddog_daemon_entry_point(trampoline_data: &TrampolineData) {
         error!("Error calling setsid(): {err}")
     }
 
-    #[cfg(target_os = "linux")]
-    crate::fd_limits::raise_open_files_limit();
+    let startup_limits = crate::fd_limits::log_startup_limits();
 
     #[cfg(target_os = "linux")]
     let _ = prctl::set_name("dd-ipc-helper");
@@ -107,7 +107,9 @@ pub extern "C" fn ddog_daemon_entry_point(trampoline_data: &TrampolineData) {
             };
 
             Ok((
-                move |handler| accept_socket_loop(async_listener, handler, shutdown, now),
+                move |handler| {
+                    accept_socket_loop(async_listener, handler, shutdown, now, startup_limits)
+                },
                 cancel,
             ))
         };
@@ -156,20 +158,41 @@ fn needs_fresh_sidecar(e: &io::Error) -> bool {
     )
 }
 
-/// `started`: when this sidecar started, see [`MIN_AGE_TO_HAND_OVER`].
+/// `started` and `startup_limits`: when this sidecar started, see [`MIN_AGE_TO_HAND_OVER`], and its
+/// descriptor limits then, which its reports repeat.
 async fn accept_socket_loop(
     async_listener: tokio::io::unix::AsyncFd<SeqpacketListener>,
     handler: Box<dyn Fn(SeqpacketConn)>,
     shutdown: Arc<Notify>,
     started: Instant,
+    startup_limits: Option<libc::rlimit>,
 ) -> io::Result<()> {
+    use crate::entry::ACCEPT_FAILURE_REPORT_INTERVAL;
+    use crate::fd_limits::startup_limits_if_changed;
+
     let min_age_to_hand_over = min_age_to_hand_over();
     let mut reported: Option<Instant> = None;
+    // The soft limit raises are reported at most every interval: the first soft limit and the
+    // last of those raised since the last report, reported once the interval is over.
+    let mut raise_reported: Option<Instant> = None;
+    let mut unreported_raises: Option<(libc::rlim_t, libc::rlim_t)> = None;
     loop {
+        let raises_due =
+            raise_reported.map_or_else(Instant::now, |at| at + ACCEPT_FAILURE_REPORT_INTERVAL);
         select! {
             _ = shutdown.notified() => {
                 stop_listening(async_listener.as_raw_fd());
                 break;
+            }
+            _ = tokio::time::sleep_until(raises_due.into()), if unreported_raises.is_some() => {
+                if let Some((from, to)) = unreported_raises.take() {
+                    raise_reported = Some(Instant::now());
+                    crate::fd_limits::report_exhaustion(format_args!(
+                        "IPC accept errors: raised the RLIMIT_NOFILE soft limit again since, from \
+                         {from} to {to}{}",
+                        startup_limits_if_changed(startup_limits)
+                    ));
+                }
             }
             ready = async_listener.readable() => {
                 match ready {
@@ -182,21 +205,67 @@ async fn accept_socket_loop(
                                 }
                                 handler(conn);
                             }
-                            Ok(Err(e))
-                                if needs_fresh_sidecar(&e)
-                                    && started.elapsed() >= min_age_to_hand_over =>
-                            {
-                                // main_loop hands the name and the clients over to a fresh
-                                // sidecar.
-                                stop_listening(async_listener.as_raw_fd());
-                                return Err(io::Error::new(
-                                    e.kind(),
-                                    format!("IPC accept error: {e}"),
-                                ));
-                            }
                             Ok(Err(e)) => {
+                                // Out of its own descriptors, unlike the system's, a higher soft
+                                // limit helps: a leak shows as raises that keep coming.
+                                let mut not_raised = Cow::Borrowed("");
+                                if e.raw_os_error() == Some(libc::EMFILE) {
+                                    match crate::fd_limits::raise_soft_limit() {
+                                        Ok(Some((from, to))) => {
+                                            if raise_reported.is_none_or(|at| {
+                                                at.elapsed() >= ACCEPT_FAILURE_REPORT_INTERVAL
+                                            }) {
+                                                raise_reported = Some(Instant::now());
+                                                let from = unreported_raises
+                                                    .take()
+                                                    .map_or(from, |(first, _)| first);
+                                                crate::fd_limits::report_exhaustion(format_args!(
+                                                    "IPC accept error: {e}; raised the \
+                                                     RLIMIT_NOFILE soft limit from {from} to {to}, \
+                                                     accepting again{}",
+                                                    startup_limits_if_changed(startup_limits)
+                                                ));
+                                            } else {
+                                                debug!(
+                                                    "IPC accept error: {e}; raised the \
+                                                     RLIMIT_NOFILE soft limit from {from} to {to}"
+                                                );
+                                                let first = unreported_raises
+                                                    .map_or(from, |(first, _)| first);
+                                                unreported_raises = Some((first, to));
+                                            }
+                                            continue;
+                                        }
+                                        Ok(None) => {
+                                            not_raised = Cow::Borrowed(
+                                                "; the soft limit is as high as it goes: the hard \
+                                                 limit is too low for the clients of this sidecar",
+                                            );
+                                        }
+                                        Err(raise) => {
+                                            not_raised = Cow::Owned(format!(
+                                                "; could not raise the RLIMIT_NOFILE soft limit \
+                                                 {raise}"
+                                            ));
+                                        }
+                                    }
+                                }
+                                if needs_fresh_sidecar(&e)
+                                    && started.elapsed() >= min_age_to_hand_over
+                                {
+                                    // main_loop hands the name and the clients over to a fresh
+                                    // sidecar.
+                                    stop_listening(async_listener.as_raw_fd());
+                                    return Err(io::Error::new(
+                                        e.kind(),
+                                        format!(
+                                            "IPC accept error: {e}{not_raised}{}",
+                                            startup_limits_if_changed(startup_limits)
+                                        ),
+                                    ));
+                                }
                                 if reported.is_none_or(|at| {
-                                    at.elapsed() >= crate::entry::ACCEPT_FAILURE_REPORT_INTERVAL
+                                    at.elapsed() >= ACCEPT_FAILURE_REPORT_INTERVAL
                                 }) {
                                     reported = Some(Instant::now());
                                     let young = if needs_fresh_sidecar(&e) {
@@ -206,8 +275,10 @@ async fn accept_socket_loop(
                                         ""
                                     };
                                     crate::fd_limits::report_exhaustion(format_args!(
-                                        "IPC accept error: {e}{young}; retrying every {:?}",
-                                        crate::entry::ACCEPT_RETRY_DELAY
+                                        "IPC accept error: {e}{not_raised}{young}; retrying every \
+                                         {:?}{}",
+                                        crate::entry::ACCEPT_RETRY_DELAY,
+                                        startup_limits_if_changed(startup_limits)
                                     ));
                                 }
                                 select! {
@@ -582,14 +653,18 @@ mod tests {
             assert!(filtered(), "no seccomp filter could be installed");
         }
 
-        /// No descriptor can be opened in the sidecar from now on; the open ones still work.
-        /// Returns the soft limit before.
-        fn exhaust_descriptors(&self) -> libc::rlim_t {
-            self.set_soft_nofile(0)
+        /// No descriptor can be opened in the sidecar from now on, not even by raising its soft
+        /// limit; the open ones still work.
+        fn exhaust_descriptors(&self) {
+            self.set_nofile(Some(0), Some(0));
         }
 
-        /// Sets the soft descriptor limit of the sidecar, returning the previous one.
-        fn set_soft_nofile(&self, soft: libc::rlim_t) -> libc::rlim_t {
+        /// Sets the soft and hard descriptor limits of the sidecar where given, and returns them.
+        fn set_nofile(
+            &self,
+            soft: Option<libc::rlim_t>,
+            hard: Option<libc::rlim_t>,
+        ) -> libc::rlimit {
             let pid = self.pid() as libc::pid_t;
             let mut limit = libc::rlimit {
                 rlim_cur: 0,
@@ -601,14 +676,29 @@ mod tests {
                     libc::prlimit(pid, libc::RLIMIT_NOFILE, std::ptr::null(), &mut limit),
                     0
                 );
-                let previous = limit.rlim_cur;
-                limit.rlim_cur = soft;
+                limit.rlim_cur = soft.unwrap_or(limit.rlim_cur);
+                limit.rlim_max = hard.unwrap_or(limit.rlim_max);
                 assert_eq!(
                     libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, std::ptr::null_mut()),
                     0
                 );
-                previous
             }
+            limit
+        }
+
+        /// The current descriptor limits of the sidecar.
+        fn nofile(&self) -> libc::rlimit {
+            self.set_nofile(None, None)
+        }
+
+        /// The lowest descriptor number free in the sidecar: as a soft limit, it leaves none.
+        fn lowest_free_fd(&self) -> libc::rlim_t {
+            let open: std::collections::HashSet<libc::rlim_t> =
+                std::fs::read_dir(format!("/proc/{}/fd", self.pid()))
+                    .unwrap()
+                    .filter_map(|fd| fd.ok()?.file_name().to_str()?.parse().ok())
+                    .collect();
+            (0..).find(|fd| !open.contains(fd)).unwrap()
         }
 
         /// Whether a fresh sidecar could take the name over.
@@ -1031,14 +1121,14 @@ mod tests {
         );
     }
 
-    /// The sidecar serves all clients, so it must not keep the soft descriptor limit of the one
-    /// that spawned it, which is often 1024. It raises it up to the hard limit, short of a cap
-    /// that leaves room to notice a leak, and never lowers it.
+    /// The sidecar keeps the descriptor limits it inherits, logging them: it only raises its soft
+    /// limit once it runs out of descriptors, so that the limit follows what it needs, and a leak
+    /// shows in its log.
     #[test]
     #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore)]
-    fn the_sidecar_lifts_its_soft_open_files_limit() {
-        const TEST: &str = "the_sidecar_lifts_its_soft_open_files_limit";
+    fn the_sidecar_keeps_the_open_files_limit_it_inherits() {
+        const TEST: &str = "the_sidecar_keeps_the_open_files_limit_it_inherits";
         if crate::test_util::is_rerun(&format!("unix::tests::{TEST}")) {
             TestSidecar::serve();
         }
@@ -1048,12 +1138,8 @@ mod tests {
         };
         // SAFETY: getrlimit only writes `own`.
         assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut own) }, 0);
-        // The soft and hard limits at startup, and the soft limit expected then.
-        for (soft, hard, expected) in [
-            (256, 1_048_576, 100_000),
-            (256, 4096, 4096),
-            (200_000, 1_048_576, 200_000),
-        ] {
+        // The soft and hard limits at startup.
+        for (soft, hard) in [(256, own.rlim_max), (256, 4096), (4096, 4096)] {
             if hard > own.rlim_max {
                 // Raising a hard limit takes privileges.
                 eprintln!(
@@ -1063,30 +1149,128 @@ mod tests {
                 continue;
             }
             let sidecar = TestSidecar::start(TEST, Some((soft, hard))).unwrap();
-            let limits =
-                std::fs::read_to_string(format!("/proc/{}/limits", sidecar.pid())).unwrap();
-            let line = limits
-                .lines()
-                .find(|line| line.starts_with("Max open files"))
-                .unwrap();
-            let fields: Vec<_> = line.split_whitespace().collect();
+            let limit = sidecar.nofile();
             assert_eq!(
-                (fields[3], fields[4]),
-                (expected.to_string().as_str(), hard.to_string().as_str()),
-                "started with soft={soft} hard={hard}: {line}"
+                (limit.rlim_cur, limit.rlim_max),
+                (soft, hard),
+                "started with soft={soft} hard={hard}"
             );
             let log = sidecar.log();
-            let outcome = if expected == soft {
-                format!("Left the RLIMIT_NOFILE soft limit at {soft}")
-            } else {
-                format!("Raised the RLIMIT_NOFILE soft limit from {soft} to {expected}")
-            };
             let startup = format!("At startup, RLIMIT_NOFILE soft={soft} hard={hard}");
-            assert!(
-                log.contains(&startup) && log.contains(&outcome),
-                "{startup:?} or {outcome:?} was not logged: {log}"
-            );
+            assert!(log.contains(&startup), "{startup:?} was not logged: {log}");
         }
+    }
+
+    /// A sidecar out of descriptors below its hard limit doubles its soft limit, reports it with
+    /// what fills the table, and keeps its clients: it accepts the waiting connection.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
+    fn a_sidecar_out_of_descriptors_raises_its_soft_limit_and_keeps_serving() {
+        use std::time::Duration;
+
+        let Some(mut sidecar) = TestSidecar::start(
+            "a_sidecar_out_of_descriptors_raises_its_soft_limit_and_keeps_serving",
+            None,
+        ) else {
+            return;
+        };
+        // accept() fails with EMFILE once at the limit even with nothing queued: let the accept
+        // loop settle first, so that the queued connection is what runs into the limit.
+        std::thread::sleep(Duration::from_millis(200));
+        let soft = sidecar.lowest_free_fd();
+        let startup = sidecar.nofile();
+        let hard = startup.rlim_max;
+        assert!(
+            hard >= 2 * soft,
+            "the hard limit {hard} leaves no room to raise {soft}"
+        );
+        sidecar.set_nofile(Some(soft), None);
+        let mut queued = crate::service::blocking::SidecarTransport::from(
+            SeqpacketConn::connect_abstract(sidecar.name.as_bytes()).unwrap(),
+        );
+        queued
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        crate::service::blocking::ping(&mut queued).expect("the waiting connection is accepted");
+        let transport = sidecar.transport.as_mut().unwrap();
+        crate::service::blocking::ping(transport).expect("the other client is still served");
+        assert!(
+            sidecar.wait(Duration::from_millis(500)).is_none(),
+            "the sidecar shut down: {}",
+            sidecar.log()
+        );
+        assert!(!sidecar.name_is_free(), "the sidecar released its name");
+        let limit = sidecar.nofile();
+        assert_eq!((limit.rlim_cur, limit.rlim_max), (2 * soft, hard));
+        let log = sidecar.log();
+        let raised = format!(
+            "raised the RLIMIT_NOFILE soft limit from {soft} to {}",
+            2 * soft
+        );
+        let startup = format!(
+            "RLIMIT_NOFILE soft={} hard={hard} at startup",
+            startup.rlim_cur
+        );
+        assert!(
+            log.contains("IPC accept error:")
+                && log.contains(&raised)
+                && log.contains("(memfd=")
+                && log.contains(&startup),
+            "the raise was not reported: {log}"
+        );
+    }
+
+    /// A burst of raises is reported once, then with the limit last raised to once the report
+    /// interval is over: the log never understates how far the soft limit went.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
+    fn a_burst_of_soft_limit_raises_reports_the_last_one_too() {
+        use std::time::Duration;
+
+        let Some(sidecar) = TestSidecar::start(
+            "a_burst_of_soft_limit_raises_reports_the_last_one_too",
+            None,
+        ) else {
+            return;
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        let soft = sidecar.lowest_free_fd();
+        sidecar.set_nofile(Some(soft), None);
+        // Each takes a descriptor of the sidecar: raised several times within a second.
+        let _clients: Vec<_> = (0..120)
+            .map(|_| {
+                let mut client = crate::service::blocking::SidecarTransport::from(
+                    SeqpacketConn::connect_abstract(sidecar.name.as_bytes()).unwrap(),
+                );
+                client
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                crate::service::blocking::ping(&mut client).expect("a new client is accepted");
+                client
+            })
+            .collect();
+        let raised = sidecar.nofile().rlim_cur;
+        assert!(
+            raised > 2 * soft,
+            "raised once only, from {soft} to {raised}"
+        );
+        let reported = || {
+            sidecar.log().lines().any(|line| {
+                line.contains("raised the RLIMIT_NOFILE soft limit")
+                    && line.contains(&format!(" to {raised}"))
+            })
+        };
+        let started = Instant::now();
+        while !reported() && started.elapsed() < crate::entry::ACCEPT_FAILURE_REPORT_INTERVAL * 2 {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            reported(),
+            "the raise from {soft} to {raised} was not reported: {}",
+            sidecar.log()
+        );
     }
 
     /// A child the sidecar execs, like the crashtracker receiver, must inherit neither its
@@ -1121,9 +1305,9 @@ mod tests {
         );
     }
 
-    /// A sidecar out of descriptors must not linger, held by its clients: it frees its name,
-    /// closes its clients so that they reconnect to a fresh sidecar, and exits well before the
-    /// shutdown deadline.
+    /// A sidecar out of descriptors at its hard limit must not linger, held by its clients: it
+    /// frees its name, closes its clients so that they reconnect to a fresh sidecar, and exits
+    /// well before the shutdown deadline.
     #[test]
     #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore)]
@@ -1174,7 +1358,17 @@ mod tests {
         else {
             return;
         };
-        let soft = sidecar.exhaust_descriptors();
+        let mut leaving = crate::service::blocking::SidecarTransport::from(
+            SeqpacketConn::connect_abstract(sidecar.name.as_bytes()).unwrap(),
+        );
+        leaving
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        crate::service::blocking::ping(&mut leaving).expect("the leaving client is served");
+        // At its hard limit, which it cannot raise.
+        std::thread::sleep(Duration::from_millis(200));
+        let limit = sidecar.lowest_free_fd();
+        sidecar.set_nofile(Some(limit), Some(limit));
         // Queued, but there is no descriptor left to accept it with.
         let queued = SeqpacketConn::connect_abstract(sidecar.name.as_bytes()).unwrap();
         assert!(
@@ -1189,11 +1383,12 @@ mod tests {
         assert!(
             log.contains("IPC accept error:")
                 && log.contains("started too recently")
-                && log.contains("RLIMIT_NOFILE soft=0"),
+                && log.contains(&format!("RLIMIT_NOFILE soft={limit} hard={limit}")),
             "the failed accepts were not reported: {log}"
         );
 
-        sidecar.set_soft_nofile(soft);
+        // Its descriptor is closed, freeing a slot.
+        drop(leaving);
         let mut queued = crate::service::blocking::SidecarTransport::from(queued);
         queued
             .set_read_timeout(Some(Duration::from_secs(5)))
