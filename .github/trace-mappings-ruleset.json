@@ -1,0 +1,47 @@
+{
+  "name": "libdatadog trace mappings provenance",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {
+    "repository_id": {
+      "repository_ids": [
+        457029307
+      ]
+    },
+    "ref_name": {
+      "include": [
+        "refs/heads/main"
+      ],
+      "exclude": []
+    }
+  },
+  "rules": [
+    {
+      "type": "workflows",
+      "parameters": {
+        "do_not_enforce_on_create": true,
+        "workflows": [
+          {
+            "path": ".github/workflows/trace-mappings-provenance.yml",
+            "repository_id": 457029307,
+            "ref": "refs/heads/main"
+          }
+        ]
+      }
+    },
+    {
+      "type": "required_status_checks",
+      "parameters": {
+        "do_not_enforce_on_create": true,
+        "strict_required_status_checks_policy": true,
+        "required_status_checks": [
+          {
+            "context": "Trace mappings provenance",
+            "integration_id": 15368
+          }
+        ]
+      }
+    }
+  ]
+}
