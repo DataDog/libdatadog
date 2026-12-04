@@ -1,73 +1,66 @@
 # Trace mappings provenance
 
-Changes to `libdd-trace-semantics/mappings.json` must include a detached OpenPGP
-signature in `libdd-trace-semantics/mappings.json.asc`. Semantic Core signs the
-exact production-published bytes with `gpg-vault`, using a dedicated,
-non-exportable Vault key. Only Semantic Core's `trusted-jobs` CI identity may use
-that key; its protected-ref registry must remain limited to `main`.
+Changes to `libdd-trace-semantics/mappings.json` must match the exact bytes of
+Semantic Core's `apm-rc-mappings.VERSION.json` in the existing private
+`dd-semantic-core-prod` bucket. The guard reads the version from the proposed
+mappings, validates its format, downloads that version from a fixed bucket and
+key prefix, and compares SHA-256 hashes. A hash or source URL supplied by the PR
+is never trusted. No signatures, signing keys, or new bucket are needed.
 
-The guard executes trusted `main` code and reads the proposed Git trees and blobs
-through GitHub's API at the event's pinned PR head. It never executes PR code.
-It checks both mappings and signature changes, rejects deletions and unsafe file
-modes, bounds blob sizes, and rechecks the PR head around verification.
+The workflow runs code from trusted `main`. It detects changes using Git trees,
+including deletions and mode changes, and verifies the proposed merge result
+without checking out or executing PR code. It rejects missing files, symlinks,
+executable files, files over 1 MiB, unavailable source artifacts and hash mismatches.
+It pins the event's PR head and checks the live head and current main again after
+verification. Unrelated PRs skip artifact downloads and AWS authentication.
 
-Verification uses `gpg` and `gpgv` with an isolated temporary home and only the
-public key in `.github/trace-mappings-signing-key.asc` from trusted `main`.
-The PR cannot supply its own trusted key. No Vault/AWS credentials or proof-store
-reads are needed. Missing keys, missing signatures and invalid signatures fail
-closed. Unrelated PRs need no key or signature verification.
+AWS access uses GitHub OIDC and the read-only
+`arn:aws:iam::486234852809:role/libdatadog-semantic-core-mappings-reader` role,
+restricted to libdatadog's `main` workflow context. It permits only `s3:GetObject`
+on versioned APM RC mapping objects. The bucket owner and AWS account are fixed.
 
 ## Activation
 
 Keep Semantic Core's `LIBDATADOG_MAPPINGS_ENABLED=false` until:
 
-1. SDLC Security provisions `crypto/ci/keys/ddoghq_semantic-core_trusted-jobs_libdatadog-mappings`
-   in build-stable Vault as a non-exportable RSA-4096 key, verifies the existing
-   `ci-identities-crypto-sign` policy restricts access to the trusted Semantic Core
-   identity. The producer uses `ci-identities-ci-job-client vault env --` to
-   obtain a Vault token only for signing; it preserves legacy AWS artifact reads.
-   No Emissary routing or IAM role changes are needed. Broad legacy runner
-   permissions must not grant access to this key. No S3 proof infrastructure is needed.
-2. Export the real public key in an authorized environment with the same identity
-   metadata used by the producer:
+1. Apply the read-only role from cloud-inventory #4621. Verify this workflow can
+   download an existing artifact and cannot write, list the bucket, or read other
+   artifact types. Verify a PR-context OIDC token cannot assume the role; the
+   trusted `pull_request_target` workflow uses the base branch context.
+2. Merge Semantic Core's producer and this workflow into their default branches.
+   The producer copies production-served bytes unchanged; the matching versioned
+   artifact must remain available in the existing bucket.
+3. Have a DataDog organization administrator install `trace-mappings-ruleset.json`
+   targeting libdatadog main. It requires the workflow from `refs/heads/main`,
+   preventing a PR from substituting a passing check, and requires branches to be
+   up to date before merging. **The latter applies to every PR targeting main.**
+   It closes the race where main changes after a successful check. Committing the
+   JSON does not activate either rule. A required check name alone is insufficient.
+4. Verify an authorized mappings PR passes. Verify tampering, deletion, unsafe
+   modes, a PR replacing the guard, and two individually published updates whose
+   merge combines into unpublished content remain unmergeable. Verify the actual
+   Datadog merge path honors both rules without bypassing them. The GitHub native
+   merge queue is not supported by this workflow; do not enable it without adding
+   trusted `merge_group` verification and corresponding OIDC access.
+5. Close pre-rollout automation PRs and reopen existing PRs if needed to trigger
+   the required workflow. Enable distribution only after the above checks pass.
 
-   ```sh
-   export GPG_USER_ID='Semantic Core libdatadog mappings'
-   export GPG_USER_EMAIL='package@datadoghq.com'
-   export GPG_USER_COMMENT=''
-   gpg-vault export-public-key crypto/ci/keys/ddoghq_semantic-core_trusted-jobs_libdatadog-mappings \
-     > trace-mappings-signing-key.asc
-   ```
+Disable the producer to pause new proposals; keep enforcement active.
 
-   Verify its fingerprint with the key provisioner, then add it as
-   `.github/trace-mappings-signing-key.asc` through normal review. The production
-   key is deliberately absent until provisioned; no test key is trusted.
-3. Deploy Semantic Core's signed producer and this workflow on libdatadog main.
-   Have a DataDog organization administrator install `trace-mappings-ruleset.json`
-   targeting libdatadog main, using **Require workflows to pass before merging**,
-   sourced from `.github/workflows/trace-mappings-provenance.yml` on
-   `refs/heads/main`. Committing the JSON does not activate the rule. Requiring
-   only a check name permits another workflow to spoof it.
-4. Verify trusted CI can sign and untrusted jobs/legacy runner identities cannot.
-   Verify an authorized PR passes; a one-byte edit, signature replacement,
-   deletion, and a PR replacing the workflow or public key with its own must
-   remain unmergeable. Verify the actual Datadog merge-queue path without a bypass.
-   Reopen existing PRs if needed to trigger the required workflow. Close any
-   unsigned pre-rollout automation PRs before enabling distribution.
+## Trust and scope
 
-Then enable the producer. Disable it to pause new proposals; keep enforcement.
-GitHub's native merge queue would require `merge_group` support before activation.
+This enforces equality with a published Semantic Core artifact, regardless of who
+opens the PR. It accepts older published versions; it does not require the latest
+version or prove that the PR itself was created by the pipeline. The versioned
+archive is written by Semantic Core's main publication pipeline before production
+promotion, so archive presence alone does not prove successful production rollout.
 
-## Rotation and scope
+The trust boundary includes Semantic Core's publication credentials, artifact
+bucket writers, trusted main code and repository administrators. An attacker who
+can overwrite the authoritative artifact can defeat this comparison. Signing with
+an independently protected key would address that additional threat; this check
+intentionally relies on the existing publication path. Normal reviews still apply.
 
-Use a new dedicated Vault key for rotation. Add its independently verified public
-key to the trusted key file, switch the producer's key path, replace outstanding
-PRs as needed, and remove the old public key when it should no longer be accepted.
-For compromise, remove the old public key and rerun affected open PR checks;
-disabling signing in Vault alone does not revoke signatures verified offline.
-
-This verifies published content, not the identity of the PR author. Older valid
-signed mappings can be replayed; freshness enforcement is outside this check.
-Normal review requirements still apply.
-
-Test with `node --test .github/scripts/check-trace-mappings.test.cjs` (GnuPG required).
+Focused local validation covers published bytes, tampering, unavailable artifacts,
+unsafe file modes, version validation, races and combined merge results. The CI job
+has no separate mock test harness.
