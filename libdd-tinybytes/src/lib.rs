@@ -403,6 +403,9 @@ struct CustomArc<T> {
     data: T,
 }
 
+/// The largest reference count `custom_arc_clone` accepts, as in `std::sync::Arc`.
+const MAX_REFCOUNT: usize = isize::MAX as usize;
+
 /// Creates a refcounted cell.
 ///
 /// The data passed to this cell will only be dopped when the last
@@ -411,9 +414,15 @@ fn make_refcounted<T: Send + Sync + 'static>(data: T) -> RefCountedCell {
     unsafe fn custom_arc_clone<T>(data: NonNull<()>) -> RefCountedCell {
         unsafe {
             let custom_arc = data.cast::<CustomArc<T>>().as_ref();
-            custom_arc
+            let old = custom_arc
                 .rc
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Like `std::sync::Arc`: enough clones that are `mem::forget`-ed could otherwise wrap
+            // the count to 0, and the next drop would free memory that is still in use. That
+            // can't happen in a correct program, so abort rather than return an error.
+            if old > MAX_REFCOUNT {
+                std::process::abort();
+            }
             RefCountedCell::from_raw(
                 data,
                 &RefCountedCellVTable {
