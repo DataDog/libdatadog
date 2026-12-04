@@ -16,6 +16,8 @@ use crate::service::{
 };
 use libdd_ipc::SeqpacketConn;
 use libdd_ipc::platform::{AnonHandle, FileBackedHandle, MappedMem, MemoryHandle, ShmHandle};
+#[cfg(unix)]
+use libdd_ipc::rate_limiter::LocalLimiter;
 use libdd_telemetry::metrics::MetricContext;
 use libdd_telemetry::worker::{LifecycleAction, TelemetryActions, TelemetryWorkerStats};
 use libdd_trace_normalization::normalizer_v1;
@@ -131,6 +133,9 @@ pub struct SidecarServer {
     /// Kafka cluster ids by bootstrap servers, published for all processes (global across all
     /// sessions).
     pub(crate) kafka_cluster_ids: KafkaClusterIds,
+    /// Rate limit of the reports of descriptors dropped on receive, shared by all connections.
+    #[cfg(unix)]
+    dropped_descriptors_log: Arc<LocalLimiter>,
     /// HTTP client shared by FFE fire-and-forget forwarders for connection reuse.
     pub(crate) ffe_http_client: NativeCapabilities,
     /// Sidecar-owned exposure cache, shared across sessions/connections.
@@ -197,6 +202,18 @@ impl ApplicationSlot {
 impl Drop for ApplicationSlot {
     fn drop(&mut self) {
         self.modify(|app| *app = None);
+    }
+}
+
+/// Whether a receive error dropped the descriptors passed with a message: ENOBUFS, for MSG_CTRUNC,
+/// or on macOS EMFILE, as `recvmsg_raw` reads XNU's EMSGSIZE for descriptors that do not fit.
+#[cfg(unix)]
+fn drops_passed_descriptors(e: &std::io::Error) -> bool {
+    match e.raw_os_error() {
+        Some(libc::ENOBUFS) => true,
+        #[cfg(target_os = "macos")]
+        Some(libc::EMFILE) => true,
+        _ => false,
     }
 }
 
@@ -596,6 +613,8 @@ impl SidecarServer {
             span_concentrators: Default::default(),
             dsm_tables: Default::default(),
             kafka_cluster_ids: Default::default(),
+            #[cfg(unix)]
+            dropped_descriptors_log: Default::default(),
             ffe_http_client: Default::default(),
             ffe_exposure_deduplicator: Default::default(),
             #[cfg(unix)]
@@ -1062,6 +1081,29 @@ impl SidecarInterface for ConnectionSidecarHandler {
 
     fn connection(&self) -> &OwnedServerConn {
         &self.connection
+    }
+
+    /// A full descriptor table drops the descriptors of every message passing some, on every
+    /// connection: reported at error level at most every 5 s, the rest at debug.
+    #[cfg(unix)]
+    fn on_receive_error(&self, e: &std::io::Error) {
+        if !drops_passed_descriptors(e) {
+            return;
+        }
+        let dropped = format_args!(
+            "IPC receive: {e}: the descriptors passed with a message were dropped, as the \
+             descriptor table is full or more were passed than a message takes; the connection \
+             is closed"
+        );
+        if self
+            .server
+            .dropped_descriptors_log
+            .inc(1, Duration::from_secs(5))
+        {
+            error!("{dropped}");
+        } else {
+            debug!("{dropped}");
+        }
     }
 
     async fn enter_crashtracker_receiver(&mut self) {
@@ -3824,6 +3866,70 @@ mod tests {
         send_v1_and_flush(&mut handler, sample_v1_trace_payload_bytes()).await;
         v1_mock.assert_async().await;
         v04_mock.assert_calls_async(1).await;
+    }
+
+    /// The serve loop hands the receive error that ends a connection to its handler, which reports
+    /// the descriptors dropped with a message. The loop itself returns nothing, as it always did.
+    #[cfg(all(feature = "tracing", target_os = "linux"))]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "requires native IPC sockets")]
+    async fn a_receive_error_ending_a_connection_reaches_its_handler() {
+        use std::os::fd::AsRawFd;
+
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (client, server) = SeqpacketConn::socketpair().unwrap();
+        // More than a message takes: MSG_CTRUNC.
+        let files: Vec<_> = (0..64)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect();
+        let fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
+        client.send_raw_blocking(vec![0; 16], &fds).unwrap();
+        let mut handler = ConnectionSidecarHandler::new(
+            SidecarServer::default(),
+            OwnedServerConn::new(server).unwrap(),
+        );
+        let output = LogBuffer::default();
+        let writer = output.clone();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::ERROR)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let () = serve_sidecar_interface_connection(&mut handler).await;
+        let output = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("the descriptors passed with a message were dropped"),
+            "not reported: {output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptors_dropped_on_receive_are_told_by_their_error() {
+        let error = std::io::Error::from_raw_os_error;
+        assert!(drops_passed_descriptors(&error(libc::ENOBUFS)));
+        // As `recvmsg_raw` reads XNU's EMSGSIZE for descriptors that do not fit.
+        assert_eq!(
+            drops_passed_descriptors(&error(libc::EMFILE)),
+            cfg!(target_os = "macos")
+        );
+        assert!(!drops_passed_descriptors(&error(libc::ECONNRESET)));
     }
 }
 
