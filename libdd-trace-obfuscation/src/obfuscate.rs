@@ -565,13 +565,6 @@ pub fn obfuscate_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig) {
     replace_span_tags_trait(span, &config.tag_replace_rules);
 }
 
-enum SqlAttrAction<T> {
-    Skip,
-    Delete,
-    ReuseResource,
-    Replace(T),
-}
-
 /// Obfuscates the resource and SQL query attributes of a [`SpanMut`], matching the Datadog Agent's
 /// `obfuscateSQLSpan` / `obfuscateSQLAttributes`.
 fn obfuscate_trait_sql_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig) {
@@ -579,61 +572,35 @@ fn obfuscate_trait_sql_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig
         .attribute_str(TAG_DBMS)
         .and_then(|dbms| dbms.try_into().ok())
         .unwrap_or_default();
-    let raw_resource = span.resource();
-    let obfuscated_resource = (!raw_resource.is_empty()).then(|| {
+    let obfuscated_resource = (!span.resource().is_empty()).then(|| {
         // On failure the resource is discarded for the Agent's marker rather than forwarded
         // as sent; see `obfuscate_sql_resource`.
-        S::Text::from(obfuscate_sql_resource(raw_resource, &config.sql, dbms))
+        S::Text::from(obfuscate_sql_resource(span.resource(), &config.sql, dbms))
     });
 
-    // Plan attribute updates while `span.resource()` still holds the raw resource, avoiding an
-    // owned copy of `raw_resource` just to compare against attribute values.
-    let actions = SQL_QUERY_ATTRIBUTES.map(|key| {
+    for key in SQL_QUERY_ATTRIBUTES {
         let Some(raw_val) = span.attribute_str(key) else {
-            return SqlAttrAction::Skip;
+            continue;
         };
         if raw_val.is_empty() {
             if key == TAG_SQLQUERY {
-                SqlAttrAction::Delete
-            } else {
-                SqlAttrAction::Skip
-            }
-        } else if obfuscated_resource.is_some() && raw_val == raw_resource {
-            SqlAttrAction::ReuseResource
-        } else {
-            SqlAttrAction::Replace(S::Text::from(obfuscate_sql_resource(
-                raw_val,
-                &config.sql,
-                dbms,
-            )))
-        }
-    });
-
-    for (key, action) in SQL_QUERY_ATTRIBUTES.into_iter().zip(actions) {
-        match action {
-            SqlAttrAction::Skip => {}
-            SqlAttrAction::Delete => {
                 span.remove_attribute(key);
             }
-            SqlAttrAction::ReuseResource => {
-                // `TraceText` clones share the buffer for reference-counted text types
-                // (`BytesString`), sharing one allocation with the resource.
-                if let Some(obf) = &obfuscated_resource
-                    && let Some(AttributeValue::String(val)) = span.attribute_mut(key)
-                {
-                    *val = obf.clone();
-                }
-            }
-            SqlAttrAction::Replace(obf) => {
-                if let Some(AttributeValue::String(val)) = span.attribute_mut(key) {
-                    *val = obf;
-                }
-            }
+            continue;
+        }
+        // `TraceText` clones share the buffer for reference-counted text types (`BytesString`),
+        // sharing one allocation between the resource and matching attributes.
+        let new_val = match &obfuscated_resource {
+            Some(obf) if raw_val == span.resource() => obf.clone(),
+            _ => S::Text::from(obfuscate_sql_resource(raw_val, &config.sql, dbms)),
+        };
+        if let Some(AttributeValue::String(slot)) = span.attribute_mut(key) {
+            *slot = new_val;
         }
     }
 
-    if let Some(obf) = obfuscated_resource {
-        span.set_resource(obf);
+    if let Some(obfuscated) = obfuscated_resource {
+        span.set_resource(obfuscated);
     }
 }
 
