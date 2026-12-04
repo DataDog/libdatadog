@@ -358,7 +358,7 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
                 let mut uppercase_arg = [0; 8];
                 let uppercase_arg = ascii_uppercase(args[i], &mut uppercase_arg).unwrap_or(b"");
                 match uppercase_arg {
-                    b"NX" | b"XX" | b"CH" | b"INCR" => {}
+                    b"NX" | b"XX" | b"GT" | b"LT" | b"CH" | b"INCR" => {}
                     _ => {
                         args = obfuscate_redis_args_step(args, i, 2);
                         break;
@@ -664,6 +664,8 @@ mod tests {
     [test_obfuscate_redis_string_63] ["ZADD key XX INCR score member score member"] ["ZADD key XX INCR score ? score ?"];
     [test_obfuscate_redis_string_64] ["ZADD key XX INCR score member"] ["ZADD key XX INCR score ?"];
     [test_obfuscate_redis_string_65] ["ZADD key XX INCR score"] ["ZADD key XX INCR score"];
+    [test_obfuscate_redis_string_zadd_gt] ["ZADD key GT CH score member score member"] ["ZADD key GT CH score ? score ?"];
+    [test_obfuscate_redis_string_zadd_lt] ["ZADD key XX LT score member"] ["ZADD key XX LT score ?"];
     [test_obfuscate_redis_string_66] [r"
 CONFIG command
 SET k v
