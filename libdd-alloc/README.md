@@ -17,20 +17,26 @@ Custom memory allocators for specialized allocation patterns.
 ## Formal verification
 
 The allocators have [Kani](https://github.com/model-checking/kani) proofs, in a `#[cfg(kani)] mod
-kani_proofs` at the bottom of each source file. `LinearAllocator` and `ChainAllocator` each have an
-`is_valid()` invariant. The proofs show that construction establishes it and that `allocate`
-preserves it for any layout: for `LinearAllocator` from any valid state, and for `ChainAllocator`
-from any state reachable with one allocation (an empty chain, or one node with any fill level).
-`allocate` either returns a correct block or fails without side effects, and it never changes the
-bytes of blocks handed out earlier. Drop returns every underlying block exactly once.
-`VirtualAllocator`'s page-size arithmetic is proven for all inputs. The fuzz tests also check
-`is_valid()` after every operation.
+kani_proofs` at the bottom of `linear.rs`, `chain.rs` and `virtual_alloc.rs`. `LinearAllocator` and
+`ChainAllocator` each have an `is_valid()` invariant. The proofs show that construction establishes
+it and that `allocate` preserves it for any layout: for `LinearAllocator` from any valid state, and
+for `ChainAllocator` from any state reachable with one allocation (an empty chain, or one node with
+any fill level a real allocation can leave). `allocate` either returns a correct block or fails
+without side effects, exactly when it must, and it never changes the bytes of blocks handed out
+earlier. Drop returns every underlying block exactly once. `VirtualAllocator`'s page-size
+arithmetic is proven for all inputs. The underlying allocators are stubs serving small blocks (at
+most 48 bytes, at one of 64 consecutive base addresses, for `LinearAllocator`; two nodes in a
+336-byte buffer for `ChainAllocator`), and `mmap`/`munmap`/`VirtualAlloc` are not modeled. The
+fuzz tests also check `is_valid()` after every operation.
 
-To run them (tested with Kani 0.68.0; takes about three minutes):
+To run them (tested with Kani 0.68.0; takes about three and a half minutes):
 
 ```bash
 cargo kani -p libdd-alloc -Z stubbing -Z unstable-options --harness-timeout 4m -j 2 --output-format terse
 ```
+
+Every `kani::cover!` must be reached (`** N of M cover properties satisfied` with N == M). Kani
+itself doesn't fail on an unreached one, so CI checks its output for this.
 
 CI runs them in `.github/workflows/kani.yml` on pull requests that affect this crate, on pushes to
 `main`, and nightly.

@@ -474,15 +474,16 @@ mod kani_proofs {
     //! Kani proofs for `ChainAllocator`:
     //! 1. Construction (`new_in`, then optionally one `allocate` of any layout) produces a valid
     //!    chain (`is_valid()`).
-    //! 2. From such a chain (empty, or one node with any fill level; any chunk-size hint),
-    //!    `allocate` with *any* layout keeps it valid and either returns a correct block or fails
-    //!    without side effects, and it fails only when it has to.
+    //! 2. From such a chain (empty, or one node with any fill level a real allocation can leave;
+    //!    any chunk-size hint), `allocate` with *any* layout keeps it valid and either returns a
+    //!    correct block or fails without side effects, and it fails only when it has to.
     //! 3. Dropping such a chain returns every underlying block exactly once.
     //!
     //! Unlike in `linear.rs`, the starting state is built with real calls instead of overwriting
     //! fields: the nodes live inside the stub's buffer, and symbolic writes there make CBMC time
-    //! out. One `allocate` of any layout already gives the top node any fill level, and
-    //! `allocate` only reads the top node, so deeper chains add nothing for it.
+    //! out. One `allocate` of any layout already gives the top node any fill level a real
+    //! allocation can leave (header plus at least one byte), and `allocate` only reads the top
+    //! node, so deeper chains add nothing for it.
 
     use super::*;
     use crate::utils::any_layout;
@@ -501,6 +502,8 @@ mod kani_proofs {
     const BACKING_LEN: usize = MAX_BLOCKS * (ChainAllocator::<Stub>::MIN_NODE_SIZE + MAX_EXTRA);
     /// The stub can align blocks up to the alignment of its buffer.
     const MAX_ALIGN: usize = align_of::<Backing>();
+    /// Size of each node's header (`ChainNode`), the first allocation in its chunk.
+    const HEADER: usize = ChainAllocator::<Stub>::CHAIN_NODE_OVERHEAD;
     /// Marks a block record as unused or deallocated.
     const FREE: usize = usize::MAX;
 
@@ -582,10 +585,15 @@ mod kani_proofs {
                 i < MAX_BLOCKS,
                 "more underlying allocations than this proof expects"
             );
+            // `grow` only asks for the node alignment, so the stub never needs to refuse an
+            // alignment; this assert would flag a change.
+            assert!(
+                layout.align() <= MAX_ALIGN,
+                "alignment above the stub's buffer"
+            );
             let extra: usize = kani::any_where(|extra| *extra <= MAX_EXTRA);
             let start = get(&STATE.next).next_multiple_of(layout.align());
             let fails = kani::any::<bool>()
-                || layout.align() > MAX_ALIGN
                 || layout.size() > BACKING_LEN
                 || start + layout.size() + extra > BACKING_LEN;
             if fails {
@@ -619,7 +627,7 @@ mod kani_proofs {
 
     /// A `ChainAllocator` in an arbitrary state reachable with at most one allocation: any
     /// chunk-size hint, then optionally one `allocate` of any layout (which may create the first
-    /// node, with any fill level).
+    /// node, with any fill level a real allocation can leave).
     fn any_valid() -> ChainAllocator<Stub> {
         let chain = ChainAllocator::new_in(kani::any(), Stub);
         if kani::any() {
@@ -643,10 +651,8 @@ mod kani_proofs {
     /// `allocate` and `grow`: padded size + node header + `align - 1` bytes for alignment padding,
     /// at least the chain's `node_size`. The additions can't overflow (Kani checks this): a valid
     /// `Layout` keeps its padded size plus `align - 1` within `isize::MAX`.
-    fn grow_layout_invalid(chain: &ChainAllocator<Stub>, layout: Layout) -> bool {
-        let min_size = layout.pad_to_align().size()
-            + ChainAllocator::<Stub>::CHAIN_NODE_OVERHEAD
-            + (layout.align() - 1);
+    fn new_node_too_big(chain: &ChainAllocator<Stub>, layout: Layout) -> bool {
+        let min_size = layout.pad_to_align().size() + HEADER + (layout.align() - 1);
         let node_size = min_size.max(chain.node_size);
         Layout::from_size_align(node_size, align_of::<ChainNode<Stub>>()).is_err()
     }
@@ -655,33 +661,37 @@ mod kani_proofs {
     // because it was faster than Kani's default solver while developing these proofs.
 
     /// Step 2: from any valid chain, `allocate(any layout)` keeps the chain valid and either
-    /// - returns an aligned block of at least the requested size, which is the newest allocation in
-    ///   the top node: it starts after the old fill level (or after the header of a new node) and
-    ///   ends at the new fill level, so it can't overlap an earlier block or a node header. Writing
-    ///   any byte anywhere in the block leaves the chain valid. A new node is added exactly when
-    ///   the padded layout didn't fit, and it links to the old top; or
+    /// - returns an aligned block of exactly the padded size, which is the newest allocation in the
+    ///   top node: it starts after the old fill level (or after the header of a new node) and ends
+    ///   at the new fill level, so it can't overlap an earlier block or a node header. Writing any
+    ///   byte anywhere in the block leaves the chain valid. A new node is added exactly when the
+    ///   padded layout didn't fit; it links to the old top and is at least the chunk-size hint; or
     /// - fails without changing anything, which happens exactly when the layout is zero-sized, the
     ///   underlying allocator refused, or the new node would be too big to be a `Layout`.
+    ///
+    /// Either way, data written earlier to the top node is unchanged.
     #[kani::proof]
     #[kani::unwind(3)]
     #[kani::solver(minisat)]
-    fn chain_allocate_preserves_validity() {
+    fn chain_allocate_is_correct() {
         if let Some(layout) = any_layout() {
             let chain = any_valid();
             // `allocate` rounds the size up to the alignment before checking capacity, so ask
-            // about the padded layout. `has_capacity_for(layout)` itself can say "fits" and
-            // `allocate` still grow, when the alignment exceeds that of the node's end.
+            // about the padded layout. `has_capacity_for(layout)` itself can say "fits" while
+            // `allocate` still grows: when the node's end is less aligned than `layout.align()`
+            // and `layout.size()` isn't a multiple of it, the unpadded size fits but the padded
+            // one doesn't.
             let fits = chain.has_capacity_for(layout.pad_to_align());
+            let unpadded_fits = chain.has_capacity_for(layout);
             let (top_before, used_before) = top(&chain);
             let blocks_before = live_blocks();
             // Caller data in a block handed out earlier: any byte between the top node's header
             // and its old fill level, set to any value. Neither `allocate` nor writes to the new
             // block may change it.
-            let header = ChainAllocator::<Stub>::CHAIN_NODE_OVERHEAD;
-            let old = (used_before > header).then(|| {
+            let old = (used_before > HEADER).then(|| {
                 // SAFETY: the fill level is above zero, so there is a top node.
                 let base = unsafe { &*top_before }.linear.base_ptr();
-                let i = kani::any_where(|i: &usize| header <= *i && *i < used_before);
+                let i = kani::any_where(|i: &usize| HEADER <= *i && *i < used_before);
                 let byte: u8 = kani::any();
                 // SAFETY: `i < used_before`, so this is inside the top node's reservation.
                 unsafe { base.add(i).write(byte) };
@@ -693,7 +703,7 @@ mod kani_proofs {
             // `allocate` fails exactly when it has to: the layout is zero-sized, the underlying
             // allocator refused, or the chunk it needs is too big to be a `Layout`.
             let refused = get(&STATE.refusals) != refusals_before;
-            let too_big = grow_layout_invalid(&chain, layout);
+            let too_big = !fits && new_node_too_big(&chain, layout);
             assert_eq!(result.is_err(), layout.size() == 0 || refused || too_big);
 
             match result {
@@ -702,7 +712,7 @@ mod kani_proofs {
                     // the top node (it ends exactly at the node's new fill level).
                     let start = block.as_ptr().cast::<u8>() as usize;
                     assert!(start.is_multiple_of(layout.align()));
-                    assert!(block.len() >= layout.size());
+                    assert_eq!(block.len(), layout.pad_to_align().size());
                     let (top_ptr, used) = top(&chain);
                     // SAFETY: allocation succeeded, so there is a top node.
                     let top_node = unsafe { &*top_ptr };
@@ -716,17 +726,25 @@ mod kani_proofs {
                     assert_eq!(grew, !fits);
                     if grew {
                         assert_eq!(top_node.prev_ptr(), top_before);
-                        assert!(start >= base + ChainAllocator::<Stub>::CHAIN_NODE_OVERHEAD);
+                        assert!(top_node.linear.reserved_bytes() >= chain.node_size);
+                        assert!(start >= base + HEADER);
                     } else {
                         assert!(start >= base + used_before);
                     }
                     kani::cover!(grew && !top_before.is_null(), "grew a non-empty chain");
+                    kani::cover!(
+                        !grew && start > base + used_before,
+                        "padding before the block"
+                    );
+                    kani::cover!(unpadded_fits && !fits, "fits unpadded, grows padded");
                     kani::cover!(old.is_some(), "allocated after earlier data");
 
                     // The caller owns the block: writing any byte anywhere in it must leave the
                     // node headers intact (checked by `is_valid()` below and by the drop).
                     let i = kani::any_where(|i: &usize| *i < block.len());
-                    // SAFETY: `i < block.len()`; Kani reports any write outside the block.
+                    // SAFETY: `i < block.len()`, so the write is inside the block. (Kani's own
+                    // bounds check only covers the whole `BACKING` buffer, which also holds the
+                    // other node.)
                     unsafe { block.as_ptr().cast::<u8>().add(i).write(kani::any()) };
                 }
                 Err(_) => {
@@ -734,7 +752,10 @@ mod kani_proofs {
                     assert_eq!(live_blocks(), blocks_before);
                     // Every way `allocate` can fail is reached.
                     kani::cover!(layout.size() == 0, "zero-sized layout");
-                    kani::cover!(too_big, "new node too big to be a `Layout`");
+                    kani::cover!(
+                        too_big && layout.size() != 0,
+                        "new node too big to be a `Layout`"
+                    );
                     kani::cover!(refused && top_before.is_null(), "refused on an empty chain");
                     kani::cover!(
                         refused && !top_before.is_null(),
@@ -751,19 +772,27 @@ mod kani_proofs {
         assert_eq!(live_blocks().0, 0, "underlying block leaked");
     }
 
-    /// Step 3: dropping a valid chain returns every underlying block exactly once. Before the
-    /// drop, the size getters agree with the underlying blocks.
+    /// Step 3: dropping a valid chain, or that chain after one more `allocate` of any layout
+    /// (which may add a second node), returns every underlying block exactly once. Before the
+    /// drop, the size getters agree with the underlying blocks: `reserved_bytes()` is their total
+    /// length and `used_bytes() + remaining_capacity() == reserved_bytes()`. (Kept out of
+    /// `chain_allocate_is_correct` to keep each proof's run time down.)
     #[kani::proof]
     #[kani::unwind(3)]
     #[kani::solver(minisat)]
     fn chain_drop_frees_every_node_and_sizes_agree() {
         {
             let chain = any_valid();
+            if kani::any() {
+                if let Some(layout) = any_layout() {
+                    let _ = chain.allocate(layout);
+                }
+            }
             let (count, reserved) = live_blocks();
             assert_eq!(chain.reserved_bytes(), reserved);
-            assert!(chain.used_bytes() <= reserved);
-            assert!(chain.remaining_capacity() <= reserved);
+            assert_eq!(chain.used_bytes() + chain.remaining_capacity(), reserved);
             kani::cover!(count == 1, "one node");
+            kani::cover!(count == 2, "two nodes");
         }
         assert_eq!(live_blocks().0, 0, "underlying block leaked");
     }

@@ -314,8 +314,8 @@ mod kani_proofs {
         1usize << shift
     }
 
-    /// Page size returned by `stub_page_size`, set by each proof so that repeated
-    /// `os::page_size` calls agree, as they do on a real system.
+    /// Page size returned by `stub_page_size`, set by the proof that stubs `os::page_size`, so
+    /// that repeated `os::page_size` calls agree, as they do on a real system.
     static STUB_PAGE_SIZE: AtomicUsize = AtomicUsize::new(0);
 
     /// Replaces `os::page_size` (a syscall Kani cannot model).
@@ -345,10 +345,11 @@ mod kani_proofs {
         }
     }
 
-    /// With `os::page_size` stubbed to any power of two, `layout_to_page_size` rejects zero-sized
-    /// and over-aligned layouts, and otherwise returns a page multiple covering the size unless
-    /// rounding up overflows. Feeding the padded size back with the same alignment (what
-    /// `LinearAllocator` passes to `deallocate`) gives the same size, so the `unwrap_unchecked`
+    /// With `os::page_size` stubbed to any power of two, `layout_to_page_size` fails exactly for
+    /// zero-sized and over-aligned layouts (rounding up can't overflow for a valid `Layout`), and
+    /// otherwise returns a page multiple covering the size. Feeding back any size between the
+    /// requested and the padded one with the same alignment (the sizes the `Allocator` contract
+    /// lets a caller pass to `deallocate`) gives the same padded size, so the `unwrap_unchecked`
     /// in `VirtualAllocator::deallocate` is sound.
     #[kani::proof]
     #[kani::stub(crate::virtual_alloc::os::page_size, stub_page_size)]
@@ -361,19 +362,21 @@ mod kani_proofs {
         let Ok(layout) = Layout::from_size_align(size, align) else {
             return;
         };
-        match layout_to_page_size(layout) {
-            Ok(padded) => {
-                assert!(size != 0 && align <= page_size);
-                assert!(padded >= size);
-                assert_eq!(padded % page_size, 0);
-                assert_eq!(padded % align, 0);
-                if let Ok(padded_layout) = Layout::from_size_align(padded, align) {
-                    assert_eq!(layout_to_page_size(padded_layout), Ok(padded));
-                }
-            }
-            Err(_) => {
-                assert!(
-                    size == 0 || align > page_size || size.checked_add(page_size - 1).is_none()
+        let result = layout_to_page_size(layout);
+        assert_eq!(result.is_ok(), size != 0 && align <= page_size);
+        if let Ok(padded) = result {
+            assert!(padded >= size);
+            assert_eq!(padded % page_size, 0);
+            assert_eq!(padded % align, 0);
+            // Any size the caller may pass back. Sizes above `isize::MAX` (only reachable as
+            // `padded`, e.g. `isize::MAX` rounded up to a page) aren't a valid `Layout`; no
+            // allocator returns such a block.
+            let returned: usize = kani::any_where(|s| size <= *s && *s <= padded);
+            if let Ok(returned_layout) = Layout::from_size_align(returned, align) {
+                assert_eq!(layout_to_page_size(returned_layout), Ok(padded));
+                kani::cover!(
+                    size < returned && returned < padded,
+                    "size strictly in between"
                 );
             }
         }
