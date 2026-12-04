@@ -136,7 +136,8 @@ fn parse_unbracketed_ip(s: &str) -> Option<(&str, &str)> {
 ///   `[` or `]`. The host must then start with a valid IPv4, which may be followed by a suffix.
 fn parse_bracketed_ip(s: &str) -> Option<(&str, &str, &str)> {
     let (host, tail) = s.split_once(']')?;
-    // A zone can contain any character, but not a second `[`
+    // As in the Agent's `splitHostPort`, a bracketed host can't contain a second `[`, whatever
+    // the host is (this also rejects `[1.2.3.4[x]:80`)
     if host.contains('[') {
         return None;
     }
