@@ -707,7 +707,7 @@ fn wait_for_socket(path: &str, timeout: std::time::Duration) -> bool {
 
 /// Wait for a child process to exit within a timeout. If it doesn't exit in time,
 /// kill it and return the exit status.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn wait_or_kill(child: &mut process::Child, timeout: std::time::Duration) -> process::ExitStatus {
     let deadline = std::time::Instant::now() + timeout;
     loop {

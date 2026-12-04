@@ -622,12 +622,18 @@ pub(crate) async fn receive_report_from_stream(
     {
         let parent_pid = proc_info.pid;
         let crashing_tid = proc_info.tid;
+        // Give thread collection its own fresh deadline based on the
+        // crashtracker timeout rather than the remaining receiver I/O
+        // deadline. The receiver's overall deadline may already be partly
+        // consumed by stdin I/O and report parsing, leaving too little
+        // time for ptrace-based unwinding of many threads.
+        let threads_deadline = Instant::now() + config.timeout();
         if let Err(e) = collect_and_add_thread_contexts(
             &mut builder,
             &config,
             parent_pid,
             crashing_tid,
-            deadline,
+            threads_deadline,
         ) {
             let _ =
                 builder.with_log_message(format!("Failed to collect thread contexts: {e}"), true);
