@@ -113,7 +113,7 @@ bottom of each file:
   with. `==` and `Hash` agree with those of `[T]` and `str`, as `Borrow` requires (`Debug` also
   delegates, but isn't proven). The static strings are valid `ThinStr`s, and so is
   `ConstString::<N>::new` of any string of length `N` (for `N` of 0, 1, 4 and 8); it panics for any
-  other string.
+  other string. The `ThinStr` proof's allocator is a shared stub, in `tools/kani/allocators.rs`.
 - **`arc.rs` (`Arc`):** for any sequence of 3 operations among `try_clone`, drops, `try_unwrap`,
   `into_inner` and `into_raw` + `from_raw_in` on 3 handles, after a `try_new_in` whose allocation may
   fail, and with any number of other references held elsewhere, the reference count equals the

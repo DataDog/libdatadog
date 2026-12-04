@@ -19,6 +19,9 @@ pub mod cxx;
 pub mod exporter;
 pub mod internal;
 pub mod iter;
+#[cfg(kani)]
+#[path = "../../tools/kani/allocators.rs"]
+mod kani_allocators;
 #[cfg(feature = "otel")]
 pub mod otel;
 pub mod pprof;

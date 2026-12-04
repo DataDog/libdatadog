@@ -855,7 +855,7 @@ mod kani_proofs {
     //! the cases: the offsets into them are symbolic, which also puts elements at odd addresses.
 
     use super::*;
-    use core::cell::{Cell, UnsafeCell};
+    use crate::kani_allocators::OneBlockStub;
     use core::mem::size_of;
 
     /// Capacity of the input slices; each proof picks a symbolic length up to this, with symbolic
@@ -1012,47 +1012,10 @@ mod kani_proofs {
         kani::cover!(len > isize::MAX as usize, "longer than any slice of bytes");
     }
 
-    /// Underlying allocator: hands out at most one block, from a buffer it owns, with symbolic
-    /// over-allocation. Any call may fail. `deallocate` asserts that it gets back exactly that
-    /// block, with the layout it was allocated with.
-    struct Stub {
-        backing: UnsafeCell<[u8; STUB_CAPACITY]>,
-        extra: usize,
-        live: Cell<Option<(NonNull<u8>, Layout)>>,
-    }
-
-    impl Stub {
-        fn new() -> Self {
-            Self {
-                backing: UnsafeCell::new([0; STUB_CAPACITY]),
-                extra: kani::any_where(|extra| *extra <= MAX_EXTRA),
-                live: Cell::new(None),
-            }
-        }
-    }
-
-    // SAFETY: blocks are in `backing`, which lives as long as the stub, and only one is live.
-    unsafe impl Allocator for Stub {
-        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            let len = layout.size() + self.extra;
-            let fails = kani::any()
-                || self.live.get().is_some()
-                || len > STUB_CAPACITY
-                || layout.align() > 1;
-            if fails {
-                return Err(AllocError);
-            }
-            let start = NonNull::new(self.backing.get().cast::<u8>()).unwrap();
-            self.live.set(Some((start, layout)));
-            Ok(NonNull::slice_from_raw_parts(start, len))
-        }
-
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-            let (start, live_layout) = self.live.take().expect("no live block");
-            assert_eq!(ptr, start);
-            assert_eq!(layout, live_layout);
-        }
-    }
+    /// Underlying allocator: at most one block, at the start of its buffer, with symbolic
+    /// over-allocation; any call may fail. `deallocate` asserts that it gets back exactly that
+    /// block, with a layout that fits it.
+    type Stub = OneBlockStub<STUB_CAPACITY, 0, MAX_EXTRA>;
 
     /// A `ThinStr` allocated for any string with an allocator that may fail or over-allocate, and
     /// written with either constructor, is valid, reads back exactly the string, survives
@@ -1104,7 +1067,7 @@ mod kani_proofs {
             // SAFETY: the block was allocated by the stub, and `thin` is its last use.
             unsafe { stub.deallocate(thin.into_raw().cast(), thin.layout()) };
         }
-        assert!(stub.live.take().is_none(), "block leaked");
+        assert!(!stub.is_live(), "block leaked");
     }
 
     /// The static strings are valid `ThinStr`s that read back their text, borrowing their
