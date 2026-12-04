@@ -4,25 +4,46 @@
 use crate::{Value, WireType};
 use std::io::{self, Write};
 
-/// Encodes a [`varint`] according to protobuf semantics.
-///
-/// Serialization happens one byte at a time; use a buffered writer.
+/// Encodes a [`varint`] into a stack buffer and returns the number of bytes
+/// written (1..=10).
 ///
 /// [`varint`]: https://protobuf.dev/programming-guides/encoding/#varints
 #[inline]
-pub(crate) fn encode(mut value: u64, writer: &mut impl Write) -> io::Result<()> {
-    loop {
-        let byte = if value < 0x80 {
-            value as u8
-        } else {
-            ((value & 0x7F) | 0x80) as u8
-        };
-        writer.write_all(&[byte])?;
-        if value < 0x80 {
-            return Ok(());
-        }
+pub(crate) fn encode_to_slice(mut value: u64, buf: &mut [u8; 10]) -> usize {
+    let mut i = 0;
+    while value >= 0x80 {
+        buf[i] = ((value & 0x7F) | 0x80) as u8;
         value >>= 7;
+        i += 1;
     }
+    buf[i] = value as u8;
+    i + 1
+}
+
+/// Encodes a `u32` [`varint`] into a stack buffer and returns the number of
+/// bytes written (1..=5).
+///
+/// [`varint`]: https://protobuf.dev/programming-guides/encoding/#varints
+#[inline]
+pub(crate) fn encode_u32_to_slice(mut value: u32, buf: &mut [u8; 5]) -> usize {
+    let mut i = 0;
+    while value >= 0x80 {
+        buf[i] = ((value & 0x7F) | 0x80) as u8;
+        value >>= 7;
+        i += 1;
+    }
+    buf[i] = value as u8;
+    i + 1
+}
+
+/// Encodes a [`varint`] according to protobuf semantics in a single `write_all` call.
+///
+/// [`varint`]: https://protobuf.dev/programming-guides/encoding/#varints
+#[inline]
+pub(crate) fn encode(value: u64, writer: &mut impl Write) -> io::Result<()> {
+    let mut buf = [0u8; 10];
+    let len = encode_to_slice(value, &mut buf);
+    writer.write_all(&buf[..len])
 }
 
 /// Returns the number of bytes it takes to varint encode the number, between
@@ -70,5 +91,32 @@ mod tests {
         assert_eq!(0u64.proto_len(), 1);
         assert_eq!(0x80u64.proto_len(), 2);
         assert_eq!(u64::MAX.proto_len(), 10);
+
+        let mut buf = [0u8; 10];
+        for bits in 0..=63 {
+            let v = 1u64 << bits;
+            for candidate in [v.saturating_sub(1), v] {
+                let len = encode_to_slice(candidate, &mut buf);
+                assert_eq!(len as u64, proto_len(candidate));
+            }
+        }
+        assert_eq!(
+            encode_to_slice(u64::MAX, &mut buf) as u64,
+            proto_len(u64::MAX)
+        );
+
+        let mut buf32 = [0u8; 5];
+        for bits in 0..=31 {
+            let v = 1u32 << bits;
+            for candidate in [v.saturating_sub(1), v] {
+                let len = encode_u32_to_slice(candidate, &mut buf32);
+                assert_eq!(len as u64, proto_len(u64::from(candidate)));
+                let len64 = encode_to_slice(u64::from(candidate), &mut buf);
+                assert_eq!(&buf32[..len], &buf[..len64]);
+            }
+        }
+        let len = encode_u32_to_slice(u32::MAX, &mut buf32);
+        let len64 = encode_to_slice(u64::from(u32::MAX), &mut buf);
+        assert_eq!(&buf32[..len], &buf[..len64]);
     }
 }

@@ -20,8 +20,8 @@
 //! lot of data, which becomes unwieldy. It also isn't very compatible with
 //! writing a streaming serializer to lower peak memory usage.
 //!
-//! Encoding often happens one byte at a time, so a buffered writer should
-//! probably be used.
+//! Encoding emits small writes (varints and tags), so a buffered writer should
+//! still be used.
 //!
 //! Indices into the string table are represented by [StringOffset], which uses
 //! a 32-bit number. ID fields are still 64-bit, so the user can control their
@@ -140,8 +140,8 @@ pub unsafe trait Value: Default + Eq {
     /// types, do not include the length-prefix; see [`Value::proto_len`] for
     /// more details.
     ///
-    /// Encoding often happens one byte at a time, so a buffered writer should
-    /// probably be used.
+    /// Encoding emits small writes (varints and tags), so a buffered writer
+    /// should still be used.
     fn encode<W: Write>(&self, writer: &mut W) -> io::Result<()>;
 }
 
