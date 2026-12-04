@@ -708,13 +708,10 @@ mod kani_proofs {
     fn chain_allocate_is_correct() {
         if let Some(layout) = any_layout() {
             let chain = any_valid();
-            // `allocate` rounds the size up to the alignment before checking capacity, so ask
-            // about the padded layout. `has_capacity_for(layout)` itself can say "fits" while
-            // `allocate` still grows: when the node's end is less aligned than `layout.align()`
-            // and `layout.size()` isn't a multiple of it, the unpadded size fits but the padded
-            // one doesn't.
-            let fits = chain.has_capacity_for(layout.pad_to_align());
-            let unpadded_fits = chain.has_capacity_for(layout);
+            let fits = chain.has_capacity_for(layout);
+            // `allocate` pads the layout before checking capacity, and so does
+            // `has_capacity_for`: asking about the padded layout gives the same answer.
+            assert_eq!(fits, chain.has_capacity_for(layout.pad_to_align()));
             let (top_before, used_before) = top(&chain);
             let blocks_before = live_blocks();
             // Caller data in a block handed out earlier: any byte between the top node's header
@@ -768,7 +765,6 @@ mod kani_proofs {
                         !grew && start > base + used_before,
                         "padding before the block"
                     );
-                    kani::cover!(unpadded_fits && !fits, "fits unpadded, grows padded");
                     kani::cover!(old.is_some(), "allocated after earlier data");
 
                     // The caller owns the block: writing any byte anywhere in it must leave the
