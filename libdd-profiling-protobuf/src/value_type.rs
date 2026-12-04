@@ -8,6 +8,7 @@ use std::io::{self, Write};
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Eq, Hash, PartialEq)]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct ValueType {
     pub r#type: Record<StringOffset, 1, OPT_ZERO>,
     pub unit: Record<StringOffset, 2, OPT_ZERO>,
@@ -74,5 +75,28 @@ mod tests {
     #[test]
     fn roundtrip() {
         bolero::check!().with_type::<ValueType>().for_each(test);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_proofs::check_len_matches_encode;
+
+    /// `ValueType::proto_len` matches the bytes `encode` writes, for every field value, and is 0
+    /// exactly for the default value type.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn value_type_len_matches_encode() {
+        let value_type: ValueType = kani::any();
+        check_len_matches_encode(&value_type);
+        // Every field is `OPT_ZERO`, so an empty encoding means the default, which lets an
+        // `OPT_ZERO` record of it drop it.
+        assert_eq!(
+            value_type.proto_len() == 0,
+            value_type == ValueType::default()
+        );
+        kani::cover!(value_type == ValueType::default());
+        kani::cover!(!value_type.r#type.value.is_zero() && !value_type.unit.value.is_zero());
     }
 }

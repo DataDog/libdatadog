@@ -9,6 +9,7 @@ use std::io::{self, Write};
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct Mapping {
     /// Unique nonzero id for the mapping.
     pub id: Record<u64, 1, NO_OPT_ZERO>,
@@ -109,5 +110,27 @@ mod tests {
     #[test]
     fn roundtrip() {
         bolero::check!().with_type::<Mapping>().for_each(test);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_proofs::check_len_matches_encode;
+
+    /// `Mapping::proto_len` matches the bytes `encode` writes, for every field value.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn mapping_len_matches_encode() {
+        let mapping: Mapping = kani::any();
+        check_len_matches_encode(&mapping);
+        kani::cover!(mapping == Mapping::default());
+        kani::cover!(
+            mapping.memory_start.value != 0
+                && mapping.memory_limit.value != 0
+                && mapping.file_offset.value != 0
+                && !mapping.filename.value.is_zero()
+                && !mapping.build_id.value.is_zero()
+        );
     }
 }

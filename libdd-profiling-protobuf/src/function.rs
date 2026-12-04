@@ -9,6 +9,7 @@ use std::io::{self, Write};
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq)]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct Function {
     /// Unique nonzero id for the function.
     pub id: Record<u64, 1, NO_OPT_ZERO>,
@@ -89,5 +90,25 @@ mod tests {
         }
 
         bolero::check!().with_type::<Function>().for_each(test);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_proofs::check_len_matches_encode;
+
+    /// `Function::proto_len` matches the bytes `encode` writes, for every field value.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn function_len_matches_encode() {
+        let function: Function = kani::any();
+        check_len_matches_encode(&function);
+        kani::cover!(function == Function::default());
+        kani::cover!(
+            !function.name.value.is_zero()
+                && !function.system_name.value.is_zero()
+                && !function.filename.value.is_zero()
+        );
     }
 }
