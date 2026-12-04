@@ -45,6 +45,11 @@ pub struct SidecarTransport {
     backpressure: Option<(usize, u64)>,
 }
 
+/// The write timeout of a client transport: SDKs set it, thread-mode workers get it.
+pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+/// The read timeout of a client transport, so that no call waits for good for its reply.
+pub const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 impl SidecarTransport {
     /// Returns the PID of the remote peer (the sidecar/daemon process).
     ///

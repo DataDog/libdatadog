@@ -6,8 +6,6 @@
 use std::fmt;
 #[cfg(unix)]
 use std::io;
-#[cfg(target_os = "linux")]
-use std::sync::Mutex;
 #[cfg(unix)]
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
@@ -147,20 +145,12 @@ pub(crate) fn report_exhaustion(cause: fmt::Arguments) {
     error!("{cause}; {}; {}", describe_descriptors(), describe_limits());
 }
 
-/// Opened at startup by the spawned sidecar: once the descriptor table is full, opening
-/// /proc/self/fd fails too. Never waited for: a child forked during a scan inherits the lock, held
-/// for good.
-#[cfg(target_os = "linux")]
-static FD_DIRECTORY: Mutex<Option<FdDirectory>> = Mutex::new(None);
-
+/// A stream listing /proc/self/fd, closed when dropped: never kept, as a thread-mode host would
+/// pass it on to every worker it forks.
 #[cfg(target_os = "linux")]
 struct FdDirectory {
     dir: std::ptr::NonNull<libc::DIR>,
 }
-
-// SAFETY: a stream is only ever used by one thread at a time: under the mutex, or by its opener.
-#[cfg(target_os = "linux")]
-unsafe impl Send for FdDirectory {}
 
 #[cfg(target_os = "linux")]
 impl FdDirectory {
@@ -168,6 +158,33 @@ impl FdDirectory {
         // SAFETY: the path is a valid, NUL-terminated string.
         let dir = unsafe { libc::opendir(c"/proc/self/fd".as_ptr()) };
         std::ptr::NonNull::new(dir).map(|dir| FdDirectory { dir })
+    }
+
+    /// Counts the descriptors listed, but its own, unless it takes longer than `SCAN_BUDGET`.
+    fn scan(&mut self, started: Instant, counts: &mut DescriptorCounts) -> bool {
+        let dir = self.dir.as_ptr();
+        // SAFETY: the stream is live and exclusively borrowed for the whole iteration.
+        let own = unsafe { libc::dirfd(dir) };
+        loop {
+            if started.elapsed() >= SCAN_BUDGET {
+                return false;
+            }
+            // SAFETY: as above; the entry is used before the next readdir.
+            let entry = unsafe { libc::readdir(dir) };
+            if entry.is_null() {
+                return true;
+            }
+            // SAFETY: readdir returned a valid entry.
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if let Some(fd) = name
+                .to_str()
+                .ok()
+                .and_then(|name| name.parse::<libc::c_int>().ok())
+                && fd != own
+            {
+                counts.count(fd);
+            }
+        }
     }
 }
 
@@ -179,15 +196,6 @@ impl Drop for FdDirectory {
     }
 }
 
-/// Opens what the diagnostics need while descriptors are still available. For the spawned sidecar
-/// only: a thread-mode host would pass the descriptor on to every worker it forks.
-#[cfg(target_os = "linux")]
-pub(crate) fn prepare_diagnostics() {
-    if let Ok(mut directory) = FD_DIRECTORY.try_lock() {
-        *directory = FdDirectory::open();
-    }
-}
-
 /// One readlink per descriptor: the table can hold [`SOFT_LIMIT_CAP`] of them, more if the
 /// inherited limit was higher.
 #[cfg(target_os = "linux")]
@@ -195,62 +203,65 @@ const SCAN_BUDGET: Duration = Duration::from_millis(100);
 
 /// Open descriptors by kind.
 #[cfg(target_os = "linux")]
-fn describe_descriptors() -> String {
-    if let Ok(mut prepared) = FD_DIRECTORY.try_lock()
-        && let Some(directory) = prepared.as_mut()
-    {
-        return count_descriptors(directory);
-    }
-    // Not prepared in thread mode, where main_loop reports once the failed listener closed: a slot
-    // is free by then.
-    match FdDirectory::open() {
-        Some(mut directory) => count_descriptors(&mut directory),
-        None => "open_fds=unavailable".to_owned(),
-    }
+#[derive(Default)]
+struct DescriptorCounts {
+    memfd: u32,
+    socket: u32,
+    pipe: u32,
+    anon_inode: u32,
+    other: u32,
 }
 
-/// The descriptors `directory` lists, counted by kind without opening any.
 #[cfg(target_os = "linux")]
-fn count_descriptors(directory: &mut FdDirectory) -> String {
-    let dir = directory.dir.as_ptr();
-    // SAFETY: the stream is live and exclusively borrowed for the whole iteration.
-    let own = unsafe { libc::dirfd(dir) };
-    unsafe { libc::rewinddir(dir) };
-    let started = Instant::now();
-    let mut complete = true;
-    let (mut memfd, mut socket, mut pipe, mut anon_inode, mut other) = (0, 0, 0, 0, 0);
-    loop {
-        if started.elapsed() >= SCAN_BUDGET {
-            complete = false;
-            break;
-        }
-        // SAFETY: as above; the entry is used before the next readdir.
-        let entry = unsafe { libc::readdir(dir) };
-        if entry.is_null() {
-            break;
-        }
-        // SAFETY: readdir returned a valid entry.
-        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
-        let Some(fd) = name
-            .to_str()
-            .ok()
-            .and_then(|name| name.parse::<libc::c_int>().ok())
-        else {
-            continue;
-        };
-        if fd == own {
-            continue;
-        }
+impl DescriptorCounts {
+    fn count(&mut self, fd: libc::c_int) {
         // readlink needs no descriptor, even with none left.
         let target = std::fs::read_link(format!("/proc/self/fd/{fd}")).unwrap_or_default();
         match target.as_os_str().as_encoded_bytes() {
-            t if t.starts_with(b"/memfd:") => memfd += 1,
-            t if t.starts_with(b"socket:") => socket += 1,
-            t if t.starts_with(b"pipe:") => pipe += 1,
-            t if t.starts_with(b"anon_inode:") => anon_inode += 1,
-            _ => other += 1,
+            t if t.starts_with(b"/memfd:") => self.memfd += 1,
+            t if t.starts_with(b"socket:") => self.socket += 1,
+            t if t.starts_with(b"pipe:") => self.pipe += 1,
+            t if t.starts_with(b"anon_inode:") => self.anon_inode += 1,
+            _ => self.other += 1,
         }
     }
+}
+
+/// Counts the open descriptors below the soft limit, at least the first 1024 should the limit
+/// have been lowered below some, probing each number: there is no slot to list them with.
+#[cfg(target_os = "linux")]
+fn probe_descriptors(started: Instant, counts: &mut DescriptorCounts) -> bool {
+    let soft = open_files_limit()
+        .map_or(0, |limit| limit.rlim_cur)
+        .max(1024);
+    for fd in 0..libc::c_int::try_from(soft).unwrap_or(libc::c_int::MAX) {
+        if started.elapsed() >= SCAN_BUDGET {
+            return false;
+        }
+        // SAFETY: F_GETFD only probes the descriptor number.
+        if unsafe { libc::fcntl(fd, libc::F_GETFD) } != -1 {
+            counts.count(fd);
+        }
+    }
+    true
+}
+
+/// Open descriptors by kind, without keeping any open: listed if a slot is free, else probed.
+#[cfg(target_os = "linux")]
+fn describe_descriptors() -> String {
+    let started = Instant::now();
+    let mut counts = DescriptorCounts::default();
+    let complete = match FdDirectory::open() {
+        Some(mut directory) => directory.scan(started, &mut counts),
+        None => probe_descriptors(started, &mut counts),
+    };
+    let DescriptorCounts {
+        memfd,
+        socket,
+        pipe,
+        anon_inode,
+        other,
+    } = counts;
     let total = memfd + socket + pipe + anon_inode + other;
     let (at_least, cut) = if complete {
         ("", "")
@@ -287,61 +298,5 @@ mod tests {
         assert_eq!(raised(256, libc::RLIM_INFINITY), Some(100_000));
         assert_eq!(raised(4096, 4096), None);
         assert_eq!(raised(libc::RLIM_INFINITY, libc::RLIM_INFINITY), None);
-    }
-
-    /// A child forked during a scan inherits its lock, held for good. Its diagnostics must not
-    /// wait for it: a worker taking over as thread-mode master runs them.
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn the_diagnostics_never_wait_for_a_lock_inherited_from_a_scan() {
-        const TEST: &str =
-            "fd_limits::tests::the_diagnostics_never_wait_for_a_lock_inherited_from_a_scan";
-        if crate::test_util::is_rerun(TEST) {
-            fork_during_a_scan();
-        }
-        let output = crate::test_util::rerun(TEST)
-            .stdout(std::process::Stdio::piped())
-            .output()
-            .unwrap();
-        let output = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output
-                .lines()
-                .any(|line| line.starts_with("open_fds=") && line.contains("(memfd=")),
-            "the child of a fork during a scan gave no descriptor counts within 1 s: {output}"
-        );
-    }
-
-    /// The re-run test process: forks while another thread holds the lock, as a scan does.
-    fn fork_during_a_scan() -> ! {
-        let (locked, scanning) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let _scan = FD_DIRECTORY.lock().unwrap();
-            locked.send(()).unwrap();
-            loop {
-                std::thread::park();
-            }
-        });
-        scanning.recv().unwrap();
-        // SAFETY: the child runs the diagnostics, prints and leaves, unless its alarm ends it.
-        match unsafe { libc::fork() } {
-            0 => unsafe {
-                // SIGALRM ends the child, should the diagnostics wait.
-                libc::alarm(1);
-                prepare_diagnostics();
-                let described = format!("{}\n", describe_descriptors());
-                libc::write(1, described.as_ptr().cast(), described.len());
-                libc::_exit(0)
-            },
-            child => {
-                let mut status = 0;
-                // SAFETY: waits for our own child, then bypasses the test harness and the thread
-                // holding the lock.
-                unsafe {
-                    libc::waitpid(child, &mut status, 0);
-                    libc::_exit(0)
-                }
-            }
-        }
     }
 }

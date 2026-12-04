@@ -45,6 +45,15 @@ pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
 /// a stalled agent, would otherwise keep the dying sidecar around.
 pub(crate) const FAILED_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// How long an accept loop waits after a failed accept: at a full descriptor table accept fails
+/// even with nothing queued, so retrying at once would spin. A freed slot is used within that.
+#[cfg(unix)]
+pub(crate) const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// A failing accept loop reports at most this often: each report scans the descriptor table.
+#[cfg(unix)]
+pub(crate) const ACCEPT_FAILURE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
 /// Exits the process after [`SHUTDOWN_DEADLINE`] unless it ends by itself first. A plain thread,
 /// so that it fires even if the runtime is stuck.
 pub(crate) fn exit_after_deadline(cause: &'static str) {
@@ -287,9 +296,10 @@ where
 
     let flush = async {
         server.shutdown();
-        _ = server.trace_flusher.join().await;
+        // First: a stalled agent may cut the flush short.
         #[cfg(unix)]
         server.shutdown_appsec().await;
+        _ = server.trace_flusher.join().await;
         drop(watchdog_shutdown_tx);
         _ = telemetry_handle.await;
     };

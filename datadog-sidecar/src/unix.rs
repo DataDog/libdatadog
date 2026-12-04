@@ -42,8 +42,6 @@ pub extern "C" fn ddog_daemon_entry_point(trampoline_data: &TrampolineData) {
 
     #[cfg(target_os = "linux")]
     crate::fd_limits::raise_open_files_limit();
-    #[cfg(target_os = "linux")]
-    crate::fd_limits::prepare_diagnostics();
 
     #[cfg(target_os = "linux")]
     let _ = prctl::set_name("dd-ipc-helper");
@@ -123,7 +121,7 @@ pub extern "C" fn ddog_daemon_entry_point(trampoline_data: &TrampolineData) {
     )
 }
 
-pub(crate) fn stop_listening(listener_fd: RawFd) {
+fn stop_listening(listener_fd: RawFd) {
     // We need to drop O_NONBLOCK, as accept() on a shutdown socket will just give
     // EAGAIN instead of EINVAL
     #[allow(clippy::unwrap_used)]
@@ -1003,7 +1001,7 @@ mod tests {
             "a fresh sidecar cannot take the name"
         );
         let log = sidecar.log();
-        // With counts: from the directory opened at startup, as none opens at a limit of 0.
+        // With counts, probed: nothing opens at a limit of 0, not even the directory to list them.
         assert!(
             log.contains("IPC accept error:")
                 && log.contains("(memfd=")
@@ -1082,7 +1080,7 @@ mod tests {
             "a fresh sidecar cannot take the name"
         );
         let log = sidecar.log();
-        // With counts, from the directory opened at startup.
+        // With counts, probed: no descriptor is left to list them with.
         assert!(
             log.contains("IPC accept error:") && log.contains("(memfd="),
             "the exhaustion was not reported: {log}"
