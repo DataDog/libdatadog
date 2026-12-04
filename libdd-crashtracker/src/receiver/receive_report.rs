@@ -465,7 +465,10 @@ pub(crate) async fn receive_report_from_stream(
     let mut crash_ping_sent = false;
 
     let mut lines = stream.lines();
-    let deadline = Instant::now() + timeout;
+    // Start the absolute deadline immediately so a collector that never writes
+    // cannot make the receiver wait forever
+    let absolute_deadline = Instant::now() + timeout;
+    let mut per_report_deadline: Option<Instant> = None;
 
     //TODO: This assumes that the input is valid UTF-8.
     loop {
@@ -497,7 +500,16 @@ pub(crate) async fn receive_report_from_stream(
                 eprintln!("No config found, skipping crash ping");
             }
         }
-        let next_line = tokio::time::timeout_at(deadline.into(), lines.next_line()).await;
+        // Use the tighter of the two deadlines: the absolute deadline (from
+        // connection accept) prevents infinite waits when the collector never
+        // writes; the per-report deadline (from first data) bounds report
+        // processing time.
+        let effective_deadline = match per_report_deadline {
+            Some(d) => d.min(absolute_deadline),
+            None => absolute_deadline,
+        };
+        let remaining_timeout = effective_deadline.saturating_duration_since(Instant::now());
+        let next_line = tokio::time::timeout(remaining_timeout, lines.next_line()).await;
         let Ok(next_line) = next_line else {
             builder.with_log_message(format!("Timeout: {next_line:?}"), true)?;
             debug_logger.emit(
@@ -550,6 +562,12 @@ pub(crate) async fn receive_report_from_stream(
                 );
                 break;
             }
+        }
+
+        if per_report_deadline.is_none() {
+            // We've received the first message from the collector. Start the
+            // per-report clock so that slow report processing is also bounded.
+            per_report_deadline = Some(Instant::now() + timeout);
         }
     }
 
@@ -622,18 +640,17 @@ pub(crate) async fn receive_report_from_stream(
     {
         let parent_pid = proc_info.pid;
         let crashing_tid = proc_info.tid;
-        // Give thread collection its own fresh deadline based on the
-        // crashtracker timeout rather than the remaining receiver I/O
-        // deadline. The receiver's overall deadline may already be partly
-        // consumed by stdin I/O and report parsing, leaving too little
-        // time for ptrace-based unwinding of many threads.
-        let threads_deadline = Instant::now() + config.timeout();
+        // If we never received a first line (per_report_deadline is None)
+        // use the absolute deadline; fall back to zero if that also passed.
+        let remaining_budget = per_report_deadline
+            .unwrap_or(absolute_deadline)
+            .saturating_duration_since(Instant::now());
         if let Err(e) = collect_and_add_thread_contexts(
             &mut builder,
             &config,
             parent_pid,
             crashing_tid,
-            threads_deadline,
+            remaining_budget,
         ) {
             let _ =
                 builder.with_log_message(format!("Failed to collect thread contexts: {e}"), true);
@@ -741,7 +758,7 @@ fn collect_and_add_thread_contexts(
     config: &CrashtrackerConfiguration,
     parent_pid: u32,
     crashing_tid: Option<u32>,
-    deadline: Instant,
+    budget: Duration,
 ) -> anyhow::Result<()> {
     use crate::ptrace_collector::{stream_thread_contexts, thread_data_from_capture};
 
@@ -774,7 +791,7 @@ fn collect_and_add_thread_contexts(
     // Called while each thread is ptrace-stopped: read OTel TLS record.
     let mut while_stopped = |tid: libc::pid_t| {
         #[cfg(feature = "otel-thread-ctx")]
-        if collect_otel && otel_contexts.last().is_none_or(|ctx| ctx.tid != tid) {
+        if collect_otel {
             let ctx = try_read_otel_context(
                 tid,
                 otel_resolution,
@@ -791,63 +808,33 @@ fn collect_and_add_thread_contexts(
         let _ = tid;
     };
 
-    // Run stream_thread_contexts in a scoped thread so that if a
-    // PtraceError::Stop or PtraceError::Detach bubbles up, the thread exits
-    // and the kernel releases the ptrace attachment.
-    let outcome = std::thread::scope(|scope| {
-        scope
-            .spawn(|| {
-                stream_thread_contexts(
-                    parent_pid,
-                    crashing_tid,
-                    config.max_threads(),
-                    deadline,
-                    crashing_context.as_ref(),
-                    false, // skip_crashing_ptrace: receiver ptraces all threads including crashing
-                    &mut while_stopped,
-                    |tid, captured| {
-                        let used_saved_context =
-                            captured.as_ref().is_some_and(|ctx| ctx.used_saved_context);
-                        let mut thread = thread_data_from_capture(
-                            parent_pid,
-                            crashing_tid,
-                            crash_site,
-                            tid,
-                            captured,
-                        );
-                        if thread.crashed
-                            && used_saved_context
-                            && let Some(collector) = collector_stack
-                        {
-                            recover_collector_callers(&mut thread.stack, collector);
-                        }
-                        if thread.crashed
-                            && should_promote_crashing_stack(config, used_saved_context)
-                            && !thread.stack.frames.is_empty()
-                        {
-                            crashing_stack = Some(thread.stack.clone());
-                        }
-                        threads.push(thread);
-                    },
-                )
-            })
-            .join()
-    });
-
-    let incomplete = match outcome {
-        Ok(Ok(incomplete)) => incomplete,
-        Ok(Err(_ptrace_err)) => {
-            // A PtraceError::Stop/Detach propagated; the scoped thread exited,
-            // releasing kernel ptrace state. Treat as incomplete.
-            let _ = builder.with_counter("threads_incomplete".to_string(), 1);
-            true
-        }
-        Err(_panic) => {
-            // The scoped thread panicked. Treat as incomplete.
-            let _ = builder.with_counter("threads_incomplete".to_string(), 1);
-            true
-        }
-    };
+    let incomplete = stream_thread_contexts(
+        parent_pid,
+        crashing_tid,
+        config.max_threads(),
+        budget,
+        crashing_context.as_ref(),
+        false, // skip_crashing_ptrace: receiver ptraces all threads including crashing
+        &mut while_stopped,
+        |tid, captured| {
+            let used_saved_context = captured.as_ref().is_some_and(|ctx| ctx.used_saved_context);
+            let mut thread =
+                thread_data_from_capture(parent_pid, crashing_tid, crash_site, tid, captured);
+            if thread.crashed
+                && used_saved_context
+                && let Some(collector) = collector_stack
+            {
+                recover_collector_callers(&mut thread.stack, collector);
+            }
+            if thread.crashed
+                && should_promote_crashing_stack(config, used_saved_context)
+                && !thread.stack.frames.is_empty()
+            {
+                crashing_stack = Some(thread.stack.clone());
+            }
+            threads.push(thread);
+        },
+    )?;
 
     if incomplete {
         let _ = builder.with_counter("threads_incomplete".to_string(), 1);
@@ -894,27 +881,19 @@ fn recover_received_stack(
     config: Option<&CrashtrackerConfiguration>,
     stack: &mut StackTrace,
 ) {
-    let Some(collector) = builder.error.stack.as_ref() else {
-        return;
-    };
-    // When the received thread stack is empty (e.g. the collector skipped
-    // ptracing the crashing thread), use the collector's local backtrace
-    // as a fallback regardless of unwind_from_ucontext.
-    if stack.frames.is_empty() && !collector.frames.is_empty() {
-        stack.clone_from(collector);
-        stack.incomplete = true;
-        return;
-    }
-    // When unwind_from_ucontext is on and the saved context is available,
-    // append deeper caller frames from the collector's local unwind if the
-    // remote unwind stopped short.
-    let has_saved_context = config.is_some_and(CrashtrackerConfiguration::unwind_from_ucontext)
+    let saved_context = config.is_some_and(CrashtrackerConfiguration::unwind_from_ucontext)
         && builder
             .ucontext
             .as_ref()
             .and_then(crash_site_registers)
             .is_some();
-    if has_saved_context {
+    let Some(collector) = builder.error.stack.as_ref().filter(|_| saved_context) else {
+        return;
+    };
+    if stack.frames.is_empty() && !collector.frames.is_empty() {
+        stack.clone_from(collector);
+        stack.incomplete = true;
+    } else {
         recover_collector_callers(stack, collector);
     }
 }

@@ -14,187 +14,21 @@ use tokio::{
     net::UnixListener,
 };
 
-/// Wraps stdin as a pollable async reader.
-///
-/// When stdin is a socket or pipe, this struct dups the fd, sets it nonblocking,
-/// and wraps it in the appropriate tokio type. On drop (or with `restore()`),
-/// the original fd's nonblocking state is restored.
-///
-/// `dup()` creates a new fd pointing to the same open file description.
-/// `O_NONBLOCK` is a property of the open file description (not the fd), so
-/// setting it on the dup'd fd also affects the original.
-#[cfg(unix)]
-struct PollableStdin {
-    original_fd: std::os::unix::io::RawFd,
-    /// Whether stdin was already nonblocking before we touched it.
-    was_nonblocking: bool,
-    /// Whether we changed flags and need to restore on drop.
-    needs_restore: bool,
-}
-
-#[cfg(unix)]
-impl PollableStdin {
-    fn new() -> Self {
-        let flags = unsafe { libc::fcntl(0, libc::F_GETFL) };
-        Self {
-            original_fd: 0,
-            was_nonblocking: flags >= 0 && (flags & libc::O_NONBLOCK) != 0,
-            needs_restore: false,
-        }
-    }
-
-    /// Tokio stdin fallback
-    fn fallback() -> BufReader<Box<dyn tokio::io::AsyncRead + Unpin>> {
-        BufReader::new(Box::new(tokio::io::stdin()) as Box<dyn tokio::io::AsyncRead + Unpin>)
-    }
-
-    /// Dup the fd and set `O_NONBLOCK`. Returns the dup'd fd or logs and
-    /// returns `None` on failure.
-    fn dup_nonblocking(fd: std::os::unix::io::RawFd) -> Option<std::os::unix::io::RawFd> {
-        let dup_fd = unsafe { libc::dup(fd) };
-        if dup_fd < 0 {
-            eprintln!(
-                "crashtracker receiver: dup(stdin) failed: {}",
-                std::io::Error::last_os_error()
-            );
-            return None;
-        }
-        let flags = unsafe { libc::fcntl(dup_fd, libc::F_GETFL) };
-        if flags < 0 {
-            eprintln!(
-                "crashtracker receiver: fcntl(F_GETFL) on dup'd stdin failed: {}",
-                std::io::Error::last_os_error()
-            );
-            unsafe { libc::close(dup_fd) };
-            return None;
-        }
-        if unsafe { libc::fcntl(dup_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
-            eprintln!(
-                "crashtracker receiver: fcntl(F_SETFL, O_NONBLOCK) failed: {}",
-                std::io::Error::last_os_error()
-            );
-            unsafe { libc::close(dup_fd) };
-            return None;
-        }
-        Some(dup_fd)
-    }
-
-    /// Try to wrap stdin as a pollable tokio reader. Falls back to
-    /// `tokio::io::stdin()` if stdin is not a socket or pipe, or if any
-    /// syscall fails.
-    fn into_reader(
-        mut self,
-    ) -> anyhow::Result<(Self, BufReader<Box<dyn tokio::io::AsyncRead + Unpin>>)> {
-        use std::os::unix::io::FromRawFd;
-
-        let mut stat: libc::stat = unsafe { std::mem::zeroed() };
-        if unsafe { libc::fstat(self.original_fd, &mut stat) } != 0 {
-            eprintln!(
-                "crashtracker receiver: fstat(stdin) failed: {}",
-                std::io::Error::last_os_error()
-            );
-            return Ok((self, Self::fallback()));
-        }
-
-        let mode = stat.st_mode & libc::S_IFMT;
-
-        if mode == libc::S_IFSOCK
-            && let Some(dup_fd) = Self::dup_nonblocking(self.original_fd)
-        {
-            // dup_nonblocking set O_NONBLOCK on the shared file description;
-            // mark for restore even if the tokio conversion fails below.
-            self.needs_restore = true;
-            let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(dup_fd) };
-            match tokio::net::UnixStream::from_std(std_stream) {
-                Ok(stream) => {
-                    let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(stream);
-                    return Ok((self, BufReader::new(reader)));
-                }
-                Err(e) => {
-                    eprintln!("crashtracker receiver: UnixStream::from_std failed: {e}");
-                }
-            }
-        } else if mode == libc::S_IFIFO
-            && let Some(dup_fd) = Self::dup_nonblocking(self.original_fd)
-        {
-            self.needs_restore = true;
-            let owned_fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup_fd) };
-            match tokio::net::unix::pipe::Receiver::from_owned_fd(owned_fd) {
-                Ok(receiver) => {
-                    let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(receiver);
-                    return Ok((self, BufReader::new(reader)));
-                }
-                Err(e) => {
-                    eprintln!("crashtracker receiver: pipe::Receiver::from_owned_fd failed: {e}");
-                }
-            }
-        }
-
-        Ok((self, Self::fallback()))
-    }
-
-    fn restore(&mut self) {
-        if !self.needs_restore {
-            return;
-        }
-        self.needs_restore = false;
-        // Restore the original nonblocking state. Because dup'd fds share the
-        // open file description, our O_NONBLOCK change affected the original fd
-        // too, so we need to restore
-        let flags = unsafe { libc::fcntl(self.original_fd, libc::F_GETFL) };
-        if flags < 0 {
-            return;
-        }
-        let new_flags = if self.was_nonblocking {
-            flags | libc::O_NONBLOCK
-        } else {
-            flags & !libc::O_NONBLOCK
-        };
-        if new_flags != flags {
-            unsafe { libc::fcntl(self.original_fd, libc::F_SETFL, new_flags) };
-        }
-    }
-}
-
-#[cfg(unix)]
-impl Drop for PollableStdin {
-    fn drop(&mut self) {
-        self.restore();
-    }
-}
-
 /*-----------------------------------------
 |                Public API               |
 ------------------------------------------*/
 
 pub fn receiver_entry_point_stdin() -> anyhow::Result<()> {
+    let stream = BufReader::new(tokio::io::stdin());
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    // Try to make stdin pollable (socket/pipe), falling back to tokio::io::stdin.
-    // into_reader() must be called inside block_on because tokio::net types
-    // require a runtime context.
-    #[cfg(unix)]
-    {
-        let result = rt.block_on(async {
-            let pollable = PollableStdin::new();
-            let (mut pollable, stream) = pollable.into_reader()?;
-            let result =
-                receiver_entry_point(receiver_timeout(), stream, ReceiverFileAccess::Trusted).await;
-            pollable.restore();
-            result
-        });
-        result?;
-    }
-    #[cfg(not(unix))]
-    {
-        let stream = BufReader::new(tokio::io::stdin());
-        rt.block_on(receiver_entry_point(
-            receiver_timeout(),
-            stream,
-            ReceiverFileAccess::Trusted,
-        ))?;
-    }
+    // The crashing process started this receiver with its own privileges.
+    rt.block_on(receiver_entry_point(
+        receiver_timeout(),
+        stream,
+        ReceiverFileAccess::Trusted,
+    ))?;
     Ok(())
 }
 
@@ -270,59 +104,6 @@ pub fn get_receiver_unix_socket(socket_path: impl AsRef<str>) -> anyhow::Result<
     unix_listener.context("Could not create the unix socket")
 }
 
-/// Receive a crash report from a stream and resolve frames.
-///
-/// Returns `None` if no crash report was received. The stream is kept alive so
-/// the crashing process can be inspected; the caller should drop it before uploading.
-async fn receive_and_resolve(
-    timeout: Duration,
-    stream: &mut (impl AsyncBufReadExt + std::marker::Unpin),
-    access: ReceiverFileAccess,
-) -> anyhow::Result<Option<(CrashtrackerConfiguration, CrashInfo)>> {
-    let Some((config, mut crash_info)) =
-        receive_report_from_stream(timeout, stream, access).await?
-    else {
-        return Ok(None);
-    };
-
-    // The symbolizer opens ELF, perf-map and debug paths without our path checks. Restricted
-    // reports keep the symbols supplied by the worker instead of resolving them here.
-    if !access.is_restricted()
-        && let Err(e) = resolve_frames(&config, &mut crash_info)
-    {
-        crash_info
-            .log_messages
-            .push(format!("Error resolving frames: {e}"));
-    }
-
-    if config.demangle_names()
-        && let Err(e) = crash_info.demangle_names()
-    {
-        crash_info
-            .log_messages
-            .push(format!("Error demangling names: {e}"));
-    }
-
-    Ok(Some((config, crash_info)))
-}
-
-/// Upload a crash report and finish any open spans.
-async fn upload_report(
-    config: &CrashtrackerConfiguration,
-    crash_info: &mut CrashInfo,
-) -> anyhow::Result<()> {
-    // Finish the spans the crash ended. Prepared first, so the report
-    // notes any that could not be finished, then sent alongside the report
-    // so neither waits on, or is lost with, the other. Blocks without an
-    // agent URL go to the agent the report is sent to.
-    let traces = spans_to_close::prepare_all(crash_info, config.endpoint().as_ref());
-    let (upload, ()) = tokio::join!(
-        crash_info.async_upload_to_endpoint(config.endpoint()),
-        spans_to_close::submit_all(traces)
-    );
-    upload
-}
-
 /// Receives data from a crash collector via a stream, formats it into
 /// `CrashInfo` json, and emits it to the endpoint/file defined in `config`.
 ///
@@ -338,13 +119,38 @@ pub(crate) async fn receiver_entry_point(
     access: ReceiverFileAccess,
 ) -> anyhow::Result<()> {
     if let Some((config, mut crash_info)) =
-        receive_and_resolve(timeout, &mut stream, access).await?
+        receive_report_from_stream(timeout, &mut stream, access).await?
     {
+        // The symbolizer opens ELF, perf-map and debug paths without our path checks. Restricted
+        // reports keep the symbols supplied by the worker instead of resolving them here.
+        if !access.is_restricted()
+            && let Err(e) = resolve_frames(&config, &mut crash_info)
+        {
+            crash_info
+                .log_messages
+                .push(format!("Error resolving frames: {e}"));
+        }
         // The crashing process waits for POLLHUP. Keep it alive for inspection, then release it
         // before uploading so a slow endpoint does not prolong the crash pause.
         drop(stream);
 
-        upload_report(&config, &mut crash_info).await?;
+        if config.demangle_names()
+            && let Err(e) = crash_info.demangle_names()
+        {
+            crash_info
+                .log_messages
+                .push(format!("Error demangling names: {e}"));
+        }
+        // Finish the spans the crash ended. Prepared first, so the report
+        // notes any that could not be finished, then sent alongside the report
+        // so neither waits on, or is lost with, the other. Blocks without an
+        // agent URL go to the agent the report is sent to.
+        let traces = spans_to_close::prepare_all(&mut crash_info, config.endpoint().as_ref());
+        let (upload, ()) = tokio::join!(
+            crash_info.async_upload_to_endpoint(config.endpoint()),
+            spans_to_close::submit_all(traces)
+        );
+        upload?;
     }
     Ok(())
 }
@@ -368,11 +174,7 @@ fn resolve_frames(
     // and assumes ELF binaries. Both are Linux-specific; macOS has no procfs and
     // uses Mach-O binaries.
     #[cfg(target_os = "linux")]
-    if matches!(
-        config.resolve_frames(),
-        StacktraceCollection::EnabledWithSymbolsInReceiver
-            | StacktraceCollection::EnabledWithInprocessSymbols
-    ) {
+    if config.resolve_frames() == StacktraceCollection::EnabledWithSymbolsInReceiver {
         let pid = crash_info
             .proc_info
             .as_ref()
