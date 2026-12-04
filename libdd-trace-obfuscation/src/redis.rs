@@ -139,6 +139,10 @@ pub fn obfuscate_redis_string(cmd: &str) -> String {
     s
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one match arm per Redis command shape, like the Agent's obfuscateRedisCmd"
+)]
 fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str>) -> Vec<&'a str> {
     str.push_str(cmd);
     if args.is_empty() {
@@ -158,8 +162,8 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
                 args.clear();
                 args.push("?");
             }
-        b"ACL" | b"GEOHASH" | b"GEOPOS" | b"GEODIST" | b"LPUSH" | b"RPUSH" | b"SREM" | b"ZREM"
-        | b"SADD"
+        b"ACL" | b"GEOHASH" | b"GEOPOS" | b"GEODIST" | b"LPUSH" | b"LPUSHX" | b"RPUSH"
+        | b"RPUSHX" | b"SREM" | b"ZREM" | b"SADD" | b"SMISMEMBER" | b"ZMSCORE"
             // Obfuscate all arguments after the first token:
             // • ACL SETUSER username on >password ~keys &channels +commands
             // • ACL GETUSER username
@@ -170,26 +174,34 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             // • GEOPOS key member [member ...]
             // • GEODIST key member1 member2 [unit]
             // • LPUSH key value [value ...]
+            // • LPUSHX key value [value ...]
             // • RPUSH key value [value ...]
+            // • RPUSHX key value [value ...]
+            // • SMISMEMBER key member [member ...]
             // • SREM key member [member ...]
             // • ZREM key member [member ...]
             // • SADD key member [member ...]
+            // • ZMSCORE key member [member ...]
             if args.len() > 1 => {
                 args[1] = "?";
                 args.drain(2..);
             }
-        b"APPEND" | b"GETSET" | b"LPUSHX" | b"GEORADIUSBYMEMBER" | b"RPUSHX" | b"SET"
-        | b"SETNX" | b"SISMEMBER" | b"ZRANK" | b"ZREVRANK" | b"ZSCORE" => {
+        b"APPEND" | b"GETSET" | b"LPOS" | b"GEORADIUSBYMEMBER" | b"GEORADIUSBYMEMBER_RO"
+        | b"PUBLISH" | b"SET" | b"SETNX" | b"SISMEMBER" | b"SPUBLISH" | b"ZRANK"
+        | b"ZREVRANK" | b"ZSCORE" => {
             // Obfuscate 2nd argument:
             // • APPEND key value
             // • GETSET key value
-            // • LPUSHX key value
+            // • LPOS key element [RANK rank] [COUNT num-matches] [MAXLEN len]
             // • GEORADIUSBYMEMBER key member radius m|km|ft|mi [WITHCOORD] [WITHDIST] [WITHHASH]
             // [COUNT count] [ASC|DESC] [STORE key] [STOREDIST key]
-            // • RPUSHX key value
+            // • GEORADIUSBYMEMBER_RO key member radius m|km|ft|mi [WITHCOORD] [WITHDIST]
+            // [WITHHASH] [COUNT count] [ASC|DESC]
+            // • PUBLISH channel message
             // • SET key value [expiration EX seconds|PX milliseconds] [NX|XX]
             // • SETNX key value
             // • SISMEMBER key member
+            // • SPUBLISH shardchannel message
             // • ZRANK key member
             // • ZREVRANK key member
             // • ZSCORE key member
@@ -198,7 +210,6 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
         b"HSETNX" | b"LREM" | b"LSET" | b"SETBIT" | b"SETEX" | b"PSETEX" | b"SETRANGE"
         | b"ZINCRBY" | b"SMOVE" | b"RESTORE" => {
             // Obfuscate 3rd argument:
-            // • HSET key field value
             // • HSETNX key field value
             // • LREM key count value
             // • LSET key index value
@@ -217,15 +228,71 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             args = obfuscate_redis_args_n(args, 3);
         }
         b"GEOADD" => {
-            // Obfuscating every 3rd argument starting from first
-            // • GEOADD key longitude latitude member [longitude latitude member ...]
-            args = obfuscate_redis_args_step(args, 1, 3);
+            // Obfuscate every 3rd argument after potential optional ones.
+            // • GEOADD key [NX|XX] [CH] longitude latitude member [longitude latitude member ...]
+            let start = 1 + args
+                .iter()
+                .skip(1)
+                .take_while(|arg| {
+                    arg.eq_ignore_ascii_case("NX")
+                        || arg.eq_ignore_ascii_case("XX")
+                        || arg.eq_ignore_ascii_case("CH")
+                })
+                .count();
+            args = obfuscate_redis_args_step(args, start, 3);
+        }
+        b"GEOSEARCH" | b"GEOSEARCHSTORE" => {
+            // Obfuscate the argument following every FROMMEMBER.
+            // • GEOSEARCH key <FROMMEMBER member | FROMLONLAT longitude latitude> <BYRADIUS radius
+            // unit | BYBOX width height unit> [ASC|DESC] [COUNT count [ANY]] [WITHCOORD]
+            // [WITHDIST] [WITHHASH]
+            // • GEOSEARCHSTORE destination source <FROMMEMBER member | FROMLONLAT longitude
+            // latitude> <BYRADIUS radius unit | BYBOX width height unit> [ASC|DESC] [COUNT count
+            // [ANY]] [STOREDIST]
+            let start = if uppercase_cmd == b"GEOSEARCHSTORE" {
+                2 // skip destination and source
+            } else {
+                1 // skip key
+            };
+            args = obfuscate_redis_from_members(args, start);
         }
         b"HMSET" | b"HSET" => {
             // Every 2nd argument starting from first.
+            // • HSET key field value [field value ...]
             // • HMSET key field value [field value ...]
             args = obfuscate_redis_args_step(args, 1, 2);
         }
+        b"XADD" => {
+            // Every 2nd argument after the entry ID, skipping potential optional ones.
+            // • XADD key [NOMKSTREAM] [KEEPREF|DELREF|ACKED] [IDMPAUTO producer-id|IDMP
+            // producer-id idempotent-id] [MAXLEN|MINID [=|~] threshold [LIMIT count]] *|id field
+            // value [field value ...]
+            args = obfuscate_redis_xadd(args);
+        }
+        b"HSETEX" => {
+            // Every 2nd argument after the FIELDS numfields block.
+            // • HSETEX key [FNX|FXX] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT
+            // unix-time-milliseconds|KEEPTTL] FIELDS numfields field value [field value ...]
+            if let Some(i) = args
+                .iter()
+                .skip(1)
+                .position(|arg| arg.eq_ignore_ascii_case("FIELDS"))
+            {
+                // `i` is relative to `skip(1)`, so the FIELDS index is `i + 1`.
+                args = obfuscate_redis_args_step(args, i + 3, 2);
+            }
+        }
+        b"EVAL" | b"EVAL_RO" | b"EVALSHA" | b"EVALSHA_RO" | b"FCALL" | b"FCALL_RO"
+            // Obfuscate all arguments after the keys.
+            // • EVAL script numkeys [key [key ...]] [arg [arg ...]]
+            // • EVAL_RO script numkeys [key [key ...]] [arg [arg ...]]
+            // • EVALSHA sha1 numkeys [key [key ...]] [arg [arg ...]]
+            // • EVALSHA_RO sha1 numkeys [key [key ...]] [arg [arg ...]]
+            // • FCALL function numkeys [key [key ...]] [arg [arg ...]]
+            // • FCALL_RO function numkeys [key [key ...]] [arg [arg ...]]
+            if args.len() >= 3 => {
+                args = obfuscate_redis_script_args(args);
+            }
         b"MSET" | b"MSETNX" => {
             // Every 2nd argument starting from command.
             // • MSET key value [key value ...]
@@ -233,29 +300,54 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             args = obfuscate_redis_args_step(args, 0, 2);
         }
         b"CONFIG" => {
-            // Obfuscate 2nd argument to SET sub-command.
-            // • CONFIG SET parameter value
-            let mut uppercase_arg = [0; 8];
-            let uppercase_arg = ascii_uppercase(args[0], &mut uppercase_arg).unwrap_or(b"");
-            if uppercase_arg == b"SET" {
-                args = obfuscate_redis_args_n(args, 2);
+            // Obfuscate every value of the SET sub-command.
+            // • CONFIG SET parameter value [parameter value ...]
+            if args[0].eq_ignore_ascii_case("SET") {
+                args = obfuscate_redis_args_step(args, 1, 2);
+            }
+        }
+        b"SENTINEL" => {
+            // Obfuscate every value of the SET and CONFIG SET sub-commands.
+            // • SENTINEL SET master-name option value [option value ...]
+            // • SENTINEL CONFIG SET parameter value [parameter value ...]
+            if args[0].eq_ignore_ascii_case("SET")
+                || (args[0].eq_ignore_ascii_case("CONFIG")
+                    && args.get(1).is_some_and(|arg| arg.eq_ignore_ascii_case("SET")))
+            {
+                args = obfuscate_redis_args_step(args, 2, 2);
             }
         }
         b"BITFIELD" => {
-            // Obfuscate 3rd argument to SET sub-command:
+            // Obfuscate 3rd argument to every SET sub-command:
             // • BITFIELD key [GET type offset] [SET type offset value] [INCRBY type offset
             // increment] [OVERFLOW WRAP|SAT|FAIL]
-            let mut n = 0;
-            for (i, arg) in args.iter_mut().enumerate() {
-                let mut uppercase_arg = [0; 8];
-                let uppercase_arg = ascii_uppercase(arg, &mut uppercase_arg).unwrap_or(b"");
-                if uppercase_arg == b"SET" {
-                    n = i;
-                }
-                if n > 0 && i - n == 3 {
-                    *arg = "?";
-                    break;
-                }
+            args = obfuscate_redis_bitfield(args);
+        }
+        b"ZRANGEBYLEX" | b"ZREVRANGEBYLEX" | b"ZLEXCOUNT" | b"ZREMRANGEBYLEX" => {
+            // Obfuscate the lexicographical range, made of member values.
+            // • ZRANGEBYLEX key min max [LIMIT offset count]
+            // • ZREVRANGEBYLEX key max min [LIMIT offset count]
+            // • ZLEXCOUNT key min max
+            // • ZREMRANGEBYLEX key min max
+            args = obfuscate_redis_args_n(args, 1);
+            args = obfuscate_redis_args_n(args, 2);
+        }
+        b"ZRANGE" | b"ZRANGESTORE" => {
+            // Obfuscate the range when it is lexicographical.
+            // • ZRANGE key start stop [BYSCORE|BYLEX] [REV] [LIMIT offset count] [WITHSCORES]
+            // • ZRANGESTORE dst src min max [BYSCORE|BYLEX] [REV] [LIMIT offset count]
+            let start = if uppercase_cmd == b"ZRANGESTORE" {
+                2 // skip dst and src
+            } else {
+                1 // skip key
+            };
+            if args
+                .iter()
+                .skip(start + 2)
+                .any(|arg| arg.eq_ignore_ascii_case("BYLEX"))
+            {
+                args = obfuscate_redis_args_n(args, start);
+                args = obfuscate_redis_args_n(args, start + 1);
             }
         }
         b"ZADD" => {
@@ -277,6 +369,92 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
         _ => {}
     }
     str.push_str(&args.join(" "));
+    args
+}
+
+/// Obfuscates the argument following every `FROMMEMBER`, starting at `start`.
+fn obfuscate_redis_from_members(mut args: Vec<&str>, start: usize) -> Vec<&str> {
+    let mut i = start;
+    while i + 1 < args.len() {
+        if args[i].eq_ignore_ascii_case("FROMMEMBER") {
+            i += 1;
+            args[i] = "?";
+        }
+        i += 1;
+    }
+    args
+}
+
+/// Obfuscates every value of an `XADD` command, after the entry ID and the optional arguments.
+/// • XADD key [NOMKSTREAM] [KEEPREF|DELREF|ACKED] [IDMPAUTO producer-id|IDMP producer-id
+///   idempotent-id] [MAXLEN|MINID [=|~] threshold [LIMIT count]] *|id field value [field value
+///   ...]
+fn obfuscate_redis_xadd(mut args: Vec<&str>) -> Vec<&str> {
+    let mut i = 1;
+    while i < args.len() {
+        let mut uppercase_arg = [0; 16];
+        let uppercase_arg = ascii_uppercase(args[i], &mut uppercase_arg).unwrap_or(b"");
+        match uppercase_arg {
+            b"NOMKSTREAM" | b"KEEPREF" | b"DELREF" | b"ACKED" => i += 1,
+            // IDMPAUTO producer-id, LIMIT count
+            b"IDMPAUTO" | b"LIMIT" => i += 2,
+            b"IDMP" => i += 3, // producer-id idempotent-id
+            b"MAXLEN" | b"MINID" => {
+                i += 1;
+                if i < args.len() && (args[i] == "=" || args[i] == "~") {
+                    i += 1;
+                }
+                i += 1; // threshold
+            }
+            _ => break,
+        }
+    }
+    // args[i] is the entry ID
+    if i < args.len() && !(args.len() - i - 1).is_multiple_of(2) {
+        // Field/value pairs are misaligned, likely due to an unknown option:
+        // fail closed by obfuscating everything after the key.
+        args[1] = "?";
+        args.drain(2..);
+        return args;
+    }
+    obfuscate_redis_args_step(args, i + 1, 2)
+}
+
+/// Collapses the arguments following the keys of an `EVAL`-like command into a single `?`.
+/// • EVAL script numkeys [key [key ...]] [arg [arg ...]]
+fn obfuscate_redis_script_args(mut args: Vec<&str>) -> Vec<&str> {
+    let mut start = 2;
+    // Like Go's strconv.Atoi, an unparsable or out of range numkeys counts as no keys.
+    if let Ok(numkeys) = args[1].parse::<i64>()
+        && numkeys > 0
+    {
+        // clamp numkeys so that a huge value can't overflow start
+        start += usize::try_from(numkeys).map_or(args.len(), |n| n.min(args.len()));
+    }
+    if start < args.len() {
+        args[start] = "?";
+        args.drain(start + 1..);
+    }
+    args
+}
+
+/// Obfuscates the value of every `SET` sub-command of a `BITFIELD` command.
+/// • BITFIELD key [GET type offset] [SET type offset value] [INCRBY type offset increment]
+///   [OVERFLOW WRAP|SAT|FAIL]
+fn obfuscate_redis_bitfield(mut args: Vec<&str>) -> Vec<&str> {
+    let mut n = 0;
+    for (i, slot) in args.iter_mut().enumerate() {
+        // Keep the original token: a masked "SET" value is still recognized as the next SET
+        // sub-command.
+        let arg = *slot;
+        if n > 0 && i - n == 3 {
+            *slot = "?";
+            n = 0;
+        }
+        if arg.eq_ignore_ascii_case("SET") {
+            n = i;
+        }
+    }
     args
 }
 
@@ -492,6 +670,88 @@ SET k v
                         "] [r"CONFIG command
 SET k ?"];
     [test_obfuscate_redis_string_67] ["HSET key field value field value"] ["HSET key field ? field ?"];
+    [test_obfuscate_redis_string_config_set_multi] ["CONFIG SET maxmemory 1gb requirepass s3cret"] ["CONFIG SET maxmemory ? requirepass ?"];
+    [test_obfuscate_redis_string_config_set_multi_lowercase] ["config set p1 v1 p2 v2 p3 v3"] ["config set p1 ? p2 ? p3 ?"];
+    [test_obfuscate_redis_string_config_set_odd] ["CONFIG SET p1 v1 p2"] ["CONFIG SET p1 ? p2"];
+    [test_obfuscate_redis_string_geoadd_nx] ["GEOADD key NX 13.36 38.11 member"] ["GEOADD key NX 13.36 38.11 ?"];
+    [test_obfuscate_redis_string_geoadd_xx_ch] ["GEOADD key XX CH 13.36 38.11 member1 15.08 37.50 member2"] ["GEOADD key XX CH 13.36 38.11 ? 15.08 37.50 ?"];
+    [test_obfuscate_redis_string_geoadd_ch_lowercase] ["geoadd key ch 13.36 38.11 member"] ["geoadd key ch 13.36 38.11 ?"];
+    [test_obfuscate_redis_string_geoadd_options_only] ["GEOADD key NX CH"] ["GEOADD key NX CH"];
+    [test_obfuscate_redis_string_georadiusbymember_ro] ["GEORADIUSBYMEMBER_RO key member 10 km WITHDIST"] ["GEORADIUSBYMEMBER_RO key ? 10 km WITHDIST"];
+    [test_obfuscate_redis_string_georadiusbymember_ro_lowercase] ["georadiusbymember_ro key member 10 km"] ["georadiusbymember_ro key ? 10 km"];
+    [test_obfuscate_redis_string_smismember] ["SMISMEMBER key member1 member2"] ["SMISMEMBER key ?"];
+    [test_obfuscate_redis_string_smismember_lowercase] ["smismember key member"] ["smismember key ?"];
+    [test_obfuscate_redis_string_zmscore] ["ZMSCORE key member1 member2"] ["ZMSCORE key ?"];
+    [test_obfuscate_redis_string_zmscore_lowercase] ["zmscore key member"] ["zmscore key ?"];
+    [test_obfuscate_redis_string_geosearch_frommember] ["GEOSEARCH key FROMMEMBER member BYRADIUS 10 km ASC"] ["GEOSEARCH key FROMMEMBER ? BYRADIUS 10 km ASC"];
+    [test_obfuscate_redis_string_geosearch_frommember_last] ["geosearch key bybox 10 20 km frommember member"] ["geosearch key bybox 10 20 km frommember ?"];
+    [test_obfuscate_redis_string_geosearch_fromlonlat] ["GEOSEARCH key FROMLONLAT 13.36 38.11 BYRADIUS 10 km"] ["GEOSEARCH key FROMLONLAT 13.36 38.11 BYRADIUS 10 km"];
+    [test_obfuscate_redis_string_geosearchstore_frommember] ["GEOSEARCHSTORE dest src FROMMEMBER member BYRADIUS 10 km STOREDIST"] ["GEOSEARCHSTORE dest src FROMMEMBER ? BYRADIUS 10 km STOREDIST"];
+    [test_obfuscate_redis_string_geosearchstore_key_named_frommember] ["GEOSEARCHSTORE frommember src FROMLONLAT 13.36 38.11 BYRADIUS 10 km"] ["GEOSEARCHSTORE frommember src FROMLONLAT 13.36 38.11 BYRADIUS 10 km"];
+    [test_obfuscate_redis_string_geosearch_frommember_no_member] ["GEOSEARCH key FROMMEMBER"] ["GEOSEARCH key FROMMEMBER"];
+    [test_obfuscate_redis_string_geosearch_frommember_twice] ["GEOSEARCH key FROMMEMBER alice FROMMEMBER secret BYRADIUS 10 km"] ["GEOSEARCH key FROMMEMBER ? FROMMEMBER ? BYRADIUS 10 km"];
+    [test_obfuscate_redis_string_geosearchstore_frommember_twice] ["GEOSEARCHSTORE dest src frommember alice FROMMEMBER secret BYBOX 1 2 km"] ["GEOSEARCHSTORE dest src frommember ? FROMMEMBER ? BYBOX 1 2 km"];
+    [test_obfuscate_redis_string_geosearch_member_named_frommember] ["GEOSEARCH key FROMMEMBER FROMMEMBER BYRADIUS 10 km"] ["GEOSEARCH key FROMMEMBER ? BYRADIUS 10 km"];
+    [test_obfuscate_redis_string_sentinel_set] ["SENTINEL SET mymaster auth-pass s3cret"] ["SENTINEL SET mymaster auth-pass ?"];
+    [test_obfuscate_redis_string_sentinel_set_multi] ["sentinel set mymaster quorum 2 auth-pass s3cret"] ["sentinel set mymaster quorum ? auth-pass ?"];
+    [test_obfuscate_redis_string_sentinel_config_set] ["SENTINEL CONFIG SET sentinel-pass s3cret"] ["SENTINEL CONFIG SET sentinel-pass ?"];
+    [test_obfuscate_redis_string_sentinel_config_set_multi] ["SENTINEL CONFIG SET resolve-hostnames yes sentinel-pass s3cret"] ["SENTINEL CONFIG SET resolve-hostnames ? sentinel-pass ?"];
+    [test_obfuscate_redis_string_sentinel_config_get] ["SENTINEL CONFIG GET sentinel-pass"] ["SENTINEL CONFIG GET sentinel-pass"];
+    [test_obfuscate_redis_string_sentinel_other] ["SENTINEL GET-MASTER-ADDR-BY-NAME mymaster"] ["SENTINEL GET-MASTER-ADDR-BY-NAME mymaster"];
+    [test_obfuscate_redis_string_sentinel_config_only] ["SENTINEL CONFIG"] ["SENTINEL CONFIG"];
+    [test_obfuscate_redis_string_publish] ["PUBLISH channel message"] ["PUBLISH channel ?"];
+    [test_obfuscate_redis_string_spublish_lowercase] ["spublish channel message"] ["spublish channel ?"];
+    [test_obfuscate_redis_string_publish_no_message] ["PUBLISH channel"] ["PUBLISH channel"];
+    [test_obfuscate_redis_string_xadd] ["XADD stream * field value"] ["XADD stream * field ?"];
+    [test_obfuscate_redis_string_xadd_explicit_id] ["XADD stream 1526919030474-0 f1 v1 f2 v2"] ["XADD stream 1526919030474-0 f1 ? f2 ?"];
+    [test_obfuscate_redis_string_xadd_options_lowercase] ["xadd stream nomkstream maxlen ~ 1000 limit 100 * field value"] ["xadd stream nomkstream maxlen ~ 1000 limit 100 * field ?"];
+    [test_obfuscate_redis_string_xadd_minid] ["XADD stream MINID 1526919030474 * field value"] ["XADD stream MINID 1526919030474 * field ?"];
+    [test_obfuscate_redis_string_xadd_maxlen_exact] ["XADD stream MAXLEN = 10 * f1 v1 f2 v2"] ["XADD stream MAXLEN = 10 * f1 ? f2 ?"];
+    [test_obfuscate_redis_string_xadd_no_fields] ["XADD stream *"] ["XADD stream *"];
+    [test_obfuscate_redis_string_xadd_truncated_option] ["XADD stream MAXLEN"] ["XADD stream MAXLEN"];
+    [test_obfuscate_redis_string_xadd_keepref] ["XADD stream KEEPREF * field value"] ["XADD stream KEEPREF * field ?"];
+    [test_obfuscate_redis_string_xadd_delref] ["xadd stream nomkstream delref maxlen ~ 10 * f1 v1 f2 v2"] ["xadd stream nomkstream delref maxlen ~ 10 * f1 ? f2 ?"];
+    [test_obfuscate_redis_string_xadd_acked] ["XADD stream ACKED MINID 0 * field value"] ["XADD stream ACKED MINID 0 * field ?"];
+    [test_obfuscate_redis_string_xadd_idmp] ["XADD s IDMP p1 req-1 * f v"] ["XADD s IDMP p1 req-1 * f ?"];
+    [test_obfuscate_redis_string_xadd_idmpauto] ["xadd s idmpauto p1 maxlen ~ 10 * f1 v1 f2 v2"] ["xadd s idmpauto p1 maxlen ~ 10 * f1 ? f2 ?"];
+    [test_obfuscate_redis_string_xadd_unknown_option] ["XADD s UNKNOWNOPT * f v"] ["XADD s ?"];
+    [test_obfuscate_redis_string_lpos] ["LPOS key element"] ["LPOS key ?"];
+    [test_obfuscate_redis_string_lpos_options] ["lpos key element RANK -1 COUNT 2 MAXLEN 100"] ["lpos key ? RANK -1 COUNT 2 MAXLEN 100"];
+    [test_obfuscate_redis_string_hsetex] ["HSETEX key FIELDS 1 field value"] ["HSETEX key FIELDS 1 field ?"];
+    [test_obfuscate_redis_string_hsetex_options] ["hsetex key fnx ex 60 fields 2 f1 v1 f2 v2"] ["hsetex key fnx ex 60 fields 2 f1 ? f2 ?"];
+    [test_obfuscate_redis_string_hsetex_key_named_fields] ["HSETEX fields KEEPTTL FIELDS 1 field value"] ["HSETEX fields KEEPTTL FIELDS 1 field ?"];
+    [test_obfuscate_redis_string_hsetex_no_value] ["HSETEX key FIELDS 1 field"] ["HSETEX key FIELDS 1 field"];
+    [test_obfuscate_redis_string_eval] [r#"EVAL "return redis.call('set', KEYS[1], ARGV[1])" 1 key value"#] [r#"EVAL "return redis.call('set', KEYS[1], ARGV[1])" 1 key ?"#];
+    [test_obfuscate_redis_string_evalsha] ["EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 a1 a2"] ["EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 ?"];
+    [test_obfuscate_redis_string_fcall_lowercase] ["fcall myfunc 0 a1 a2"] ["fcall myfunc 0 ?"];
+    [test_obfuscate_redis_string_fcall_ro] ["FCALL_RO myfunc 1 key arg"] ["FCALL_RO myfunc 1 key ?"];
+    [test_obfuscate_redis_string_eval_ro] ["EVAL_RO script 1 key arg"] ["EVAL_RO script 1 key ?"];
+    [test_obfuscate_redis_string_evalsha_ro] ["EVALSHA_RO sha 1 key arg"] ["EVALSHA_RO sha 1 key ?"];
+    [test_obfuscate_redis_string_eval_no_args] ["EVAL script 2 k1 k2"] ["EVAL script 2 k1 k2"];
+    [test_obfuscate_redis_string_eval_huge_numkeys] ["EVAL script 9223372036854775807 k1 k2"] ["EVAL script 9223372036854775807 k1 k2"];
+    [test_obfuscate_redis_string_eval_overflowing_numkeys] ["EVAL script 99999999999999999999 k1 k2"] ["EVAL script 99999999999999999999 ?"];
+    [test_obfuscate_redis_string_eval_invalid_numkeys] ["EVAL script notanumber k1 a1"] ["EVAL script notanumber ?"];
+    [test_obfuscate_redis_string_eval_negative_numkeys] ["EVAL script -1 a1"] ["EVAL script -1 ?"];
+    [test_obfuscate_redis_string_eval_no_keys] ["EVAL script 1"] ["EVAL script 1"];
+    [test_obfuscate_redis_string_bitfield_multi_set] ["BITFIELD key SET i8 0 100 SET i8 8 200"] ["BITFIELD key SET i8 0 ? SET i8 8 ?"];
+    [test_obfuscate_redis_string_bitfield_mixed] ["BITFIELD key set i8 0 100 INCRBY i8 0 5 OVERFLOW SAT SET u4 4 7 GET u4 4"] ["BITFIELD key set i8 0 ? INCRBY i8 0 5 OVERFLOW SAT SET u4 4 ? GET u4 4"];
+    [test_obfuscate_redis_string_bitfield_value_named_set] ["BITFIELD key SET i8 0 SET"] ["BITFIELD key SET i8 0 ?"];
+    [test_obfuscate_redis_string_bitfield_value_named_set_then_set] ["BITFIELD key SET i8 0 set SET u4 4 7"] ["BITFIELD key SET i8 0 ? SET u4 4 ?"];
+    [test_obfuscate_redis_string_bitfield_value_named_set_starts_set] ["BITFIELD key SET i8 0 SET i8 0 100"] ["BITFIELD key SET i8 0 ? i8 0 ?"];
+    [test_obfuscate_redis_string_zrangebylex] ["ZRANGEBYLEX key [aaa (g LIMIT 0 10"] ["ZRANGEBYLEX key ? ? LIMIT 0 10"];
+    [test_obfuscate_redis_string_zrevrangebylex_lowercase] ["zrevrangebylex key (g [aaa"] ["zrevrangebylex key ? ?"];
+    [test_obfuscate_redis_string_zlexcount] ["ZLEXCOUNT key - +"] ["ZLEXCOUNT key ? ?"];
+    [test_obfuscate_redis_string_zremrangebylex] ["ZREMRANGEBYLEX key [alpha [omega"] ["ZREMRANGEBYLEX key ? ?"];
+    [test_obfuscate_redis_string_zrangebylex_no_range] ["ZRANGEBYLEX key"] ["ZRANGEBYLEX key"];
+    [test_obfuscate_redis_string_zrange_bylex] ["ZRANGE key [aaa (g BYLEX LIMIT 0 10"] ["ZRANGE key ? ? BYLEX LIMIT 0 10"];
+    [test_obfuscate_redis_string_zrange_bylex_lowercase] ["zrange key (g [aaa bylex rev"] ["zrange key ? ? bylex rev"];
+    [test_obfuscate_redis_string_zrange_index] ["ZRANGE key 0 -1 WITHSCORES"] ["ZRANGE key 0 -1 WITHSCORES"];
+    [test_obfuscate_redis_string_zrange_byscore] ["ZRANGE key 0 10 BYSCORE"] ["ZRANGE key 0 10 BYSCORE"];
+    [test_obfuscate_redis_string_zrangestore_bylex] ["ZRANGESTORE dst src [aaa (g BYLEX"] ["ZRANGESTORE dst src ? ? BYLEX"];
+    [test_obfuscate_redis_string_zrangestore_index] ["ZRANGESTORE dst src 0 -1"] ["ZRANGESTORE dst src 0 -1"];
+    [test_obfuscate_redis_string_zrange_bounds_named_bylex] ["ZRANGE key bylex bylex"] ["ZRANGE key bylex bylex"];
+    [test_obfuscate_redis_string_lpushx_multi] ["LPUSHX key value1 value2 value3"] ["LPUSHX key ?"];
+    [test_obfuscate_redis_string_rpushx_multi] ["RPUSHX key value1 value2 value3"] ["RPUSHX key ?"];
     )]
     #[test]
     fn test_name() {
