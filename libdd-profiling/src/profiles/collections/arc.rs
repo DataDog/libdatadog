@@ -367,3 +367,292 @@ mod tests {
         assert_eq!(*arc, "abc");
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! Kani proofs for `Arc`:
+    //! 1. For any sequence of `STEPS` operations among `try_clone`, drops, `try_unwrap`,
+    //!    `into_inner` and `into_raw` + `from_raw_in` on `HANDLES` handle slots, after a
+    //!    `try_new_in` that may fail, and with any number of other references held elsewhere: the
+    //!    reference count equals the number of references, every handle points to the value (and
+    //!    `as_ptr` to the same place as `Deref`), the value is dropped or returned exactly once,
+    //!    after its last reference goes, the allocation is freed exactly once with its original
+    //!    layout, and every handle's allocator is dropped, except those that `into_raw` forgets.
+    //! 2. `try_clone` and `try_increment_count` fail with `ArcOverflow` exactly when the count
+    //!    exceeds `MAX_REFCOUNT`, and then leave it unchanged.
+    //!
+    //! Run with `--cbmc-args --memory-leak-check`, so that "freed" is checked for the proof that
+    //! uses `Global` directly too.
+    //!
+    //! Kani runs a single thread, so these proofs check the reference counting logic, not the
+    //! atomic orderings that make it thread-safe.
+
+    use super::*;
+    use core::sync::atomic::Ordering::Relaxed;
+
+    /// How many `Payload`s were dropped.
+    static PAYLOAD_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// The value in the `Arc`s below; it counts its drops.
+    struct Payload(u8);
+
+    impl Drop for Payload {
+        fn drop(&mut self) {
+            PAYLOAD_DROPS.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Bookkeeping of `Stub`.
+    struct StubState {
+        /// Address of the live block, or 0 if there is none.
+        block: AtomicUsize,
+        /// Size of the live block.
+        size: AtomicUsize,
+        /// Alignment of the live block.
+        align: AtomicUsize,
+        /// Number of live `Stub` instances.
+        instances: AtomicUsize,
+    }
+
+    static STUB: StubState = StubState {
+        block: AtomicUsize::new(0),
+        size: AtomicUsize::new(0),
+        align: AtomicUsize::new(0),
+        instances: AtomicUsize::new(0),
+    };
+
+    /// Allocator that hands out at most one block, from `Global`, and may fail. `deallocate`
+    /// asserts that it gets back exactly that block, with its layout. Its instances count
+    /// themselves, to check that each one is dropped.
+    struct Stub(());
+
+    impl Stub {
+        fn new() -> Self {
+            STUB.instances.fetch_add(1, Relaxed);
+            Self(())
+        }
+    }
+
+    impl Clone for Stub {
+        fn clone(&self) -> Self {
+            Self::new()
+        }
+    }
+
+    impl Drop for Stub {
+        fn drop(&mut self) {
+            assert!(STUB.instances.fetch_sub(1, Relaxed) > 0);
+        }
+    }
+
+    // SAFETY: blocks come from `Global` and go back to it.
+    unsafe impl Allocator for Stub {
+        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
+            assert_eq!(STUB.block.load(Relaxed), 0, "one block at a time");
+            if kani::any() {
+                return Err(AllocError);
+            }
+            let block = Global.allocate(layout)?;
+            let addr = block.cast::<u8>().as_ptr().addr();
+            STUB.block.store(addr, Relaxed);
+            STUB.size.store(layout.size(), Relaxed);
+            STUB.align.store(layout.align(), Relaxed);
+            Ok(block)
+        }
+
+        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
+            assert_eq!(ptr.as_ptr().addr(), STUB.block.swap(0, Relaxed));
+            assert_eq!(layout.size(), STUB.size.load(Relaxed));
+            assert_eq!(layout.align(), STUB.align.load(Relaxed));
+            // SAFETY: `Global` allocated this block with this layout.
+            unsafe { Global.deallocate(ptr, layout) }
+        }
+    }
+
+    /// Handle slots in `arc_refcount_frees_once`.
+    const HANDLES: usize = 3;
+    /// Operations in `arc_refcount_frees_once`. Three reach every count of handles from 0 to
+    /// `HANDLES`, and a failed `try_unwrap` or `into_inner` after a clone.
+    const STEPS: usize = 3;
+    // `#[kani::unwind(4)]` must exceed both loop bounds.
+    const _: () = if HANDLES >= 4 || STEPS >= 4 {
+        panic!("raise the unwind bound")
+    };
+
+    /// Checks a value that `try_unwrap` or `into_inner` returned: it is the original one, it
+    /// wasn't dropped, and its allocation is already freed.
+    fn check_returned(payload: Payload, value: u8) {
+        assert_eq!(payload.0, value);
+        assert_eq!(PAYLOAD_DROPS.load(Relaxed), 0);
+        assert_eq!(STUB.block.load(Relaxed), 0);
+    }
+
+    /// For any sequence of operations on any handles, the reference count equals the number of
+    /// references, and the value and the allocation outlive them and are released exactly once.
+    #[kani::proof]
+    #[kani::unwind(4)]
+    fn arc_refcount_frees_once() {
+        let value: u8 = kani::any();
+        let mut handles: [Option<Arc<Payload, Stub>>; HANDLES] = Default::default();
+        // References held outside `handles`, e.g. raw pointers the FFI keeps: any number of them,
+        // as long as the count fits in a `usize`.
+        let others = kani::any_where(|others: &usize| *others < usize::MAX);
+        // `into_raw` doesn't drop the handle's allocator: it has nowhere to return it.
+        let mut forgotten_allocators = 0;
+        'run: {
+            let arc = match Arc::try_new_in(Payload(value), Stub::new()) {
+                Ok(arc) => arc,
+                Err(AllocError) => {
+                    kani::cover!(true, "allocation fails");
+                    break 'run;
+                }
+            };
+            let inner = arc.ptr;
+            let data = arc.as_ptr();
+            arc.inner().refcount.store(1 + others, Relaxed);
+            handles[0] = Some(arc);
+
+            for _ in 0..STEPS {
+                let holders = handles.iter().flatten().count();
+                let from = kani::any_where(|from: &usize| *from < HANDLES);
+                let to = kani::any_where(|to: &usize| *to < HANDLES);
+                // Replace any slot by a clone of any handle, or drop it, or try to take the
+                // value out of any handle, or round-trip any handle through a raw pointer.
+                match kani::any_where(|op: &u8| *op < 5) {
+                    0 => match handles[from].as_ref().map(Arc::try_clone) {
+                        Some(Ok(clone)) => handles[to] = Some(clone),
+                        Some(Err(ArcOverflow)) => {
+                            assert!(holders + others > MAX_REFCOUNT);
+                            kani::cover!(true, "try_clone overflows");
+                        }
+                        None => {}
+                    },
+                    1 => handles[to] = None,
+                    2 => {
+                        if let Some(arc) = handles[from].take() {
+                            match Arc::try_unwrap(arc) {
+                                Ok(payload) => {
+                                    assert_eq!(holders + others, 1);
+                                    check_returned(payload, value);
+                                    kani::cover!(true, "try_unwrap returns the value");
+                                }
+                                Err(arc) => {
+                                    assert!(holders + others > 1);
+                                    // The invariant below checks it is the same handle.
+                                    handles[from] = Some(arc);
+                                    kani::cover!(holders == 1, "try_unwrap fails: held elsewhere");
+                                    kani::cover!(holders > 1, "try_unwrap fails: other handles");
+                                }
+                            }
+                        }
+                    }
+                    3 => {
+                        if let Some(arc) = handles[from].take() {
+                            match Arc::into_inner(arc) {
+                                Some(payload) => {
+                                    assert_eq!(holders + others, 1);
+                                    check_returned(payload, value);
+                                    kani::cover!(true, "into_inner returns the value");
+                                }
+                                None => {
+                                    assert!(holders + others > 1);
+                                    kani::cover!(true, "into_inner drops a shared handle");
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        if let Some(arc) = handles[from].take() {
+                            let raw = Arc::into_raw(arc);
+                            assert_eq!(raw, data);
+                            forgotten_allocators += 1;
+                            // SAFETY: `raw` comes from `into_raw` and is used once.
+                            handles[to] = Some(unsafe { Arc::from_raw_in(raw, Stub::new()) });
+                            kani::cover!(true, "raw round trip");
+                        }
+                    }
+                }
+
+                let holders = handles.iter().flatten().count();
+                assert_eq!(STUB.instances.load(Relaxed), holders + forgotten_allocators);
+                if holders + others > 0 {
+                    for arc in handles.iter().flatten() {
+                        assert_eq!(arc.ptr, inner);
+                        assert_eq!(arc.as_ptr(), data);
+                        assert_eq!(ptr::from_ref::<Payload>(arc), data.as_ptr().cast_const());
+                        assert_eq!(arc.0, value);
+                    }
+                    // SAFETY: a reference is left, so the allocation is live.
+                    let count = unsafe { inner.as_ref() }.refcount.load(Relaxed);
+                    assert_eq!(count, holders + others);
+                    assert_eq!(PAYLOAD_DROPS.load(Relaxed), 0);
+                    assert_eq!(STUB.block.load(Relaxed), inner.as_ptr().addr());
+                    kani::cover!(holders == HANDLES, "every slot holds a handle");
+                    kani::cover!(holders == 0, "only references held elsewhere");
+                } else {
+                    assert_eq!(PAYLOAD_DROPS.load(Relaxed), 1);
+                    assert_eq!(STUB.block.load(Relaxed), 0);
+                    kani::cover!(true, "every reference is gone");
+                }
+            }
+
+            drop(handles);
+            if others > 0 {
+                assert_eq!(PAYLOAD_DROPS.load(Relaxed), 0);
+                // The references held elsewhere go too: one handle stands for all of them.
+                // SAFETY: they keep the allocation live.
+                unsafe { inner.as_ref() }.refcount.store(1, Relaxed);
+                // SAFETY: `data` comes from `as_ptr`, and the count accounts for this handle.
+                drop(unsafe { Arc::from_raw_in(data, Stub::new()) });
+            }
+        }
+        assert_eq!(PAYLOAD_DROPS.load(Relaxed), 1);
+        assert_eq!(STUB.block.load(Relaxed), 0);
+        assert_eq!(STUB.instances.load(Relaxed), forgotten_allocators);
+    }
+
+    /// For any count, incrementing it through `try_clone` or a raw pointer (as the FFI does)
+    /// succeeds exactly when it is at most `MAX_REFCOUNT`, and otherwise leaves it unchanged.
+    #[kani::proof]
+    fn arc_try_clone_fails_exactly_on_overflow() {
+        let arc = Arc::try_new(Payload(kani::any())).expect("Kani's allocator doesn't fail");
+        let count = kani::any_where(|count: &usize| *count >= 1);
+        arc.inner().refcount.store(count, Relaxed);
+
+        let (arc, result) = if kani::any() {
+            let clone = arc.try_clone();
+            (arc, clone.map(Some))
+        } else {
+            let raw = Arc::into_raw(arc);
+            // SAFETY: `raw` points into a live `Arc<Payload>`.
+            let result = unsafe { Arc::try_increment_count(raw.as_ptr()) };
+            // SAFETY: `raw` comes from `into_raw` and is used once.
+            (unsafe { Arc::from_raw(raw) }, result.map(|()| None))
+        };
+        let after = arc.inner().refcount.load(Relaxed);
+        match &result {
+            Ok(clone) => {
+                assert!(count <= MAX_REFCOUNT);
+                assert_eq!(after, count + 1);
+                assert!(clone.as_ref().is_none_or(|clone| clone.ptr == arc.ptr));
+                kani::cover!(count == MAX_REFCOUNT, "last increment");
+            }
+            Err(ArcOverflow) => {
+                assert!(count > MAX_REFCOUNT);
+                assert_eq!(after, count);
+                kani::cover!(count == MAX_REFCOUNT + 1, "first overflow");
+                kani::cover!(count == usize::MAX, "the increment wraps");
+            }
+        }
+
+        // Back to one count per handle, which then frees the value exactly once.
+        let clone = result.ok().flatten();
+        arc.inner()
+            .refcount
+            .store(1 + usize::from(clone.is_some()), Relaxed);
+        drop(clone);
+        assert_eq!(PAYLOAD_DROPS.load(Relaxed), 0);
+        drop(arc);
+        assert_eq!(PAYLOAD_DROPS.load(Relaxed), 1);
+    }
+}

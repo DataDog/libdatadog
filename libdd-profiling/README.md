@@ -96,3 +96,41 @@ The library generates profiles in the pprof format, which includes:
 - Mappings for binaries and shared libraries
 - Labels for additional context
 
+## Formal verification
+
+Two of the unsafe collections in `src/profiles/collections/` have
+[Kani](https://github.com/model-checking/kani) proofs, in a `#[cfg(kani)] mod kani_proofs` at the
+bottom of each file:
+
+- **`thin_str.rs` (`ThinSlice`, `ThinStr`):** `ThinSlice` has an `is_valid()` invariant, which the
+  unit tests also check. For slices of up to 3 elements of 1 or 2 bytes, with any contents, both
+  constructors build a valid thin slice, in spare capacity at any offset of a buffer and of any
+  length, that reads back exactly that slice and writes nothing outside its `layout()`;
+  `try_from_slice_in` fails, without writing anything, exactly when the spare capacity is too small.
+  The length prefix round-trips for any length. A `ThinStr` allocated for any string of up to two
+  chars reads back exactly that string, survives the `into_raw`/`from_raw` and `ThinSlice<u8>` round
+  trips, and deallocates exactly the block it was allocated in, with the layout it was allocated
+  with. `==` and `Hash` agree with those of `[T]` and `str`, as `Borrow` requires (`Debug` also
+  delegates, but isn't proven). The static strings are valid `ThinStr`s, and so is
+  `ConstString::<N>::new` of any string of length `N` (for `N` of 0, 1, 4 and 8); it panics for any
+  other string. The `ThinStr` proof's allocator is a shared stub, in `tools/kani/allocators.rs`, and
+  the helpers that other crates' proofs also use are in `tools/kani/helpers.rs`.
+- **`arc.rs` (`Arc`):** for any sequence of 3 operations among `try_clone`, drops, `try_unwrap`,
+  `into_inner` and `into_raw` + `from_raw_in` on 3 handles, after a `try_new_in` whose allocation may
+  fail, and with any number of other references held elsewhere, the reference count equals the
+  number of references, and the value and its allocation outlive every reference and are then
+  released exactly once: the value dropped or returned, the allocation freed with its original
+  layout. `try_clone` and `try_increment_count` fail with `ArcOverflow` exactly when the count
+  exceeds `isize::MAX`, for any count, and then leave it unchanged. Kani runs a single thread, so the
+  atomic orderings are not verified.
+
+Every `kani::cover!` must be reached ("N of N cover properties satisfied" for each proof), so that
+no property holds vacuously; CI checks this. `--memory-leak-check` makes CBMC check that the proofs
+free all the memory they allocate.
+
+To run them (tested with Kani 0.68.0; takes about three minutes once the dependencies are built):
+
+```bash
+cargo kani -p libdd-profiling -Z unstable-options --harness-timeout 4m -j 2 --output-format terse \
+  --cbmc-args --memory-leak-check
+```
