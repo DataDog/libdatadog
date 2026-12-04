@@ -34,7 +34,7 @@ Kani's model, which never fails.
 To run them (tested with Kani 0.68.0; takes about 70 seconds after the build):
 
 ```bash
-cargo kani -p libdd-trace-utils -Z unstable-options --harness-timeout 3m -j 2 --output-format terse --cbmc-args --memory-leak-check
+cargo kani -p libdd-trace-utils -Z unstable-options --harness-timeout 4m -j 2 --output-format terse --cbmc-args --memory-leak-check
 ```
 
 `--memory-leak-check` makes CBMC report a global-allocator block that is never freed. Every
