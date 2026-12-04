@@ -112,6 +112,21 @@ impl<const N: usize> StackBump<N> {
     }
 }
 
+#[cfg(any(kani, test))]
+impl<const N: usize> StackBump<N> {
+    /// The representation invariant, checked by the Kani proofs and the unit tests. Not compiled
+    /// into normal builds.
+    pub(crate) fn is_valid(&self) -> bool {
+        self.cursor.get() <= N
+    }
+
+    /// Kani only: overwrite the bump cursor, so proofs can start from an arbitrary state.
+    #[cfg(kani)]
+    pub(crate) fn set_cursor_for_proofs(&self, cursor: usize) {
+        self.cursor.set(cursor)
+    }
+}
+
 // SAFETY: `allocate` hands out non-overlapping blocks (each block advances the bump
 // cursor past its own extent), and `deallocate` never returns inline memory to the
 // pool, so no inline block can be recycled while still in use. Blocks obtained
@@ -173,6 +188,7 @@ mod tests {
         assert!(a_addr + 8 <= b_addr);
         assert_eq!(bump.used_bytes(), b_addr + 16 - (bump.base() as usize));
         assert_eq!(bump.remaining_bytes(), 128 - bump.used_bytes());
+        assert!(bump.is_valid());
     }
 
     #[test]
@@ -216,6 +232,7 @@ mod tests {
         assert!(!bump.is_inline(ptr.cast(), layout));
         assert_eq!(ptr.cast::<u8>().as_ptr() as usize % 32, 0);
         assert_eq!(bump.used_bytes(), 57);
+        assert!(bump.is_valid());
         // SAFETY: the block was granted by a previous `allocate` call on this
         // allocator with this exact layout; it came from `Global`, which frees it.
         unsafe { <&StackBump<64> as Allocator>::deallocate(&&bump, ptr.cast(), layout) };
@@ -307,6 +324,7 @@ mod tests {
         let after = <&StackBump<64> as Allocator>::allocate(&&bump, after_layout).unwrap();
         assert!(!bump.is_inline(after.cast(), after_layout));
         assert_eq!(bump.used_bytes(), 64);
+        assert!(bump.is_valid());
         // SAFETY: the block was granted by a previous `allocate` call on this
         // allocator with this exact layout; it came from `Global`, which frees it.
         unsafe { <&StackBump<64> as Allocator>::deallocate(&&bump, after.cast(), after_layout) };
@@ -363,5 +381,217 @@ mod tests {
             assert!(big.insert(i));
         }
         assert_eq!(big.len(), 1024);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! Kani proofs for `StackBump`, by induction over any sequence of operations: `new` produces a
+    //! valid allocator (`is_valid()`), and from *any* valid state, `allocate` with *any* layout
+    //! keeps it valid and returns a correct block, and `deallocate` of *any* block it can have
+    //! handed out changes nothing but the global allocator's state.
+
+    use super::*;
+    use core::mem::{align_of, size_of};
+
+    /// The code only uses `N` as the end of the buffer, so a small buffer reaches every case of
+    /// the bump arithmetic (padding, a block ending exactly at the end, a block refused for its
+    /// size or for its padding alone) while staying cheap for CBMC. The cursor and the layout are
+    /// fully symbolic.
+    const INLINE_BYTES: usize = 24;
+
+    type Bump = StackBump<INLINE_BYTES>;
+
+    /// CBMC gives each object a fixed, highly aligned address: a local `StackBump`'s buffer would
+    /// always be 64-aligned (and more), leaving alignment padding to depend on the cursor alone.
+    /// So the proofs place their `StackBump` in a `Placement`, at any offset below
+    /// `PLACEMENT_ALIGN` that is a multiple of `StackBump`'s alignment. The buffer's address then
+    /// takes every residue modulo `PLACEMENT_ALIGN` that a real `StackBump` can have. Alignments
+    /// above `PLACEMENT_ALIGN` only see residues below `PLACEMENT_ALIGN`.
+    const PLACEMENT_ALIGN: usize = 64;
+
+    const PLACEMENT_LEN: usize = PLACEMENT_ALIGN + size_of::<Bump>();
+
+    #[repr(C, align(64))] // `PLACEMENT_ALIGN`, checked by `any_valid_bump`.
+    struct Placement([MaybeUninit<u8>; PLACEMENT_LEN]);
+
+    impl Placement {
+        fn new() -> Self {
+            Self([MaybeUninit::uninit(); PLACEMENT_LEN])
+        }
+    }
+
+    /// A `StackBump` at any offset in `placement`, with `new`'s validity checked, then its cursor
+    /// forgotten: any valid state.
+    fn any_valid_bump(placement: &mut Placement) -> &Bump {
+        assert_eq!(align_of::<Placement>(), PLACEMENT_ALIGN);
+        let slot = kani::any_where(|slot: &usize| *slot < PLACEMENT_ALIGN / align_of::<Bump>());
+        // SAFETY: `slot * align_of::<Bump>() < PLACEMENT_ALIGN`, so the `Bump` fits in the
+        // buffer, and it is aligned: `PLACEMENT_ALIGN` is a multiple of `align_of::<Bump>()`.
+        let bump = unsafe {
+            let at = placement.0.as_mut_ptr().add(slot * align_of::<Bump>());
+            let at = at.cast::<Bump>();
+            at.write(Bump::new());
+            &*at
+        };
+        assert!(bump.is_valid()); // `new` establishes validity.
+        bump.set_cursor_for_proofs(kani::any()); // Forget the cursor...
+        kani::assume(bump.is_valid()); // ...keeping only what validity says.
+        bump
+    }
+
+    /// Any valid layout: any size, any power-of-two alignment.
+    fn any_layout() -> Option<Layout> {
+        let shift: u32 = kani::any_where(|shift| *shift < usize::BITS);
+        Layout::from_size_align(kani::any(), 1 << shift).ok()
+    }
+
+    /// Caller data in memory handed out earlier: writes any value to any byte below the cursor (if
+    /// there is one), and returns where and what, for `assert_old_byte_kept`.
+    fn write_any_old_byte(bump: &Bump) -> Option<(usize, u8)> {
+        let used = bump.cursor.get();
+        (used > 0).then(|| {
+            let i = kani::any_where(|i: &usize| *i < used);
+            let byte: u8 = kani::any();
+            // SAFETY: `i < used <= INLINE_BYTES`, so this is inside the buffer.
+            unsafe { bump.base().add(i).write(byte) };
+            (i, byte)
+        })
+    }
+
+    fn assert_old_byte_kept(bump: &Bump, old: Option<(usize, u8)>) {
+        if let Some((i, byte)) = old {
+            // SAFETY: as in `write_any_old_byte`.
+            assert_eq!(unsafe { bump.base().add(i).read() }, byte);
+        }
+    }
+
+    /// From any valid state, `allocate(any layout)` keeps the allocator valid, and:
+    /// - if some address aligned for the layout lies at or after the cursor, with the whole block
+    ///   inside the buffer, it returns the first such address, with exactly the requested size, and
+    ///   moves the cursor to the end of the block (so later blocks can't overlap it);
+    /// - otherwise it leaves the cursor alone and forwards the request to the global allocator. A
+    ///   non-empty block it then returns lies outside the buffer. The global allocator's own
+    ///   contract (alignment, failure) is not checked here, and Kani's model of it never fails.
+    ///
+    /// The requested bytes of the block are writable, and neither `allocate` nor writes to the
+    /// block change the data in blocks handed out earlier, which all lie below the old cursor.
+    /// `deallocate` then frees a global-allocator block exactly once (Kani reports double and
+    /// invalid frees, and the CBMC leak check a block never freed), and leaves an inline block and
+    /// the cursor alone (freeing an inline block would be an invalid free).
+    #[kani::proof]
+    fn stack_bump_allocate_preserves_validity() {
+        let mut placement = Placement::new();
+        let bump = any_valid_bump(&mut placement);
+        let Some(layout) = any_layout() else {
+            return;
+        };
+
+        let base = bump.base() as usize;
+        let used_before = bump.cursor.get();
+        let inline_start = (base + used_before).checked_next_multiple_of(layout.align());
+        let fits_inline = inline_start
+            .and_then(|start| start.checked_add(layout.size()))
+            .is_some_and(|end| end <= base + INLINE_BYTES);
+        let old = write_any_old_byte(bump);
+
+        let result = bump.allocate(layout);
+        let used_after = bump.cursor.get();
+        if fits_inline {
+            let block = result.expect("inline request refused");
+            let addr = block.cast::<u8>().as_ptr() as usize;
+            assert_eq!(Some(addr), inline_start);
+            assert_eq!(block.len(), layout.size());
+            assert_eq!(addr + block.len(), base + used_after);
+            kani::cover!(addr > base + used_before, "padding before the block");
+            kani::cover!(
+                addr > base + used_before && layout.align() == PLACEMENT_ALIGN,
+                "padding for the largest alignment with a symbolic base residue"
+            );
+            kani::cover!(old.is_some(), "allocated after earlier data");
+            kani::cover!(
+                layout.size() > 0 && addr + block.len() == base + INLINE_BYTES,
+                "block ending at the end of the buffer"
+            );
+            kani::cover!(
+                layout.size() == 0 && addr == base + INLINE_BYTES,
+                "zero-sized block at the end of the buffer"
+            );
+        } else {
+            assert_eq!(used_after, used_before);
+            if let Ok(block) = result {
+                let addr = block.cast::<u8>().as_ptr() as usize;
+                assert!(
+                    layout.size() == 0 || addr + block.len() <= base || addr >= base + INLINE_BYTES
+                );
+            }
+            kani::cover!(result.is_ok(), "served by the global allocator");
+            kani::cover!(layout.size() > INLINE_BYTES, "too big for the buffer");
+            kani::cover!(
+                layout.size() <= INLINE_BYTES - used_before,
+                "refused inline for its padding alone"
+            );
+        }
+
+        if let Ok(block) = result {
+            let start = block.cast::<u8>().as_ptr();
+            // SAFETY: an inline block is inside the buffer: the asserts above pin it to
+            // `[inline_start, inline_start + layout.size())`, which `fits_inline` puts inside the
+            // buffer (Kani's own pointer checks only cover the whole `Placement`). A global block
+            // is its own heap object of at least `layout.size()` bytes, which Kani does check.
+            unsafe { start.write_bytes(kani::any(), layout.size()) };
+            // SAFETY: `block` was just granted by `allocate` for `layout`.
+            unsafe { bump.deallocate(block.cast(), layout) };
+            assert_eq!(bump.cursor.get(), used_after);
+        }
+        assert_old_byte_kept(bump, old);
+        assert!(bump.is_valid());
+    }
+
+    /// From any valid state, `deallocate` of any block `allocate` can have handed out earlier
+    /// leaves the cursor and the data below it alone, and frees a global-allocator block exactly
+    /// once (Kani reports double and invalid frees, and the CBMC leak check a block never freed).
+    /// An inline block is any range below the cursor, which includes every inline block handed
+    /// out earlier, zero-sized ones at the end of the buffer included.
+    #[kani::proof]
+    fn stack_bump_deallocate_from_any_state() {
+        let mut placement = Placement::new();
+        let bump = any_valid_bump(&mut placement);
+        let Some(layout) = any_layout() else {
+            return;
+        };
+        let used = bump.cursor.get();
+
+        let block = if kani::any() {
+            let start = kani::any_where(|start: &usize| {
+                start
+                    .checked_add(layout.size())
+                    .is_some_and(|end| end <= used)
+            });
+            kani::cover!(
+                start + layout.size() == used,
+                "inline block ending at the cursor"
+            );
+            kani::cover!(
+                layout.size() == 0 && start == INLINE_BYTES,
+                "zero-sized block at the end of the buffer"
+            );
+            // SAFETY: `start <= used <= INLINE_BYTES`, so this is inside the buffer or one past
+            // its end, and the buffer's address is not null.
+            unsafe { NonNull::new_unchecked(bump.base().add(start)) }
+        } else {
+            let Ok(block) = Global.allocate(layout) else {
+                return;
+            };
+            kani::cover!(true, "global block");
+            block.cast()
+        };
+        let old = write_any_old_byte(bump);
+        kani::cover!(old.is_some(), "deallocated with earlier data");
+
+        // SAFETY: `block` is an inline block below the cursor or a global block, for `layout`.
+        unsafe { bump.deallocate(block, layout) };
+        assert_eq!(bump.cursor.get(), used);
+        assert_old_byte_kept(bump, old);
     }
 }
