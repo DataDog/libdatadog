@@ -17,7 +17,7 @@ use std::time::Instant;
 use tokio::select;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
-use tracing::{error, info, warn};
+use tracing::{error, info};
 
 #[cfg(target_os = "linux")]
 use crate::config::LogMethod;
@@ -29,6 +29,8 @@ use libdd_crashtracker::{
 use spawn_worker::{entrypoint, get_dl_path_raw};
 #[cfg(target_os = "linux")]
 use std::ffi::CStr;
+#[cfg(target_os = "linux")]
+use tracing::warn;
 
 #[unsafe(no_mangle)]
 #[allow(unused)]
@@ -130,11 +132,21 @@ fn stop_listening(listener_fd: RawFd) {
     _ = shutdown(listener_fd, Shutdown::Both);
 }
 
+/// Whether a failed accept calls for a fresh sidecar: out of its own descriptors, or no longer a
+/// listener. Anything else is retried, like ENFILE: a fresh sidecar shares the system's table.
+fn needs_fresh_sidecar(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::EMFILE | libc::EBADF | libc::EINVAL | libc::ENOTSOCK | libc::EOPNOTSUPP)
+    )
+}
+
 async fn accept_socket_loop(
     async_listener: tokio::io::unix::AsyncFd<SeqpacketListener>,
     handler: Box<dyn Fn(SeqpacketConn)>,
     shutdown: Arc<Notify>,
 ) -> io::Result<()> {
+    let mut reported: Option<Instant> = None;
     loop {
         select! {
             _ = shutdown.notified() => {
@@ -152,17 +164,32 @@ async fn accept_socket_loop(
                                 }
                                 handler(conn);
                             }
-                            Ok(Err(e)) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
-                                warn!("IPC accept: oversized datagram discarded (EMSGSIZE)");
-                            }
-                            Ok(Err(e)) => {
-                                // Out of descriptors, or otherwise unable to accept: main_loop
-                                // hands the name and the clients over to a fresh sidecar.
+                            Ok(Err(e)) if needs_fresh_sidecar(&e) => {
+                                // main_loop hands the name and the clients over to a fresh
+                                // sidecar.
                                 stop_listening(async_listener.as_raw_fd());
                                 return Err(io::Error::new(
                                     e.kind(),
                                     format!("IPC accept error: {e}"),
                                 ));
+                            }
+                            Ok(Err(e)) => {
+                                if reported.is_none_or(|at| {
+                                    at.elapsed() >= crate::entry::ACCEPT_FAILURE_REPORT_INTERVAL
+                                }) {
+                                    reported = Some(Instant::now());
+                                    crate::fd_limits::report_exhaustion(format_args!(
+                                        "IPC accept error: {e}; retrying every {:?}",
+                                        crate::entry::ACCEPT_RETRY_DELAY
+                                    ));
+                                }
+                                select! {
+                                    _ = shutdown.notified() => {
+                                        stop_listening(async_listener.as_raw_fd());
+                                        break;
+                                    }
+                                    _ = tokio::time::sleep(crate::entry::ACCEPT_RETRY_DELAY) => {}
+                                }
                             }
                             Err(_would_block) => continue,
                         }
@@ -447,6 +474,19 @@ mod tests {
 
         /// Runs the entry point of a spawned sidecar, on the listener it would be passed.
         fn serve() -> ! {
+            if let Some(errno) = std::env::var(TEST_SIDECAR_FAIL_ACCEPTS)
+                .ok()
+                .and_then(|errno| errno.parse().ok())
+            {
+                ACCEPT_ERRNO.store(errno, Ordering::Relaxed);
+                // SAFETY: the handler only makes async-signal-safe system calls.
+                unsafe {
+                    libc::signal(
+                        libc::SIGUSR2,
+                        fail_every_accept as *const () as libc::sighandler_t,
+                    )
+                };
+            }
             let name = std::env::var(TEST_SIDECAR_LISTENER).unwrap();
             let listener = SeqpacketListener::bind_abstract(name.as_bytes()).unwrap();
             // Passed as spawn_worker does, by a dup2 that leaves it inherited on exec; the SHM
@@ -498,6 +538,23 @@ mod tests {
             }
         }
 
+        /// Every accept of the sidecar fails from now on, with the errno of
+        /// [`TEST_SIDECAR_FAIL_ACCEPTS`].
+        fn fail_every_accept(&self) {
+            let pid = self.pid();
+            // SAFETY: only signals the sidecar.
+            assert_eq!(unsafe { libc::kill(pid as i32, libc::SIGUSR2) }, 0);
+            let filtered = || {
+                std::fs::read_to_string(format!("/proc/{pid}/status"))
+                    .is_ok_and(|status| status.lines().any(|line| line == "Seccomp:\t2"))
+            };
+            let started = Instant::now();
+            while !filtered() && started.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(filtered(), "no seccomp filter could be installed");
+        }
+
         /// No descriptor can be opened in the sidecar from now on; the open ones still work.
         fn exhaust_descriptors(&self) {
             let pid = self.pid() as libc::pid_t;
@@ -537,6 +594,58 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     const TEST_SIDECAR_LISTENER: &str = "_DD_TEST_SIDECAR_LISTENER";
+    /// Set for a sidecar in which SIGUSR2 makes every accept fail with the errno it holds.
+    #[cfg(target_os = "linux")]
+    const TEST_SIDECAR_FAIL_ACCEPTS: &str = "_DD_TEST_SIDECAR_FAIL_ACCEPTS";
+    /// The errno of [`TEST_SIDECAR_FAIL_ACCEPTS`], for its signal handler.
+    #[cfg(target_os = "linux")]
+    static ACCEPT_ERRNO: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+    /// Makes every accept4 of this process fail with [`ACCEPT_ERRNO`] without consuming the
+    /// connection, unlike a real failure: a sidecar retrying at once would spin.
+    #[cfg(target_os = "linux")]
+    extern "C" fn fail_every_accept(_: libc::c_int) {
+        let ret = |k| libc::sock_filter {
+            code: (libc::BPF_RET | libc::BPF_K) as u16,
+            jt: 0,
+            jf: 0,
+            k,
+        };
+        let filter = [
+            // The system call number, at the start of seccomp_data.
+            libc::sock_filter {
+                code: (libc::BPF_LD | libc::BPF_W | libc::BPF_ABS) as u16,
+                jt: 0,
+                jf: 0,
+                k: 0,
+            },
+            libc::sock_filter {
+                code: (libc::BPF_JMP | libc::BPF_JEQ | libc::BPF_K) as u16,
+                jt: 0,
+                jf: 1,
+                k: libc::SYS_accept4 as u32,
+            },
+            ret(libc::SECCOMP_RET_ERRNO
+                | (u32::try_from(ACCEPT_ERRNO.load(Ordering::Relaxed)).unwrap_or(0)
+                    & libc::SECCOMP_RET_DATA)),
+            ret(libc::SECCOMP_RET_ALLOW),
+        ];
+        let program = libc::sock_fprog {
+            len: filter.len() as u16,
+            filter: filter.as_ptr() as *mut _,
+        };
+        // SAFETY: both only read their arguments, which outlive the calls; for every thread.
+        unsafe {
+            libc::prctl(libc::PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0);
+            libc::syscall(
+                libc::SYS_seccomp,
+                libc::SECCOMP_SET_MODE_FILTER,
+                libc::SECCOMP_FILTER_FLAG_TSYNC,
+                &program,
+            );
+        }
+    }
+
     #[cfg(target_os = "linux")]
     const TEST_SIDECAR_PASSED_FD: RawFd = 100;
 
@@ -1113,6 +1222,76 @@ mod tests {
         let transport = sidecar.transport.as_mut().unwrap();
         crate::service::blocking::ping(transport).expect("the other client is still served");
         assert!(!sidecar.name_is_free(), "the sidecar released its name");
+    }
+
+    /// A connection that fails before it is accepted is its client's problem: the sidecar keeps its
+    /// clients and its name, and retries, rather than handing them all over to a fresh sidecar.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
+    fn a_connection_failing_before_accept_ends_neither_the_sidecar_nor_its_clients() {
+        use std::time::Duration;
+
+        let Some(mut sidecar) = TestSidecar::start_with(
+            "a_connection_failing_before_accept_ends_neither_the_sidecar_nor_its_clients",
+            None,
+            None,
+            &[(TEST_SIDECAR_FAIL_ACCEPTS, &libc::ECONNABORTED.to_string())],
+        ) else {
+            return;
+        };
+        sidecar.fail_every_accept();
+        // Queued: every accept of it fails.
+        let _aborted = SeqpacketConn::connect_abstract(sidecar.name.as_bytes()).unwrap();
+        assert!(
+            sidecar.wait(Duration::from_secs(2)).is_none(),
+            "the sidecar shut down: {}",
+            sidecar.log()
+        );
+        assert!(!sidecar.name_is_free(), "the sidecar released its name");
+        let transport = sidecar.transport.as_mut().unwrap();
+        crate::service::blocking::ping(transport).expect("the other client is still served");
+        let log = sidecar.log();
+        assert!(
+            log.contains("IPC accept error:") && log.contains("retrying every"),
+            "the failed accepts were not reported: {log}"
+        );
+    }
+
+    /// The system out of descriptors (ENFILE) would leave a fresh sidecar out of them too: the
+    /// sidecar keeps its clients and its name, and retries.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
+    fn a_system_out_of_descriptors_ends_neither_the_sidecar_nor_its_clients() {
+        use std::time::Duration;
+
+        let Some(mut sidecar) = TestSidecar::start_with(
+            "a_system_out_of_descriptors_ends_neither_the_sidecar_nor_its_clients",
+            None,
+            None,
+            &[(TEST_SIDECAR_FAIL_ACCEPTS, &libc::ENFILE.to_string())],
+        ) else {
+            return;
+        };
+        sidecar.fail_every_accept();
+        // Queued: every accept of it fails.
+        let _waiting = SeqpacketConn::connect_abstract(sidecar.name.as_bytes()).unwrap();
+        assert!(
+            sidecar.wait(Duration::from_secs(2)).is_none(),
+            "the sidecar shut down: {}",
+            sidecar.log()
+        );
+        assert!(!sidecar.name_is_free(), "the sidecar released its name");
+        let transport = sidecar.transport.as_mut().unwrap();
+        crate::service::blocking::ping(transport).expect("the other client is still served");
+        let log = sidecar.log();
+        assert!(
+            log.contains("IPC accept error:")
+                && log.contains("retrying every")
+                && !log.contains("started too recently"),
+            "the failed accepts were not reported as retried: {log}"
+        );
     }
 
     /// SIGTERM must end the sidecar within its deadline even while a client stays connected,

@@ -214,6 +214,45 @@ mod tests {
         assert_eq!(buf, [8; 10]);
     }
 
+    /// An empty message passing descriptors ends its connection, and the descriptors are closed.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn an_empty_message_passing_descriptors_does_not_leak_them() {
+        let (client, server) = SeqpacketConn::socketpair().expect("socketpair");
+        // SAFETY: the child only receives one message and leaves through _exit.
+        match unsafe { libc::fork() } {
+            -1 => panic!("fork failed"),
+            0 => {
+                drop(client);
+                let open = || std::fs::read_dir("/proc/self/fd").map_or(0, |fds| fds.count());
+                let before = open();
+                let result = server.recv_raw_blocking(&mut [0; 16]);
+                let rejected = matches!(&result, Err(e) if e.kind() == io::ErrorKind::BrokenPipe);
+                let code = match (rejected, open() == before) {
+                    (true, true) => 0,
+                    (false, _) => 1,
+                    (true, false) => 2,
+                };
+                unsafe { libc::_exit(code) }
+            }
+            pid => {
+                drop(server);
+                let file = std::fs::File::open("/dev/null").expect("open");
+                client
+                    .send_raw_blocking(vec![], &[file.as_raw_fd()])
+                    .expect("send");
+                let mut status = 0;
+                // SAFETY: waits for our own child.
+                assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+                assert_eq!(
+                    libc::WEXITSTATUS(status),
+                    0,
+                    "1: not a BrokenPipe, 2: the received descriptor leaked"
+                );
+            }
+        }
+    }
+
     /// Accepted connections must not outlive the server in the children it execs.
     #[test]
     #[cfg_attr(miri, ignore)]

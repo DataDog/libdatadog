@@ -207,15 +207,18 @@ pub(super) fn recvmsg_raw(
     // inherited. Set it atomically where the receive API supports it.
     #[cfg(target_os = "linux")]
     let flags = flags | MsgFlags::MSG_CMSG_CLOEXEC;
-    let msg =
-        recvmsg::<UnixAddr>(fd, &mut iov, Some(&mut cmsg_buf), flags).map_err(io::Error::from)?;
+    let msg = recvmsg::<UnixAddr>(fd, &mut iov, Some(&mut cmsg_buf), flags).map_err(|e| {
+        // XNU reports descriptors that do not fit in the receiver's table as EMSGSIZE
+        // (`unp_externalize`): a full table, which EMFILE says, not a datagram too long for the
+        // buffer, which MSG_TRUNC reports.
+        #[cfg(target_os = "macos")]
+        if e == nix::errno::Errno::EMSGSIZE {
+            return io::Error::from_raw_os_error(libc::EMFILE);
+        }
+        io::Error::from(e)
+    })?;
 
     let bytes = msg.bytes;
-    if bytes == 0 {
-        // 0 bytes means EOF (peer closed connection), not a valid datagram.
-        // Legitimate acks are always at least 1 byte.
-        return Err(io::Error::from(io::ErrorKind::BrokenPipe));
-    }
     if msg.flags.contains(MsgFlags::MSG_CTRUNC) {
         // Unusable without its descriptors: the error ends the connection, as nix's ENOBUFS did.
         close_truncated_rights(&cmsg_buf);
@@ -229,6 +232,12 @@ pub(super) fn recvmsg_raw(
                 owned_fds.push(unsafe { OwnedFd::from_raw_fd(raw_fd) });
             }
         }
+    }
+    if bytes == 0 {
+        // 0 bytes means EOF (peer closed connection), not a valid datagram.
+        // Legitimate acks are always at least 1 byte. Dropping `owned_fds` closes the
+        // descriptors an empty datagram may still have passed.
+        return Err(io::Error::from(io::ErrorKind::BrokenPipe));
     }
     if msg.flags.contains(MsgFlags::MSG_TRUNC) {
         // The kernel discarded the tail of the message: decoding the remainder would misread it.
