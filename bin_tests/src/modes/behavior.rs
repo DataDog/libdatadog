@@ -217,9 +217,9 @@ pub fn get_behavior(mode_str: &str) -> Box<dyn Behavior> {
         "runtime_preload_logger" => Box::new(test_000_donothing::Test),
         "otel_thread_ctx" => Box::new(test_022_otel_thread_ctx::Test),
         "sidecar_otel_thread_ctx" => Box::new(test_023_sidecar_otel_thread_ctx::Test),
-        "signal_filter_skip_and_chain" => Box::new(test_023_signal_filter_skip_and_chain::Test),
-        "signal_filter_handled_return" => Box::new(test_024_signal_filter_handled_return::Test),
-        "signal_filter_reentrant" => Box::new(test_025_signal_filter_reentrant::Test),
+        "signal_filter_skip_and_chain" => Box::new(test_024_signal_filter_skip_and_chain::Test),
+        "signal_filter_handled_return" => Box::new(test_025_signal_filter_handled_return::Test),
+        "signal_filter_reentrant" => Box::new(test_026_signal_filter_reentrant::Test),
         _ => panic!("Unknown mode: {mode_str}"),
     }
 }
