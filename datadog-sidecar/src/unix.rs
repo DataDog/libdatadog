@@ -13,7 +13,7 @@ use std::os::fd::RawFd;
 use std::os::unix::prelude::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tokio::select;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::Notify;
@@ -107,7 +107,7 @@ pub extern "C" fn ddog_daemon_entry_point(trampoline_data: &TrampolineData) {
             };
 
             Ok((
-                move |handler| accept_socket_loop(async_listener, handler, shutdown),
+                move |handler| accept_socket_loop(async_listener, handler, shutdown, now),
                 cancel,
             ))
         };
@@ -132,6 +132,21 @@ fn stop_listening(listener_fd: RawFd) {
     _ = shutdown(listener_fd, Shutdown::Both);
 }
 
+/// A sidecar this young out of descriptors has its predecessor's load, as a successor would: it
+/// keeps its clients and retries. Well above the 10 s a predecessor takes to exit.
+const MIN_AGE_TO_HAND_OVER: Duration = Duration::from_secs(60);
+
+fn min_age_to_hand_over() -> Duration {
+    #[cfg(test)]
+    if let Some(ms) = std::env::var(tests::TEST_SIDECAR_MIN_AGE_TO_HAND_OVER_MS)
+        .ok()
+        .and_then(|ms| ms.parse().ok())
+    {
+        return Duration::from_millis(ms);
+    }
+    MIN_AGE_TO_HAND_OVER
+}
+
 /// Whether a failed accept calls for a fresh sidecar: out of its own descriptors, or no longer a
 /// listener. Anything else is retried, like ENFILE: a fresh sidecar shares the system's table.
 fn needs_fresh_sidecar(e: &io::Error) -> bool {
@@ -141,11 +156,14 @@ fn needs_fresh_sidecar(e: &io::Error) -> bool {
     )
 }
 
+/// `started`: when this sidecar started, see [`MIN_AGE_TO_HAND_OVER`].
 async fn accept_socket_loop(
     async_listener: tokio::io::unix::AsyncFd<SeqpacketListener>,
     handler: Box<dyn Fn(SeqpacketConn)>,
     shutdown: Arc<Notify>,
+    started: Instant,
 ) -> io::Result<()> {
+    let min_age_to_hand_over = min_age_to_hand_over();
     let mut reported: Option<Instant> = None;
     loop {
         select! {
@@ -164,7 +182,10 @@ async fn accept_socket_loop(
                                 }
                                 handler(conn);
                             }
-                            Ok(Err(e)) if needs_fresh_sidecar(&e) => {
+                            Ok(Err(e))
+                                if needs_fresh_sidecar(&e)
+                                    && started.elapsed() >= min_age_to_hand_over =>
+                            {
                                 // main_loop hands the name and the clients over to a fresh
                                 // sidecar.
                                 stop_listening(async_listener.as_raw_fd());
@@ -178,8 +199,14 @@ async fn accept_socket_loop(
                                     at.elapsed() >= crate::entry::ACCEPT_FAILURE_REPORT_INTERVAL
                                 }) {
                                     reported = Some(Instant::now());
+                                    let young = if needs_fresh_sidecar(&e) {
+                                        "; started too recently to hand its clients over, as a \
+                                         fresh sidecar would inherit their load"
+                                    } else {
+                                        ""
+                                    };
                                     crate::fd_limits::report_exhaustion(format_args!(
-                                        "IPC accept error: {e}; retrying every {:?}",
+                                        "IPC accept error: {e}{young}; retrying every {:?}",
                                         crate::entry::ACCEPT_RETRY_DELAY
                                     ));
                                 }
@@ -556,7 +583,13 @@ mod tests {
         }
 
         /// No descriptor can be opened in the sidecar from now on; the open ones still work.
-        fn exhaust_descriptors(&self) {
+        /// Returns the soft limit before.
+        fn exhaust_descriptors(&self) -> libc::rlim_t {
+            self.set_soft_nofile(0)
+        }
+
+        /// Sets the soft descriptor limit of the sidecar, returning the previous one.
+        fn set_soft_nofile(&self, soft: libc::rlim_t) -> libc::rlim_t {
             let pid = self.pid() as libc::pid_t;
             let mut limit = libc::rlimit {
                 rlim_cur: 0,
@@ -568,11 +601,13 @@ mod tests {
                     libc::prlimit(pid, libc::RLIMIT_NOFILE, std::ptr::null(), &mut limit),
                     0
                 );
-                limit.rlim_cur = 0;
+                let previous = limit.rlim_cur;
+                limit.rlim_cur = soft;
                 assert_eq!(
                     libc::prlimit(pid, libc::RLIMIT_NOFILE, &limit, std::ptr::null_mut()),
                     0
                 );
+                previous
             }
         }
 
@@ -594,6 +629,9 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     const TEST_SIDECAR_LISTENER: &str = "_DD_TEST_SIDECAR_LISTENER";
+    /// Overrides [`MIN_AGE_TO_HAND_OVER`], in milliseconds.
+    pub(super) const TEST_SIDECAR_MIN_AGE_TO_HAND_OVER_MS: &str =
+        "_DD_TEST_SIDECAR_MIN_AGE_TO_HAND_OVER_MS";
     /// Set for a sidecar in which SIGUSR2 makes every accept fail with the errno it holds.
     #[cfg(target_os = "linux")]
     const TEST_SIDECAR_FAIL_ACCEPTS: &str = "_DD_TEST_SIDECAR_FAIL_ACCEPTS";
@@ -1090,9 +1128,12 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[cfg_attr(miri, ignore)]
     fn a_sidecar_failing_to_accept_hands_its_clients_over() {
-        let Some(mut sidecar) =
-            TestSidecar::start("a_sidecar_failing_to_accept_hands_its_clients_over", None)
-        else {
+        let Some(mut sidecar) = TestSidecar::start_with(
+            "a_sidecar_failing_to_accept_hands_its_clients_over",
+            None,
+            None,
+            &[(TEST_SIDECAR_MIN_AGE_TO_HAND_OVER_MS, "0")],
+        ) else {
             return;
         };
         sidecar.exhaust_descriptors();
@@ -1119,6 +1160,47 @@ mod tests {
         );
     }
 
+    /// A sidecar that runs out of descriptors right after it started inherited the load of the one
+    /// it replaced: handing its clients over again would only repeat, so it keeps them, reports
+    /// and retries, and accepts the waiting connection once a descriptor frees up.
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
+    fn a_young_sidecar_out_of_descriptors_keeps_its_clients() {
+        use std::time::Duration;
+
+        let Some(mut sidecar) =
+            TestSidecar::start("a_young_sidecar_out_of_descriptors_keeps_its_clients", None)
+        else {
+            return;
+        };
+        let soft = sidecar.exhaust_descriptors();
+        // Queued, but there is no descriptor left to accept it with.
+        let queued = SeqpacketConn::connect_abstract(sidecar.name.as_bytes()).unwrap();
+        assert!(
+            sidecar.wait(Duration::from_secs(2)).is_none(),
+            "the sidecar shut down: {}",
+            sidecar.log()
+        );
+        assert!(!sidecar.name_is_free(), "the sidecar released its name");
+        let transport = sidecar.transport.as_mut().unwrap();
+        crate::service::blocking::ping(transport).expect("the other client is still served");
+        let log = sidecar.log();
+        assert!(
+            log.contains("IPC accept error:")
+                && log.contains("started too recently")
+                && log.contains("RLIMIT_NOFILE soft=0"),
+            "the failed accepts were not reported: {log}"
+        );
+
+        sidecar.set_soft_nofile(soft);
+        let mut queued = crate::service::blocking::SidecarTransport::from(queued);
+        queued
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        crate::service::blocking::ping(&mut queued).expect("the waiting connection is accepted");
+    }
+
     /// Out of descriptors, a message passing some ends only its own connection: accept() alone
     /// decides that the sidecar hands its clients over, and a client reconnecting makes it fail.
     #[test]
@@ -1130,9 +1212,11 @@ mod tests {
         use libdd_trace_utils::trace_utils::TracerHeaderTags;
         use std::time::Duration;
 
-        let Some(mut sidecar) = TestSidecar::start(
+        let Some(mut sidecar) = TestSidecar::start_with(
             "a_sidecar_dropping_passed_descriptors_hands_over_once_accept_fails",
             None,
+            None,
+            &[(TEST_SIDECAR_MIN_AGE_TO_HAND_OVER_MS, "0")],
         ) else {
             return;
         };
@@ -1270,7 +1354,11 @@ mod tests {
             "a_system_out_of_descriptors_ends_neither_the_sidecar_nor_its_clients",
             None,
             None,
-            &[(TEST_SIDECAR_FAIL_ACCEPTS, &libc::ENFILE.to_string())],
+            &[
+                (TEST_SIDECAR_FAIL_ACCEPTS, &libc::ENFILE.to_string()),
+                // However old.
+                (TEST_SIDECAR_MIN_AGE_TO_HAND_OVER_MS, "0"),
+            ],
         ) else {
             return;
         };
