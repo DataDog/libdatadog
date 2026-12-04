@@ -437,8 +437,8 @@ mod kani_proofs {
     //! the constants below). Requests to `LinearAllocator` and its fill level are fully symbolic.
 
     use super::*;
+    use crate::kani_allocators::OneBlockStub;
     use crate::utils::any_layout;
-    use core::cell::UnsafeCell;
 
     /// The largest request the stub serves.
     const MAX_REQUEST: usize = 32;
@@ -452,51 +452,13 @@ mod kani_proofs {
     const MAX_OFFSET: usize = 63;
     const BACKING_LEN: usize = MAX_OFFSET + MAX_REQUEST + MAX_EXTRA;
 
-    /// Underlying allocator: hands out at most one block, from a buffer it owns, at a symbolic
-    /// offset and with symbolic over-allocation. Any call may fail. `deallocate` asserts that it
-    /// gets back exactly that block.
-    struct Stub {
-        backing: UnsafeCell<[u8; BACKING_LEN]>,
-        offset: usize,
-        extra: usize,
-        live: Cell<Option<(NonNull<[u8]>, Layout)>>,
-    }
-
-    impl Stub {
-        fn new() -> Self {
-            Self {
-                backing: UnsafeCell::new([0; BACKING_LEN]),
-                offset: kani::any_where(|offset| *offset <= MAX_OFFSET),
-                extra: kani::any_where(|extra| *extra <= MAX_EXTRA),
-                live: Cell::new(None),
-            }
-        }
-    }
-
-    unsafe impl Allocator for Stub {
-        fn allocate(&self, layout: Layout) -> Result<NonNull<[u8]>, AllocError> {
-            // SAFETY: offset <= MAX_OFFSET, so this is inside `backing`.
-            let start = unsafe { self.backing.get().cast::<u8>().add(self.offset) };
-            let fails = kani::any::<bool>()
-                || self.live.get().is_some()
-                || layout.size() > MAX_REQUEST
-                || !(start as usize).is_multiple_of(layout.align());
-            if fails {
-                return Err(AllocError);
-            }
-            let len = layout.size() + self.extra;
-            let block = NonNull::slice_from_raw_parts(NonNull::new(start).unwrap(), len);
-            let block_layout = Layout::from_size_align(len, layout.align()).unwrap();
-            self.live.set(Some((block, block_layout)));
-            Ok(block)
-        }
-
-        unsafe fn deallocate(&self, ptr: NonNull<u8>, layout: Layout) {
-            let (block, block_layout) = self.live.take().expect("no live block");
-            assert_eq!(ptr, block.cast::<u8>());
-            assert_eq!(layout, block_layout);
-        }
-    }
+    /// Underlying allocator: at most one block, at a symbolic offset and with symbolic
+    /// over-allocation; any call may fail. `deallocate` asserts that it gets back exactly that
+    /// block, with a layout that fits it.
+    type Stub = OneBlockStub<BACKING_LEN, MAX_OFFSET, MAX_EXTRA>;
+    const _: () = if Stub::MAX_REQUEST != MAX_REQUEST {
+        panic!("the stub must serve requests of up to `MAX_REQUEST` bytes")
+    };
 
     /// A `LinearAllocator` in an arbitrary valid state, or `None` if `new_in` failed.
     fn any_valid(stub: &Stub) -> Option<LinearAllocator<&Stub>> {
@@ -581,6 +543,6 @@ mod kani_proofs {
             }
             assert!(linear.is_valid());
         }
-        assert!(stub.live.take().is_none(), "underlying block leaked");
+        assert!(!stub.is_live(), "underlying block leaked");
     }
 }

@@ -26,8 +26,9 @@ without side effects, exactly when it must, and it never changes the bytes of bl
 earlier. Drop returns every underlying block exactly once. `VirtualAllocator`'s page-size
 arithmetic is proven for all inputs. The underlying allocators are stubs serving small blocks (at
 most 48 bytes, at one of 64 consecutive base addresses, for `LinearAllocator`; two nodes in a
-336-byte buffer for `ChainAllocator`), and `mmap`/`munmap`/`VirtualAlloc` are not modeled. The
-fuzz tests also check `is_valid()` after every operation.
+336-byte buffer for `ChainAllocator`), and `mmap`/`munmap`/`VirtualAlloc` are not modeled.
+`LinearAllocator`'s stub is a shared test allocator, in `tools/kani/allocators.rs`. The fuzz tests
+also check `is_valid()` after every operation.
 
 To run them (tested with Kani 0.68.0; takes about three and a half minutes):
 
