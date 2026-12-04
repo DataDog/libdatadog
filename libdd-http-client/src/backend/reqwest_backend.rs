@@ -29,6 +29,27 @@ impl super::Backend for ReqwestBackend {
         }
         let base_url_is_https = is_https_url(client_config.base_url());
 
+        // Proxying is explicit only. `no_proxy()` also disables reqwest's
+        // implicit environment/system proxy detection, which reads `getenv`
+        // behind the caller's back (and can crash under php-fpm's mutating env
+        // configuration; see the matching comment in libdd-networking's
+        // `to_reqwest_client_builder`).
+        let proxy_config = client_config.proxy();
+        if proxy_config.is_empty() {
+            builder = builder.no_proxy();
+        } else {
+            let no_proxy = reqwest::NoProxy::from_string(&proxy_config.no_proxy_joined());
+            if let Some(url) = proxy_config.all_proxy() {
+                builder = add_proxy(builder, reqwest::Proxy::all(url), &no_proxy)?;
+            }
+            if let Some(url) = proxy_config.http_proxy() {
+                builder = add_proxy(builder, reqwest::Proxy::http(url), &no_proxy)?;
+            }
+            if let Some(url) = proxy_config.https_proxy() {
+                builder = add_proxy(builder, reqwest::Proxy::https(url), &no_proxy)?;
+            }
+        }
+
         // Route reqwest HTTPS through the shared TLS configuration so the
         // compromised-key distrust check and the selected crypto provider apply
         // (see `crate::tls`). Without this, reqwest would build its own platform
@@ -170,6 +191,17 @@ impl super::Backend for ReqwestBackend {
             body: body_bytes,
         })
     }
+}
+
+/// Adds `result`'s proxy to `builder`, honoring the `no_proxy` bypass entries.
+fn add_proxy(
+    builder: reqwest::ClientBuilder,
+    result: reqwest::Result<reqwest::Proxy>,
+    no_proxy: &Option<reqwest::NoProxy>,
+) -> Result<reqwest::ClientBuilder, HttpClientError> {
+    let mut proxy = result.map_err(|e| HttpClientError::InvalidConfig(error_chain(&e)))?;
+    proxy = proxy.no_proxy(no_proxy.clone());
+    Ok(builder.proxy(proxy))
 }
 
 /// Convert our `MultipartPart` list into a `reqwest::multipart::Form`.

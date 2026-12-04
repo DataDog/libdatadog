@@ -7,6 +7,7 @@ pub mod cxx;
 mod error_data;
 mod errors_intake;
 mod experimental;
+pub(crate) mod http;
 mod metadata;
 mod os_info;
 mod otel_thread_ctx;
