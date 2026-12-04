@@ -5,7 +5,11 @@
 
 #![no_std]
 
-pub mod link;
-
+// Unit tests use std's test harness and panics, and alloc to collect results.
+#[cfg(test)]
+extern crate alloc as rust_alloc;
 #[cfg(test)]
 extern crate std;
+
+pub mod collections;
+pub mod link;
