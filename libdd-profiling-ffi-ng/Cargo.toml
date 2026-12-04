@@ -1,0 +1,19 @@
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+# Excluded from the workspace; see the root Cargo.toml.
+[package]
+name = "libdd-profiling-ffi-ng"
+version = "3.0.0"
+description = "C bindings for libdd-profiling-ng, the next-generation rewrite"
+repository = "https://github.com/DataDog/libdatadog"
+edition = "2024"
+rust-version = "1.91.1"
+license = "Apache-2.0"
+# Not ready for release.
+publish = false
+
+[lib]
+bench = false
+
+[dependencies]
