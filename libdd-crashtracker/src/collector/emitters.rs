@@ -39,9 +39,6 @@ pub enum EmitterError {
     AtomicSetError(#[from] crate::collector::atomic_set::AtomicSetError),
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
-    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
-    #[error(transparent)]
-    Ptrace(#[from] crate::ptrace_collector::PtraceError),
 }
 
 /// Crash-kind-specific data passed to `emit_crashreport`.
@@ -166,13 +163,13 @@ pub(crate) fn emit_crashreport(
     // When collector_threads is false, the receiver will handle otel collection.
     #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
     if collector_threads && config.collect_otel_thread_contexts() {
-        emit_otel_thread_contexts(
+        let _ = emit_otel_thread_contexts(
             pipe,
             ppid,
             crashing_tid,
             config.max_threads(),
             threads_deadline,
-        )?;
+        );
     }
 
     writeln!(pipe, "{DD_CRASHTRACK_DONE}")?;
@@ -483,7 +480,8 @@ fn emit_threads<W: Write + Send>(
         crash_site_registers, parse_hex_address, stream_thread_contexts, thread_data_from_capture,
     };
 
-    if Instant::now() >= deadline {
+    let budget = deadline.saturating_duration_since(Instant::now());
+    if budget.is_zero() {
         return Ok(());
     }
 
@@ -548,7 +546,7 @@ fn emit_threads<W: Write + Send>(
                     ppid,
                     crashing_tid,
                     config.max_threads(),
-                    deadline,
+                    budget,
                     crashing_context
                         .as_ref()
                         .filter(|_| config.unwind_from_ucontext()),
@@ -1046,10 +1044,6 @@ fn emit_otel_thread_contexts(
         attach_thread, detach_thread, enumerate_threads, read_thread_pointer,
     };
 
-    if Instant::now() >= deadline {
-        return Ok(());
-    }
-
     let slot_addr = libdd_otel_thread_ctx::linux::tls_slot_address();
     if slot_addr == 0 {
         return Ok(()); // Symbol not linked.
@@ -1121,52 +1115,59 @@ fn emit_otel_thread_contexts(
     // attach, resolve TLS, read record, detach, emit.
     let mut try_emit_otel = |tid: libc::pid_t| -> Result<bool, EmitterError> {
         let stop_deadline = (Instant::now() + stop_timeout).min(deadline);
-        match attach_thread(tid, stop_deadline) {
-            Ok(()) => {}
-            // Thread gone — skip it.
-            Err(crate::ptrace_collector::PtraceError::Attach(..)) => return Ok(false),
-            // Seized but not stopped — exit so the kernel releases the attachment.
-            Err(e) => return Err(e.into()),
+        if attach_thread(tid, stop_deadline).is_err() {
+            return Ok(false);
         }
 
-        // Read while stopped; detach before writing to the pipe.
-        let record_len = (|| -> Option<usize> {
+        // Keep the thread stopped while reading TP, resolving TLS, and reading
+        // the record so it cannot resume and invalidate the addresses.
+        let emitted = (|| -> Result<bool, EmitterError> {
             let mem = match mem.as_mut() {
                 Some(m) => m,
-                None => mem.insert(ProcMemReader::open(pid).ok()?),
+                None => match ProcMemReader::open(pid) {
+                    Ok(m) => mem.insert(m),
+                    Err(_) => return Ok(false),
+                },
             };
-            let tp = read_thread_pointer(tid).ok()?;
+
+            let tp = match read_thread_pointer(tid) {
+                Ok(tp) => tp,
+                Err(_) => return Ok(false),
+            };
+
+            // Try DTV walk; fall back to TP-relative offset.
             let slot_addr = if let Some((modid, offset, dtv_off)) = dtv_resolution {
-                mem.resolve_tls_addr(tp, dtv_off, modid, offset).ok()?
-            } else {
-                let off = tp_offset?;
+                match mem.resolve_tls_addr(tp, dtv_off, modid, offset) {
+                    Ok(addr) => addr,
+                    Err(_) => return Ok(false),
+                }
+            } else if let Some(off) = tp_offset {
                 (tp as i64).wrapping_add(off) as u64
+            } else {
+                return Ok(false);
             };
+
             let record_ptr = match mem.read_tls_slot(slot_addr) {
                 Ok(ptr) if ptr != 0 => ptr,
-                _ => return None,
+                _ => return Ok(false),
             };
-            mem.read_record(record_ptr, &mut record_buf).ok()?
+            let record_len = match mem.read_record(record_ptr, &mut record_buf) {
+                Ok(Some(n)) => n,
+                _ => return Ok(false),
+            };
+
+            writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {tid}")?;
+            for byte in &record_buf[..record_len] {
+                write!(w, "{byte:02x}")?;
+            }
+            writeln!(w)?;
+            writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
+            w.flush()?;
+            Ok(true)
         })();
 
-        // Detach before writing to the pipe — only the TLS read needs the
-        // thread stopped; keeping it frozen during I/O wastes its time budget.
-        // Propagate detach failure so the caller can exit the tracer thread.
-        detach_thread(tid)?;
-
-        match record_len {
-            Some(len) => {
-                writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {tid}")?;
-                for byte in &record_buf[..len] {
-                    write!(w, "{byte:02x}")?;
-                }
-                writeln!(w)?;
-                writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
-                w.flush()?;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        let _ = detach_thread(tid);
+        emitted
     };
 
     for tid in tids {
