@@ -856,6 +856,7 @@ mod kani_proofs {
 
     use super::*;
     use crate::kani_allocators::OneBlockStub;
+    use crate::kani_helpers::{HashRecorder, any_utf8, unreachable_unless_panicked};
     use core::mem::size_of;
 
     /// Capacity of the input slices; each proof picks a symbolic length up to this, with symbolic
@@ -888,43 +889,17 @@ mod kani_proofs {
     /// three `WideElement`s: a length prefix, then each element's own length prefix and its two
     /// bytes.
     const RECORDER_CAPACITY: usize = USIZE_WIDTH + ELEMENTS_CAPACITY * (USIZE_WIDTH + 2);
-    // The `Recorder` proofs' `#[kani::unwind(39)]` must exceed its capacity: CBMC unrolls the byte
-    // comparisons.
+    // The `HashRecorder` proofs' `#[kani::unwind(39)]` must exceed its capacity: CBMC unrolls the
+    // byte comparisons.
     const _: () = if RECORDER_CAPACITY >= 39 {
-        panic!("raise the unwind bound of the `Recorder` proofs")
+        panic!("raise the unwind bound of the `HashRecorder` proofs")
     };
-
-    /// Ends a `#[kani::should_panic]` proof. On its own, `should_panic` passes as soon as *some*
-    /// path panics: a path that returns normally is not a failure. Reaching this is a failure that
-    /// is not a panic (undefined behavior), so the proof passes only if *every* path that is not
-    /// excluded by a `kani::assume` panics before getting here.
-    /// Checked with Kani 0.68.0: dropping the panicking call makes the proof fail with
-    /// "encountered failures other than panics".
-    fn unreachable_unless_panicked() -> ! {
-        // SAFETY: deliberately unsound; only reached when the proof fails.
-        unsafe { std::hint::unreachable_unchecked() }
-    }
 
     /// `bytes` as spare capacity for the constructors.
     fn as_spare(bytes: &mut [u8]) -> &mut [MaybeUninit<u8>] {
         // SAFETY: `MaybeUninit<u8>` has the layout of `u8`, and the constructors only write
         // initialized bytes.
         unsafe { &mut *(ptr::from_mut(bytes) as *mut [MaybeUninit<u8>]) }
-    }
-
-    /// Any string of up to two chars, as `(buffer, len)`; the string is `buffer[..len]`. Building
-    /// UTF-8 from symbolic chars is much faster for CBMC than validating symbolic bytes.
-    fn any_str_bytes() -> ([u8; STR_CAPACITY], usize) {
-        let mut buf = [0; STR_CAPACITY];
-        let mut len = 0;
-        let mut push = |c: Option<char>| {
-            if let Some(c) = c {
-                len += c.encode_utf8(&mut buf[len..]).len();
-            }
-        };
-        push(kani::any());
-        push(kani::any());
-        (buf, len)
     }
 
     /// Both constructors, from any slice into a view of spare capacity at any offset and of any
@@ -1024,8 +999,8 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(9)]
     fn thin_str_allocate_round_trips() {
-        let (buf, len) = any_str_bytes();
-        // SAFETY: `any_str_bytes` returns UTF-8.
+        let (buf, len) = any_utf8::<STR_CAPACITY>();
+        // SAFETY: `any_utf8` returns UTF-8.
         let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
         let layout = ThinStr::layout_for(text).unwrap();
         let stub = Stub::new();
@@ -1147,10 +1122,10 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(9)]
     fn const_string_new_round_trips() {
-        let (buf, len) = any_str_bytes();
+        let (buf, len) = any_utf8::<STR_CAPACITY>();
         let storage_len = any_const_string_len();
         kani::assume(len == storage_len);
-        // SAFETY: `any_str_bytes` returns UTF-8.
+        // SAFETY: `any_utf8` returns UTF-8.
         let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
         check_const_string_new(storage_len, text);
         kani::cover!(len == 0, "empty string");
@@ -1166,49 +1141,15 @@ mod kani_proofs {
     #[kani::should_panic]
     #[kani::unwind(9)]
     fn const_string_new_panics_on_other_lengths() {
-        let (buf, len) = any_str_bytes();
+        let (buf, len) = any_utf8::<STR_CAPACITY>();
         let storage_len = any_const_string_len();
         kani::assume(len != storage_len);
-        // SAFETY: `any_str_bytes` returns UTF-8.
+        // SAFETY: `any_utf8` returns UTF-8.
         let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
         kani::cover!(len < storage_len, "shorter than the storage");
         kani::cover!(len > storage_len, "longer than the storage");
         check_const_string_new(storage_len, text);
         unreachable_unless_panicked();
-    }
-
-    /// What was written to a `Hasher`, to compare hashes without computing them (SipHash on
-    /// symbolic data would be slow).
-    #[derive(PartialEq)]
-    struct Recorder {
-        bytes: [u8; RECORDER_CAPACITY],
-        len: usize,
-    }
-
-    impl Recorder {
-        fn hash_of<V: hash::Hash + ?Sized>(value: &V) -> Self {
-            let mut recorder = Self::new();
-            value.hash(&mut recorder);
-            recorder
-        }
-
-        fn new() -> Self {
-            Self {
-                bytes: [0; RECORDER_CAPACITY],
-                len: 0,
-            }
-        }
-    }
-
-    impl hash::Hasher for Recorder {
-        fn write(&mut self, bytes: &[u8]) {
-            self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
-            self.len += bytes.len();
-        }
-
-        fn finish(&self) -> u64 {
-            0
-        }
     }
 
     /// Two thin slices of any slices: `==` and `Hash` agree with those of `[T]`.
@@ -1229,7 +1170,7 @@ mod kani_proofs {
         let a = ThinSlice::try_from_slice_in(a_slice, as_spare(&mut a_bytes)).unwrap();
         let b = ThinSlice::try_from_slice_in(b_slice, as_spare(&mut b_bytes)).unwrap();
         assert_eq!(a == b, a_slice == b_slice);
-        assert!(Recorder::hash_of(&a) == Recorder::hash_of(a_slice));
+        assert!(HashRecorder::<RECORDER_CAPACITY>::hash_of(&a) == HashRecorder::hash_of(a_slice));
         kani::cover!(a == b && a_len > 0, "equal and not empty");
         kani::cover!(a != b && a_len == b_len, "same length, different elements");
     }
@@ -1246,9 +1187,9 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(39)]
     fn thin_str_eq_hash_agree_with_str() {
-        let (a_buf, a_len) = any_str_bytes();
-        let (b_buf, b_len) = any_str_bytes();
-        // SAFETY: `any_str_bytes` returns UTF-8.
+        let (a_buf, a_len) = any_utf8::<STR_CAPACITY>();
+        let (b_buf, b_len) = any_utf8::<STR_CAPACITY>();
+        // SAFETY: `any_utf8` returns UTF-8.
         let a_text = unsafe { std::str::from_utf8_unchecked(&a_buf[..a_len]) };
         // SAFETY: as above.
         let b_text = unsafe { std::str::from_utf8_unchecked(&b_buf[..b_len]) };
@@ -1257,7 +1198,7 @@ mod kani_proofs {
         let a = ThinStr::try_from_str_in(a_text, as_spare(&mut a_bytes)).unwrap();
         let b = ThinStr::try_from_str_in(b_text, as_spare(&mut b_bytes)).unwrap();
         assert_eq!(a == b, a_text == b_text);
-        assert!(Recorder::hash_of(&a) == Recorder::hash_of(a_text));
+        assert!(HashRecorder::<RECORDER_CAPACITY>::hash_of(&a) == HashRecorder::hash_of(a_text));
         kani::cover!(a == b && a_len > 0, "equal and not empty");
         kani::cover!(a != b && a_len == b_len, "same length, different chars");
     }

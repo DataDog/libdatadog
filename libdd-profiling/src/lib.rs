@@ -22,6 +22,9 @@ pub mod iter;
 #[cfg(kani)]
 #[path = "../../tools/kani/allocators.rs"]
 mod kani_allocators;
+#[cfg(kani)]
+#[path = "../../tools/kani/helpers.rs"]
+mod kani_helpers;
 #[cfg(feature = "otel")]
 pub mod otel;
 pub mod pprof;
