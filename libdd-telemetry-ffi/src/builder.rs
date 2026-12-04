@@ -136,9 +136,9 @@ fn non_empty_owned(slice: ffi::CharSlice) -> Option<String> {
     (!slice.is_empty()).then(|| slice.to_utf8_lossy().into_owned())
 }
 
-// allow(ffi-panic-boundary): copies slices into owned strings; no panicking path
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
+#[named]
 /// Sets the install signature reported in the `app-started` event (and the extended heartbeat).
 ///
 /// Any empty slice leaves the corresponding field unset. If all three are empty, no install
@@ -149,19 +149,20 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_install_signature(
     install_type: ffi::CharSlice,
     install_time: ffi::CharSlice,
 ) -> MaybeError {
-    let install_id = non_empty_owned(install_id);
-    let install_type = non_empty_owned(install_type);
-    let install_time = non_empty_owned(install_time);
-    builder.install_signature =
-        if install_id.is_none() && install_type.is_none() && install_time.is_none() {
-            None
-        } else {
-            Some(data::InstallSignature {
-                install_id,
-                install_type,
-                install_time,
-            })
-        };
+    catch_panic!({
+        let install_id = non_empty_owned(install_id);
+        let install_type = non_empty_owned(install_type);
+        let install_time = non_empty_owned(install_time);
+        builder.install_signature =
+            if install_id.is_none() && install_type.is_none() && install_time.is_none() {
+                None
+            } else {
+                Some(data::InstallSignature {
+                    install_id,
+                    install_type,
+                    install_time,
+                })
+            };
     MaybeError::None
 }
 

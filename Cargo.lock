@@ -3509,6 +3509,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "libdd-profiling-ffi-ng"
+version = "1.0.0"
+dependencies = [
+ "libdd-profiling-ng",
+]
+
+[[package]]
 name = "libdd-profiling-heap-allocator"
 version = "1.2.0"
 dependencies = [
@@ -3549,6 +3556,10 @@ dependencies = [
  "cc",
  "elf",
 ]
+
+[[package]]
+name = "libdd-profiling-ng"
+version = "1.0.0"
 
 [[package]]
 name = "libdd-profiling-protobuf"
