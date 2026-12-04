@@ -4,3 +4,8 @@
 //! Continuous profiling library supporting pprof and OTLP formats.
 
 #![no_std]
+
+pub mod link;
+
+#[cfg(test)]
+extern crate std;
