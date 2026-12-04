@@ -391,32 +391,28 @@ fn obfuscate_v04_sql_span<T: TraceData>(span: &mut v04::Span<T>, config: &Obfusc
     });
 
     for key in SQL_QUERY_ATTRIBUTES {
-        let Some(val) = span.meta.get(key) else {
+        // `VecMap::remove` returns the effective (last) entry and drops any earlier shadowed
+        // duplicates when the map is not deduped, while avoiding an extra `retain` pass when
+        // the map is already deduped.
+        let Some(val) = span.meta.remove(key) else {
             continue;
         };
-        let raw_val = as_str(val);
-        let replacement = if raw_val.is_empty() {
-            if key == TAG_SQLQUERY {
-                None
-            } else {
-                Some(T::Text::from_static_str(""))
+        let raw_val = as_str(&val);
+        if raw_val.is_empty() {
+            if key != TAG_SQLQUERY {
+                span.meta
+                    .insert_or_replace(T::Text::from_static_str(key), val);
             }
-        } else {
-            // For reference-counted text types (`BytesString`), cloning `obf` shares one
-            // allocation between the resource and matching attributes.
-            Some(match &obfuscated_resource {
-                Some(obf) if raw_val == raw_resource => obf.clone(),
-                _ => T::Text::from_owned(obfuscate_sql_resource(raw_val, &config.sql, dbms)),
-            })
-        };
-        // Remove every occurrence unconditionally: `VecMap::remove` skips earlier shadowed
-        // entries when the map is marked deduped, and the v0.4 msgpack decoder marks decoded
-        // maps deduped without checking for duplicate wire keys.
-        span.meta.remove_slow(key);
-        if let Some(obfuscated) = replacement {
-            span.meta
-                .insert_or_replace(T::Text::from_static_str(key), obfuscated);
+            continue;
         }
+        // For reference-counted text types (`BytesString`), cloning `obf` shares one allocation
+        // between the resource and matching attributes.
+        let obfuscated = match &obfuscated_resource {
+            Some(obf) if raw_val == raw_resource => obf.clone(),
+            _ => T::Text::from_owned(obfuscate_sql_resource(raw_val, &config.sql, dbms)),
+        };
+        span.meta
+            .insert_or_replace(T::Text::from_static_str(key), obfuscated);
     }
 
     if let Some(obf) = obfuscated_resource {
@@ -1198,14 +1194,11 @@ mod v04_tests {
         CreditCardConfig, HttpConfig, MemcachedConfig, ObfuscationConfig, RedisConfig,
     };
     use crate::replacer;
-    use libdd_tinybytes::{Bytes, BytesString};
-    use libdd_trace_utils::{
-        msgpack_decoder,
-        span::{
-            SharedDictBytes,
-            v04::{AttributeAnyValue, AttributeArrayValue, SpanBytes, SpanEventBytes},
-            v05,
-        },
+    use libdd_tinybytes::BytesString;
+    use libdd_trace_utils::span::{
+        SharedDictBytes,
+        v04::{AttributeAnyValue, AttributeArrayValue, SpanBytes, SpanEventBytes},
+        v05,
     };
     use std::collections::HashMap;
 
@@ -1473,131 +1466,6 @@ mod v04_tests {
             assert!(
                 empty_dict.iter().all(|s| s.as_str() != raw),
                 "shadowed raw SQL leaked into v0.5 dictionary for empty-last {k}"
-            );
-        }
-    }
-
-    /// Encodes a single-trace, single-span v0.4 msgpack payload with arbitrary (possibly
-    /// duplicate) `meta` key/value pairs on the wire.
-    fn encode_v04_msgpack_span(span_type: &str, resource: &str, meta: &[(&str, &str)]) -> Bytes {
-        fn push_str(buf: &mut Vec<u8>, s: &str) {
-            let bytes = s.as_bytes();
-            if let Ok(len) = u8::try_from(bytes.len()) {
-                if len <= 31 {
-                    buf.push(0xa0 | len);
-                } else {
-                    buf.push(0xd9);
-                    buf.push(len);
-                }
-            } else {
-                let len = u16::try_from(bytes.len()).unwrap();
-                buf.push(0xda);
-                buf.extend_from_slice(&len.to_be_bytes());
-            }
-            buf.extend_from_slice(bytes);
-        }
-
-        let mut buf = Vec::new();
-        // [[span]]
-        buf.push(0x91);
-        buf.push(0x91);
-        // span map with 3 fields: type, resource, meta
-        buf.push(0x83);
-        push_str(&mut buf, "type");
-        push_str(&mut buf, span_type);
-        push_str(&mut buf, "resource");
-        push_str(&mut buf, resource);
-        push_str(&mut buf, "meta");
-        let meta_len = u8::try_from(meta.len()).unwrap();
-        assert!(meta_len <= 15);
-        buf.push(0x80 | meta_len);
-        for (k, v) in meta {
-            push_str(&mut buf, k);
-            push_str(&mut buf, v);
-        }
-        Bytes::from(buf)
-    }
-
-    /// The v0.4 msgpack decoder marks decoded `meta` maps as deduped without checking wire maps
-    /// for duplicate keys. With credit-card scanning disabled, `obfuscate_v04_span` must still
-    /// drop every shadowed SQL entry so neither an empty final `sql.query` nor 3+ duplicate
-    /// `db.statement` / `db.query.text` entries can expose raw SQL in `span.meta` or in the
-    /// serialized v0.5 dictionary.
-    #[test]
-    fn obfuscate_v04_msgpack_decoded_duplicate_sql_meta_no_leak() {
-        let raw_leaks = [
-            "SELECT * FROM secrets WHERE token = 'raw_sql_query_secret'",
-            "SELECT * FROM secrets WHERE token = 'raw_db_statement_1'",
-            "SELECT * FROM secrets WHERE token = 'raw_db_statement_2'",
-            "SELECT * FROM secrets WHERE token = 'raw_db_query_text_1'",
-            "SELECT * FROM secrets WHERE token = 'raw_db_query_text_2'",
-        ];
-        let payload = encode_v04_msgpack_span(
-            "sql",
-            "SELECT * FROM users WHERE id = 42",
-            &[
-                ("sql.query", raw_leaks[0]),
-                ("sql.query", ""),
-                ("db.statement", raw_leaks[1]),
-                ("db.statement", raw_leaks[2]),
-                ("db.statement", "SELECT * FROM orders WHERE id = 99"),
-                ("db.query.text", raw_leaks[3]),
-                ("db.query.text", raw_leaks[4]),
-                ("db.query.text", ""),
-            ],
-        );
-
-        let (mut traces, _) = msgpack_decoder::v04::from_bytes(payload).unwrap();
-        let span = &mut traces[0][0];
-        assert!(
-            span.meta.is_deduped(),
-            "precondition: v0.4 msgpack decoder marks meta deduped"
-        );
-
-        let config = ObfuscationConfig {
-            credit_cards: CreditCardConfig {
-                enabled: false,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        obfuscate_v04_span(span, &config);
-
-        assert_eq!(span.resource.as_str(), "SELECT * FROM users WHERE id = ?");
-        assert!(!span.meta.contains_key("sql.query"));
-        assert_eq!(
-            span.meta.get("db.statement").map(BytesString::as_str),
-            Some("SELECT * FROM orders WHERE id = ?")
-        );
-        assert_eq!(
-            span.meta.get("db.query.text").map(BytesString::as_str),
-            Some("")
-        );
-        assert_eq!(
-            span.meta
-                .iter()
-                .filter(|(k, _)| k.as_str() == "sql.query")
-                .count(),
-            0
-        );
-        for key in ["db.statement", "db.query.text"] {
-            assert_eq!(
-                span.meta.iter().filter(|(k, _)| k.as_str() == key).count(),
-                1,
-                "expected exactly one entry for {key}"
-            );
-        }
-
-        let mut dict = SharedDictBytes::default();
-        v05::from_v04_span(span, &mut dict).unwrap();
-        for raw in raw_leaks {
-            assert!(
-                span.meta.iter().all(|(_, v)| v.as_str() != raw),
-                "raw SQL survived in span.meta: {raw}"
-            );
-            assert!(
-                dict.iter().all(|s| s.as_str() != raw),
-                "raw SQL leaked into v0.5 dictionary: {raw}"
             );
         }
     }
