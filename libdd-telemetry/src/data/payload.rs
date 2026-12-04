@@ -69,6 +69,33 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn test_app_started_install_signature_serialization() {
+        let payload = Payload::AppStarted(AppStarted {
+            configuration: Vec::new(),
+            dependencies: Vec::new(),
+            integrations: Vec::new(),
+            install_signature: Some(InstallSignature {
+                install_id: Some("id-1".to_string()),
+                install_type: Some("ssi".to_string()),
+                install_time: None,
+            }),
+            products: Default::default(),
+            error: None,
+        });
+
+        let serialized = serde_json::to_value(&payload).unwrap();
+
+        assert_eq!(
+            serialized["payload"]["install_signature"],
+            json!({
+                "install_id": "id-1",
+                "install_type": "ssi",
+                "install_time": null
+            })
+        );
+    }
+
+    #[test]
     fn test_app_started_serialization() {
         let payload = Payload::AppStarted(AppStarted {
             configuration: vec![

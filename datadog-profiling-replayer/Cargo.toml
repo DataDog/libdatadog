@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 anyhow.workspace = true
 clap = { workspace = true, default-features = true, features = ["cargo", "derive"] }
-libdd-profiling = { path = "../libdd-profiling" }
+libdd-profiling = { path = "../libdd-profiling", version = "1.0.0" }
 libdd-profiling-protobuf = { path = "../libdd-profiling-protobuf", features = ["prost_impls"] }
 prost = { workspace = true, features = ["std"] }
 sysinfo.workspace = true

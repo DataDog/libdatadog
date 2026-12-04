@@ -117,4 +117,10 @@ endif()
 
 add_executable(ffe_dependencies ffe_dependencies.c)
 target_link_libraries(ffe_dependencies PRIVATE Datadog::Profiling)
+
+# The OTel thread context FFI is Linux-only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(otel_thread_ctx otel_thread_ctx.c)
+  target_link_libraries(otel_thread_ctx PRIVATE Datadog::Profiling)
+endif()
 set_vcruntime_link_type(ffe_dependencies ${VCRUNTIME_LINK_TYPE})
