@@ -327,47 +327,65 @@ mod tests {
 
 #[cfg(kani)]
 mod kani_proofs {
-    //! Kani proofs that `from_bytes` accepts exactly UTF-8 bytes, and that `try_from_bytes_slice`
-    //! and `from_bytes_slice` accept exactly the `str`s inside the bytes.
+    //! Kani proofs for `BytesString`, for text of up to two chars:
+    //! 1. `from_bytes` accepts exactly the views of UTF-8 text that start and end on char
+    //!    boundaries. The text is always valid UTF-8, so these proofs check where the view cuts it;
+    //!    UTF-8 validation itself is `std::str::from_utf8`.
+    //! 2. `try_from_bytes_slice` and `from_bytes_slice` accept exactly the `str`s inside the bytes.
+    //! 3. The other safe constructors also keep the text, without copying except for `from_slice`.
+    //! 4. `==` and `hash` agree with `str`'s, as `Borrow<str>` requires.
 
     use super::*;
-    use crate::kani_proofs::{any_view_of, is_valid_with, unreachable_unless_panicked};
+    use crate::kani_proofs::{
+        StaticBuffer, any_range, any_view_of, hash_input, is_valid_with,
+        unreachable_unless_panicked,
+    };
     use std::ops::Range;
 
     /// Capacity of the UTF-8 input buffers: room for any two chars of up to 4 bytes each, so that
     /// a view can start or end on a char boundary or inside a char of every width.
     const UTF8_BUFFER_CAPACITY: usize = 2 * 4;
-    // The `#[kani::unwind(9)]` below must exceed the capacity.
+    // The unwind bounds below, 9 or more, must exceed the capacity.
     const _: () = if UTF8_BUFFER_CAPACITY >= 9 {
         panic!("raise the unwind bound of the UTF-8 proofs")
     };
 
+    /// `is_valid_with` at this module's capacity.
     fn is_valid(bytes: &Bytes) -> bool {
         is_valid_with::<UTF8_BUFFER_CAPACITY>(bytes)
     }
 
-    /// Any two chars, encoded. Building UTF-8 from chars is much faster for CBMC than assuming
-    /// `from_utf8` on symbolic bytes.
+    /// Up to two chars, encoded: `buf[..len]`. Building UTF-8 from chars is much faster for CBMC
+    /// than assuming `from_utf8` on symbolic bytes.
     fn any_utf8() -> ([u8; UTF8_BUFFER_CAPACITY], usize) {
         let (first, second): (char, char) = (kani::any(), kani::any());
-        let len = first.len_utf8() + second.len_utf8();
         let mut buf = [0; UTF8_BUFFER_CAPACITY];
         let first_len = first.encode_utf8(&mut buf).len();
-        second.encode_utf8(&mut buf[first_len..]);
+        let second_len = second.encode_utf8(&mut buf[first_len..]).len();
+        // Keep zero, one or both chars.
+        let len = match kani::any_where(|chars: &u8| *chars <= 2) {
+            0 => 0,
+            1 => first_len,
+            _ => first_len + second_len,
+        };
         (buf, len)
     }
 
-    /// `from_bytes` accepts a view of a UTF-8 buffer exactly when it is empty or starts and ends
-    /// on char boundaries, and then keeps the bytes without copying.
+    /// The text made by `any_utf8`.
+    fn text((buf, len): &([u8; UTF8_BUFFER_CAPACITY], usize)) -> &str {
+        // SAFETY: `any_utf8` returns UTF-8.
+        unsafe { std::str::from_utf8_unchecked(&buf[..*len]) }
+    }
+
+    /// `from_bytes` accepts a view of UTF-8 text exactly when it is empty or starts and ends on
+    /// char boundaries, and then keeps the bytes without copying.
     #[kani::proof]
     #[kani::unwind(9)]
     fn bytes_string_from_bytes_checks_utf8() {
-        let (buf, len) = any_utf8();
-        let (_, view_range, view) = any_view_of(buf, len);
-        // SAFETY: `any_utf8` returns UTF-8.
-        let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let utf8 = any_utf8();
+        let (_static_buffer, _whole, view_range, view) = any_view_of(utf8.0, utf8.1);
         // An empty view is UTF-8 even inside a char.
-        let utf8 = view.is_empty() || text.get(view_range).is_some();
+        let utf8 = view.is_empty() || text(&utf8).get(view_range).is_some();
         match BytesString::from_bytes(view.clone()) {
             Ok(string) => {
                 assert!(utf8);
@@ -384,21 +402,33 @@ mod kani_proofs {
         }
     }
 
-    /// Any part of the UTF-8 buffer around the view, or of a foreign UTF-8 buffer, as a `str`,
-    /// and whether it lies in the view. `None` if it doesn't start and end on char boundaries.
+    /// A `str` in the UTF-8 bytes `whole` or in `foreign`, see `any_subset`.
+    struct Subset<'a> {
+        text: &'a str,
+        same_buffer: bool,
+        /// Whether `text` lies in the view.
+        inside: bool,
+    }
+
+    /// Any part of the UTF-8 bytes `whole` around the view, or of the foreign text, as a `str`.
     fn any_subset<'a>(
         whole: &'a Bytes,
         view_range: &Range<usize>,
-        foreign: &'a str,
-    ) -> Option<(&'a str, bool)> {
+        foreign: &'a ([u8; UTF8_BUFFER_CAPACITY], usize),
+    ) -> Subset<'a> {
         let same_buffer: bool = kani::any();
         // SAFETY: `whole` comes from `any_utf8`.
         let whole = unsafe { std::str::from_utf8_unchecked(whole) };
-        let haystack = if same_buffer { whole } else { foreign };
-        let start = kani::any_where(|start: &usize| *start <= haystack.len());
-        let end = kani::any_where(|end: &usize| start <= *end && *end <= haystack.len());
-        let inside = same_buffer && view_range.start <= start && end <= view_range.end;
-        Some((haystack.get(start..end)?, inside))
+        let haystack = if same_buffer { whole } else { text(foreign) };
+        let range = any_range(haystack.len());
+        let text = haystack.get(range.clone());
+        kani::assume(text.is_some()); // A `str` starts and ends on char boundaries.
+        let inside = same_buffer && view_range.start <= range.start && range.end <= view_range.end;
+        Subset {
+            text: text.unwrap_or_default(),
+            same_buffer,
+            inside,
+        }
     }
 
     /// `try_from_bytes_slice` returns `Some` exactly when `subset` is empty or lies in the bytes,
@@ -406,52 +436,138 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(9)]
     fn bytes_string_try_from_bytes_slice_finds_subsets() {
-        let (buf, len) = any_utf8();
-        let (whole, view_range, view) = any_view_of(buf, len);
-        let (foreign, foreign_len) = any_utf8();
-        // SAFETY: `any_utf8` returns UTF-8.
-        let foreign = unsafe { std::str::from_utf8_unchecked(&foreign[..foreign_len]) };
-        if let Some((subset, inside)) = any_subset(&whole, &view_range, foreign) {
-            match BytesString::try_from_bytes_slice(&view, subset) {
-                Some(found) => {
-                    assert!(subset.is_empty() || inside);
-                    assert!(is_valid(&found.bytes));
-                    assert_eq!(found.as_str(), subset);
-                    if !subset.is_empty() {
-                        assert_eq!(found.as_str().as_ptr(), subset.as_ptr());
-                    }
-                    assert_eq!(
-                        BytesString::from_bytes_slice(&view, subset).as_str(),
-                        subset
-                    );
-                    kani::cover!(
-                        subset.len() > 1 && subset.as_bytes()[0] >= 0x80,
-                        "multi-byte char"
-                    );
+        let utf8 = any_utf8();
+        let (_static_buffer, whole, view_range, view) = any_view_of(utf8.0, utf8.1);
+        let foreign = any_utf8();
+        let subset = any_subset(&whole, &view_range, &foreign);
+        match BytesString::try_from_bytes_slice(&view, subset.text) {
+            Some(found) => {
+                assert!(subset.text.is_empty() || subset.inside);
+                assert!(is_valid(&found.bytes));
+                assert_eq!(found.as_str(), subset.text);
+                if !subset.text.is_empty() {
+                    assert_eq!(found.as_str().as_ptr(), subset.text.as_ptr());
                 }
-                None => {
-                    assert!(!subset.is_empty() && !inside);
-                    let buffer = whole.as_ptr().addr()..whole.as_ptr().addr() + whole.len();
-                    let in_buffer = buffer.contains(&subset.as_ptr().addr());
-                    kani::cover!(in_buffer, "in the buffer but outside the view");
-                }
+                assert_eq!(
+                    BytesString::from_bytes_slice(&view, subset.text).as_str(),
+                    subset.text
+                );
+                kani::cover!(
+                    subset.text.len() > 1 && subset.text.as_bytes()[0] >= 0x80,
+                    "multi-byte char"
+                );
+            }
+            None => {
+                assert!(!subset.text.is_empty() && !subset.inside);
+                kani::cover!(subset.same_buffer, "in the buffer but outside the view");
+                kani::cover!(!subset.same_buffer, "foreign");
             }
         }
     }
 
     /// `from_bytes_slice` panics for any non-empty `subset` outside the bytes.
     #[kani::proof]
+    #[kani::unwind(9)]
     #[kani::should_panic]
     fn bytes_string_from_bytes_slice_panics_outside() {
-        let (buf, len) = any_utf8();
-        let (whole, view_range, view) = any_view_of(buf, len);
-        let (foreign, foreign_len) = any_utf8();
-        // SAFETY: `any_utf8` returns UTF-8.
-        let foreign = unsafe { std::str::from_utf8_unchecked(&foreign[..foreign_len]) };
-        if let Some((subset, inside)) = any_subset(&whole, &view_range, foreign) {
-            kani::assume(!subset.is_empty() && !inside);
-            let _ = BytesString::from_bytes_slice(&view, subset);
-            unreachable_unless_panicked();
+        let utf8 = any_utf8();
+        let (_static_buffer, whole, view_range, view) = any_view_of(utf8.0, utf8.1);
+        let foreign = any_utf8();
+        let subset = any_subset(&whole, &view_range, &foreign);
+        kani::assume(!subset.text.is_empty() && !subset.inside);
+        kani::cover!(subset.same_buffer, "in the buffer but outside the view");
+        kani::cover!(!subset.same_buffer, "foreign");
+        let _ = BytesString::from_bytes_slice(&view, subset.text);
+        unreachable_unless_panicked();
+    }
+
+    /// The other safe constructors keep any UTF-8 text: `from_static`, `from_string`, `from_cow`
+    /// and the `From` impls without copying, `from_slice` by copying. `from_slice` accepts a part
+    /// of the text exactly when it starts and ends on char boundaries. `copy_to_string` returns
+    /// the text, and `default()` is empty.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn bytes_string_constructors_keep_utf8() {
+        let utf8 = any_utf8();
+        let text = text(&utf8);
+
+        let (_static_buffer, static_bytes) = StaticBuffer::new(utf8.0);
+        // SAFETY: the same bytes as `text`.
+        let static_text = unsafe { std::str::from_utf8_unchecked(&static_bytes[..utf8.1]) };
+        let from_static = match kani::any_where(|constructor: &u8| *constructor < 3) {
+            0 => BytesString::from_static(static_text),
+            1 => BytesString::from(static_text),
+            _ => BytesString::from_cow(Cow::Borrowed(static_text)),
+        };
+        assert!(from_static.bytes.bytes.is_none());
+        assert_eq!(from_static.as_str().as_ptr(), static_text.as_ptr());
+        assert_eq!(from_static.as_str(), text);
+
+        let string = String::from(text);
+        let string_ptr = string.as_ptr();
+        let from_string = match kani::any_where(|constructor: &u8| *constructor < 3) {
+            0 => BytesString::from_string(string),
+            1 => BytesString::from(string),
+            _ => BytesString::from_cow(Cow::Owned(string)),
+        };
+        // SAFETY: these constructors own a `String`.
+        assert!(unsafe { from_string.bytes.is_valid::<String>() });
+        assert_eq!(from_string.as_str().as_ptr(), string_ptr);
+        assert_eq!(from_string.as_str(), text);
+        assert_eq!(from_string.copy_to_string(), text);
+
+        let range = any_range(utf8.1);
+        let part = &utf8.0[range.clone()];
+        let part_is_text = part.is_empty() || text.get(range).is_some();
+        match BytesString::from_slice(part) {
+            Ok(copy) => {
+                assert!(part_is_text);
+                // SAFETY: `from_slice` owns a `Vec<u8>`.
+                assert!(unsafe { copy.bytes.is_valid::<Vec<u8>>() });
+                assert_eq!(copy.as_str().as_bytes(), part);
+                assert!(part.is_empty() || copy.as_str().as_ptr() != part.as_ptr());
+                kani::cover!(part.len() > 1 && part[0] >= 0x80, "multi-byte char");
+            }
+            Err(_) => {
+                assert!(!part_is_text);
+                kani::cover!(true, "part splits a char");
+            }
         }
+
+        assert!(BytesString::default().is_empty());
+        kani::cover!(text.len() == UTF8_BUFFER_CAPACITY, "two 4-byte chars");
+    }
+
+    /// A string on any view of UTF-8 text that starts and ends on char boundaries.
+    fn any_bytes_string() -> (StaticBuffer, BytesString) {
+        let utf8 = any_utf8();
+        let (static_buffer, _whole, view_range, view) = any_view_of(utf8.0, utf8.1);
+        kani::assume(text(&utf8).get(view_range).is_some());
+        // SAFETY: the view starts and ends on char boundaries of UTF-8 text.
+        (static_buffer, unsafe {
+            BytesString::from_bytes_unchecked(view)
+        })
+    }
+
+    /// `==` and `hash` agree with `str`'s for any two strings, so that `BytesString` and `str`
+    /// keys behave the same in maps (the `Borrow<str>` contract), whatever buffers the strings
+    /// come from.
+    #[kani::proof]
+    // Above the 9 bytes of the hash input: up to 8 bytes and a 0xFF.
+    #[kani::unwind(10)]
+    fn bytes_string_eq_hash_agree_with_str() {
+        let (_a_static_buffer, a) = any_bytes_string();
+        let (_b_static_buffer, b) = any_bytes_string();
+        assert_eq!(a == b, a.as_str() == b.as_str());
+        assert_eq!(a == b.as_str(), a.as_str() == b.as_str());
+        assert_eq!(hash_input(&a), hash_input(a.as_str()));
+        kani::cover!(
+            a == b && !a.is_empty() && a.as_str().as_ptr() != b.as_str().as_ptr(),
+            "equal, different buffers"
+        );
+        kani::cover!(
+            a != b && a.as_str().len() == b.as_str().len(),
+            "different, same length"
+        );
     }
 }

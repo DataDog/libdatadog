@@ -280,7 +280,8 @@ impl Bytes {
     }
 
     /// The representation invariant, checked by the Kani proofs and the tests. Not compiled into
-    /// normal builds. Static bytes have nothing to check: `from_static` took a `&'static [u8]`.
+    /// normal builds. Always `true` for static bytes, which have nothing to check: `from_static`
+    /// took a `&'static [u8]`. The proofs pin those down by comparing pointers and contents.
     ///
     /// # Safety
     ///
@@ -514,14 +515,22 @@ mod test;
 
 #[cfg(kani)]
 mod kani_proofs {
-    //! Kani proofs for `Bytes`:
-    //! 1. The constructors produce valid bytes (`is_valid()`), and `slice`, `slice_ref` and `clone`
-    //!    keep them valid.
+    //! Kani proofs for `Bytes`, for buffers of up to `BUFFER_CAPACITY` symbolic bytes:
+    //! 1. `from_static`, `from_underlying`, `copy_from_slice` and `from_raw` after `into_raw`
+    //!    produce valid bytes (`is_valid()`), and `slice`, `slice_ref` and `clone` keep them valid.
     //! 2. `slice` returns exactly `std`'s `get(range)`, without copying, and panics whenever `get`
     //!    returns `None`.
     //! 3. `slice_ref` returns `Some` exactly for an empty subset or a subset of the view.
-    //! 4. For any sequence of clones, slices and drops, the owner is dropped exactly once, when its
-    //!    last handle goes, and its reference count always equals the number of handles.
+    //! 4. For any sequence of up to `STEPS` clones, slices and drops over `HANDLES` handles, the
+    //!    reference count always equals the number of handles, and the owner is dropped exactly
+    //!    once, when its last handle goes. From any count below `isize::MAX`, a clone or a
+    //!    non-empty slice adds one and a drop subtracts one.
+    //! 5. `into_raw` then `from_raw`, at any offset into the view, keeps the owner and its count.
+    //! 6. `copy_from_slice` copies into a fresh owner.
+    //! 7. `==`, `cmp` and `hash` agree with `[u8]`'s, as `Borrow<[u8]>` requires.
+    //!
+    //! Run with `--cbmc-args --memory-leak-check`, as the README does, these proofs also show
+    //! that every owner is freed, not just dropped.
     //!
     //! Kani runs a single thread, so these proofs check the reference counting logic, not the
     //! atomic orderings that make it thread-safe.
@@ -530,12 +539,11 @@ mod kani_proofs {
     use std::ops::{Bound, Range};
     use std::sync::atomic::Ordering;
 
-    /// Capacity of the input buffers in the proofs below; each picks a symbolic length up to
-    /// this. Four bytes give a view room for bytes before, inside and after it. Only the index
-    /// arithmetic depends on it; the byte values are symbolic.
-    const SLICE_BUFFER_CAPACITY: usize = 4;
-    // The slicing proofs' `#[kani::unwind(5)]` must exceed the capacity.
-    const _: () = if SLICE_BUFFER_CAPACITY >= 5 {
+    /// The buffers in the proofs below hold up to this many symbolic bytes; four let a view of two
+    /// bytes have a byte on each side.
+    const BUFFER_CAPACITY: usize = 4;
+    // The proofs with `#[kani::unwind(5)]` need it to exceed the capacity.
+    const _: () = if BUFFER_CAPACITY >= 5 {
         panic!("raise the unwind bound of the slicing proofs")
     };
 
@@ -563,10 +571,36 @@ mod kani_proofs {
 
     impl<const N: usize> UnderlyingBytes for Owner<N> {}
 
-    /// Kani reports reaching this as a failure that is not a panic. So a `should_panic` proof
-    /// that calls it after the code under test passes only if *every* path panics before.
+    /// Heap bytes that stand in for `'static` ones, and are freed when this is dropped, so that
+    /// `--memory-leak-check` reports only real leaks. Bind it before any handle on its bytes, so
+    /// that it is dropped after them.
+    pub(crate) struct StaticBuffer(Option<NonNull<[u8]>>);
+
+    impl StaticBuffer {
+        /// `bytes`, copied to the heap until the returned `StaticBuffer` is dropped.
+        pub(crate) fn new<const N: usize>(bytes: [u8; N]) -> (Self, &'static [u8; N]) {
+            let bytes = NonNull::from(Box::leak(Box::new(bytes)));
+            // SAFETY: the bytes stay alive until `StaticBuffer::drop`, after their last use.
+            (Self(Some(bytes)), unsafe { bytes.as_ref() })
+        }
+    }
+
+    impl Drop for StaticBuffer {
+        fn drop(&mut self) {
+            if let Some(bytes) = self.0 {
+                // SAFETY: `bytes` comes from `Box::leak`, and its handles are gone.
+                drop(unsafe { Box::from_raw(bytes.as_ptr()) });
+            }
+        }
+    }
+
+    /// Ends a `#[kani::should_panic]` proof. On its own, `should_panic` passes as soon as *some*
+    /// path panics: a path that returns normally is not a failure. Reaching this is a failure that
+    /// is not a panic (undefined behavior), so the proof passes only if *every* path that is not
+    /// excluded by a `kani::assume` panics before getting here.
+    /// Checked with Kani 0.68.0: removing the panicking call makes the proof fail.
     pub(crate) fn unreachable_unless_panicked() -> ! {
-        // SAFETY: not safe on purpose, see above. Only reached if a proof fails.
+        // SAFETY: deliberately unsound; only reached when the proof fails.
         unsafe { std::hint::unreachable_unchecked() }
     }
 
@@ -576,15 +610,31 @@ mod kani_proofs {
         unsafe { bytes.is_valid::<Owner<N>>() }
     }
 
+    /// `is_valid_with` at this module's capacity.
     fn is_valid(bytes: &Bytes) -> bool {
-        is_valid_with::<SLICE_BUFFER_CAPACITY>(bytes)
+        is_valid_with::<BUFFER_CAPACITY>(bytes)
     }
 
     /// The reference count of the owner of `bytes`, or `None` for static bytes.
     fn ref_count(bytes: &Bytes) -> Option<usize> {
-        // SAFETY: all owners in these proofs are `Owner<SLICE_BUFFER_CAPACITY>`s.
-        let owner = unsafe { bytes.owner::<Owner<SLICE_BUFFER_CAPACITY>>() };
+        // SAFETY: all owners in these proofs are `Owner<BUFFER_CAPACITY>`s.
+        let owner = unsafe { bytes.owner::<Owner<BUFFER_CAPACITY>>() };
         owner.map(|owner| owner.rc.load(Ordering::Relaxed))
+    }
+
+    /// The reference count of the owner at `owner`, from `owner_ptr`.
+    ///
+    /// # Safety
+    ///
+    /// `owner` must be a live `CustomArc<Owner<BUFFER_CAPACITY>>`.
+    unsafe fn ref_count_at<'a>(owner: NonNull<()>) -> &'a AtomicUsize {
+        // SAFETY: forwarded to the caller.
+        unsafe {
+            &owner
+                .cast::<CustomArc<Owner<BUFFER_CAPACITY>>>()
+                .as_ref()
+                .rc
+        }
     }
 
     /// The owner of `bytes`, to check that handles share it.
@@ -592,34 +642,45 @@ mod kani_proofs {
         bytes.bytes.as_ref().map(|cell| cell.data)
     }
 
+    /// Any `start..end` with `start <= end <= len`.
+    pub(crate) fn any_range(len: usize) -> Range<usize> {
+        let start = kani::any_where(|start: &usize| *start <= len);
+        start..kani::any_where(|end: &usize| start <= *end && *end <= len)
+    }
+
     /// The bytes `buf[..len]`, static or owned, and a view of them at any offset and of any
-    /// length: `(whole, range of the view in whole, view)`.
+    /// length: `(static buffer, whole, range of the view in whole, view)`. The view is built
+    /// directly, not with `slice`, so that the proofs of `slice` don't depend on it.
     pub(crate) fn any_view_of<const N: usize>(
         buf: [u8; N],
         len: usize,
-    ) -> (Bytes, Range<usize>, Bytes) {
-        let whole = if kani::any() {
-            Bytes::from_static(&Box::leak(Box::new(buf))[..len])
+    ) -> (StaticBuffer, Bytes, Range<usize>, Bytes) {
+        let (static_buffer, whole) = if kani::any() {
+            let (static_buffer, static_bytes) = StaticBuffer::new(buf);
+            (static_buffer, Bytes::from_static(&static_bytes[..len]))
         } else {
-            Bytes::from_underlying(Owner { buf, len })
+            (
+                StaticBuffer(None),
+                Bytes::from_underlying(Owner { buf, len }),
+            )
         };
         assert!(is_valid_with::<N>(&whole));
         kani::cover!(whole.bytes.is_some(), "owned");
         kani::cover!(whole.bytes.is_none(), "static");
 
-        let start = kani::any_where(|start: &usize| *start <= len);
-        let end = kani::any_where(|end: &usize| start <= *end && *end <= len);
+        let view_range = any_range(len);
         let mut view = whole.clone();
-        // SAFETY: `start <= len`, so this is inside the buffer or one past its end.
-        let view_ptr = unsafe { whole.ptr().add(start) };
-        view.data = NonNull::slice_from_raw_parts(view_ptr, end - start);
-        (whole, start..end, view)
+        // SAFETY: `view_range.start <= len`, so this is inside the buffer or one past its end.
+        let view_ptr = unsafe { whole.ptr().add(view_range.start) };
+        view.data = NonNull::slice_from_raw_parts(view_ptr, view_range.len());
+        assert!(is_valid_with::<N>(&view));
+        (static_buffer, whole, view_range, view)
     }
 
     /// A view of any bytes, see `any_view_of`.
-    fn any_view() -> (Bytes, Range<usize>, Bytes) {
-        let len = kani::any_where(|len: &usize| *len <= SLICE_BUFFER_CAPACITY);
-        any_view_of::<SLICE_BUFFER_CAPACITY>(kani::any(), len)
+    fn any_view() -> (StaticBuffer, Bytes, Range<usize>, Bytes) {
+        let len = kani::any_where(|len: &usize| *len <= BUFFER_CAPACITY);
+        any_view_of::<BUFFER_CAPACITY>(kani::any(), len)
     }
 
     fn any_bound() -> Bound<usize> {
@@ -631,11 +692,12 @@ mod kani_proofs {
     }
 
     /// For any range that `std` can index (`get` returns `Some`), `slice` returns a valid handle
-    /// on exactly those bytes, without copying. A non-empty slice shares the owner.
+    /// on exactly those bytes, without copying. A non-empty slice shares the owner and adds one
+    /// to its count; an empty slice leaves the count unchanged.
     #[kani::proof]
     #[kani::unwind(5)]
     fn bytes_slice_matches_std_get() {
-        let (_, _, view) = any_view();
+        let (_static_buffer, _whole, _, view) = any_view();
         let range = (any_bound(), any_bound());
         if let Some(expected) = view.as_ref().get(range) {
             let rc_before = ref_count(&view);
@@ -644,6 +706,7 @@ mod kani_proofs {
             assert_eq!(sliced.as_ref(), expected);
             if expected.is_empty() {
                 assert!(sliced.bytes.is_none());
+                assert_eq!(ref_count(&view), rc_before);
                 kani::cover!(view.len() > 0, "empty slice of non-empty bytes");
             } else {
                 assert_eq!(sliced.as_ptr(), expected.as_ptr());
@@ -665,7 +728,7 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::should_panic]
     fn bytes_slice_panics_outside_bounds() {
-        let (_, _, view) = any_view();
+        let (_static_buffer, _whole, _, view) = any_view();
         let range = (any_bound(), any_bound());
         kani::assume(view.as_ref().get(range).is_none());
         kani::cover!(range.0 == Bound::Excluded(usize::MAX), "start overflows");
@@ -688,15 +751,14 @@ mod kani_proofs {
     #[kani::proof]
     #[kani::unwind(5)]
     fn bytes_slice_ref_finds_subsets() {
-        let (whole, view_range, view) = any_view();
-        let foreign: [u8; SLICE_BUFFER_CAPACITY] = kani::any();
+        let (_static_buffer, whole, view_range, view) = any_view();
+        let foreign: [u8; BUFFER_CAPACITY] = kani::any();
         let same_buffer: bool = kani::any();
         let haystack: &[u8] = if same_buffer { &whole } else { &foreign };
-        let start = kani::any_where(|start: &usize| *start <= haystack.len());
-        let end = kani::any_where(|end: &usize| start <= *end && *end <= haystack.len());
-        let subset = &haystack[start..end];
+        let range = any_range(haystack.len());
+        let subset = &haystack[range.clone()];
 
-        let inside = same_buffer && view_range.start <= start && end <= view_range.end;
+        let inside = same_buffer && view_range.start <= range.start && range.end <= view_range.end;
         match view.slice_ref(subset) {
             Some(found) => {
                 assert!(subset.is_empty() || inside);
@@ -716,13 +778,115 @@ mod kani_proofs {
             None => {
                 assert!(!subset.is_empty() && !inside);
                 kani::cover!(
-                    same_buffer && start < view_range.start,
+                    same_buffer && range.start < view_range.start,
                     "starts before the view"
                 );
-                kani::cover!(same_buffer && end > view_range.end, "ends after the view");
+                kani::cover!(
+                    same_buffer && range.end > view_range.end,
+                    "ends after the view"
+                );
                 kani::cover!(!same_buffer, "foreign");
             }
         }
+    }
+
+    /// `into_raw` then `from_raw` at any offset into the view, as `libdd-trace-utils` does to
+    /// advance a buffer, gives a valid handle on those bytes and the same owner, without changing
+    /// its count. The owner is then dropped exactly once, when its last handle goes.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn bytes_into_raw_from_raw_keeps_owner() {
+        let (_static_buffer, whole, view_range, view) = any_view();
+        let (rc, owner, view_ptr) = (ref_count(&view), owner_ptr(&view), view.as_ptr());
+        let (ptr, len, cell) = view.into_raw();
+        assert_eq!(
+            (ptr.as_ptr().cast_const(), len),
+            (view_ptr, view_range.len())
+        );
+
+        let range = any_range(len);
+        // SAFETY: `range` lies in the view, and `cell` owns the view's bytes.
+        let moved = unsafe { Bytes::from_raw(ptr.add(range.start), range.len(), cell) };
+        assert!(is_valid(&moved));
+        assert_eq!(moved.as_ptr(), view_ptr.wrapping_add(range.start));
+        let in_whole = view_range.start + range.start..view_range.start + range.end;
+        assert_eq!(moved.as_ref(), &whole[in_whole]);
+        assert_eq!((ref_count(&moved), owner_ptr(&moved)), (rc, owner));
+        kani::cover!(owner.is_some() && range.start > 0, "shifted owned view");
+
+        drop(whole);
+        assert_eq!(OWNER_DROPS.load(Ordering::Relaxed), 0);
+        drop(moved);
+        assert_eq!(
+            OWNER_DROPS.load(Ordering::Relaxed),
+            usize::from(owner.is_some())
+        );
+    }
+
+    /// `copy_from_slice` copies any bytes into a valid, fresh owner.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn bytes_copy_from_slice_copies() {
+        let (_static_buffer, _whole, _, source) = any_view();
+        let copy = Bytes::copy_from_slice(&source);
+        // SAFETY: `copy_from_slice` owns a `Vec<u8>`.
+        let (valid, owner) = unsafe { (copy.is_valid::<Vec<u8>>(), copy.owner::<Vec<u8>>()) };
+        assert!(valid);
+        assert_eq!(copy.as_ref(), source.as_ref());
+        assert_eq!(owner.map(|owner| owner.rc.load(Ordering::Relaxed)), Some(1));
+        let source_addrs = source.as_ptr().addr()..source.as_ptr().addr() + source.len();
+        assert!(source.is_empty() || !source_addrs.contains(&copy.as_ptr().addr()));
+        kani::cover!(source.len() == BUFFER_CAPACITY, "full buffer");
+    }
+
+    /// What was fed to a `Hasher`, `bytes[..len]`, to compare hashes without computing them.
+    #[derive(Default, Debug)]
+    pub(crate) struct HashInput {
+        bytes: [u8; 32],
+        len: usize,
+    }
+
+    impl PartialEq for HashInput {
+        fn eq(&self, other: &Self) -> bool {
+            self.bytes[..self.len] == other.bytes[..other.len]
+        }
+    }
+
+    impl hash::Hasher for HashInput {
+        fn write(&mut self, bytes: &[u8]) {
+            self.bytes[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        }
+
+        fn finish(&self) -> u64 {
+            0
+        }
+    }
+
+    pub(crate) fn hash_input<T: hash::Hash + ?Sized>(value: &T) -> HashInput {
+        let mut hasher = HashInput::default();
+        value.hash(&mut hasher);
+        hasher
+    }
+
+    /// `==`, `cmp`, `partial_cmp` and `hash` agree with `[u8]`'s for any two views, so that
+    /// `Bytes` and `[u8]` keys behave the same in maps (the `Borrow<[u8]>` contract), whatever
+    /// buffers the views come from.
+    #[kani::proof]
+    // Above the 12 bytes of the hash input: an 8-byte length and up to 4 bytes.
+    #[kani::unwind(13)]
+    fn bytes_eq_ord_hash_agree_with_slices() {
+        let (_a_static_buffer, _a_whole, _, a) = any_view();
+        let (_b_static_buffer, _b_whole, _, b) = any_view();
+        assert_eq!(a == b, a.as_ref() == b.as_ref());
+        assert_eq!(a.cmp(&b), a.as_ref().cmp(b.as_ref()));
+        assert_eq!(a.partial_cmp(&b), Some(a.cmp(&b)));
+        assert_eq!(hash_input(&a), hash_input(a.as_ref()));
+        kani::cover!(
+            a == b && a.as_ptr() != b.as_ptr(),
+            "equal, different buffers"
+        );
+        kani::cover!(a < b && a.len() > b.len(), "less but longer");
     }
 
     /// Handle slots in `bytes_refcount_drops_owner_once`.
@@ -735,18 +899,20 @@ mod kani_proofs {
         panic!("raise the unwind bound")
     };
 
-    /// For any sequence of clones, slices and drops, the reference count equals the number of
-    /// handles on the owner, every handle stays valid, and the owner is dropped exactly once,
-    /// when its last handle goes.
+    /// For any sequence of up to `STEPS` clones, slices and drops over `HANDLES` slots, the
+    /// reference count equals the number of handles on the owner, every handle stays valid, and
+    /// the owner is dropped exactly once, when its last handle goes.
     #[kani::proof]
     #[kani::unwind(4)]
+    // Faster than Kani 0.68.0's default solver here: about 75 s instead of 120 s.
     #[kani::solver(minisat)]
     fn bytes_refcount_drops_owner_once() {
-        let buf: [u8; SLICE_BUFFER_CAPACITY] = kani::any();
-        let len = kani::any_where(|len: &usize| *len <= SLICE_BUFFER_CAPACITY);
+        let buf: [u8; BUFFER_CAPACITY] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= BUFFER_CAPACITY);
         let mut handles: [Option<Bytes>; HANDLES] = Default::default();
         handles[0] = Some(Bytes::from_underlying(Owner { buf, len }));
-        // Which handles hold the owner: all but empty slices, which are static.
+        // Whether each slot holds the owner: every handle does, except empty slices and their
+        // clones, which are static.
         let mut holds = [false; HANDLES];
         holds[0] = true;
 
@@ -758,9 +924,11 @@ mod kani_proofs {
             let (handle, holder) = match (op, handles[from].as_ref()) {
                 (0, Some(bytes)) => (Some(Bytes::clone(bytes)), holds[from]),
                 (1, Some(bytes)) => {
-                    let start = kani::any_where(|start: &usize| *start <= bytes.len());
-                    let end = kani::any_where(|end: &usize| start <= *end && *end <= bytes.len());
-                    (Some(bytes.slice(start..end)), holds[from] && start < end)
+                    let range = any_range(bytes.len());
+                    (
+                        Some(bytes.slice(range.clone())),
+                        holds[from] && !range.is_empty(),
+                    )
                 }
                 _ => (None, false),
             };
@@ -790,6 +958,67 @@ mod kani_proofs {
             }
         }
         drop(handles);
+        assert_eq!(OWNER_DROPS.load(Ordering::Relaxed), 1);
+    }
+
+    /// From any reference count, that is any number of handles held elsewhere, a clone or a
+    /// non-empty slice adds one to the count, a drop subtracts one, and the owner is dropped
+    /// exactly once, when the count reaches zero. `bytes_refcount_drops_owner_once` starts from
+    /// a count of one.
+    #[kani::proof]
+    #[kani::unwind(5)]
+    fn bytes_refcount_counts_from_any_start() {
+        let buf: [u8; BUFFER_CAPACITY] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= BUFFER_CAPACITY);
+        let first = Bytes::from_underlying(Owner { buf, len });
+        let Some(owner) = owner_ptr(&first) else {
+            return;
+        };
+        // SAFETY: `first`'s owner is an `Owner<BUFFER_CAPACITY>`; `rc` is only read while a
+        // handle holds it.
+        let rc = || unsafe { ref_count_at(owner) }.load(Ordering::Relaxed);
+
+        // Handles held elsewhere, e.g. by other threads: one real handle, and the rest only
+        // counted. Counts above `isize::MAX` abort (once the `MAX_REFCOUNT` fix lands), so they
+        // are out of this proof's range: here the count stays at most `isize::MAX`.
+        let elsewhere = kani::any_where(|n: &usize| *n <= isize::MAX as usize - 2);
+        let elsewhere_handle = (elsewhere > 0).then(|| first.clone());
+        // SAFETY: `first` holds the owner.
+        unsafe { ref_count_at(owner) }.fetch_add(elsewhere.saturating_sub(1), Ordering::Relaxed);
+        assert_eq!(rc(), elsewhere + 1);
+
+        let range = any_range(first.len());
+        let (second, holds) = if kani::any() {
+            (first.clone(), true)
+        } else {
+            (first.slice(range.clone()), !range.is_empty())
+        };
+        let mut count = elsewhere + 1 + usize::from(holds);
+        assert_eq!(rc(), count);
+
+        // Drop the two handles in either order.
+        let mut handles = [(first, true), (second, holds)];
+        if kani::any() {
+            handles.swap(0, 1);
+        }
+        for (handle, holds) in handles {
+            drop(handle);
+            count -= usize::from(holds);
+            if count > 0 {
+                assert_eq!(rc(), count);
+                assert_eq!(OWNER_DROPS.load(Ordering::Relaxed), 0);
+            } else {
+                assert_eq!(OWNER_DROPS.load(Ordering::Relaxed), 1);
+            }
+        }
+        if let Some(elsewhere_handle) = elsewhere_handle {
+            assert_eq!(count, elsewhere);
+            // The counted handles go, then the real one.
+            // SAFETY: `elsewhere_handle` holds the owner.
+            unsafe { ref_count_at(owner) }.fetch_sub(elsewhere - 1, Ordering::Relaxed);
+            drop(elsewhere_handle);
+            kani::cover!(elsewhere > HANDLES, "many handles elsewhere");
+        }
         assert_eq!(OWNER_DROPS.load(Ordering::Relaxed), 1);
     }
 }
