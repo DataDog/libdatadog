@@ -127,7 +127,7 @@ fn test_crash_tracking_bin_errno_preservation() {
 /// Runs a signal filter test mode: the app crashes with a null deref, then the validator checks
 /// the report's signal and the status file written by the mode's chained handler.
 fn run_signal_filter_test(mode: TestMode, expect_null_deref: bool, expected_status: &'static str) {
-    use bin_tests::modes::unix::test_023_signal_filter_skip_and_chain::STATUS_FILENAME;
+    use bin_tests::modes::unix::test_024_signal_filter_skip_and_chain::STATUS_FILENAME;
 
     let config = CrashTestConfig::new(BuildProfile::Release, mode, CrashType::NullDeref);
     let artifacts = StandardArtifacts::new(config.profile);
