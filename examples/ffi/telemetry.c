@@ -4,6 +4,8 @@
 #include <datadog/common.h>
 #include <datadog/telemetry.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define TRY(expr)                                                                                  \
   {                                                                                                \
@@ -33,6 +35,16 @@ int main(void) {
   TRY(ddog_telemetry_builder_with_str_application_env(builder, env));
 
   TRY(ddog_telemetry_builder_with_bool_config_telemetry_debug_logging_enabled(builder, true));
+
+  // Write telemetry to a file so the output can be checked below.
+  TRY(ddog_telemetry_builder_with_endpoint_config_endpoint(
+      builder, DDOG_CHARSLICE_C("file://./examples_telemetry.out"), DDOG_CHARSLICE_C(""), 0,
+      DDOG_CHARSLICE_C(""), false));
+
+  // Reported in the install_signature field of app-started.
+  TRY(ddog_telemetry_builder_with_install_signature(
+      builder, DDOG_CHARSLICE_C("example-install-id"), DDOG_CHARSLICE_C("example-install-type"),
+      DDOG_CHARSLICE_C("1700000000")));
 
   ddog_TelemetryWorkerHandle *handle;
   TRY(ddog_telemetry_builder_run(builder, &handle));
