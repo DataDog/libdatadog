@@ -194,6 +194,85 @@ pub unsafe extern "C" fn ddog_crasht_get_registered_callback_type() -> *const st
     unsafe { get_registered_callback_type_ptr() }
 }
 
+#[cfg(unix)]
+pub use libdd_crashtracker::SignalFilterAction;
+
+/// Signal filter callback, called at the start of the crashtracker signal handler, before any
+/// crash handling state is touched.
+///
+/// `sig_info` points to a `siginfo_t` and `ucontext` to a `ucontext_t`. They are `void *` so
+/// that this header does not need `<signal.h>`.
+///
+/// # Safety
+/// It runs in a signal handler: it must be async-signal-safe.
+#[cfg(unix)]
+pub type SignalFilterCallback = unsafe extern "C" fn(
+    signum: i32,
+    sig_info: *mut core::ffi::c_void,
+    ucontext: *mut core::ffi::c_void,
+) -> SignalFilterAction;
+
+/// Registers a callback that decides, for each crash signal, whether the crashtracker reports it
+/// (`REPORT_CRASH`), skips it and chains to the previous handler (`SKIP_AND_CHAIN`), or skips it
+/// and returns from the signal handler (`HANDLED_RETURN_IMMEDIATELY`). A skipped signal leaves
+/// the crashtracker armed. Replaces any previous callback.
+///
+/// # Returns
+/// - `CallbackResult::Ok` if registration succeeds
+/// - `CallbackResult::Error` if `callback` is null
+///
+/// # Safety
+/// The callback must be async-signal-safe.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+// allow(ffi-panic-boundary): stores a pointer in an atomic, cannot panic.
+pub unsafe extern "C" fn ddog_crasht_register_signal_filter_callback(
+    // Same type as `Option<SignalFilterCallback>`, written out so that cbindgen emits a nullable
+    // function pointer instead of a tagged union.
+    callback: Option<
+        unsafe extern "C" fn(
+            signum: i32,
+            sig_info: *mut core::ffi::c_void,
+            ucontext: *mut core::ffi::c_void,
+        ) -> SignalFilterAction,
+    >,
+) -> CallbackResult {
+    let Some(callback) = callback else {
+        return CallbackResult::Error;
+    };
+    // SAFETY: both types have the same ABI: they only differ by the pointee type of `sig_info`.
+    let callback = unsafe {
+        core::mem::transmute::<SignalFilterCallback, libdd_crashtracker::SignalFilterCallback>(
+            callback,
+        )
+    };
+    match libdd_crashtracker::register_signal_filter_callback(callback) {
+        Ok(()) => CallbackResult::Ok,
+        Err(e) => e.into(),
+    }
+}
+
+/// Clears the signal filter callback.
+///
+/// # Safety
+/// A signal handler running on another thread may still call the previous callback, so its code
+/// must stay valid.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+// allow(ffi-panic-boundary): stores in an atomic, cannot panic.
+pub unsafe extern "C" fn ddog_crasht_clear_signal_filter_callback() -> CallbackResult {
+    unsafe { libdd_crashtracker::clear_signal_filter_callback() };
+    CallbackResult::Ok
+}
+
+/// Returns true if a signal filter callback is registered.
+#[cfg(unix)]
+#[unsafe(no_mangle)]
+// allow(ffi-panic-boundary): reads an atomic, cannot panic.
+pub extern "C" fn ddog_crasht_is_signal_filter_callback_registered() -> bool {
+    libdd_crashtracker::is_signal_filter_callback_registered()
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -250,6 +329,38 @@ mod tests {
             ffi_callback_wrapper(mock_emit_core_frame);
 
             clear_runtime_callback();
+        }
+    }
+
+    unsafe extern "C" fn test_signal_filter_callback(
+        _signum: i32,
+        _sig_info: *mut core::ffi::c_void,
+        _ucontext: *mut core::ffi::c_void,
+    ) -> SignalFilterAction {
+        SignalFilterAction::SkipAndChain
+    }
+
+    #[test]
+    fn test_signal_filter_callback_registration() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        unsafe {
+            assert_eq!(
+                ddog_crasht_register_signal_filter_callback(None),
+                CallbackResult::Error
+            );
+            assert!(!ddog_crasht_is_signal_filter_callback_registered());
+
+            assert_eq!(
+                ddog_crasht_register_signal_filter_callback(Some(test_signal_filter_callback)),
+                CallbackResult::Ok
+            );
+            assert!(ddog_crasht_is_signal_filter_callback_registered());
+
+            assert_eq!(
+                ddog_crasht_clear_signal_filter_callback(),
+                CallbackResult::Ok
+            );
+            assert!(!ddog_crasht_is_signal_filter_callback_registered());
         }
     }
 
