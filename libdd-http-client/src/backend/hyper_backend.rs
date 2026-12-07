@@ -9,6 +9,61 @@ use http_body_util::BodyExt;
 use libdd_networking::connector::Connector;
 use libdd_networking::http_common::{self, Body};
 
+/// Build the connector for a client: direct unless an explicit proxy is
+/// configured. Proxy configuration is never derived from the environment.
+fn build_connector(config: &HttpClientConfig) -> Result<Connector, HttpClientError> {
+    let proxy = config.proxy();
+    if proxy.is_empty() {
+        return Ok(Connector::default());
+    }
+
+    #[cfg(not(feature = "hyper-proxy"))]
+    {
+        let _ = proxy;
+        return Err(HttpClientError::InvalidConfig(
+            "proxy configuration requires the `hyper-proxy` feature on libdd-http-client"
+                .to_owned(),
+        ));
+    }
+
+    #[cfg(feature = "hyper-proxy")]
+    {
+        use libdd_networking::connector::{Matcher, proxy_url_routable};
+
+        // URLs the matcher would silently drop would connect directly instead
+        // of through the proxy. The error never echoes the URL, which may
+        // carry credentials.
+        let validate = |url: Option<&str>| -> Result<(), HttpClientError> {
+            let Some(url) = url else { return Ok(()) };
+            if !proxy_url_routable(url) {
+                return Err(HttpClientError::InvalidConfig(
+                    "invalid proxy URL: the transport cannot route through it".to_owned(),
+                ));
+            }
+            Ok(())
+        };
+        validate(proxy.all_proxy())?;
+        validate(proxy.http_proxy())?;
+        validate(proxy.https_proxy())?;
+
+        let mut matcher = Matcher::builder();
+        if let Some(url) = proxy.all_proxy() {
+            matcher = matcher.all(url.to_owned());
+        }
+        if let Some(url) = proxy.http_proxy() {
+            matcher = matcher.http(url.to_owned());
+        }
+        if let Some(url) = proxy.https_proxy() {
+            matcher = matcher.https(url.to_owned());
+        }
+        let no_proxy = proxy.no_proxy_joined();
+        if !no_proxy.is_empty() {
+            matcher = matcher.no(no_proxy);
+        }
+        Ok(Connector::with_proxy(matcher.build()))
+    }
+}
+
 pub(crate) struct HyperBackend {
     client: http_common::GenericHttpClient<Connector>,
     transport: TransportConfig,
@@ -179,7 +234,7 @@ impl super::Backend for HyperBackend {
         }
 
         Ok(Self {
-            client: builder.build(Connector::default()),
+            client: builder.build(build_connector(client_config)?),
             transport,
             base_url_is_https: is_https_url(client_config.base_url()),
         })

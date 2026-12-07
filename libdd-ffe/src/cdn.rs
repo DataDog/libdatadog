@@ -4,8 +4,8 @@
 //! CDN configuration fetching, independent of a tracer or sidecar lifecycle.
 //!
 //! Run the fetcher on the caller's Tokio runtime and cancel it before disposing
-//! of its sink. Select `cdn,https` for ring or `cdn,fips` for FIPS HTTPS via
-//! `libdd-networking`. CDN enables HTTP(S)_PROXY/NO_PROXY support independently of TLS.
+//! of its sink. CDN requests are proxied only when the subscription explicitly
+//! configures one (see [`CdnProxy`]).
 
 mod endpoint;
 mod poller;
@@ -17,6 +17,30 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use transport::HyperTransport;
+
+/// Explicit proxy routing for CDN requests.
+///
+/// Debug redacts the URL, which may carry credentials.
+#[derive(Clone, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
+pub struct CdnProxy {
+    /// Proxy URL (`http://` or `https://` with a host); credentials allowed
+    /// (`http://user:pass@proxy:8080`). Rejected if the transport cannot
+    /// route through it, e.g. username-only credentials.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Comma-separated entries that bypass the proxy, `NO_PROXY` syntax.
+    #[serde(default)]
+    pub no_proxy: Option<String>,
+}
+
+impl std::fmt::Debug for CdnProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdnProxy")
+            .field("url", &self.url.as_ref().map(|_| "[REDACTED]"))
+            .field("no_proxy", &self.no_proxy)
+            .finish()
+    }
+}
 
 /// Complete subscription identity. Credentials participate in equality/hash so
 /// different organizations can never share an authenticated fetcher or snapshot.
@@ -35,6 +59,9 @@ pub struct CdnConfig {
     /// This is not a validation error, so flag fetching continues.
     #[serde(default)]
     pub service: Option<String>,
+    /// Explicit proxy routing for CDN requests; direct when unset.
+    #[serde(default)]
+    pub proxy: CdnProxy,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
@@ -49,6 +76,8 @@ pub enum InvalidConfig {
     Language,
     #[error("invalid CDN client version")]
     Version,
+    #[error("invalid CDN proxy")]
+    Proxy,
 }
 
 impl CdnConfig {
@@ -75,6 +104,17 @@ impl CdnConfig {
         {
             return Err(InvalidConfig::Version);
         }
+        if let Some(proxy_url) = &self.proxy.url {
+            let Ok(url) = url::Url::parse(proxy_url) else {
+                return Err(InvalidConfig::Proxy);
+            };
+            if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+                return Err(InvalidConfig::Proxy);
+            }
+            if !libdd_networking::connector::proxy_url_routable(proxy_url) {
+                return Err(InvalidConfig::Proxy);
+            }
+        }
         Ok(())
     }
 }
@@ -96,6 +136,9 @@ pub struct CdnFetcher<S: ConfigurationSink> {
 }
 
 impl<S: ConfigurationSink> CdnFetcher<S> {
+    /// The fetcher never reads the environment for proxy settings: the caller
+    /// decides how to source the routing — including from proxy environment
+    /// variables — and passes it explicitly in the subscription.
     pub fn new(config: CdnConfig, sink: S) -> Result<Self, InvalidConfig> {
         config.validate()?;
         Ok(Self {
@@ -103,7 +146,12 @@ impl<S: ConfigurationSink> CdnFetcher<S> {
                 config.endpoint,
                 config.poll_interval,
                 config.request_timeout,
-                HyperTransport::new(config.language, config.version, config.service),
+                HyperTransport::new(
+                    config.language,
+                    config.version,
+                    config.service,
+                    config.proxy,
+                ),
                 sink,
                 Arc::new(PollState::default()),
             ),
@@ -130,12 +178,20 @@ mod tests {
             language: "php".into(),
             version: "1.27.0".into(),
             service: Some("checkout".into()),
+            proxy: CdnProxy {
+                url: Some("http://secret-user:secret-pass@proxy.example:8080".into()),
+                no_proxy: Some("localhost".into()),
+            },
         };
         let decoded: CdnConfig =
             bincode::deserialize(&bincode::serialize(&config).unwrap()).unwrap();
         assert_eq!(decoded, config);
         assert!(decoded.validate().is_ok());
         assert!(!format!("{config:?}").contains("secret-key"));
+        assert!(
+            !format!("{config:?}").contains("secret-pass"),
+            "proxy credentials must be redacted from Debug"
+        );
         let mut other = config.clone();
         other.endpoint = CdnEndpoint::managed("datadoghq.com", "production", "other-key").unwrap();
         assert_ne!(other, config);
@@ -145,6 +201,10 @@ mod tests {
         // Each service has its own fetcher.
         other = config.clone();
         other.service = Some("billing".into());
+        assert_ne!(other, config);
+        // Each proxy routing has its own fetcher.
+        other = config.clone();
+        other.proxy.url = Some("http://proxy.example:3128".into());
         assert_ne!(other, config);
     }
 
@@ -157,6 +217,7 @@ mod tests {
             language: "php".into(),
             version: "1.27.0".into(),
             service: None,
+            proxy: CdnProxy::default(),
         };
         let mut wire = serde_json::to_value(&config).unwrap();
         wire["endpoint"]["api_key"] = "secret".into();
@@ -189,11 +250,15 @@ mod tests {
             language: "php".into(),
             version: "1.27.0".into(),
             service: Some("checkout".into()),
+            proxy: CdnProxy::default(),
         };
         let mut wire = serde_json::to_value(&config).unwrap();
         wire.as_object_mut().unwrap().remove("service");
+        // Subscriptions serialized by older senders have no proxy field.
+        wire.as_object_mut().unwrap().remove("proxy");
         let decoded: CdnConfig = serde_json::from_value(wire).unwrap();
         assert_eq!(decoded.service, None);
+        assert_eq!(decoded.proxy, CdnProxy::default());
     }
 
     #[test]
@@ -206,6 +271,7 @@ mod tests {
             language: "php".into(),
             version: "1.27.0".into(),
             service: None,
+            proxy: CdnProxy::default(),
         };
         for (field, expected) in [
             ("endpoint", "invalid CDN endpoint"),
@@ -213,6 +279,7 @@ mod tests {
             ("request_timeout", "invalid CDN request timeout"),
             ("language", "invalid CDN client language"),
             ("version", "invalid CDN client version"),
+            ("proxy", "invalid CDN proxy"),
         ] {
             let mut invalid = config.clone();
             match field {
@@ -225,11 +292,44 @@ mod tests {
                 "request_timeout" => invalid.request_timeout = Duration::from_secs(301),
                 "language" => invalid.language = "secret-language\r\n".into(),
                 "version" => invalid.version = "secret-version\r\n".into(),
+                "proxy" => invalid.proxy.url = Some("secret-proxy://not-http\r\n".into()),
                 _ => unreachable!(),
             }
             let error = invalid.validate().unwrap_err();
             assert_eq!(error.to_string(), expected);
             assert!(!format!("{error:?}").contains("secret"));
+        }
+    }
+
+    #[test]
+    fn proxy_urls_the_transport_cannot_route_through_are_rejected() {
+        let mut config = CdnConfig {
+            endpoint: CdnEndpoint::custom("http://localhost/config").unwrap(),
+            poll_interval: Duration::from_secs(30),
+            request_timeout: Duration::from_secs(5),
+            language: "php".into(),
+            version: "1.27.0".into(),
+            service: None,
+            proxy: CdnProxy::default(),
+        };
+        // `url::Url::parse` accepts these; the transport's matcher silently
+        // drops them, which would fetch directly instead of through the proxy.
+        for url in [
+            "http://user@proxy.example:8080",
+            "http://@proxy.example:8080",
+            "http://café.example:8080",
+        ] {
+            config.proxy.url = Some(url.into());
+            assert_eq!(config.validate(), Err(InvalidConfig::Proxy), "{url}");
+        }
+        for url in [
+            "http://user:pass@proxy.example:8080",
+            "http://user:@proxy.example:8080",
+            "http://proxy.example:8080",
+            "https://[::1]:8443",
+        ] {
+            config.proxy.url = Some(url.into());
+            assert!(config.validate().is_ok(), "{url}");
         }
     }
 
@@ -270,6 +370,7 @@ mod tests {
             language: "php".into(),
             version: "1.27.0".into(),
             service: service.map(Into::into),
+            proxy: CdnProxy::default(),
         };
         let sink = CountingSink::default();
         let mut fetcher = CdnFetcher::new(config, sink.clone()).expect("valid configuration");
