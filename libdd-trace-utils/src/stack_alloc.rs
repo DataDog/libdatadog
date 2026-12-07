@@ -50,6 +50,8 @@ impl<'a> SlabView<'a> {
     /// `cursor.get() <= cap`.
     #[inline]
     unsafe fn new(base: NonNull<u8>, cap: usize, cursor: &'a Cell<usize>) -> Self {
+        debug_assert!(cap <= isize::MAX as usize);
+        debug_assert!(cursor.get() <= cap);
         Self { base, cap, cursor }
     }
 
