@@ -26,7 +26,7 @@ use super::{
     max_message_size, poll_with_timeout, sendmsg, set_nonblocking,
 };
 use crate::PeerCredentials;
-use nix::sys::socket::{AddressFamily, SockFlag, SockType, bind};
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, bind, getsockopt, sockopt};
 use std::os::fd::RawFd;
 use std::{
     ffi::CString,
@@ -154,6 +154,17 @@ impl SeqpacketListener {
             };
             let mut it = owned_fds.into_iter();
             if let Some(client_fd) = it.next() {
+                // `connect()` passes its datagram socket: any other descriptor is no connection,
+                // which `from_owned` would not notice.
+                if !matches!(
+                    getsockopt(&client_fd, sockopt::SockType),
+                    Ok(SockType::Datagram)
+                ) {
+                    tracing::debug!(
+                        "rendezvous socket: handshake without a datagram socket discarded"
+                    );
+                    continue;
+                }
                 // The second fd (if present) is the liveness pipe read end from `connect()`.
                 // Holding it alive lets the client detect when we drop this connection.
                 // Unlike socketpairs, pipes aren't autoclosed when the transferred end is closed
@@ -410,9 +421,11 @@ mod tests {
             )
             .expect("send");
         };
-        // Empty, too long for the handshake buffer, and with more descriptors than a receive takes.
+        // Empty, too long for the handshake buffer, passing a file that is no socket, and passing
+        // more descriptors than a handshake does.
         send(&[], &[ControlMessage::ScmRights(&fds[..1])]);
         send(&[0; 16], &[]);
+        send(&[0], &[ControlMessage::ScmRights(&fds[..1])]);
         send(&[0], &[ControlMessage::ScmRights(&fds)]);
         let client = SeqpacketConn::connect(&path).expect("connect");
         let server = listener.try_accept().expect("try_accept");
