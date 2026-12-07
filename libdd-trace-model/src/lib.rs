@@ -846,6 +846,7 @@ mod tests {
         V::String(s.to_owned())
     }
 
+    #[cfg_attr(miri, ignore = "pure f64 to i64 conversion; no unsafe in path")]
     #[test]
     fn exact_i64_conversion() {
         assert_eq!(f64_to_exact_i64(-3.0), Some(-3));
@@ -863,6 +864,7 @@ mod tests {
         assert_eq!(str_value("2").as_i64(), None);
     }
 
+    #[cfg_attr(miri, ignore = "pure value formatting; no unsafe in path")]
     #[test]
     fn format_as_string() {
         let cases = [
@@ -911,6 +913,7 @@ mod tests {
         ));
     }
 
+    #[cfg_attr(miri, ignore = "pure value formatting; no unsafe in path")]
     #[test]
     fn format_as_string_truncated() {
         let values = [
@@ -943,6 +946,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure value formatting; no unsafe in path")]
     #[test]
     fn format_as_string_truncated_stops_early() {
         // One shared string referenced many times, as the V1 string table allows.
@@ -999,6 +1003,7 @@ mod tests {
     }
 
     proptest::proptest! {
+        #[cfg_attr(miri, ignore = "pure value formatting; no unsafe in path")]
         #[test]
         fn format_as_string_truncated_is_a_bounded_prefix(
             value in arbitrary_value(),
