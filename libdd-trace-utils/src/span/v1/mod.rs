@@ -124,6 +124,10 @@ macro_rules! impl_vec_map_attributes {
             fn has_attribute(&self, key: &str) -> bool {
                 self.attributes.contains_key(key)
             }
+
+            fn attribute(&self, key: &str) -> Option<libdd_trace_model::AttributeRef<'_, T>> {
+                self.attributes.get(key).map(Into::into)
+            }
         }
 
         impl<T: TraceData> libdd_trace_model::AttributesIter for $ty<T> {
@@ -607,6 +611,7 @@ mod tests {
         assert_eq!(chunk.spans().filter(|s| s.span_id() == 1).count(), 1);
     }
 
+    #[cfg_attr(miri, ignore = "pure SpanKind enum mapping; no unsafe in path")]
     #[test]
     fn span_kind_default_is_internal() {
         assert_eq!(SpanKind::default(), SpanKind::Internal);
@@ -615,6 +620,7 @@ mod tests {
         assert_eq!(SpanKind::from(9), SpanKind::Internal);
     }
 
+    #[cfg_attr(miri, ignore = "pure SpanKind enum mapping; no unsafe in path")]
     #[test]
     fn span_kind_from_meta() {
         assert_eq!(SpanKind::from_meta("server"), SpanKind::Server);
@@ -626,6 +632,7 @@ mod tests {
         assert_eq!(SpanKind::from_meta("anything-else"), SpanKind::Internal);
     }
 
+    #[cfg_attr(miri, ignore = "pure SpanKind enum mapping; no unsafe in path")]
     #[test]
     fn span_kind_repr_matches_otel_spec() {
         assert_eq!(SpanKind::Unspecified as u32, 0);
@@ -962,6 +969,15 @@ mod tests {
         );
         assert_eq!(compat.attribute_str("team"), Some("core"));
         assert_eq!(compat.attribute_str("env"), Some("staging"));
+        // The any-type accessor sees the promoted tags and the chunk fallback the same way.
+        assert_eq!(
+            compat.attribute("env"),
+            Some(AttributeRef::String("staging"))
+        );
+        assert_eq!(compat.attribute("team"), Some(AttributeRef::String("core")));
+        assert_eq!(view.attribute("env"), None);
+        assert_eq!(view.attribute("team"), Some(AttributeRef::String("core")));
+        assert_eq!(compat.attribute("_dd.origin"), None);
         assert!(!compat.has_attribute("component"));
         // Promoted chunk tags get no compatibility.
         assert_eq!(compat.attribute_str("_dd.origin"), None);
@@ -988,6 +1004,7 @@ mod tests {
         // The span's integer hides the chunk's string, for typed reads as for iteration.
         assert_eq!(view.attribute_str("k"), None);
         assert_eq!(view.attribute_i64("k"), Some(1));
+        assert_eq!(view.attribute("k"), Some(AttributeRef::Int(1)));
         assert!(view.has_attribute("k"));
         assert_eq!(
             view.attributes().collect::<Vec<_>>(),

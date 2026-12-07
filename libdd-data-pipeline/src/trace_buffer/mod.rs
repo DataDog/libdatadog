@@ -25,6 +25,8 @@ use crate::trace_exporter::{
     TraceExporter, agent_response::AgentResponse, error::TraceExporterError,
 };
 
+mod v1;
+
 /// Trait for span types that can report their approximate byte size.
 ///
 /// A [`TraceBuffer`] never handles spans directly. It buffers chunks, and a chunk
@@ -232,16 +234,26 @@ struct Batch<C> {
     batch_gen: BatchGeneration,
 }
 
-// Pre-allocate the batch buffer to avoid reallocations on small sizes.
-// For a Vec chunk, each element is 24 bytes, so this takes 24 * 400 = 9.6kB
-const PRE_ALLOCATE_CHUNKS: usize = 400;
+// Pre-allocate the batch buffer to avoid reallocations on small batches. The byte
+// budget keeps the upfront cost flat across chunk types: a Vec chunk (24 bytes) gets
+// 400 slots, a v1 TraceChunk (128 bytes) gets 75.
+const PRE_ALLOCATED_BATCH_BYTES: usize = 9_600; // 9.6 kB
+
+/// Chunk slots pre-allocated for a batch, from [`PRE_ALLOCATED_BATCH_BYTES`].
+/// A zero-sized chunk type gets no slots: a Vec of zero-sized chunks never allocates.
+const fn pre_allocated_chunk_capacity<C>() -> usize {
+    match PRE_ALLOCATED_BATCH_BYTES.checked_div(std::mem::size_of::<C>()) {
+        Some(slots) => slots,
+        None => 0,
+    }
+}
 
 impl<C> Batch<C> {
     fn new(max_buffered_bytes: usize) -> Self {
         let mut batch_gen = BatchGeneration::default();
         batch_gen.incr();
         Self {
-            chunks: Vec::with_capacity(PRE_ALLOCATE_CHUNKS),
+            chunks: Vec::with_capacity(pre_allocated_chunk_capacity::<C>()),
             last_flush: Instant::now(),
             byte_count: 0,
             batch_gen,
@@ -305,7 +317,10 @@ impl<C> Batch<C> {
             // fresh one, to avoid unnecessary allocations on empty flushes.
             Vec::new()
         } else {
-            std::mem::replace(&mut self.chunks, Vec::with_capacity(PRE_ALLOCATE_CHUNKS))
+            std::mem::replace(
+                &mut self.chunks,
+                Vec::with_capacity(pre_allocated_chunk_capacity::<C>()),
+            )
         };
         self.byte_count = 0;
         self.last_flush = Instant::now();
@@ -1057,6 +1072,13 @@ mod tests {
         fn byte_size(&self) -> usize {
             1
         }
+    }
+
+    #[cfg_attr(miri, ignore = "pure layout arithmetic; no unsafe in path")]
+    #[test]
+    fn test_pre_allocated_chunk_capacity() {
+        // A zero-sized chunk type gets no slots, not a division by zero.
+        assert_eq!(super::pre_allocated_chunk_capacity::<()>(), 0);
     }
 
     struct AssertExporter(

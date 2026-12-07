@@ -24,3 +24,7 @@ pub(crate) mod telemetry;
 pub mod trace_buffer;
 #[allow(missing_docs)]
 pub mod trace_exporter;
+
+/// Helpers shared by this crate's tests.
+#[cfg(test)]
+pub(crate) mod test_utils;

@@ -1,7 +1,9 @@
 // Copyright 2021-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::catch_panic;
 use ffi::slice::AsBytes;
+use function_name::named;
 use libdd_capabilities_impl::NativeCapabilities;
 use libdd_common_ffi as ffi;
 use libdd_telemetry::{
@@ -190,6 +192,90 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_config(
         seq_id,
     });
     MaybeError::None
+}
+
+fn non_empty_owned(slice: ffi::CharSlice) -> Option<String> {
+    (!slice.is_empty()).then(|| slice.to_utf8_lossy().into_owned())
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+#[named]
+/// Sets the install signature reported in the `app-started` event (and the extended heartbeat).
+///
+/// Any empty slice leaves the corresponding field unset. If all three are empty, no install
+/// signature is sent at all.
+pub unsafe extern "C" fn ddog_telemetry_builder_with_install_signature(
+    builder: &mut TelemetryWorkerBuilder,
+    install_id: ffi::CharSlice,
+    install_type: ffi::CharSlice,
+    install_time: ffi::CharSlice,
+) -> MaybeError {
+    catch_panic!({
+        let install_id = non_empty_owned(install_id);
+        let install_type = non_empty_owned(install_type);
+        let install_time = non_empty_owned(install_time);
+        builder.install_signature =
+            if install_id.is_none() && install_type.is_none() && install_time.is_none() {
+                None
+            } else {
+                Some(data::InstallSignature {
+                    install_id,
+                    install_type,
+                    install_time,
+                })
+            };
+        MaybeError::None
+    })
+}
+
+/// Sets the state of a product reported in the `app-started` event (and the extended heartbeat).
+///
+/// Call it once per product; a repeated `name` replaces the earlier entry. Unlike
+/// `ddog_telemetry_handle_add_product_change`, the product is guaranteed to be part of
+/// `app-started` instead of racing with the worker start.
+///
+/// * `version`: an empty slice means no version.
+/// * `error_message`: an empty slice means the product has no error, and `error_code` is ignored.
+///
+/// # Safety
+///
+/// * `builder` must be a valid, exclusive reference to a live `TelemetryWorkerBuilder`.
+/// * Every `CharSlice` must point to `len` readable bytes (the pointer may be null only when `len`
+///   is 0) and must not be mutated during the call. Strings that are not valid UTF-8 return an
+///   error.
+#[unsafe(no_mangle)]
+#[named]
+pub unsafe extern "C" fn ddog_telemetry_builder_with_product(
+    builder: &mut TelemetryWorkerBuilder,
+    name: ffi::CharSlice,
+    enabled: bool,
+    version: ffi::CharSlice,
+    error_code: i64,
+    error_message: ffi::CharSlice,
+) -> MaybeError {
+    catch_panic!({
+        let name = try_c!(name.try_to_string());
+        let version = try_c!(version.try_to_string_option());
+        let error = try_c!(error_message.try_to_string_option()).map(|message| data::Error {
+            code: Some(error_code),
+            message: Some(message),
+        });
+        try_c!(
+            builder
+                .products
+                .insert(
+                    name,
+                    data::ProductState {
+                        enabled,
+                        version,
+                        error
+                    }
+                )
+                .map_err(|(name, _)| format!("unable to store product {name}"))
+        );
+        MaybeError::None
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -463,5 +549,108 @@ mod tests {
         ));
         assert!(b.config.direct_submission_enabled);
         assert!(!url(&b).contains("/telemetry/proxy/"));
+    }
+
+    fn set(b: &mut TelemetryWorkerBuilder, id: &'static str, ty: &'static str, time: &'static str) {
+        let r = unsafe {
+            ddog_telemetry_builder_with_install_signature(
+                b,
+                ffi::CharSlice::from(id),
+                ffi::CharSlice::from(ty),
+                ffi::CharSlice::from(time),
+            )
+        };
+        assert!(matches!(r, MaybeError::None));
+    }
+
+    fn add_product(
+        b: &mut TelemetryWorkerBuilder,
+        name: &'static [u8],
+        enabled: bool,
+        version: &'static str,
+        code: i64,
+        message: &'static str,
+    ) -> MaybeError {
+        unsafe {
+            ddog_telemetry_builder_with_product(
+                b,
+                ffi::CharSlice::from_raw_parts(name.as_ptr().cast(), name.len()),
+                enabled,
+                ffi::CharSlice::from(version),
+                code,
+                ffi::CharSlice::from(message),
+            )
+        }
+    }
+
+    #[test]
+    fn product_with_version_and_error() {
+        let mut b = builder();
+        let r = add_product(&mut b, b"profiler", false, "1.2.3", 1, "unsupported");
+        assert!(matches!(r, MaybeError::None));
+        let state = b.products.get("profiler").expect("product set");
+        assert!(!state.enabled);
+        assert_eq!(state.version.as_deref(), Some("1.2.3"));
+        let error = state.error.as_ref().expect("error set");
+        assert_eq!(error.code, Some(1));
+        assert_eq!(error.message.as_deref(), Some("unsupported"));
+    }
+
+    #[test]
+    fn product_without_version_or_error_ignores_code() {
+        let mut b = builder();
+        let r = add_product(&mut b, b"appsec", true, "", 42, "");
+        assert!(matches!(r, MaybeError::None));
+        let state = b.products.get("appsec").expect("product set");
+        assert!(state.enabled);
+        assert!(state.version.is_none());
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn product_with_same_name_is_replaced() {
+        let mut b = builder();
+        let _ = add_product(&mut b, b"appsec", false, "", 0, "");
+        let _ = add_product(&mut b, b"appsec", true, "2.0", 0, "");
+        assert_eq!(b.products.iter().count(), 1);
+        let state = b.products.get("appsec").expect("product set");
+        assert!(state.enabled);
+        assert_eq!(state.version.as_deref(), Some("2.0"));
+    }
+
+    #[test]
+    fn product_with_invalid_utf8_is_rejected() {
+        let mut b = builder();
+        let r = add_product(&mut b, &[0xff, 0xfe], true, "", 0, "");
+        assert!(matches!(r, MaybeError::Some(_)));
+        assert_eq!(b.products.iter().count(), 0);
+    }
+
+    #[test]
+    fn install_signature_all_fields() {
+        let mut b = builder();
+        set(&mut b, "id-1", "ssi", "1700000000");
+        let sig = b.install_signature.expect("signature set");
+        assert_eq!(sig.install_id.as_deref(), Some("id-1"));
+        assert_eq!(sig.install_type.as_deref(), Some("ssi"));
+        assert_eq!(sig.install_time.as_deref(), Some("1700000000"));
+    }
+
+    #[test]
+    fn install_signature_partial_fields() {
+        let mut b = builder();
+        set(&mut b, "id-1", "", "");
+        let sig = b.install_signature.expect("signature set");
+        assert_eq!(sig.install_id.as_deref(), Some("id-1"));
+        assert!(sig.install_type.is_none());
+        assert!(sig.install_time.is_none());
+    }
+
+    #[test]
+    fn install_signature_all_empty_is_none() {
+        let mut b = builder();
+        set(&mut b, "id-1", "ssi", "1");
+        set(&mut b, "", "", "");
+        assert!(b.install_signature.is_none());
     }
 }

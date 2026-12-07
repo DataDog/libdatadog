@@ -4,6 +4,8 @@
 #include <datadog/common.h>
 #include <datadog/telemetry.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 
 #define TRY(expr)                                                                                  \
   {                                                                                                \
@@ -37,6 +39,20 @@ int main(void) {
   TRY(ddog_telemetry_builder_with_extended_heartbeat_interval_ms(builder, 0)); // 0 = default
   TRY(ddog_telemetry_builder_with_endpoints_message_limit(builder, 0)); // 0 = default
   TRY(ddog_telemetry_builder_with_direct_submission_enabled(builder, false));
+
+  // Write telemetry to a file so the output can be checked below.
+  TRY(ddog_telemetry_builder_with_endpoint_config_endpoint(
+      builder, DDOG_CHARSLICE_C("file://./examples_telemetry.out"), DDOG_CHARSLICE_C(""), 0,
+      DDOG_CHARSLICE_C(""), false));
+
+  // Reported in the install_signature field of app-started.
+  TRY(ddog_telemetry_builder_with_install_signature(
+      builder, DDOG_CHARSLICE_C("example-install-id"), DDOG_CHARSLICE_C("example-install-type"),
+      DDOG_CHARSLICE_C("1700000000")));
+
+  // Reported in the products field of app-started.
+  TRY(ddog_telemetry_builder_with_product(builder, DDOG_CHARSLICE_C("appsec"), true,
+                                          DDOG_CHARSLICE_C("1.0.0"), 0, DDOG_CHARSLICE_C("")));
 
   ddog_TelemetryWorkerHandle *handle;
   TRY(ddog_telemetry_builder_run(builder, &handle));
