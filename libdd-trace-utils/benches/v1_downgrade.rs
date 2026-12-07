@@ -16,7 +16,7 @@
 use std::alloc::System;
 
 use criterion::measurement::Measurement;
-use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use libdd_common::mutable_metadata::MutableMetadataHandle;
 use libdd_tinybytes::{Bytes, BytesString};
 use libdd_trace_utils::agentless_encoder;
@@ -29,7 +29,7 @@ use libdd_trace_utils::span::v1::{
 use libdd_trace_utils::span::vec_map::VecMap;
 use libdd_trace_utils::tracer_metadata::TracerMetadata;
 use thin_vec::ThinVec;
-use tools::bench_utils::{memory_allocated_criterion, MeasurementName, ReportingAllocator};
+use tools::bench_utils::{MeasurementName, ReportingAllocator, memory_allocated_criterion};
 
 #[global_allocator]
 pub static GLOBAL: ReportingAllocator<System> = ReportingAllocator::new(System);
