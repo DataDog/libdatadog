@@ -379,7 +379,7 @@ jobs:
         uses: ./.github/actions/setup-sccache
       - name: Build CentOS 7 Docker image
         run: docker build -t libdatadog-centos7 -f tools/docker/Dockerfile.centos .
-      - name: "cargo nextest run (centos7)"
+      - name: "cargo nextest run (centos7, 100 iterations)"
         # Run docker as a user, not the default root
         # Mount and use the runner's toolchain as it's the same arch
         # exclude tracing integration tests since they require docker in docker to run a test-agent
@@ -413,18 +413,21 @@ jobs:
               -e AWS_REGION
             )
           fi
-          docker run --rm \
-            --user "$(id -u):$(id -g)" \
-            -v "${{ github.workspace }}:/workspace" \
-            -v "${CARGO_HOME:-$HOME/.cargo}:/usr/local/cargo" \
-            -v "${RUSTUP_HOME:-$HOME/.rustup}:/usr/local/rustup" \
-            -e CARGO_HOME=/usr/local/cargo \
-            -e RUSTUP_HOME=/usr/local/rustup \
-            -e PATH=/usr/local/cargo/bin:/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rh/devtoolset-11/root/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-            -w /workspace \
-            "${SCCACHE_ARGS[@]}" \
-            libdatadog-centos7 \
-            sh -c "$NEXTEST_CMD && if command -v sccache >/dev/null 2>&1; then sccache --show-stats; fi"
+          for i in $(seq 1 100); do
+            echo "--- centos7 iteration $i/100 ---"
+            docker run --rm \
+              --user "$(id -u):$(id -g)" \
+              -v "${{ github.workspace }}:/workspace" \
+              -v "${CARGO_HOME:-$HOME/.cargo}:/usr/local/cargo" \
+              -v "${RUSTUP_HOME:-$HOME/.rustup}:/usr/local/rustup" \
+              -e CARGO_HOME=/usr/local/cargo \
+              -e RUSTUP_HOME=/usr/local/rustup \
+              -e PATH=/usr/local/cargo/bin:/usr/local/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin:/opt/rh/devtoolset-11/root/usr/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+              -w /workspace \
+              "${SCCACHE_ARGS[@]}" \
+              libdatadog-centos7 \
+              sh -c "$NEXTEST_CMD && if command -v sccache >/dev/null 2>&1; then sccache --show-stats; fi" || exit 1
+          done
       - name: Add file attributes to JUnit XML
         if: success() || failure()
         run: cargo run --bin add_junit_file_attributes -- target/nextest/ci/junit.xml

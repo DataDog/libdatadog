@@ -834,17 +834,26 @@ fn collect_and_add_thread_contexts(
             .join()
     });
 
+    let collected_count = threads.len();
     let incomplete = match outcome {
         Ok(Ok(incomplete)) => incomplete,
-        Ok(Err(_ptrace_err)) => {
+        Ok(Err(ptrace_err)) => {
             // A PtraceError::Stop/Detach propagated; the scoped thread exited,
             // releasing kernel ptrace state. Treat as incomplete.
             let _ = builder.with_counter("threads_incomplete".to_string(), 1);
+            let _ = builder.with_log_message(
+                format!("ptrace error after collecting {collected_count} threads: {ptrace_err}"),
+                true,
+            );
             true
         }
         Err(_panic) => {
             // The scoped thread panicked. Treat as incomplete.
             let _ = builder.with_counter("threads_incomplete".to_string(), 1);
+            let _ = builder.with_log_message(
+                format!("thread collection panicked after collecting {collected_count} threads"),
+                true,
+            );
             true
         }
     };
