@@ -80,8 +80,8 @@ impl PollableStdin {
     }
 
     /// Try to wrap stdin as a pollable tokio reader. Falls back to
-    /// `tokio::io::stdin()` when pollable setup is unavailable. Once stdin
-    /// is nonblocking, a registration error drops the guard and restores it.
+    /// `tokio::io::stdin()` if stdin is not a socket or pipe, or if any
+    /// syscall fails.
     fn into_reader(
         mut self,
     ) -> anyhow::Result<(Self, BufReader<Box<dyn tokio::io::AsyncRead + Unpin>>)> {
@@ -105,52 +105,61 @@ impl PollableStdin {
             // mark for restore even if the tokio conversion fails below.
             self.needs_restore = true;
             let std_stream = unsafe { std::os::unix::net::UnixStream::from_raw_fd(dup_fd) };
-            let stream = tokio::net::UnixStream::from_std(std_stream)?;
-            let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(stream);
-            return Ok((self, BufReader::new(reader)));
+            match tokio::net::UnixStream::from_std(std_stream) {
+                Ok(stream) => {
+                    let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(stream);
+                    return Ok((self, BufReader::new(reader)));
+                }
+                Err(e) => {
+                    eprintln!("crashtracker receiver: UnixStream::from_std failed: {e}");
+                }
+            }
         } else if mode == libc::S_IFIFO
             && let Some(dup_fd) = Self::dup_nonblocking(self.original_fd)
         {
             self.needs_restore = true;
             let owned_fd = unsafe { std::os::unix::io::OwnedFd::from_raw_fd(dup_fd) };
-            let receiver = tokio::net::unix::pipe::Receiver::from_owned_fd(owned_fd)?;
-            let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(receiver);
-            return Ok((self, BufReader::new(reader)));
+            match tokio::net::unix::pipe::Receiver::from_owned_fd(owned_fd) {
+                Ok(receiver) => {
+                    let reader: Box<dyn tokio::io::AsyncRead + Unpin> = Box::new(receiver);
+                    return Ok((self, BufReader::new(reader)));
+                }
+                Err(e) => {
+                    eprintln!("crashtracker receiver: pipe::Receiver::from_owned_fd failed: {e}");
+                }
+            }
         }
 
         Ok((self, Self::fallback()))
     }
 
-    fn restore(&mut self) -> std::io::Result<()> {
+    fn restore(&mut self) {
         if !self.needs_restore {
-            return Ok(());
+            return;
         }
+        self.needs_restore = false;
         // Restore the original nonblocking state. Because dup'd fds share the
         // open file description, our O_NONBLOCK change affected the original fd
         // too, so we need to restore
         let flags = unsafe { libc::fcntl(self.original_fd, libc::F_GETFL) };
         if flags < 0 {
-            return Err(std::io::Error::last_os_error());
+            return;
         }
         let new_flags = if self.was_nonblocking {
             flags | libc::O_NONBLOCK
         } else {
             flags & !libc::O_NONBLOCK
         };
-        if new_flags != flags
-            && unsafe { libc::fcntl(self.original_fd, libc::F_SETFL, new_flags) } < 0
-        {
-            return Err(std::io::Error::last_os_error());
+        if new_flags != flags {
+            unsafe { libc::fcntl(self.original_fd, libc::F_SETFL, new_flags) };
         }
-        self.needs_restore = false;
-        Ok(())
     }
 }
 
 #[cfg(unix)]
 impl Drop for PollableStdin {
     fn drop(&mut self) {
-        let _ = self.restore();
+        self.restore();
     }
 }
 
@@ -174,14 +183,11 @@ pub fn receiver_entry_point_stdin() -> anyhow::Result<()> {
                 receive_and_resolve(receiver_timeout(), &mut stream, ReceiverFileAccess::Trusted)
                     .await;
             drop(stream);
-            let restored = pollable
-                .restore()
-                .context("Restoring receiver stdin blocking mode");
-            drop(pollable);
+            pollable.restore();
             if let Some((config, mut crash_info)) = report? {
-                upload_report(&config, &mut crash_info).await?;
+                return upload_report(&config, &mut crash_info).await;
             }
-            restored
+            Ok(())
         });
         result?;
     }
@@ -294,14 +300,6 @@ async fn receive_and_resolve(
             .push(format!("Error resolving frames: {e}"));
     }
 
-    Ok(Some((config, crash_info)))
-}
-
-/// Upload a crash report and finish any open spans.
-async fn upload_report(
-    config: &CrashtrackerConfiguration,
-    crash_info: &mut CrashInfo,
-) -> anyhow::Result<()> {
     if config.demangle_names()
         && let Err(e) = crash_info.demangle_names()
     {
@@ -310,6 +308,14 @@ async fn upload_report(
             .push(format!("Error demangling names: {e}"));
     }
 
+    Ok(Some((config, crash_info)))
+}
+
+/// Upload a crash report and finish any open spans.
+async fn upload_report(
+    config: &CrashtrackerConfiguration,
+    crash_info: &mut CrashInfo,
+) -> anyhow::Result<()> {
     // Finish the spans the crash ended. Prepared first, so the report
     // notes any that could not be finished, then sent alongside the report
     // so neither waits on, or is lost with, the other. Blocks without an

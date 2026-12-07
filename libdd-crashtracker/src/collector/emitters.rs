@@ -11,6 +11,8 @@ use crate::runtime_callback::{
     is_runtime_callback_registered,
 };
 use crate::shared::constants::*;
+#[cfg(target_os = "linux")]
+use crate::shared::{CRASHING_THREAD_STACK_SUFFIX, CrashingThreadStackUpdate};
 use crate::{
     CrashtrackerConfiguration, ErrorKind, SignalNames, StackTrace, StacktraceCollection,
     translate_si_code,
@@ -112,92 +114,103 @@ pub(crate) fn emit_crashreport(
     emit_proc_self_maps(pipe)?;
 
     #[cfg(target_os = "linux")]
-    let mut sidecar_stack = None;
-    match crash {
+    let mut deferred_context = None;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    let supplied_main = match crash {
         CrashKindData::UnixSignal { ucontext, .. } => {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             emit_ucontext(pipe, ucontext)?;
             #[cfg(target_os = "linux")]
-            let mut sidecar_frames = (collector_threads
+            if collector_threads
                 && matches!(
                     resolve_frames,
                     StacktraceCollection::Disabled
                         | StacktraceCollection::EnabledWithSymbolsInReceiver
-                ))
-            .then(Vec::new);
-            if resolve_frames != StacktraceCollection::Disabled || collector_threads {
+                )
+            {
+                deferred_context = Some(ucontext);
+            }
+            if resolve_frames != StacktraceCollection::Disabled {
                 // SAFETY: `ucontext` comes from the signal handler and points to
                 // valid kernel-saved registers in the collector's forked address space.
-                unsafe {
-                    emit_backtrace_by_frames(
-                        pipe,
-                        resolve_frames,
-                        ucontext,
-                        #[cfg(target_os = "linux")]
-                        sidecar_frames.as_mut(),
-                    )?
-                };
-            }
-            #[cfg(target_os = "linux")]
-            if collector_threads {
-                sidecar_stack = Some(SidecarStack::Signal(sidecar_frames.unwrap_or_default()));
+                unsafe { emit_backtrace_by_frames(pipe, resolve_frames, ucontext)? };
             }
             if is_runtime_callback_registered() {
                 emit_runtime_stack(pipe)?;
             }
+            None
         }
         CrashKindData::UnhandledException { stacktrace } => {
             emit_whole_stacktrace(pipe, &stacktrace)?;
-            #[cfg(target_os = "linux")]
-            if collector_threads {
-                sidecar_stack = Some(SidecarStack::Exception(stacktrace));
-            }
+            Some(stacktrace)
         }
-    }
+    };
 
     // Send the basic report first so a failed unwind cannot lose it.
     #[cfg(target_os = "linux")]
-    let primary = if let Some(stack) = sidecar_stack {
-        emit_threads(pipe, config, ppid, crashing_tid, stack, threads_deadline)?
-    } else {
-        None
-    };
-
-    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
-    if config.collect_all_threads() && config.collect_otel_thread_contexts() {
-        if collector_threads {
-            emit_otel_thread_contexts(
-                pipe,
-                ppid,
-                crashing_tid,
-                config.max_threads(),
-                threads_deadline,
-            )?;
-        } else {
-            let _ = emit_otel_tls_resolution(pipe);
-        }
+    if collector_threads {
+        let _ = emit_threads(
+            pipe,
+            config,
+            ppid,
+            crashing_tid,
+            supplied_main,
+            threads_deadline,
+        );
     }
 
-    // Resolve the primary stack after the tracer has exited and all capture is done.
-    // Restricted receivers need collector-supplied symbols. The raw stack is already sent.
+    // Always emit the OTel TLS resolution data when available, so the receiver
+    // can resolve OTel contexts from thread pointers captured during the single
+    // ptrace pass (no second ptrace needed).
+    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+    if config.collect_otel_thread_contexts() {
+        let _ = emit_otel_tls_resolution(pipe);
+    }
+
+    // When collector_threads is false, the receiver will handle otel collection.
+    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+    if collector_threads && config.collect_otel_thread_contexts() {
+        emit_otel_thread_contexts(
+            pipe,
+            ppid,
+            crashing_tid,
+            config.max_threads(),
+            threads_deadline,
+        )?;
+    }
+
+    // Keep allocation and the optional unwind after the raw primary and worker records.
     #[cfg(target_os = "linux")]
-    if let Some(mut stack) = primary
+    if let Some(ucontext) = deferred_context
         && Instant::now() < threads_deadline
     {
-        let resolved = std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .spawn_scoped(scope, || {
-                    let mut symbolizer = blazesym::symbolize::Symbolizer::new();
-                    crate::crash_info::ErrorData::stack_enricher(
-                        ppid as u32,
-                        &mut symbolizer,
-                        threads_deadline,
-                    )(&mut stack)
-                })
-                .is_ok_and(|worker| worker.join().unwrap_or(false))
-        });
-        if resolved && Instant::now() < threads_deadline {
-            emit_whole_stacktrace(pipe, &stack)?;
+        // SAFETY: the signal's original register snapshot remains valid until we return.
+        let mut stack = unsafe { capture_local_stack(ucontext, resolve_frames, threads_deadline)? };
+        if !stack.frames.is_empty() && Instant::now() < threads_deadline {
+            if resolve_frames == StacktraceCollection::Disabled {
+                emit_whole_stack_record(
+                    pipe,
+                    CRASHING_THREAD_STACK_SUFFIX,
+                    &CrashingThreadStackUpdate {
+                        primary: StackTrace::missing(),
+                        crashing_thread_stack: stack,
+                    },
+                )?;
+            } else {
+                let resolved = std::thread::scope(|scope| {
+                    std::thread::Builder::new()
+                        .spawn_scoped(scope, || {
+                            let mut symbolizer = blazesym::symbolize::Symbolizer::new();
+                            socket_stack_enricher(ppid as u32, &mut symbolizer, threads_deadline)(
+                                &mut stack,
+                            )
+                        })
+                        .is_ok_and(|worker| worker.join().unwrap_or(false))
+                });
+                if resolved && Instant::now() < threads_deadline {
+                    emit_whole_stacktrace(pipe, &stack)?;
+                }
+            }
         }
     }
 
@@ -217,12 +230,8 @@ unsafe fn emit_backtrace_by_frames(
     w: &mut impl Write,
     resolve_frames: StacktraceCollection,
     ucontext: *const ucontext_t,
-    #[cfg(target_os = "linux")] sidecar_frames: Option<&mut Vec<StackFrame>>,
 ) -> Result<(), EmitterError> {
-    let emit_primary = resolve_frames != StacktraceCollection::Disabled;
-    if emit_primary {
-        writeln!(w, "{DD_CRASHTRACK_BEGIN_STACKTRACE}")?;
-    }
+    writeln!(w, "{DD_CRASHTRACK_BEGIN_STACKTRACE}")?;
 
     // On macOS, backtrace::trace_unsynchronized fails in forked children because
     // macOS restricts many APIs after fork-without-exec. Walk the frame pointer
@@ -230,6 +239,7 @@ unsafe fn emit_backtrace_by_frames(
     // stack memory is still readable in the forked child.
     #[cfg(target_os = "macos")]
     {
+        let _ = resolve_frames;
         // SAFETY: `ucontext` originates from the signal handler and points to
         // the kernel-saved register snapshot. The caller guarantees we are in a
         // crash-handling context where the parent's stack is still readable
@@ -248,17 +258,10 @@ unsafe fn emit_backtrace_by_frames(
     // kernel-saved register snapshot. The caller guarantees single-threaded,
     // non-reentrant crash-handler execution
     unsafe {
-        emit_backtrace_via_libunwind(
-            emit_primary.then_some(&mut *w),
-            resolve_frames,
-            ucontext,
-            sidecar_frames,
-        )?
+        emit_backtrace_via_libunwind(Some(w), resolve_frames, ucontext, None)?
     };
-    if emit_primary {
-        writeln!(w, "{DD_CRASHTRACK_END_STACKTRACE}")?;
-        w.flush()?;
-    }
+    writeln!(w, "{DD_CRASHTRACK_END_STACKTRACE}")?;
+    w.flush()?;
     Ok(())
 }
 
@@ -287,7 +290,7 @@ unsafe fn emit_backtrace_via_libunwind(
     mut output: Option<&mut impl Write>,
     resolve_frames: StacktraceCollection,
     ucontext: *const ucontext_t,
-    mut sidecar_frames: Option<&mut Vec<StackFrame>>,
+    mut capture: Option<(&mut Vec<StackFrame>, Instant)>,
 ) -> Result<(), EmitterError> {
     use libdd_libunwind_sys::{
         UNW_REG_FP, UNW_REG_IP, UNW_REG_SP, UnwCursor, UnwWord, unw_get_proc_name, unw_get_reg,
@@ -312,63 +315,39 @@ unsafe fn emit_backtrace_via_libunwind(
     }
 
     const MAX_FRAMES: usize = 512;
-    for _ in 0..MAX_FRAMES {
+    for index in 0..MAX_FRAMES {
+        if capture
+            .as_ref()
+            .is_some_and(|(_, deadline)| Instant::now() >= *deadline)
+        {
+            break;
+        }
+        // SAFETY: `cursor` is initialized. Step only after processing its first frame.
+        if index != 0 && unsafe { unw_step(&mut cursor) } <= 0 {
+            break;
+        }
+
         let mut ip: UnwWord = 0;
         let mut sp: UnwWord = 0;
-        let mut fp: UnwWord = 0;
 
-        // SAFETY: `cursor` was successfully initialized by `unw_init_local2`
-        // and is advanced by `unw_step` at the end of each iteration.
-        // UNW_REG_IP and UNW_REG_SP are valid libunwind register constants
+        // SAFETY: `cursor` is initialized and these are valid libunwind registers.
         if unsafe { unw_get_reg(&mut cursor, UNW_REG_IP, &mut ip) } != 0 || ip == 0 {
             break;
         }
         let _ = unsafe { unw_get_reg(&mut cursor, UNW_REG_SP, &mut sp) };
-        let _ = unsafe { unw_get_reg(&mut cursor, UNW_REG_FP, &mut fp) };
 
         // SAFETY: Dl_info is a repr(C) struct of pointers and integers;
         // all-zeros (null pointers, zero integers) is a valid representation
         let mut dl_info: libc::Dl_info = unsafe { core::mem::zeroed() };
-        let has_module_info = output.is_some()
+        let has_module_info = (output.is_some()
+            || resolve_frames == StacktraceCollection::EnabledWithSymbolsInReceiver)
             // SAFETY: `ip` came from the unwinder and dl_info is valid output storage.
             && unsafe { libc::dladdr(ip as *const libc::c_void, &mut dl_info) } != 0;
         let module_base =
             (has_module_info && !dl_info.dli_fbase.is_null()).then_some(dl_info.dli_fbase);
         let symbol_address =
             (has_module_info && !dl_info.dli_saddr.is_null()).then_some(dl_info.dli_saddr);
-        if let Some(w) = output.as_deref_mut() {
-            write!(w, "{{\"ip\": \"0x{ip:x}\"")?;
-            write!(w, ", \"sp\": \"0x{sp:x}\"")?;
-            write!(w, ", \"fp\": \"0x{fp:x}\"")?;
-            if let Some(base) = module_base {
-                write!(w, ", \"module_base_address\": \"{base:?}\"")?;
-            }
-            if let Some(address) = symbol_address {
-                write!(w, ", \"symbol_address\": \"{address:?}\"")?;
-            }
-            if resolve_frames == StacktraceCollection::EnabledWithInprocessSymbols {
-                let mut name_buf: [libc::c_char; 256] = [0; 256];
-                // SAFETY: cursor is initialized and name_buf is valid for the given length.
-                if unsafe {
-                    unw_get_proc_name(
-                        &mut cursor,
-                        name_buf.as_mut_ptr(),
-                        name_buf.len(),
-                        core::ptr::null_mut(),
-                    )
-                } == 0
-                {
-                    // SAFETY: successful unw_get_proc_name NUL-terminates name_buf.
-                    let name = unsafe { core::ffi::CStr::from_ptr(name_buf.as_ptr()) };
-                    if let Ok(name) = name.to_str() {
-                        write!(w, ", \"function\": \"{name}\"")?;
-                    }
-                }
-            }
-            writeln!(w, "}}")?;
-            w.flush()?;
-        }
-        if let Some(frames) = sidecar_frames.as_deref_mut() {
+        if let Some((frames, _)) = capture.as_mut() {
             frames.push(StackFrame {
                 ip: Some(format!("0x{ip:x}")),
                 sp: Some(format!("0x{sp:x}")),
@@ -378,14 +357,71 @@ unsafe fn emit_backtrace_via_libunwind(
             });
         }
 
-        // SAFETY: `cursor` is in a valid state; unw_step advances to the next
-        // frame or returns <= 0 when no more frames remain.
-        if unsafe { unw_step(&mut cursor) } <= 0 {
-            break;
+        let Some(w) = output.as_deref_mut() else {
+            continue;
+        };
+        let mut fp: UnwWord = 0;
+        // SAFETY: `cursor` is initialized and UNW_REG_FP is a valid register.
+        let _ = unsafe { unw_get_reg(&mut cursor, UNW_REG_FP, &mut fp) };
+        write!(w, "{{\"ip\": \"0x{ip:x}\"")?;
+        write!(w, ", \"sp\": \"0x{sp:x}\"")?;
+        write!(w, ", \"fp\": \"0x{fp:x}\"")?;
+        if let Some(base) = module_base {
+            write!(w, ", \"module_base_address\": \"{base:?}\"")?;
         }
+        if let Some(address) = symbol_address {
+            write!(w, ", \"symbol_address\": \"{address:?}\"")?;
+        }
+
+        if resolve_frames == StacktraceCollection::EnabledWithInprocessSymbols {
+            let mut name_buf: [libc::c_char; 256] = [0; 256];
+            // SAFETY: `cursor` is in a valid state (unw_get_reg succeeded).
+            // `name_buf` is a valid stack-allocated buffer with known length.
+            if unsafe {
+                unw_get_proc_name(
+                    &mut cursor,
+                    name_buf.as_mut_ptr(),
+                    name_buf.len(),
+                    core::ptr::null_mut(),
+                )
+            } == 0
+            {
+                // SAFETY: unw_get_proc_name returned 0 (success), guaranteeing
+                // a NUL-terminated string was written into name_buf.
+                let name = unsafe { core::ffi::CStr::from_ptr(name_buf.as_ptr()) };
+                if let Ok(s) = name.to_str() {
+                    write!(w, ", \"function\": \"{s}\"")?;
+                }
+            }
+        }
+
+        writeln!(w, "}}")?;
+        w.flush()?;
     }
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+unsafe fn capture_local_stack(
+    ucontext: *const ucontext_t,
+    resolve_frames: StacktraceCollection,
+    deadline: Instant,
+) -> Result<StackTrace, EmitterError> {
+    let mut frames = Vec::new();
+    // SAFETY: the caller provides the original, valid signal register snapshot.
+    unsafe {
+        emit_backtrace_via_libunwind(
+            None::<&mut std::io::Sink>,
+            resolve_frames,
+            ucontext,
+            Some((&mut frames, deadline)),
+        )?;
+    }
+    Ok(StackTrace::from_frames(
+        frames,
+        resolve_frames == StacktraceCollection::Disabled,
+    ))
 }
 
 /// Walk the frame pointer chain from the ucontext's saved registers.
@@ -501,8 +537,16 @@ unsafe fn emit_frame_with_dladdr(w: &mut impl Write, ip: usize) -> Result<(), Em
 
 /// Write a complete stack from the collector child, outside the crashing process's handler.
 fn emit_whole_stacktrace(w: &mut impl Write, stacktrace: &StackTrace) -> Result<(), EmitterError> {
-    writeln!(w, "{DD_CRASHTRACK_BEGIN_WHOLE_STACKTRACE}")?;
-    serde_json::to_writer(&mut *w, stacktrace)?;
+    emit_whole_stack_record(w, "", stacktrace)
+}
+
+fn emit_whole_stack_record(
+    w: &mut impl Write,
+    suffix: &str,
+    record: &impl serde::Serialize,
+) -> Result<(), EmitterError> {
+    writeln!(w, "{DD_CRASHTRACK_BEGIN_WHOLE_STACKTRACE}{suffix}")?;
+    serde_json::to_writer(&mut *w, record)?;
     writeln!(w)?;
     writeln!(w, "{DD_CRASHTRACK_END_WHOLE_STACKTRACE}")?;
     w.flush()?;
@@ -510,9 +554,42 @@ fn emit_whole_stacktrace(w: &mut impl Write, stacktrace: &StackTrace) -> Result<
 }
 
 #[cfg(target_os = "linux")]
-enum SidecarStack {
-    Signal(Vec<StackFrame>),
-    Exception(StackTrace),
+fn socket_stack_enricher(
+    pid: u32,
+    symbolizer: &mut blazesym::symbolize::Symbolizer,
+    deadline: Instant,
+) -> impl FnMut(&mut StackTrace) -> bool + '_ {
+    use crate::crash_info::{CachedElfResolvers, ErrorData};
+
+    let normalizer = ErrorData::create_normalizer();
+    let source = ErrorData::create_symbolizer_source(pid);
+    let mut elf_resolvers = CachedElfResolvers::new(symbolizer);
+    let pid = pid.into();
+
+    move |stack| {
+        // Normalize first to populate the ELF cache. On timeout, retain unvisited raw frames.
+        for frame in &mut stack.frames {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if let Err(error) = frame.normalize_ip(&normalizer, pid, &mut elf_resolvers) {
+                frame
+                    .comments
+                    .push(format!("normalize_ip failed with {error:#}"));
+            }
+        }
+        for frame in &mut stack.frames {
+            if Instant::now() >= deadline {
+                return false;
+            }
+            if let Err(error) = frame.resolve_names(&source, elf_resolvers.symbolizer()) {
+                frame
+                    .comments
+                    .push(format!("resolve_names failed with {error:#}"));
+            }
+        }
+        true
+    }
 }
 
 /// Emit each thread as it finishes so timeouts preserve completed stacks.
@@ -525,46 +602,38 @@ fn emit_threads<W: Write + Send>(
     config: &CrashtrackerConfiguration,
     ppid: i32,
     crashing_tid: libc::pid_t,
-    stack: SidecarStack,
+    supplied_main: Option<StackTrace>,
     deadline: Instant,
-) -> Result<Option<StackTrace>, EmitterError> {
-    use crate::crash_info::ErrorData;
+) -> Result<(), EmitterError> {
     use crate::ptrace_collector::{stream_thread_contexts, thread_data_from_capture};
 
     if Instant::now() >= deadline {
-        return Ok(None);
+        return Ok(());
     }
 
     let outcome = std::thread::scope(|scope| {
         scope
-            .spawn(|| -> Result<_, EmitterError> {
+            .spawn(|| -> Result<(bool, usize), EmitterError> {
                 // blazesym's types are not Send; create and retain the cache on this thread.
                 let mut symbolizer = blazesym::symbolize::Symbolizer::new();
                 let mut enrich_stack =
-                    ErrorData::stack_enricher(ppid as u32, &mut symbolizer, deadline);
+                    socket_stack_enricher(ppid as u32, &mut symbolizer, deadline);
 
                 // Preserve the runtime's exception stack independently of thread collection.
-                let mut local_frames = match stack {
-                    SidecarStack::Exception(mut stack) => {
-                        if enrich_stack(&mut stack) && Instant::now() < deadline {
-                            emit_whole_stacktrace(w, &stack)?;
-                        }
-                        Vec::new()
-                    }
-                    SidecarStack::Signal(frames) => frames,
-                };
+                if let Some(mut stack) = supplied_main
+                    && enrich_stack(&mut stack)
+                    && Instant::now() < deadline
+                {
+                    emit_whole_stacktrace(w, &stack)?;
+                }
 
-                let resolve_frames = config.resolve_frames();
                 let mut unsymbolized = 0usize;
                 let mut emit = |tid, captured| -> Result<(), EmitterError> {
                     let mut thread =
                         thread_data_from_capture(ppid, crashing_tid, None, tid, captured);
-                    if thread.crashed {
-                        if resolve_frames == StacktraceCollection::Disabled {
-                            thread.stack =
-                                StackTrace::from_frames(core::mem::take(&mut local_frames), true);
-                        }
-                    } else if Instant::now() >= deadline || !enrich_stack(&mut thread.stack) {
+                    if !thread.crashed
+                        && (Instant::now() >= deadline || !enrich_stack(&mut thread.stack))
+                    {
                         unsymbolized += 1;
                     }
                     emit_thread(w, &thread)
@@ -583,17 +652,10 @@ fn emit_threads<W: Write + Send>(
                             write_result = emit(tid, captured);
                         }
                     },
-                );
+                )
+                .unwrap_or(true);
                 write_result?;
-                let Ok(incomplete) = incomplete else {
-                    // Exiting the tracer releases any thread it failed to stop or detach.
-                    return Ok((true, unsymbolized, None));
-                };
-                let primary = (resolve_frames
-                    == StacktraceCollection::EnabledWithSymbolsInReceiver
-                    && !local_frames.is_empty())
-                .then(|| StackTrace::from_frames(local_frames, false));
-                Ok((incomplete, unsymbolized, primary))
+                Ok((incomplete, unsymbolized))
             })
             .join()
     });
@@ -604,9 +666,9 @@ fn emit_threads<W: Write + Send>(
         writeln!(w, "{{\"threads_collection_failed\": 1}}")?;
         writeln!(w, "{DD_CRASHTRACK_END_COUNTERS}")?;
         w.flush()?;
-        return Ok(None);
+        return Ok(());
     };
-    let (incomplete, unsymbolized, primary) = result?;
+    let (incomplete, unsymbolized) = result?;
 
     // Record incomplete collection even when the basic report was delivered successfully.
     if incomplete || unsymbolized > 0 {
@@ -621,7 +683,7 @@ fn emit_threads<W: Write + Send>(
         w.flush()?;
     }
 
-    Ok(primary)
+    Ok(())
 }
 
 /// Complete sections allow primary-stack updates between threads.
@@ -917,8 +979,8 @@ fn emit_ucontext(w: &mut impl Write, ucontext: *const ucontext_t) -> Result<(), 
             write!(w, ", \"sp\": \"0x{:016x}\"", ss.__sp)?;
             write!(w, ", \"fp\": \"0x{:016x}\"", ss.__fp)?;
             write!(w, ", \"lr\": \"0x{:016x}\"", ss.__lr)?;
-            for i in 0..29 {
-                write!(w, ", \"x{}\": \"0x{:016x}\"", i, ss.__x[i])?;
+            for (i, x) in ss.__x.iter().enumerate() {
+                write!(w, ", \"x{}\": \"0x{:016x}\"", i, x)?;
             }
             write!(w, "}}, \"raw\": \"{:?}, {:?}\"", uc, mc)?;
             writeln!(w, "}}")?;
@@ -1059,8 +1121,8 @@ fn emit_otel_tls_resolution(w: &mut impl Write) -> Result<(), EmitterError> {
 ///   shared object, this function will resolve libdatadog's unwritten copy and silently produce no
 ///   results.
 #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
-fn emit_otel_thread_contexts(
-    w: &mut (impl Write + Send),
+fn emit_otel_thread_contexts<W: Write + Send>(
+    w: &mut W,
     ppid: i32,
     crashing_tid: libc::pid_t,
     max_threads: usize,
@@ -1068,7 +1130,7 @@ fn emit_otel_thread_contexts(
 ) -> Result<(), EmitterError> {
     use crate::otel_tls_reader::ProcMemReader;
     use crate::ptrace_collector::{
-        PtraceError, attach_thread, detach_thread, enumerate_threads, read_thread_pointer,
+        attach_thread, detach_thread, enumerate_threads, read_thread_pointer,
     };
 
     if Instant::now() >= deadline {
@@ -1124,7 +1186,13 @@ fn emit_otel_thread_contexts(
         if record_ptr != 0 {
             let mut local_buf = [0u8; 640];
             if let Some(len) = read_local_record(record_ptr as *const u8, &mut local_buf) {
-                emit_otel_record(w, crashing_tid, &local_buf[..len])?;
+                writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {crashing_tid}")?;
+                for byte in &local_buf[..len] {
+                    write!(w, "{byte:02x}")?;
+                }
+                writeln!(w)?;
+                writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
+                w.flush()?;
             }
         }
     }
@@ -1133,56 +1201,66 @@ fn emit_otel_thread_contexts(
         return Ok(());
     }
 
-    with_otel_tracer(w, |w| {
-        // Stack workspace reused across threads; only the first `record_len` bytes
-        // are valid after each read.
-        let mut record_buf = [0u8; 640];
-        // Opened lazily after the first ptrace attach, since some kernels require an
-        // active ptrace relationship before allowing /proc/<pid>/mem access.
-        let mut mem: Option<ProcMemReader> = None;
-        let mut processed = 0;
+    // Stack workspace reused across threads; only the first `record_len` bytes
+    // are valid after each read.
+    let mut record_buf = [0u8; 640];
+    // Opened lazily after the first ptrace attach, since some kernels require an
+    // active ptrace relationship before allowing /proc/<pid>/mem access.
+    let mut mem: Option<ProcMemReader> = None;
+    let mut processed = 0;
 
-        // attach, resolve TLS, read record, detach, emit.
-        let mut try_emit_otel = |tid: libc::pid_t| -> Result<bool, EmitterError> {
-            let stop_deadline = (Instant::now() + stop_timeout).min(deadline);
-            match attach_thread(tid, stop_deadline) {
-                Ok(()) => {}
-                Err(PtraceError::Attach(..)) => return Ok(false),
-                Err(error) => return Err(error.into()),
-            }
+    // attach, resolve TLS, read record, detach, emit.
+    let mut try_emit_otel = |w: &mut W, tid: libc::pid_t| -> Result<bool, EmitterError> {
+        let stop_deadline = (Instant::now() + stop_timeout).min(deadline);
+        match attach_thread(tid, stop_deadline) {
+            Ok(()) => {}
+            // Thread gone — skip it.
+            Err(crate::ptrace_collector::PtraceError::Attach(..)) => return Ok(false),
+            // Seized but not stopped — exit so the kernel releases the attachment.
+            Err(e) => return Err(e.into()),
+        }
 
-            // Keep the thread stopped while reading TP, resolving TLS, and reading
-            // the record so it cannot resume and invalidate the addresses.
-            let record_len = (|| {
-                let mem = match mem.as_mut() {
-                    Some(m) => m,
-                    None => mem.insert(ProcMemReader::open(pid).ok()?),
-                };
-
-                let tp = read_thread_pointer(tid).ok()?;
-
-                let slot_addr = if let Some((modid, offset, dtv_off)) = dtv_resolution {
-                    mem.resolve_tls_addr(tp, dtv_off, modid, offset).ok()?
-                } else {
-                    (tp as i64).wrapping_add(tp_offset?) as u64
-                };
-
-                let record_ptr = mem.read_tls_slot(slot_addr).ok()?;
-                if record_ptr == 0 {
-                    return None;
-                }
-                mem.read_record(record_ptr, &mut record_buf).ok()?
-            })();
-            // Release the worker before writing its record to the report.
-            detach_thread(tid)?;
-
-            let Some(record_len) = record_len else {
-                return Ok(false);
+        // Read while stopped; detach before writing to the pipe.
+        let record_len = (|| -> Option<usize> {
+            let mem = match mem.as_mut() {
+                Some(m) => m,
+                None => mem.insert(ProcMemReader::open(pid).ok()?),
             };
-            emit_otel_record(w, tid, &record_buf[..record_len])?;
-            Ok(true)
-        };
+            let tp = read_thread_pointer(tid).ok()?;
+            let slot_addr = if let Some((modid, offset, dtv_off)) = dtv_resolution {
+                mem.resolve_tls_addr(tp, dtv_off, modid, offset).ok()?
+            } else {
+                let off = tp_offset?;
+                (tp as i64).wrapping_add(off) as u64
+            };
+            let record_ptr = match mem.read_tls_slot(slot_addr) {
+                Ok(ptr) if ptr != 0 => ptr,
+                _ => return None,
+            };
+            mem.read_record(record_ptr, &mut record_buf).ok()?
+        })();
 
+        // Detach before writing to the pipe — only the TLS read needs the
+        // thread stopped; keeping it frozen during I/O wastes its time budget.
+        // Propagate detach failure so the caller can exit the tracer thread.
+        detach_thread(tid)?;
+
+        match record_len {
+            Some(len) => {
+                writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {tid}")?;
+                for byte in &record_buf[..len] {
+                    write!(w, "{byte:02x}")?;
+                }
+                writeln!(w)?;
+                writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
+                w.flush()?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    };
+
+    with_otel_tracer(w, |w| {
         for tid in tids {
             if tid == crashing_tid {
                 continue;
@@ -1190,7 +1268,7 @@ fn emit_otel_thread_contexts(
             if Instant::now() >= deadline || processed >= max_threads {
                 break;
             }
-            if try_emit_otel(tid)? {
+            if try_emit_otel(w, tid)? {
                 processed += 1;
             }
         }
@@ -1218,22 +1296,6 @@ fn with_otel_tracer<W: Write + Send>(
     writeln!(w, "{DD_CRASHTRACK_BEGIN_COUNTERS}")?;
     writeln!(w, "{{\"otel_thread_contexts_incomplete\": 1}}")?;
     writeln!(w, "{DD_CRASHTRACK_END_COUNTERS}")?;
-    w.flush()?;
-    Ok(())
-}
-
-#[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
-fn emit_otel_record(
-    w: &mut impl Write,
-    tid: libc::pid_t,
-    record: &[u8],
-) -> Result<(), EmitterError> {
-    writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {tid}")?;
-    for byte in record {
-        write!(w, "{byte:02x}")?;
-    }
-    writeln!(w)?;
-    writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
     w.flush()?;
     Ok(())
 }
@@ -1279,6 +1341,21 @@ mod tests {
 
     use super::*;
     use alloc::str;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_socket_symbolization_keeps_raw_frames_after_deadline() {
+        let frames = vec![StackFrame {
+            ip: Some("0x1234".to_string()),
+            ..StackFrame::default()
+        }];
+        let mut stack = StackTrace::from_frames(frames.clone(), true);
+        let mut symbolizer = blazesym::symbolize::Symbolizer::new();
+        let mut enrich = socket_stack_enricher(std::process::id(), &mut symbolizer, Instant::now());
+
+        assert!(!enrich(&mut stack));
+        assert_eq!(stack.frames, frames);
+    }
 
     #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
     #[test]
