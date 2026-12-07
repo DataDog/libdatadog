@@ -979,23 +979,7 @@ pub enum EvpTransportMode {
     PreferLocalThenDirect,
 }
 
-impl From<EvpTransportMode> for u32 {
-    fn from(value: EvpTransportMode) -> u32 {
-        value as u32
-    }
-}
-
-impl TryFrom<u32> for EvpTransportMode {
-    type Error = u32;
-
-    fn try_from(value: u32) -> core::result::Result<Self, Self::Error> {
-        Ok(match value {
-            v if v == u32::from(Self::AgentOnly) => Self::AgentOnly,
-            v if v == u32::from(Self::PreferLocalThenDirect) => Self::PreferLocalThenDirect,
-            v => return Err(v),
-        })
-    }
-}
+libdd_common_ffi::impl_c_enum_conversions!(EvpTransportMode: AgentOnly, PreferLocalThenDirect);
 
 /// Logical tracer identity attached to EVP requests.
 ///

@@ -25,24 +25,7 @@ pub enum FieldType {
     LOCAL,
 }
 
-impl From<FieldType> for u32 {
-    fn from(value: FieldType) -> u32 {
-        value as u32
-    }
-}
-
-impl TryFrom<u32> for FieldType {
-    type Error = u32;
-
-    fn try_from(value: u32) -> core::result::Result<Self, Self::Error> {
-        Ok(match value {
-            v if v == u32::from(Self::STATIC) => Self::STATIC,
-            v if v == u32::from(Self::ARG) => Self::ARG,
-            v if v == u32::from(Self::LOCAL) => Self::LOCAL,
-            v => return Err(v),
-        })
-    }
-}
+libdd_common_ffi::impl_c_enum_conversions!(FieldType: STATIC, ARG, LOCAL);
 
 #[repr(C)]
 pub struct CaptureValue<'a> {

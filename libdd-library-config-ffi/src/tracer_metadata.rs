@@ -34,30 +34,7 @@ pub enum MetadataKind {
     ContainerId = 8,
 }
 
-impl From<MetadataKind> for u32 {
-    fn from(value: MetadataKind) -> u32 {
-        value as u32
-    }
-}
-
-impl TryFrom<u32> for MetadataKind {
-    type Error = u32;
-
-    fn try_from(value: u32) -> core::result::Result<Self, Self::Error> {
-        Ok(match value {
-            v if v == u32::from(Self::RuntimeId) => Self::RuntimeId,
-            v if v == u32::from(Self::TracerLanguage) => Self::TracerLanguage,
-            v if v == u32::from(Self::TracerVersion) => Self::TracerVersion,
-            v if v == u32::from(Self::Hostname) => Self::Hostname,
-            v if v == u32::from(Self::ServiceName) => Self::ServiceName,
-            v if v == u32::from(Self::ServiceEnv) => Self::ServiceEnv,
-            v if v == u32::from(Self::ServiceVersion) => Self::ServiceVersion,
-            v if v == u32::from(Self::ProcessTags) => Self::ProcessTags,
-            v if v == u32::from(Self::ContainerId) => Self::ContainerId,
-            v => return Err(v),
-        })
-    }
-}
+libdd_common_ffi::impl_c_enum_conversions!(MetadataKind: RuntimeId, TracerLanguage, TracerVersion, Hostname, ServiceName, ServiceEnv, ServiceVersion, ProcessTags, ContainerId);
 
 /// Allocates and returns a pointer to a new `TracerMetadata` object on the heap.
 ///
@@ -109,9 +86,8 @@ pub unsafe extern "C" fn ddog_tracer_metadata_set(
         return;
     }
 
-    let kind = match MetadataKind::try_from(kind) {
-        Ok(kind) => kind,
-        Err(_) => return,
+    let Ok(kind) = MetadataKind::try_from(kind) else {
+        return;
     };
 
     unsafe {

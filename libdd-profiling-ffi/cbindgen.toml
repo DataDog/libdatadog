@@ -25,8 +25,9 @@ struct TokioCancellationToken;
 """
 
 [export]
-# Utf8Option constants must stay in the header; signatures now take raw u32.
-include = ["Utf8Option"]
+# Utf8Option and EndpointTag constants must stay in the header; signatures take
+# raw discriminants (u32) instead of the enums.
+include = ["Utf8Option", "EndpointTag"]
 prefix = "ddog_prof_"
 renaming_overrides_prefixing = true
 
@@ -45,6 +46,11 @@ renaming_overrides_prefixing = true
 "Vec_U8" = "ddog_Vec_U8"
 
 "ProfilingEndpoint" = "ddog_prof_Endpoint"
+"EndpointTag" = "ddog_prof_Endpoint_Tag"
+"EndpointBody" = "ddog_prof_Endpoint_Body"
+"EndpointAgentBody" = "ddog_prof_Endpoint_Agent_Body"
+"EndpointAgentlessBody" = "ddog_prof_Endpoint_Agentless_Body"
+"EndpointFileBody" = "ddog_prof_Endpoint_File_Body"
 "ExporterNewResult" = "ddog_prof_Exporter_NewResult"
 "File" = "ddog_prof_Exporter_File"
 "ProfileExporter" = "ddog_prof_Exporter"

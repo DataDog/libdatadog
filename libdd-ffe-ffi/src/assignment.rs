@@ -159,28 +159,7 @@ pub enum ExpectedFlagType {
     Any,
 }
 
-impl From<ExpectedFlagType> for u32 {
-    fn from(value: ExpectedFlagType) -> u32 {
-        value as u32
-    }
-}
-
-impl TryFrom<u32> for ExpectedFlagType {
-    type Error = u32;
-
-    fn try_from(value: u32) -> core::result::Result<Self, Self::Error> {
-        Ok(match value {
-            v if v == u32::from(Self::String) => Self::String,
-            v if v == u32::from(Self::Integer) => Self::Integer,
-            v if v == u32::from(Self::Float) => Self::Float,
-            v if v == u32::from(Self::Boolean) => Self::Boolean,
-            v if v == u32::from(Self::Object) => Self::Object,
-            v if v == u32::from(Self::Number) => Self::Number,
-            v if v == u32::from(Self::Any) => Self::Any,
-            v => return Err(v),
-        })
-    }
-}
+libdd_common_ffi::impl_c_enum_conversions!(ExpectedFlagType: String, Integer, Float, Boolean, Object, Number, Any);
 
 impl From<ExpectedFlagType> for ffe::ExpectedFlagType {
     fn from(value: ExpectedFlagType) -> ffe::ExpectedFlagType {
@@ -292,24 +271,7 @@ pub enum ExperimentationOptOutMode {
     FutureExperimentsOnly,
 }
 
-impl From<ExperimentationOptOutMode> for u32 {
-    fn from(value: ExperimentationOptOutMode) -> u32 {
-        value as u32
-    }
-}
-
-impl TryFrom<u32> for ExperimentationOptOutMode {
-    type Error = u32;
-
-    fn try_from(value: u32) -> core::result::Result<Self, Self::Error> {
-        Ok(match value {
-            v if v == u32::from(Self::Disabled) => Self::Disabled,
-            v if v == u32::from(Self::Immediate) => Self::Immediate,
-            v if v == u32::from(Self::FutureExperimentsOnly) => Self::FutureExperimentsOnly,
-            v => return Err(v),
-        })
-    }
-}
+libdd_common_ffi::impl_c_enum_conversions!(ExperimentationOptOutMode: Disabled, Immediate, FutureExperimentsOnly);
 
 impl From<ExperimentationOptOutMode> for ffe::ExperimentationOptOutMode {
     fn from(mode: ExperimentationOptOutMode) -> Self {
