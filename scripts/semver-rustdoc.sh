@@ -169,8 +169,15 @@ effective_hash() {
     locksha=$(git -C "$repo" rev-parse "$rev:Cargo.lock" 2>/dev/null) \
         || locksha=$(git -C "$repo" rev-parse "$rev^{tree}")
 
+    # The root manifest carries [workspace.dependencies] declarations members
+    # inherit: a feature flip there changes a member's API without moving its
+    # subtree, any dep's subtree, or the lockfile (features are not recorded
+    # in Cargo.lock).
+    local rootsha
+    rootsha=$(git -C "$repo" rev-parse "$rev:Cargo.toml" 2>/dev/null) || rootsha=""
+
     {
-        printf 'v1|%s|%s|%s|%s|all-features\n' "$crate" "$locksha" \
+        printf 'v1|%s|%s|%s|%s|%s|all-features\n' "$crate" "$locksha" "$rootsha" \
             "$(rustdoc --version 2>/dev/null)" \
             "$(rustc -vV 2>/dev/null | sed -n 's/^host: //p')"
         printf '%s\n' "${parts[@]}" | sort

@@ -161,20 +161,38 @@ jobs:
 
   semver-check:
     needs: [check-skip, detect-changes]
-    # A base retarget (github.event.changes.base set) re-runs the job;
-    # title/body edits and reopens skip it and validate uses the cache.
-    if: ${{ needs.check-skip.outputs.skip != 'true' && (needs.detect-changes.outputs.has_rust_changes == 'true' || needs.detect-changes.outputs.stable_toolchain_changed == 'true' || needs.detect-changes.outputs.semver_pipeline_changed == 'true') && github.event.action != 'reopened' && !(github.event.action == 'edited' && !github.event.changes.base) }}
+    # Title/body edits, reopens and label churn change nothing the
+    # comparison reads: they try the cached result for this head and the
+    # current base tip, and recompute in full on a miss (base moved, nothing
+    # saved yet), so they can never dead-end waiting for an unrelated push.
+    if: ${{ needs.check-skip.outputs.skip != 'true' && (needs.detect-changes.outputs.has_rust_changes == 'true' || needs.detect-changes.outputs.stable_toolchain_changed == 'true' || needs.detect-changes.outputs.semver_pipeline_changed == 'true') }}
     runs-on: ubuntu-latest
     permissions:
       id-token: write
       contents: read
     outputs:
-      result_json: ${{ steps.semver.outputs.result_json }}
+      result_json: ${{ steps.result.outputs.result_json }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           persist-credentials: false
+
+      - name: Resolve current base tip
+        # Identity the cached result must be fresh against: cache entries are
+        # immutable, so a base tip that moved since the last computed result
+        # must be a miss, not a stale hit.
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${{ github.base_ref }}" --jq .sha)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore cached semver result
+        if: ${{ github.event.action == 'edited' || github.event.action == 'reopened' || github.event.action == 'labeled' || github.event.action == 'unlabeled' }}
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # 4.2.2
+        with:
+          path: semver-result.json
+          key: semver-result-${{ github.event.pull_request.head.sha }}-${{ steps.base.outputs.sha }}
 
       - name: Read stable version from ci-toolchain.toml
         id: stable-version
@@ -183,6 +201,7 @@ jobs:
         id: nightly-version
         run: echo "version=$(grep -Po '^nightly = "\K[^"]+' ci-toolchain.toml)" >> $GITHUB_OUTPUT
       - name: Install Rust ${{ steps.stable-version.outputs.version }}
+        if: steps.restore-result.outputs.cache-hit != 'true'
         run: |
           rustup set profile minimal
           rustup install ${{ steps.stable-version.outputs.version }} && rustup default ${{ steps.stable-version.outputs.version }}
@@ -193,22 +212,29 @@ jobs:
       - name: sccache
         # Compiles with the pinned stable, which the main-side warm job
         # writes sccache entries for.
+        if: steps.restore-result.outputs.cache-hit != 'true'
         id: sccache
         uses: ./.github/actions/setup-sccache
 
       # Held after the sccache setup: the sccache server is already running
       # as a daemon with its own role and does not re-read the environment.
       - name: Configure AWS credentials (semver cache)
+        # Forks get no OIDC token: degrade to an uncached run (s3_fetch treats
+        # every failure as a miss), the same deal setup-sccache offers.
+        if: steps.restore-result.outputs.cache-hit != 'true'
+        continue-on-error: true
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: arn:aws:iam::486234852809:role/libdatadog-github-actions-semver-cache-read
           aws-region: us-east-1
 
       - name: Install dependencies
+        if: steps.restore-result.outputs.cache-hit != 'true'
         run: |
           sudo apt update && sudo apt install -y libssl-dev  # cargo-public-api dependency
 
       - name: Install cargo-public-api
+        if: steps.restore-result.outputs.cache-hit != 'true'
         uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
         with:
           tool: cargo-public-api@0.52.0, cargo-semver-checks@0.51.0
@@ -220,7 +246,7 @@ jobs:
         # tools parse. Run the exact pipeline path — generate both JSON
         # flavors, hand them to both tools — with baseline and current
         # identical, so any failure is tooling, never a real violation.
-        if: ${{ needs.detect-changes.outputs.stable_toolchain_changed == 'true' || needs.detect-changes.outputs.semver_pipeline_changed == 'true' }}
+        if: ${{ (needs.detect-changes.outputs.stable_toolchain_changed == 'true' || needs.detect-changes.outputs.semver_pipeline_changed == 'true') && steps.restore-result.outputs.cache-hit != 'true' }}
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.stable-version.outputs.version }}
           PROBE_CRATE: libdd-ddsketch
@@ -247,7 +273,7 @@ jobs:
 
       - name: Run semver checks on changed crates
         id: semver
-        if: ${{ needs.detect-changes.outputs.has_rust_changes == 'true' }}
+        if: ${{ needs.detect-changes.outputs.has_rust_changes == 'true' && steps.restore-result.outputs.cache-hit != 'true' }}
         env:
           # Override rust-toolchain.toml so the tools run on the pinned stable
           # from ci-toolchain.toml, not the workspace MSRV.
@@ -300,65 +326,35 @@ jobs:
           # here.
           printf '%s\n' "$RESULT_JSON" > semver-result.json
 
-          # Baseline identity for the validate job's cache key: cache
-          # entries are immutable, so a retargeted PR's recomputed result
-          # needs a key distinct from the original baseline's.
-          echo "base_sha=$(git rev-parse "origin/${GITHUB_BASE_REF}")" >> "$GITHUB_OUTPUT"
-
-      - name: Persist semver result for title-only revalidation
+      - name: Persist semver result for fast-path events
         if: steps.semver.outcome == 'success'
         uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf # 4.2.2
         with:
           path: semver-result.json
-          key: semver-result-${{ github.event.pull_request.head.sha }}-${{ steps.semver.outputs.base_sha }}
+          key: semver-result-${{ github.event.pull_request.head.sha }}-${{ steps.base.outputs.sha }}
+
+      - name: Emit semver result
+        # Either path leaves semver-result.json in the workspace: written by
+        # the loop, or restored by the fast path.
+        id: result
+        if: ${{ steps.restore-result.outputs.cache-hit == 'true' || steps.semver.outcome == 'success' }}
+        run: |
+          {
+            echo "result_json<<EOF"
+            cat semver-result.json
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
   validate:
     needs: [check-skip, detect-changes, semver-check]
-    if: ${{ always() && needs.check-skip.outputs.skip != 'true' && needs.detect-changes.outputs.has_rust_changes == 'true' && (needs.semver-check.result == 'success' || needs.semver-check.result == 'skipped') }}
+    if: ${{ needs.check-skip.outputs.skip != 'true' && needs.detect-changes.outputs.has_rust_changes == 'true' && needs.semver-check.result == 'success' }}
     runs-on: ubuntu-latest
     steps:
-      - name: Resolve current base tip
-        # The restore key below must match the one the semver-check job saved
-        # under: cache entries are immutable, so a base tip that moved since
-        # the last computed result must be a miss, not a stale hit.
-        id: base
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: echo "sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${{ github.base_ref }}" --jq .sha)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore semver result (title-only revalidation)
-        if: needs.semver-check.result == 'skipped'
-        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # 4.2.2
-        with:
-          path: semver-result.json
-          key: semver-result-${{ github.event.pull_request.head.sha }}-${{ steps.base.outputs.sha }}
-
-      - name: Select semver result
-        env:
-          SEMVER_RESULT_FROM_JOB: ${{ needs.semver-check.outputs.result_json }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$SEMVER_RESULT_FROM_JOB" ]]; then
-            printf '%s\n' "$SEMVER_RESULT_FROM_JOB" > semver-result.json
-          elif [[ -s semver-result.json ]]; then
-            echo "semver-check skipped for this event; validating against the result cached for this head SHA."
-          else
-            echo "::error::No semver result for this head SHA: semver-check was skipped and no cached result exists. Re-run the semver-check workflow from the PR's Actions page, or push a commit."
-            exit 1
-          fi
-          {
-            echo "SEMVER_RESULT_JSON<<EOF"
-            cat semver-result.json
-            # The writers emit a trailing newline; the bare echo keeps the
-            # delimiter on its own line regardless.
-            echo
-            echo "EOF"
-          } >> "$GITHUB_ENV"
-
       - name: Validate PR title against semver changes
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
+          SEMVER_RESULT_JSON: ${{ needs.semver-check.outputs.result_json }}
         run: |
           set -euo pipefail
 
