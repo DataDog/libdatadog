@@ -22,7 +22,7 @@ use crate::span::vec_map::{DedupedVecMap, VecMap};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
 use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 
@@ -95,12 +95,12 @@ fn span_kind_to_meta(kind: SpanKind) -> Option<&'static str> {
 /// Drops entries whose key was already seen, keeping the first occurrence. See
 /// `crate::msgpack_encoder::v04::span_v1::dedup_first_wins` for why this is needed:
 /// two distinct attributes can flatten to the same dotted key.
-fn dedup_first_wins<V>(mut leaves: Vec<(String, V)>) -> Vec<(String, V)> {
+fn dedup_first_wins<K: AsRef<str>, V>(mut leaves: Vec<(K, V)>) -> Vec<(K, V)> {
     let keep: Vec<bool> = {
         let mut seen: HashSet<&str> = HashSet::with_capacity(leaves.len());
         leaves
             .iter()
-            .map(|(k, _)| seen.insert(k.as_str()))
+            .map(|(k, _)| seen.insert(k.as_ref()))
             .collect()
     };
     let mut keep = keep.into_iter();
@@ -113,19 +113,24 @@ fn dedup_first_wins<V>(mut leaves: Vec<(String, V)>) -> Vec<(String, V)> {
 /// as `crate::msgpack_encoder::v04::span_v1::flatten_attr_into`. Unlike the v0.4 downgrade,
 /// JSON logs carry no `meta_struct`: composites under its roots are flattened like any other,
 /// top-level `Bytes` are dropped by the caller and nested ones are dropped here.
-fn flatten_attr_into<T: TraceData>(
+fn flatten_attr_into<'a, T: TraceData>(
     key: &mut String,
-    v: &AttributeValue<T>,
-    meta_out: &mut Vec<(String, String)>,
-    metrics_out: &mut Vec<(String, f64)>,
+    v: &'a AttributeValue<T>,
+    meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
+    metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
 ) {
     match v {
-        AttributeValue::String(s) => meta_out.push((key.clone(), s.borrow().to_owned())),
-        AttributeValue::Bool(b) => {
-            meta_out.push((key.clone(), if *b { "true" } else { "false" }.to_owned()))
+        AttributeValue::String(s) => {
+            meta_out.push((Cow::Owned(key.clone()), Cow::Borrowed(s.borrow())));
         }
-        AttributeValue::Int(i) => metrics_out.push((key.clone(), *i as f64)),
-        AttributeValue::Float(f) => metrics_out.push((key.clone(), *f)),
+        AttributeValue::Bool(b) => {
+            meta_out.push((
+                Cow::Owned(key.clone()),
+                Cow::Borrowed(if *b { "true" } else { "false" }),
+            ));
+        }
+        AttributeValue::Int(i) => metrics_out.push((Cow::Owned(key.clone()), *i as f64)),
+        AttributeValue::Float(f) => metrics_out.push((Cow::Owned(key.clone()), *f)),
         AttributeValue::Bytes(_) => {
             // No JSON log representation, like top-level `Bytes`.
         }
@@ -158,7 +163,7 @@ struct LogMetaV1<'a> {
     kind: Option<&'static str>,
     origin: &'a str,
     sampling_mechanism: Option<u32>,
-    leaves: &'a [(String, String)],
+    leaves: &'a [(Cow<'a, str>, Cow<'a, str>)],
 }
 
 impl Serialize for LogMetaV1<'_> {
@@ -192,7 +197,7 @@ impl Serialize for LogMetaV1<'_> {
             map.serialize_entry("_dd.p.dm", buf.format(-(mechanism as i64)))?;
         }
         for (k, v) in self.leaves {
-            map.serialize_entry(k, v)?;
+            map.serialize_entry(k.as_ref(), v.as_ref())?;
         }
         map.end()
     }
@@ -202,7 +207,7 @@ impl Serialize for LogMetaV1<'_> {
 /// leaves.
 struct LogMetricsV1<'a> {
     priority: Option<i32>,
-    leaves: &'a [(String, f64)],
+    leaves: &'a [(Cow<'a, str>, f64)],
 }
 
 impl Serialize for LogMetricsV1<'_> {
@@ -213,7 +218,7 @@ impl Serialize for LogMetricsV1<'_> {
             map.serialize_entry("_sampling_priority_v1", &(priority as f64))?;
         }
         for (k, v) in self.leaves {
-            map.serialize_entry(k, v)?;
+            map.serialize_entry(k.as_ref(), v)?;
         }
         map.end()
     }
@@ -490,18 +495,37 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                     && !chunk.attrs_dd.iter().any(|(k2, _)| k2 == *k)
             }));
 
-        let mut meta_leaves: Vec<(String, String)> = Vec::new();
-        let mut metrics_leaves: Vec<(String, f64)> = Vec::new();
+        let mut meta_leaves: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
+        let mut metrics_leaves: Vec<(Cow<'_, str>, f64)> = Vec::new();
         let mut key_buf = String::new();
         for (k, v) in merged_attrs {
-            if matches!(v, AttributeValue::Bytes(_)) {
-                // No JSON log representation; dropped (mirrors `meta_struct` never being
-                // emitted for v0.4 — see `super::span::LogSpan`'s doc comment).
-                continue;
+            let key: &str = k.borrow();
+            match v {
+                AttributeValue::String(s) => {
+                    meta_leaves.push((Cow::Borrowed(key), Cow::Borrowed(s.borrow())));
+                }
+                AttributeValue::Bool(b) => {
+                    meta_leaves.push((
+                        Cow::Borrowed(key),
+                        Cow::Borrowed(if *b { "true" } else { "false" }),
+                    ));
+                }
+                AttributeValue::Int(i) => {
+                    metrics_leaves.push((Cow::Borrowed(key), *i as f64));
+                }
+                AttributeValue::Float(f) => {
+                    metrics_leaves.push((Cow::Borrowed(key), *f));
+                }
+                AttributeValue::Bytes(_) => {
+                    // No JSON log representation; dropped (mirrors `meta_struct` never being
+                    // emitted for v0.4 — see `super::span::LogSpan`'s doc comment).
+                }
+                AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
+                    key_buf.clear();
+                    key_buf.push_str(key);
+                    flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
+                }
             }
-            key_buf.clear();
-            key_buf.push_str(k.borrow());
-            flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
         }
         let meta_leaves = dedup_first_wins(meta_leaves);
         let metrics_leaves = dedup_first_wins(metrics_leaves);

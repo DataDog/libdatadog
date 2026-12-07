@@ -153,12 +153,12 @@ fn write_msgpack_map<'a, W: RmpWrite, T: TraceData + 'a>(
 /// (see [`META_SUBTREES`]) are split off first and flattened into the `meta` / `metrics`
 /// leaves. Returns `None` when the split leaves nothing; a map that was empty to begin with is
 /// still encoded.
-fn encode_meta_struct_value<T: TraceData>(
+fn encode_meta_struct_value<'a, T: TraceData>(
     key: &str,
-    value: &AttributeValue<T>,
+    value: &'a AttributeValue<T>,
     key_buf: &mut String,
-    meta_out: &mut Vec<(String, String)>,
-    metrics_out: &mut Vec<(String, f64)>,
+    meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
+    metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
 ) -> Option<Vec<u8>> {
     let mut buf = ByteBuf::new();
     match value {
@@ -308,21 +308,29 @@ fn dedup_first_wins<K: AsRef<str>, V>(mut leaves: Vec<(K, V)>) -> Vec<(K, V)> {
 /// (`String`/`Bool`/`Int`/`Float`) are leaves in their own right and produce a single entry under
 /// `key`. Nested `Bytes` leaves are base64-encoded into `meta`, as the intake flattens them;
 /// callers route top-level `Bytes` to `meta_struct` instead.
-fn flatten_attr_into<T: TraceData>(
+fn flatten_attr_into<'a, T: TraceData>(
     key: &mut String,
-    v: &AttributeValue<T>,
-    meta_out: &mut Vec<(String, String)>,
-    metrics_out: &mut Vec<(String, f64)>,
+    v: &'a AttributeValue<T>,
+    meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
+    metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
 ) {
     match v {
-        AttributeValue::String(s) => meta_out.push((key.clone(), s.borrow().to_owned())),
-        AttributeValue::Bool(b) => {
-            meta_out.push((key.clone(), if *b { "true" } else { "false" }.to_owned()))
+        AttributeValue::String(s) => {
+            meta_out.push((Cow::Owned(key.clone()), Cow::Borrowed(s.borrow())));
         }
-        AttributeValue::Int(i) => metrics_out.push((key.clone(), *i as f64)),
-        AttributeValue::Float(f) => metrics_out.push((key.clone(), *f)),
+        AttributeValue::Bool(b) => {
+            meta_out.push((
+                Cow::Owned(key.clone()),
+                Cow::Borrowed(if *b { "true" } else { "false" }),
+            ));
+        }
+        AttributeValue::Int(i) => metrics_out.push((Cow::Owned(key.clone()), *i as f64)),
+        AttributeValue::Float(f) => metrics_out.push((Cow::Owned(key.clone()), *f)),
         AttributeValue::Bytes(b) => {
-            meta_out.push((key.clone(), BASE64_STANDARD.encode(b.borrow())));
+            meta_out.push((
+                Cow::Owned(key.clone()),
+                Cow::Owned(BASE64_STANDARD.encode(b.borrow())),
+            ));
         }
         AttributeValue::Array(items) => {
             // Reuse `key`'s buffer across siblings instead of allocating a new `String` per
@@ -457,13 +465,28 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
     // attributes — see the mapping table in the module docs. `Bytes` keeps going to
     // `meta_struct` since it has no flattened form, and so do composites under a meta_struct
     // root (see `META_STRUCT_ROOTS`), msgpack-encoded, as the backend reads them from there.
-    let mut meta_leaves: Vec<(String, String)> = Vec::new();
-    let mut metrics_leaves: Vec<(String, f64)> = Vec::new();
+    let mut meta_leaves: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
+    let mut metrics_leaves: Vec<(Cow<'_, str>, f64)> = Vec::new();
     let mut meta_struct: Vec<(&str, Cow<'_, [u8]>)> = Vec::new();
     let mut key_buf = String::new();
     for (k, v) in merged_attrs {
         let key: &str = k.borrow();
         match v {
+            AttributeValue::String(s) => {
+                meta_leaves.push((Cow::Borrowed(key), Cow::Borrowed(s.borrow())));
+            }
+            AttributeValue::Bool(b) => {
+                meta_leaves.push((
+                    Cow::Borrowed(key),
+                    Cow::Borrowed(if *b { "true" } else { "false" }),
+                ));
+            }
+            AttributeValue::Int(i) => {
+                metrics_leaves.push((Cow::Borrowed(key), *i as f64));
+            }
+            AttributeValue::Float(f) => {
+                metrics_leaves.push((Cow::Borrowed(key), *f));
+            }
             AttributeValue::Bytes(b) => meta_struct.push((key, Cow::Borrowed(b.borrow()))),
             AttributeValue::Array(_) | AttributeValue::KeyValueList(_)
                 if is_meta_struct_key(key) =>
@@ -478,7 +501,7 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
                     meta_struct.push((key, Cow::Owned(encoded)));
                 }
             }
-            _ => {
+            AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
                 key_buf.clear();
                 key_buf.push_str(key);
                 flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
