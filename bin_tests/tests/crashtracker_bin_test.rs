@@ -803,16 +803,34 @@ fn test_crash_tracking_sidecar_basic() {
     );
 }
 
-/// Tests that collect_all_threads works with a sidecar (Unix socket) receiver.
-/// This exercises the SO_PEERCRED path in crash_handler.rs that resolves the
-/// receiver PID for PR_SET_PTRACER when receiver.handle.pid is None.
-///
-/// Ignored because it needs an environment that permits ptrace attach. Our CI runners
-/// report `yama ptrace_scope = 2` at the moment.
+/// Exercise thread collection through a Unix socket receiver.
 #[test]
 #[cfg(target_os = "linux")]
 #[cfg_attr(miri, ignore)]
 fn test_crash_tracking_sidecar_multi_thread_collection() {
+    assert_sidecar_multi_thread_collection("receiver_symbols", false, false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_sidecar_multi_thread_without_primary_stack() {
+    assert_sidecar_multi_thread_collection("disabled", true, false);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_sidecar_multi_thread_restricted_symbols() {
+    assert_sidecar_multi_thread_collection("receiver_symbols", true, true);
+}
+
+#[cfg(target_os = "linux")]
+fn assert_sidecar_multi_thread_collection(
+    stacktrace_collection: &str,
+    restricted: bool,
+    unwind_from_ucontext: bool,
+) {
     const RECEIVER_TIMEOUT_MS: &str = "15000";
     const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
@@ -831,7 +849,11 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
     let socket_path_str = socket_path.to_str().unwrap();
 
     // Spawn the sidecar receiver listening on the Unix socket
-    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
+    let mut receiver = process::Command::new(&artifacts_map[&socket_receiver]);
+    if restricted {
+        receiver.env("DD_TEST_RESTRICTED_RECEIVER", "1");
+    }
+    let mut receiver_proc = receiver
         .arg(socket_path_str)
         .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
         .spawn()
@@ -851,7 +873,11 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
         .arg(CrashType::NullDeref.as_str())
         .env("DD_TEST_UNIX_SOCKET_PATH", socket_path_str)
         .env("DD_TEST_RECEIVER_PID", receiver_proc.id().to_string())
+        .env("DD_TEST_STACKTRACE_COLLECTION", stacktrace_collection)
         .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS);
+    if unwind_from_ucontext {
+        cmd.env("DD_TEST_UNWIND_FROM_UCONTEXT", "1");
+    }
 
     let mut child = cmd.spawn().unwrap();
     let exit_status = child.wait().unwrap();
@@ -887,6 +913,31 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
         serde_json::to_string_pretty(&crash_payload).unwrap_or_default()
     );
 
+    let crashed = all_threads
+        .first()
+        .filter(|thread| thread["crashed"] == true)
+        .expect("first thread should be the crashing thread");
+    let primary_frames = crash_payload["error"]["stack"]["frames"]
+        .as_array()
+        .expect("missing primary frames");
+    let crashed_frames = crashed["stack"]["frames"]
+        .as_array()
+        .expect("missing crashing thread frames");
+    if stacktrace_collection == "disabled" {
+        assert!(primary_frames.is_empty());
+        assert!(!crashed_frames.is_empty());
+    } else {
+        assert!(!primary_frames.is_empty());
+        assert_eq!(crashed_frames, primary_frames);
+        assert!(
+            crashed_frames.iter().any(|frame| frame["function"]
+                .as_str()
+                .is_some_and(|name| name.contains("cause_segfault"))),
+            "missing symbol for the crash site: {crashed_frames:?}"
+        );
+    }
+    assert_eq!(crashed["stack"]["incomplete"], true);
+
     let thread_names: Vec<&str> = all_threads
         .iter()
         .map(|t| t["name"].as_str().unwrap_or("<none>"))
@@ -899,7 +950,7 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
         );
     }
 
-    // Verify worker threads have non-empty stacks (proving SO_PEERCRED + PR_SET_PTRACER works)
+    // The collector unwinds the background threads for both socket receiver modes.
     for expected in ["ct_worker_0", "ct_worker_1"] {
         let worker = all_threads
             .iter()
@@ -920,8 +971,7 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
 
         assert!(
             !frames.is_empty(),
-            "{expected} should have non-empty stack frames (sidecar ptrace via SO_PEERCRED); \
-             got empty stack. This indicates PR_SET_PTRACER was not called correctly."
+            "{expected} should have a non-empty stack"
         );
 
         let worker_fn = if expected == "ct_worker_0" {
@@ -2290,6 +2340,7 @@ fn crash_tracking_empty_endpoint() {
 #[cfg(unix)]
 fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     use libdd_crashtracker::ErrorKind;
+    use std::os::fd::AsRawFd;
     use std::time::{Duration, Instant};
 
     let receiver = artifacts::crashtracker_receiver(BuildProfile::Debug);
@@ -2332,8 +2383,13 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         .set_nonblocking(true)
         .context("setting socket nonblocking")?;
 
+    let (stdin_reader, stdin_writer) = std::io::pipe()?;
+    let stdin_fd = stdin_reader.as_raw_fd();
+    let stdin_flags = unsafe { libc::fcntl(stdin_fd, libc::F_GETFL) };
+    assert_ne!(stdin_flags, -1);
+    assert_eq!(stdin_flags & libc::O_NONBLOCK, 0);
     let mut child = process::Command::new(&artifacts[&receiver])
-        .stdin(process::Stdio::piped())
+        .stdin(process::Stdio::from(stdin_reader.try_clone()?))
         .stdout(process::Stdio::null())
         .stderr(process::Stdio::null())
         .env(
@@ -2344,7 +2400,7 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         .spawn()
         .context("spawning receiver")?;
 
-    let mut stdin = std::io::BufWriter::new(child.stdin.take().context("child stdin missing")?);
+    let mut stdin = std::io::BufWriter::new(stdin_writer);
 
     // Two stack frames to include in the partial trace.
     let frame0 = StackFrame {
@@ -2390,7 +2446,7 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     // The accept loop below runs while the receiver is waiting.
 
     // The receiver times out ~500ms after the first line arrives, then uploads what it has.
-    let mut found_incomplete_report = false;
+    let mut report_stdin_flags = None;
     let mut found_timeout_log = false;
     let mut found_crash_frame = false;
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -2405,7 +2461,6 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
                     .set_nonblocking(false)
                     .context("making accepted stream blocking")?;
                 let body = read_http_request_body(&mut stream);
-                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
                 if body.contains("receiver_issue:timeout") {
                     found_timeout_log = true;
                 }
@@ -2415,9 +2470,10 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
                 // The crash report telemetry carries is_crash:true; incomplete:true
                 // indicates the report was cut short by the timeout.
                 if body.contains("is_crash:true") && body.contains("incomplete:true") {
-                    found_incomplete_report = true;
+                    report_stdin_flags = Some(unsafe { libc::fcntl(stdin_fd, libc::F_GETFL) });
                 }
-                if found_incomplete_report && found_timeout_log && found_crash_frame {
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                if report_stdin_flags.is_some() && found_timeout_log && found_crash_frame {
                     break;
                 }
             }
@@ -2435,9 +2491,14 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         "receiver should exit cleanly after timeout; got: {status:?}"
     );
     assert!(
-        found_incomplete_report,
+        report_stdin_flags.is_some(),
         "receiver should upload a partial crash report (incomplete=true) on timeout, \
          not silently drop everything it has collected"
+    );
+    assert_eq!(
+        report_stdin_flags,
+        Some(stdin_flags),
+        "stdin flags should be restored before the receiver uploads its report"
     );
     assert!(
         found_crash_frame,
@@ -3262,6 +3323,7 @@ fn test_crash_tracking_sidecar_otel_thread_ctx() {
     let crash_payload =
         bin_tests::validation::read_and_parse_crash_payload(&fixtures.crash_profile_path).unwrap();
 
+    assert_eq!(crash_payload["incomplete"], false);
     let contexts = crash_payload["experimental"]["otel_thread_contexts"]
         .as_array()
         .expect("experimental.otel_thread_contexts should be an array");

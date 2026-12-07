@@ -5,6 +5,8 @@
 use crate::StacktraceCollection;
 #[cfg(target_os = "linux")]
 use crate::ptrace_collector::{crash_site_registers, parse_hex_address};
+#[cfg(target_os = "linux")]
+use crate::shared::{CRASHING_THREAD_STACK_SUFFIX, CrashingThreadStackUpdate};
 use crate::{
     CrashtrackerConfiguration, StackTrace,
     crash_info::{
@@ -85,6 +87,8 @@ pub(crate) enum StdinState {
     AdditionalTags,
     Config,
     Counters,
+    #[cfg(target_os = "linux")]
+    CrashingThreadStack,
     Done,
     File(String, Vec<String>),
     Kind,
@@ -165,7 +169,8 @@ fn process_line(
             // threads it did deliver. Untrusted like every other line here: a malformed entry
             // ends the report rather than being guessed at.
             let mut thread: crate::crash_info::ThreadData = serde_json::from_str(line)?;
-            if thread.crashed {
+            // An empty crashing stack can use the final primary stack after the stream ends.
+            if thread.crashed && !thread.stack.frames.is_empty() {
                 recover_received_stack(builder, config.as_ref(), &mut thread.stack);
             }
             builder.with_thread(thread)?;
@@ -180,6 +185,30 @@ fn process_line(
             recover_received_stack(builder, config.as_ref(), &mut stacktrace);
             builder.with_stack(stacktrace)?;
             StdinState::WholeStackTrace
+        }
+
+        #[cfg(target_os = "linux")]
+        StdinState::CrashingThreadStack if line.starts_with(DD_CRASHTRACK_END_WHOLE_STACKTRACE) => {
+            StdinState::Waiting
+        }
+        #[cfg(target_os = "linux")]
+        StdinState::CrashingThreadStack => {
+            if config
+                .as_ref()
+                .is_some_and(|config| config.resolve_frames() == StacktraceCollection::Disabled)
+                && let Some(thread) = builder
+                    .error
+                    .threads
+                    .as_mut()
+                    .and_then(|threads| threads.first_mut())
+                && thread.crashed
+                && thread.stack.frames.is_empty()
+            {
+                let update: CrashingThreadStackUpdate = serde_json::from_str(line)?;
+                thread.stack = update.crashing_thread_stack;
+                thread.stack.incomplete = true;
+            }
+            StdinState::CrashingThreadStack
         }
 
         StdinState::Done => {
@@ -374,6 +403,13 @@ fn process_line(
         }
         StdinState::Waiting if line.starts_with(DD_CRASHTRACK_BEGIN_UCONTEXT) => {
             StdinState::Ucontext
+        }
+        #[cfg(target_os = "linux")]
+        StdinState::Waiting
+            if line.strip_prefix(DD_CRASHTRACK_BEGIN_WHOLE_STACKTRACE)
+                == Some(CRASHING_THREAD_STACK_SUFFIX) =>
+        {
+            StdinState::CrashingThreadStack
         }
         StdinState::Waiting if line.starts_with(DD_CRASHTRACK_BEGIN_WHOLE_STACKTRACE) => {
             StdinState::WholeStackTrace
@@ -609,7 +645,10 @@ pub(crate) async fn receive_report_from_stream(
 
     attach_additional_files(&mut builder, &config, access, &debug_logger)?;
 
-    // Collect threads within the remaining timeout and keep any results gathered before it ends.
+    #[cfg(target_os = "linux")]
+    recover_skipped_crashing_stack(&mut builder);
+
+    // Keep any thread contexts gathered before the collection times out.
     // Skip this for restricted reports: libunwind opens mapped ELF/debug files without our path
     // checks, and a worker can replace those paths with aliases to host-held descriptors. The
     // crashing thread's stack supplied by the worker is retained.
@@ -887,6 +926,26 @@ fn decode_hex_otel_record(tid: i32, hex: &str) -> Option<crate::crash_info::Otel
     crate::otel_tls_reader::decode_record(tid, &buf[..byte_len])
 }
 
+/// A socket collector can send a symbolized primary stack after its thread records.
+#[cfg(target_os = "linux")]
+fn recover_skipped_crashing_stack(builder: &mut CrashInfoBuilder) {
+    if let Some(primary) = builder
+        .error
+        .stack
+        .as_ref()
+        .filter(|stack| !stack.frames.is_empty())
+        && let Some(crashed) = builder
+            .error
+            .threads
+            .as_mut()
+            .and_then(|threads| threads.iter_mut().find(|thread| thread.crashed))
+        && crashed.stack.frames.is_empty()
+    {
+        crashed.stack.clone_from(primary);
+        crashed.stack.incomplete = true;
+    }
+}
+
 /// Recover callers before a collector-emitted stack replaces the one that has them.
 #[cfg(target_os = "linux")]
 fn recover_received_stack(
@@ -897,14 +956,6 @@ fn recover_received_stack(
     let Some(collector) = builder.error.stack.as_ref() else {
         return;
     };
-    // When the received thread stack is empty (e.g. the collector skipped
-    // ptracing the crashing thread), use the collector's local backtrace
-    // as a fallback regardless of unwind_from_ucontext.
-    if stack.frames.is_empty() && !collector.frames.is_empty() {
-        stack.clone_from(collector);
-        stack.incomplete = true;
-        return;
-    }
     // When unwind_from_ucontext is on and the saved context is available,
     // append deeper caller frames from the collector's local unwind if the
     // remote unwind stopped short.
@@ -1171,7 +1222,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     #[cfg(target_os = "linux")]
-    fn empty_collector_emitted_crashing_stack_retains_collector_callers() {
+    fn empty_collector_emitted_crashing_stack_uses_final_primary() {
         let config = CrashtrackerConfiguration::builder()
             .collect_all_threads(true)
             .resolve_frames(StacktraceCollection::EnabledWithSymbolsInReceiver)
@@ -1179,13 +1230,15 @@ mod tests {
             .build()
             .unwrap();
         let collector = stack_from_addresses(&["0x1000", "0x2000"], false);
+        let mut symbolized = collector.clone();
+        symbolized.frames[0].function = Some("crash".to_string());
         let crashed = ThreadData {
             crashed: true,
             name: "main".to_string(),
             stack: StackTrace::new_incomplete(),
             state: None,
         };
-        let (builder, _) = parse_test_lines(&[
+        let initial = [
             DD_CRASHTRACK_BEGIN_CONFIG,
             &serde_json::to_string(&config).unwrap(),
             DD_CRASHTRACK_END_CONFIG,
@@ -1198,13 +1251,101 @@ mod tests {
             DD_CRASHTRACK_BEGIN_THREADS,
             &serde_json::to_string(&crashed).unwrap(),
             DD_CRASHTRACK_END_THREADS,
-        ])
-        .unwrap();
+        ];
 
-        assert_eq!(builder.error.stack, Some(collector.clone()));
-        let mut expected = collector;
-        expected.incomplete = true;
-        assert_eq!(builder.error.threads.unwrap()[0].stack, expected);
+        let update = [
+            DD_CRASHTRACK_BEGIN_WHOLE_STACKTRACE,
+            &serde_json::to_string(&symbolized).unwrap(),
+            DD_CRASHTRACK_END_WHOLE_STACKTRACE,
+        ];
+        for (primary, update) in [
+            (&collector, [].as_slice()),
+            (&symbolized, update.as_slice()),
+        ] {
+            let mut lines = initial.to_vec();
+            lines.extend_from_slice(update);
+            let (mut builder, _) = parse_test_lines(&lines).unwrap();
+            recover_skipped_crashing_stack(&mut builder);
+
+            assert_eq!(builder.error.stack.as_ref(), Some(primary));
+            let mut expected = primary.clone();
+            expected.incomplete = true;
+            assert_eq!(builder.error.threads.unwrap()[0].stack, expected);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
+    #[test]
+    fn disabled_crashing_thread_stack_fills_the_early_record() {
+        let config = CrashtrackerConfiguration::builder()
+            .collect_all_threads(true)
+            .resolve_frames(StacktraceCollection::Disabled)
+            .build()
+            .unwrap();
+        let crashed = ThreadData {
+            crashed: true,
+            name: "main".to_string(),
+            stack: StackTrace::new_incomplete(),
+            state: None,
+        };
+        let config_lines = [
+            DD_CRASHTRACK_BEGIN_CONFIG,
+            &serde_json::to_string(&config).unwrap(),
+            DD_CRASHTRACK_END_CONFIG,
+        ];
+        let crashed_lines = [
+            DD_CRASHTRACK_BEGIN_THREADS,
+            &serde_json::to_string(&crashed).unwrap(),
+            DD_CRASHTRACK_END_THREADS,
+        ];
+        let (partial, _) = parse_test_lines(&[config_lines, crashed_lines].concat()).unwrap();
+        assert_eq!(
+            partial.error.threads.as_deref(),
+            Some(core::slice::from_ref(&crashed))
+        );
+
+        let worker = ThreadData {
+            crashed: false,
+            name: "worker".to_string(),
+            stack: stack_from_addresses(&["0x3000"], false),
+            state: None,
+        };
+        let update = CrashingThreadStackUpdate {
+            primary: StackTrace::missing(),
+            crashing_thread_stack: stack_from_addresses(&["0x1000", "0x2000"], true),
+        };
+        let update_json = serde_json::to_string(&update).unwrap();
+        assert_eq!(
+            serde_json::from_str::<StackTrace>(&update_json).unwrap(),
+            update.primary
+        );
+
+        let worker_json = serde_json::to_string(&worker).unwrap();
+        let marker =
+            format!("{DD_CRASHTRACK_BEGIN_WHOLE_STACKTRACE}{CRASHING_THREAD_STACK_SUFFIX}");
+        let worker_lines = [
+            DD_CRASHTRACK_BEGIN_THREADS,
+            worker_json.as_str(),
+            DD_CRASHTRACK_END_THREADS,
+        ];
+        let update_lines = [
+            marker.as_str(),
+            update_json.as_str(),
+            DD_CRASHTRACK_END_WHOLE_STACKTRACE,
+        ];
+        let lines = [config_lines, crashed_lines, worker_lines, update_lines].concat();
+        let (complete, _) = parse_test_lines(&lines).unwrap();
+        assert!(complete.error.stack.is_none());
+        let expected = ThreadData {
+            stack: update.crashing_thread_stack,
+            ..crashed.clone()
+        };
+        assert_eq!(complete.error.threads.unwrap(), [expected, worker.clone()]);
+
+        let lines = [config_lines, worker_lines, crashed_lines, update_lines].concat();
+        let (out_of_order, _) = parse_test_lines(&lines).unwrap();
+        assert_eq!(out_of_order.error.threads.unwrap(), [worker, crashed]);
     }
 
     fn stack_with_frames(ip: &str, function: Option<&str>) -> StackTrace {

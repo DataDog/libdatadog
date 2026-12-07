@@ -178,11 +178,16 @@ pub fn receiver_entry_point_stdin() -> anyhow::Result<()> {
     {
         let result = rt.block_on(async {
             let pollable = PollableStdin::new();
-            let (mut pollable, stream) = pollable.into_reader()?;
-            let result =
-                receiver_entry_point(receiver_timeout(), stream, ReceiverFileAccess::Trusted).await;
+            let (mut pollable, mut stream) = pollable.into_reader()?;
+            let report =
+                receive_and_resolve(receiver_timeout(), &mut stream, ReceiverFileAccess::Trusted)
+                    .await;
+            drop(stream);
             pollable.restore();
-            result
+            if let Some((config, mut crash_info)) = report? {
+                return upload_report(&config, &mut crash_info).await;
+            }
+            Ok(())
         });
         result?;
     }
