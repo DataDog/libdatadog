@@ -25,6 +25,8 @@ pub enum FieldType {
     LOCAL,
 }
 
+libdd_common_ffi::impl_c_enum_conversions!(FieldType: STATIC, ARG, LOCAL);
+
 #[repr(C)]
 pub struct CaptureValue<'a> {
     pub r#type: CharSlice<'a>,
@@ -338,14 +340,19 @@ pub extern "C" fn ddog_snapshot_add_capture_fields<'a, 'b: 'a, 'c: 'a>(
         .insert(name.to_utf8_lossy(), value.into());
 }
 
+/// Adds a field to the snapshot capture, in the category selected by `r#type` (a `FieldType`
+/// discriminant; an unknown value is ignored and the field is dropped).
 #[unsafe(no_mangle)]
 #[allow(improper_ctypes_definitions)] // Vec has a fixed size, and we care only about that here
 pub extern "C" fn ddog_snapshot_add_field<'a, 'b: 'a, 'c: 'a>(
     capture: &mut DebuggerCapture<'a>,
-    r#type: FieldType,
+    r#type: u32,
     name: CharSlice<'b>,
     value: CaptureValue<'c>,
 ) {
+    let Ok(r#type) = FieldType::try_from(r#type) else {
+        return;
+    };
     let fields = match r#type {
         FieldType::STATIC => &mut capture.0.static_fields,
         FieldType::ARG => &mut capture.0.arguments,

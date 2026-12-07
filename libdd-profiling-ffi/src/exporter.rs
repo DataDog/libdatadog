@@ -18,12 +18,116 @@ use std::str::FromStr;
 
 type TokioCancellationToken = tokio_util::sync::CancellationToken;
 
-#[allow(dead_code)]
+/// Fieldless tag for `ProfilingEndpoint`, exported for the generated C
+/// header so callers can name the discriminants. It never crosses the FFI as a
+/// Rust value: the wire representation is a raw `u32`, validated with the
+/// generated conversions before the payload is read.
 #[repr(C)]
-pub enum ProfilingEndpoint<'a> {
-    Agent(CharSlice<'a>, u64, bool),
-    Agentless(CharSlice<'a>, CharSlice<'a>, u64, bool),
-    File(CharSlice<'a>),
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum EndpointTag {
+    Agent,
+    Agentless,
+    File,
+}
+
+libdd_common_ffi::impl_c_enum_conversions!(EndpointTag: Agent, Agentless, File);
+
+/// Payload of a `ProfilingEndpoint` with the agent-based configuration.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EndpointAgentBody<'a> {
+    pub base_url: CharSlice<'a>,
+    pub timeout_ms: u64,
+    pub use_system_resolver: bool,
+}
+
+/// Payload of a `ProfilingEndpoint` with the agentless (direct intake)
+/// configuration.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EndpointAgentlessBody<'a> {
+    pub site: CharSlice<'a>,
+    pub api_key: CharSlice<'a>,
+    pub timeout_ms: u64,
+    pub use_system_resolver: bool,
+}
+
+/// Payload of a `ProfilingEndpoint` writing to a local file.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct EndpointFileBody<'a> {
+    pub filename: CharSlice<'a>,
+}
+
+/// Untagged payload of a `ProfilingEndpoint`; only the arm selected by the
+/// validated tag may be read.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union EndpointBody<'a> {
+    pub agent: EndpointAgentBody<'a>,
+    pub agentless: EndpointAgentlessBody<'a>,
+    pub file: EndpointFileBody<'a>,
+}
+
+/// C-ABI representation of an exporter endpoint, received by value.
+///
+/// The tag is a raw `u32` rather than the `EndpointTag` enum because a C
+/// caller can pass any discriminant, and an out-of-range discriminant
+/// materialized as a Rust enum is undefined behavior. The tag is validated
+/// before the payload is read.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProfilingEndpoint<'a> {
+    /// Raw `EndpointTag` discriminant.
+    pub tag: u32,
+    /// Only the arm selected by `tag` is valid, once the tag is validated.
+    pub payload: EndpointBody<'a>,
+}
+
+impl<'a> ProfilingEndpoint<'a> {
+    #[must_use]
+    fn agent(base_url: CharSlice<'a>, timeout_ms: u64, use_system_resolver: bool) -> Self {
+        Self {
+            tag: u32::from(EndpointTag::Agent),
+            payload: EndpointBody {
+                agent: EndpointAgentBody {
+                    base_url,
+                    timeout_ms,
+                    use_system_resolver,
+                },
+            },
+        }
+    }
+
+    #[must_use]
+    fn agentless(
+        site: CharSlice<'a>,
+        api_key: CharSlice<'a>,
+        timeout_ms: u64,
+        use_system_resolver: bool,
+    ) -> Self {
+        Self {
+            tag: u32::from(EndpointTag::Agentless),
+            payload: EndpointBody {
+                agentless: EndpointAgentlessBody {
+                    site,
+                    api_key,
+                    timeout_ms,
+                    use_system_resolver,
+                },
+            },
+        }
+    }
+
+    #[must_use]
+    fn file(filename: CharSlice<'a>) -> Self {
+        Self {
+            tag: u32::from(EndpointTag::File),
+            payload: EndpointBody {
+                file: EndpointFileBody { filename },
+            },
+        }
+    }
 }
 
 #[allow(dead_code)]
@@ -65,7 +169,7 @@ pub extern "C" fn ddog_prof_Endpoint_agent(
     timeout_ms: u64,
     use_system_resolver: bool,
 ) -> ProfilingEndpoint {
-    ProfilingEndpoint::Agent(base_url, timeout_ms, use_system_resolver)
+    ProfilingEndpoint::agent(base_url, timeout_ms, use_system_resolver)
 }
 
 /// Creates an endpoint that uses the Datadog intake directly aka agentless.
@@ -82,7 +186,7 @@ pub extern "C" fn ddog_prof_Endpoint_agentless<'a>(
     timeout_ms: u64,
     use_system_resolver: bool,
 ) -> ProfilingEndpoint<'a> {
-    ProfilingEndpoint::Agentless(site, api_key, timeout_ms, use_system_resolver)
+    ProfilingEndpoint::agentless(site, api_key, timeout_ms, use_system_resolver)
 }
 
 /// Creates an endpoint that writes to a file.
@@ -92,7 +196,7 @@ pub extern "C" fn ddog_prof_Endpoint_agentless<'a>(
 /// * `filename` - Path to the output file "/tmp/file.txt".
 #[unsafe(export_name = "ddog_Endpoint_file")]
 pub extern "C" fn endpoint_file(filename: CharSlice) -> ProfilingEndpoint {
-    ProfilingEndpoint::File(filename)
+    ProfilingEndpoint::file(filename)
 }
 unsafe fn try_to_url(slice: CharSlice) -> anyhow::Result<hyper::Uri> {
     let str: &str = slice.try_to_utf8()?;
@@ -112,17 +216,30 @@ unsafe fn try_to_url(slice: CharSlice) -> anyhow::Result<hyper::Uri> {
 pub unsafe fn try_to_endpoint(
     endpoint: ProfilingEndpoint,
 ) -> anyhow::Result<libdd_common::Endpoint> {
+    // SAFETY: the tag is validated before the payload is read, so only the
+    // union arm selected by the tag is materialized.
     unsafe {
         // convert to utf8 losslessly -- URLs and API keys should all be ASCII, so
         // a failed result is likely to be an error.
-        match endpoint {
-            ProfilingEndpoint::Agent(url, timeout_ms, use_system_resolver) => {
-                let base_url = try_to_url(url)?;
+        match EndpointTag::try_from(endpoint.tag) {
+            Ok(EndpointTag::Agent) => {
+                let EndpointAgentBody {
+                    base_url,
+                    timeout_ms,
+                    use_system_resolver,
+                } = endpoint.payload.agent;
+                let base_url = try_to_url(base_url)?;
                 Ok(exporter::config::agent(base_url)?
                     .with_timeout(timeout_ms)
                     .with_system_resolver(use_system_resolver))
             }
-            ProfilingEndpoint::Agentless(site, api_key, timeout_ms, use_system_resolver) => {
+            Ok(EndpointTag::Agentless) => {
+                let EndpointAgentlessBody {
+                    site,
+                    api_key,
+                    timeout_ms,
+                    use_system_resolver,
+                } = endpoint.payload.agentless;
                 let site_str = site.try_to_utf8()?;
                 let api_key_str = api_key.try_to_utf8()?;
                 Ok(exporter::config::agentless(
@@ -132,10 +249,14 @@ pub unsafe fn try_to_endpoint(
                 .with_timeout(timeout_ms)
                 .with_system_resolver(use_system_resolver))
             }
-            ProfilingEndpoint::File(filename) => {
+            Ok(EndpointTag::File) => {
+                let EndpointFileBody { filename } = endpoint.payload.file;
                 let filename = filename.try_to_utf8()?;
                 exporter::config::file(filename)
             }
+            Err(raw) => Err(anyhow::anyhow!(
+                "invalid ProfilingEndpoint discriminant: {raw}"
+            )),
         }
     }
 }
@@ -603,6 +724,31 @@ mod tests {
         .unwrap();
 
         unsafe { ddog_prof_Exporter_drop(&mut exporter) }
+    }
+
+    #[test]
+    // This test invokes an external function SecTrustSettingsCopyCertificates
+    // which Miri cannot evaluate.
+    #[cfg_attr(miri, ignore)]
+    fn exporter_new_rejects_invalid_endpoint_tag() {
+        let mut endpoint = ddog_prof_Endpoint_agent(endpoint(), 0, false);
+        endpoint.tag = u32::MAX;
+
+        let result = unsafe {
+            ddog_prof_Exporter_new(
+                profiling_library_name(),
+                profiling_library_version(),
+                family(),
+                None,
+                endpoint,
+            )
+        };
+
+        let error = result.unwrap_err().to_string();
+        assert!(
+            error.contains("invalid ProfilingEndpoint discriminant"),
+            "{error}"
+        );
     }
 
     #[test]

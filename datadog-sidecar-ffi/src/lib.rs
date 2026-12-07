@@ -979,6 +979,8 @@ pub enum EvpTransportMode {
     PreferLocalThenDirect,
 }
 
+libdd_common_ffi::impl_c_enum_conversions!(EvpTransportMode: AgentOnly, PreferLocalThenDirect);
+
 /// Logical tracer identity attached to EVP requests.
 ///
 /// Both fields must be non-empty, valid HTTP header values no longer than 256
@@ -1007,12 +1009,17 @@ pub struct EvpProducerIdentity<'a> {
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ddog_sidecar_session_set_evp_transport(
     transport: &mut Box<SidecarTransport>,
-    mode: EvpTransportMode,
+    mode: u32,
     agent_endpoint: &Endpoint,
     direct_endpoint: *const Endpoint,
     intake_subdomain: CharSlice<'_>,
     producer: &EvpProducerIdentity<'_>,
 ) -> MaybeError {
+    let Ok(mode) = EvpTransportMode::try_from(mode) else {
+        return MaybeError::Some(ffi::Error::from(format!(
+            "invalid EvpTransportMode discriminant: {mode}"
+        )));
+    };
     let mode = match mode {
         EvpTransportMode::AgentOnly => SidecarEvpTransportMode::AgentOnly,
         EvpTransportMode::PreferLocalThenDirect => SidecarEvpTransportMode::PreferLocalThenDirect,

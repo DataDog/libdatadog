@@ -24,6 +24,8 @@ pub enum Utf8Option {
     Validate,
 }
 
+libdd_common_ffi::impl_c_enum_conversions!(Utf8Option: Assume, ConvertLossy, Validate);
+
 #[allow(dead_code)]
 #[derive(thiserror::Error, Debug)]
 pub enum Utf8ConversionError {

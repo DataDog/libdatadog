@@ -6,3 +6,5 @@ pub enum DemangleOptions {
     Complete,
     NameOnly,
 }
+
+libdd_common_ffi::impl_c_enum_conversions!(DemangleOptions: Complete, NameOnly);

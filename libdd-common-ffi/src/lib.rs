@@ -18,6 +18,7 @@ pub use slice::{CharSlice, Slice};
 pub use vec::Vec;
 
 pub mod array_queue;
+pub mod c_enum;
 pub mod endpoint;
 mod error;
 pub mod handle;
