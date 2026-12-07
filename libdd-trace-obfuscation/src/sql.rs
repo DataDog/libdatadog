@@ -2439,16 +2439,14 @@ mod tests {
         let mut sql = "SELECT $func$".repeat(NESTING);
         sql.push_str(secret);
         sql.push_str(&"$func$".repeat(NESTING));
-        for (column, &(obfuscation_mode, dollar_quoted_func)) in
-            GO_DOLLAR_PARITY_CONFIGS.iter().enumerate()
-        {
+        for &(_, obfuscation_mode, dollar_quoted_func) in &GO_DOLLAR_PARITY_CONFIGS {
             let config = SqlConfig {
                 dollar_quoted_func,
                 obfuscation_mode,
                 ..Default::default()
             };
             let got = obfuscate_sql(&sql, &config, DbmsKind::Postgresql);
-            if column != NORMALIZE_ONLY && column != NORMALIZE_ONLY_DQF {
+            if obfuscation_mode != SqlObfuscationMode::NormalizeOnly {
                 assert!(
                     !got.as_ref().is_ok_and(|got| got.contains(secret)),
                     "{obfuscation_mode:?} dollar_quoted_func={dollar_quoted_func}: the nested \
@@ -2474,16 +2472,14 @@ mod tests {
             let _ = write!(sql, "$t{i}$");
         }
         sql.push_str("$func$");
-        for (column, &(obfuscation_mode, dollar_quoted_func)) in
-            GO_DOLLAR_PARITY_CONFIGS.iter().enumerate()
-        {
+        for &(_, obfuscation_mode, dollar_quoted_func) in &GO_DOLLAR_PARITY_CONFIGS {
             let config = SqlConfig {
                 dollar_quoted_func,
                 obfuscation_mode,
                 ..Default::default()
             };
             let got = obfuscate_sql(&sql, &config, DbmsKind::Postgresql);
-            if column != NORMALIZE_ONLY && column != NORMALIZE_ONLY_DQF {
+            if obfuscation_mode != SqlObfuscationMode::NormalizeOnly {
                 assert!(
                     !got.as_ref().is_ok_and(|got| got.contains(secret)),
                     "{obfuscation_mode:?} dollar_quoted_func={dollar_quoted_func}: the nested \
@@ -2493,185 +2489,69 @@ mod tests {
         }
     }
 
-    // Columns of `GO_DOLLAR_PARITY`, in the order of `GO_DOLLAR_PARITY_CONFIGS`.
-    const DEFAULT: usize = 0;
-    const DEFAULT_DQF: usize = 1;
-    const OBFUSCATE_ONLY: usize = 2;
-    const OBFUSCATE_AND_NORMALIZE: usize = 3;
-    const NORMALIZE_ONLY: usize = 4;
-    const OBFUSCATE_ONLY_DQF: usize = 5;
-    const OBFUSCATE_AND_NORMALIZE_DQF: usize = 6;
-    const NORMALIZE_ONLY_DQF: usize = 7;
+    // Keys of each `go` object in `sql_dollar_quote_go_parity.jsonl`.
+    const DEFAULT: &str = "default";
+    const DEFAULT_DQF: &str = "default_dqf";
+    const OBFUSCATE_ONLY: &str = "obfuscate_only";
+    const OBFUSCATE_AND_NORMALIZE: &str = "obfuscate_and_normalize";
+    const NORMALIZE_ONLY: &str = "normalize_only";
+    const OBFUSCATE_ONLY_DQF: &str = "obfuscate_only_dqf";
+    const OBFUSCATE_AND_NORMALIZE_DQF: &str = "obfuscate_and_normalize_dqf";
+    const NORMALIZE_ONLY_DQF: &str = "normalize_only_dqf";
 
-    /// `(obfuscation_mode, dollar_quoted_func)` for each column of `GO_DOLLAR_PARITY`.
+    /// `(key, obfuscation_mode, dollar_quoted_func)` for each configuration Go was run with.
     #[allow(deprecated)]
-    const GO_DOLLAR_PARITY_CONFIGS: [(SqlObfuscationMode, bool); 8] = [
-        (SqlObfuscationMode::Unspecified, false),
-        (SqlObfuscationMode::Unspecified, true),
-        (SqlObfuscationMode::ObfuscateOnly, false),
-        (SqlObfuscationMode::ObfuscateAndNormalize, false),
-        (SqlObfuscationMode::NormalizeOnly, false),
-        (SqlObfuscationMode::ObfuscateOnly, true),
-        (SqlObfuscationMode::ObfuscateAndNormalize, true),
-        (SqlObfuscationMode::NormalizeOnly, true),
+    const GO_DOLLAR_PARITY_CONFIGS: [(&str, SqlObfuscationMode, bool); 8] = [
+        (DEFAULT, SqlObfuscationMode::Unspecified, false),
+        (DEFAULT_DQF, SqlObfuscationMode::Unspecified, true),
+        (OBFUSCATE_ONLY, SqlObfuscationMode::ObfuscateOnly, false),
+        (
+            OBFUSCATE_AND_NORMALIZE,
+            SqlObfuscationMode::ObfuscateAndNormalize,
+            false,
+        ),
+        (NORMALIZE_ONLY, SqlObfuscationMode::NormalizeOnly, false),
+        (OBFUSCATE_ONLY_DQF, SqlObfuscationMode::ObfuscateOnly, true),
+        (
+            OBFUSCATE_AND_NORMALIZE_DQF,
+            SqlObfuscationMode::ObfuscateAndNormalize,
+            true,
+        ),
+        (NORMALIZE_ONLY_DQF, SqlObfuscationMode::NormalizeOnly, true),
     ];
 
-    /// An error, which the trace-agent reports as `Non-parsable SQL query`.
-    const ERR: Option<&str> = None;
     const Q: Option<&str> = Some("SELECT ?");
-    use DbmsKind::{Generic as Gen, Mssql as Ms, Postgresql as Pg};
+    use DbmsKind::{Mssql as Ms, Postgresql as Pg};
+
+    /// A line of `sql_dollar_quote_go_parity.jsonl`.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GoDollarParityCase {
+        dbms: DbmsKind,
+        input: String,
+        /// What Go returns for each key of `GO_DOLLAR_PARITY_CONFIGS`. `null` is an error, which
+        /// the trace-agent reports as `Non-parsable SQL query`.
+        go: std::collections::HashMap<String, Option<String>>,
+    }
 
     /// What the Agent's Go obfuscator (`pkg/obfuscate` on datadog-agent `main`) returns for queries
-    /// with a `$`, in each column of `GO_DOLLAR_PARITY_CONFIGS`: `[default, default +
-    /// dollar_quoted_func, obfuscate_only, obfuscate_and_normalize, normalize_only, then the last
-    /// three with dollar_quoted_func]`.
+    /// with a `$`, in each configuration of `GO_DOLLAR_PARITY_CONFIGS`.
     ///
     /// The default mode is the Agent's legacy tokenizer, where the DBMS is set in the SQL config.
     /// The other modes are go-sqllexer v0.2.7, which DataDog/datadog-agent#61070 moves the Agent
     /// to (v0.2.6 emits an unterminated dollar-quoted string as sent). Where we differ on purpose,
     /// `GO_DOLLAR_PARITY_EXCEPTIONS` says what we return instead, and why.
-    #[rustfmt::skip]
-    const GO_DOLLAR_PARITY: &[(DbmsKind, &str, [Option<&str>; 8])] = &[
-        (Pg, "SELECT $tag$abc$tag$",
-            [Q, Q, Q, Q, Some("SELECT $tag$abc$tag$"), Q, Q, Some("SELECT $tag$abc$tag$")]),
-        (Pg, "SELECT $$abc$$",
-            [Q, Q, Q, Q, Some("SELECT $$abc$$"), Q, Q, Some("SELECT $$abc$$")]),
-        (Pg, "SELECT $tag$$tag$",
-            [Q, Q, Q, Q, Some("SELECT $tag$$tag$"), Q, Q, Some("SELECT $tag$$tag$")]),
-        (Pg, "SELECT $tag$$5.00$tag$",
-            [Q, Q, Q, Q, Some("SELECT $tag$$5.00$tag$"), Q, Q, Some("SELECT $tag$$5.00$tag$")]),
-        (Pg, "SELECT $tag$$$tag$",
-            [Q, Q, Q, Q, Some("SELECT $tag$$$tag$"), Q, Q, Some("SELECT $tag$$$tag$")]),
-        (Pg, "SELECT $$$$",
-            [Q, Q, Q, Q, Some("SELECT $$$$"), Q, Q, Some("SELECT $$$$")]),
-        (Pg, "SELECT $eEGKEwMKHi$$eEGKEwMKHi$",
-            [Q, Q, Q, Q, Some("SELECT $eEGKEwMKHi$$eEGKEwMKHi$"), Q, Q, Some("SELECT $eEGKEwMKHi$$eEGKEwMKHi$")]),
-        (Pg, "SELECT $tag$ab$tactac$tx$tag$",
-            [Q, Q, Q, Q, Some("SELECT $tag$ab$tactac$tx$tag$"), Q, Q, Some("SELECT $tag$ab$tactac$tx$tag$")]),
-        (Pg, "SELECT $_t$secret$_t$",
-            [Q, Q, Q, Q, Some("SELECT $_t$secret$_t$"), Q, Q, Some("SELECT $_t$secret$_t$")]),
-        (Pg, "SELECT $t1$secret$t1$",
-            [Q, Q, Q, Q, Some("SELECT $t1$secret$t1$"), Q, Q, Some("SELECT $t1$secret$t1$")]),
-        (Pg, "SELECT * FROM users WHERE name = $eEGKEwMKHi$$eEGKEwMKHi$",
-            [Some("SELECT * FROM users WHERE name = ?"), Some("SELECT * FROM users WHERE name = ?"), Some("SELECT * FROM users WHERE name = ?"), Some("SELECT * FROM users WHERE name = ?"), Some("SELECT * FROM users WHERE name = $eEGKEwMKHi$$eEGKEwMKHi$"), Some("SELECT * FROM users WHERE name = ?"), Some("SELECT * FROM users WHERE name = ?"), Some("SELECT * FROM users WHERE name = $eEGKEwMKHi$$eEGKEwMKHi$")]),
-        (Pg, "SELECT $tag$abc$tag$ FROM t WHERE x = 'y' AND z = 2",
-            [Some("SELECT ? FROM t WHERE x = ? AND z = ?"), Some("SELECT ? FROM t WHERE x = ? AND z = ?"), Some("SELECT ? FROM t WHERE x = ? AND z = ?"), Some("SELECT ? FROM t WHERE x = ? AND z = ?"), Some("SELECT $tag$abc$tag$ FROM t WHERE x = 'y' AND z = 2"), Some("SELECT ? FROM t WHERE x = ? AND z = ?"), Some("SELECT ? FROM t WHERE x = ? AND z = ?"), Some("SELECT $tag$abc$tag$ FROM t WHERE x = 'y' AND z = 2")]),
-        (Pg, "SELECT $tag$abc$tag$, $$def$$ FROM t WHERE id = 5",
-            [Some("SELECT ? FROM t WHERE id = ?"), Some("SELECT ? FROM t WHERE id = ?"), Some("SELECT ?, ? FROM t WHERE id = ?"), Some("SELECT ?, ? FROM t WHERE id = ?"), Some("SELECT $tag$abc$tag$, $$def$$ FROM t WHERE id = 5"), Some("SELECT ?, ? FROM t WHERE id = ?"), Some("SELECT ?, ? FROM t WHERE id = ?"), Some("SELECT $tag$abc$tag$, $$def$$ FROM t WHERE id = 5")]),
-        (Pg, "SELECT 'a' AS $tag$x$tag$",
-            [Q, Q, Some("SELECT ? AS ?"), Some("SELECT ? AS ?"), Some("SELECT 'a' AS $tag$x$tag$"), Some("SELECT ? AS ?"), Some("SELECT ? AS ?"), Some("SELECT 'a' AS $tag$x$tag$")]),
-        (Pg, "CREATE FUNCTION f RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql",
-            [Some("CREATE FUNCTION f RETURNS int LANGUAGE sql"), Some("CREATE FUNCTION f RETURNS int LANGUAGE sql"), Some("CREATE FUNCTION f RETURNS int AS ? LANGUAGE sql"), Some("CREATE FUNCTION f RETURNS int AS ? LANGUAGE sql"), Some("CREATE FUNCTION f RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql"), Some("CREATE FUNCTION f RETURNS int AS ? LANGUAGE sql"), Some("CREATE FUNCTION f RETURNS int AS ? LANGUAGE sql"), Some("CREATE FUNCTION f RETURNS int AS $$ SELECT 1 $$ LANGUAGE sql")]),
-        (Pg, "SELECT $a b$secret$a b$",
-            [Q, Q, Some("SELECT $a b$secret$a b$"), Some("SELECT $a b$secret$a b$"), Some("SELECT $a b$secret$a b$"), Some("SELECT $a b$secret$a b$"), Some("SELECT $a b$secret$a b$"), Some("SELECT $a b$secret$a b$")]),
-        (Pg, "SELECT $ x$abc$ x$",
-            [Q, Q, Some("SELECT $ x$abc$ x$"), Some("SELECT $ x$abc$ x$"), Some("SELECT $ x$abc$ x$"), Some("SELECT $ x$abc$ x$"), Some("SELECT $ x$abc$ x$"), Some("SELECT $ x$abc$ x$")]),
-        (Pg, "SELECT $a.b$secret$a.b$",
-            [Q, Q, Some("SELECT $a.b$secret$a.b$"), Some("SELECT $a.b$secret$a.b$"), Some("SELECT $a.b$secret$a.b$"), Some("SELECT $a.b$secret$a.b$"), Some("SELECT $a.b$secret$a.b$"), Some("SELECT $a.b$secret$a.b$")]),
-        (Pg, "SELECT $é$secret$é$",
-            [ERR, ERR, Q, Q, Some("SELECT $é$secret$é$"), Q, Q, Some("SELECT $é$secret$é$")]),
-        (Pg, "SELECT $é$'secret'$é$",
-            [ERR, ERR, Q, Q, Some("SELECT $é$'secret'$é$"), Q, Q, Some("SELECT $é$'secret'$é$")]),
-        (Pg, "SELECT $tag$secret",
-            [ERR, ERR, Q, Q, Some("SELECT $tag$secret"), Q, Q, Some("SELECT $tag$secret")]),
-        (Pg, "SELECT $tag$secret$other$",
-            [ERR, ERR, Q, Q, Some("SELECT $tag$secret$other$"), Q, Q, Some("SELECT $tag$secret$other$")]),
-        (Pg, "SELECT $tag$secret$TAG$",
-            [ERR, ERR, Q, Q, Some("SELECT $tag$secret$TAG$"), Q, Q, Some("SELECT $tag$secret$TAG$")]),
-        (Pg, "SELECT $tag$secret$tag",
-            [ERR, ERR, Q, Q, Some("SELECT $tag$secret$tag"), Q, Q, Some("SELECT $tag$secret$tag")]),
-        (Pg, "SELECT $tag$secret$é$",
-            [ERR, ERR, Q, Q, Some("SELECT $tag$secret$é$"), Q, Q, Some("SELECT $tag$secret$é$")]),
-        (Pg, "SELECT * FROM t WHERE a = $$secret' AND b = 1",
-            [ERR, ERR, Some("SELECT * FROM t WHERE a = ?"), Some("SELECT * FROM t WHERE a = ?"), Some("SELECT * FROM t WHERE a = $$secret' AND b = 1"), Some("SELECT * FROM t WHERE a = ?"), Some("SELECT * FROM t WHERE a = ?"), Some("SELECT * FROM t WHERE a = $$secret' AND b = 1")]),
-        (Pg, "SELECT $$",
-            [ERR, ERR, Q, Q, Some("SELECT $$"), Q, Q, Some("SELECT $$")]),
-        (Pg, "SELECT $é1_$secret",
-            [ERR, ERR, Q, Q, Some("SELECT $é1_$secret"), Q, Q, Some("SELECT $é1_$secret")]),
-        (Pg, "SELECT $é$secret",
-            [ERR, ERR, Q, Q, Some("SELECT $é$secret"), Q, Q, Some("SELECT $é$secret")]),
-        (Pg, "SELECT $a$b",
-            [ERR, ERR, Q, Q, Some("SELECT $a$b"), Q, Q, Some("SELECT $a$b")]),
-        (Pg, "SELECT $foo$ FROM t",
-            [ERR, ERR, Q, Q, Some("SELECT $foo$ FROM t"), Q, Q, Some("SELECT $foo$ FROM t")]),
-        (Pg, "SELECT $foo FROM t",
-            [ERR, ERR, Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t")]),
-        (Pg, "SELECT $foo, bar$baz FROM t WHERE id = 1",
-            [ERR, ERR, Some("SELECT $foo, bar$baz FROM t WHERE id = ?"), Some("SELECT $foo, bar$baz FROM t WHERE id = ?"), Some("SELECT $foo, bar$baz FROM t WHERE id = 1"), Some("SELECT $foo, bar$baz FROM t WHERE id = ?"), Some("SELECT $foo, bar$baz FROM t WHERE id = ?"), Some("SELECT $foo, bar$baz FROM t WHERE id = 1")]),
-        (Pg, "SELECT $a b$secret",
-            [ERR, ERR, Some("SELECT $a b$secret"), Some("SELECT $a b$secret"), Some("SELECT $a b$secret"), Some("SELECT $a b$secret"), Some("SELECT $a b$secret"), Some("SELECT $a b$secret")]),
-        (Pg, "SELECT $a.b$secret",
-            [ERR, ERR, Some("SELECT $a.b$secret"), Some("SELECT $a.b$secret"), Some("SELECT $a.b$secret"), Some("SELECT $a.b$secret"), Some("SELECT $a.b$secret"), Some("SELECT $a.b$secret")]),
-        (Pg, "SELECT $",
-            [ERR, ERR, Some("SELECT $"), Some("SELECT $"), Some("SELECT $"), Some("SELECT $"), Some("SELECT $"), Some("SELECT $")]),
-        (Pg, "SELECT $ FROM t",
-            [ERR, ERR, Some("SELECT $ FROM t"), Some("SELECT $ FROM t"), Some("SELECT $ FROM t"), Some("SELECT $ FROM t"), Some("SELECT $ FROM t"), Some("SELECT $ FROM t")]),
-        (Pg, "OUTPUT $action, inserted.id",
-            [ERR, ERR, Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id")]),
-        (Pg, "SELECT a$b FROM t",
-            [Some("SELECT a$b FROM t"), Some("SELECT a$b FROM t"), Some("SELECT a$b FROM t"), Some("SELECT a$b FROM t"), Some("SELECT a$b FROM t"), Some("SELECT a$b FROM t"), Some("SELECT a$b FROM t"), Some("SELECT a$b FROM t")]),
-        (Pg, "SELECT * FROM t WHERE a = $1 AND b = $2",
-            [Some("SELECT * FROM t WHERE a = ? AND b = ?"), Some("SELECT * FROM t WHERE a = ? AND b = ?"), Some("SELECT * FROM t WHERE a = ? AND b = ?"), Some("SELECT * FROM t WHERE a = ? AND b = ?"), Some("SELECT * FROM t WHERE a = $1 AND b = $2"), Some("SELECT * FROM t WHERE a = ? AND b = ?"), Some("SELECT * FROM t WHERE a = ? AND b = ?"), Some("SELECT * FROM t WHERE a = $1 AND b = $2")]),
-        (Pg, "select * from dollarField$ as df from some$dollar$filled_thing$$",
-            [Some("select * from dollarField$ from some$dollar$filled_thing$$"), Some("select * from dollarField$ from some$dollar$filled_thing$$"), Some("select * from dollarField$ as df from some$dollar$filled_thing$$"), Some("select * from dollarField$ from some$dollar$filled_thing$$"), Some("select * from dollarField$ from some$dollar$filled_thing$$"), Some("select * from dollarField$ as df from some$dollar$filled_thing$$"), Some("select * from dollarField$ from some$dollar$filled_thing$$"), Some("select * from dollarField$ from some$dollar$filled_thing$$")]),
-        (Pg, "SELECT $func$INSERT INTO t VALUES ('a', 1)$func$ FROM users",
-            [Some("SELECT ? FROM users"), Some("SELECT $func$INSERT INTO t VALUES ( ? )$func$ FROM users"), Some("SELECT ? FROM users"), Some("SELECT ? FROM users"), Some("SELECT $func$INSERT INTO t VALUES ( 'a', 1 )$func$ FROM users"), Some("SELECT $func$INSERT INTO t VALUES (?, ?)$func$ FROM users"), Some("SELECT $func$INSERT INTO t VALUES ( ? )$func$ FROM users"), Some("SELECT $func$INSERT INTO t VALUES ( 'a', 1 )$func$ FROM users")]),
-        (Pg, "SELECT $func$SELECT $tag$secret$func$ FROM users",
-            [Some("SELECT ? FROM users"), Some("SELECT ? FROM users"), Some("SELECT ? FROM users"), Some("SELECT ? FROM users"), Some("SELECT $func$SELECT $tag$secret$func$ FROM users"), Some("SELECT $func$SELECT ?$func$ FROM users"), Some("SELECT $func$SELECT ?$func$ FROM users"), Some("SELECT $func$SELECT $tag$secret$func$ FROM users")]),
-        (Pg, "SELECT $func$SELECT 'a', $tag$x$tag$$func$ FROM t",
-            [Some("SELECT ? FROM t"), Some("SELECT $func$SELECT ?$func$ FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $func$SELECT 'a', $tag$x$tag$$func$ FROM t"), Some("SELECT $func$SELECT ?, ?$func$ FROM t"), Some("SELECT $func$SELECT ?, ?$func$ FROM t"), Some("SELECT $func$SELECT 'a', $tag$x$tag$$func$ FROM t")]),
-        (Pg, "SELECT $func$SELECT $func$, $func$SELECT 'x'$func$ FROM t",
-            [Some("SELECT ? FROM t"), Some("SELECT $func$SELECT$func$, $func$SELECT ?$func$ FROM t"), Some("SELECT ?, ? FROM t"), Some("SELECT ?, ? FROM t"), Some("SELECT $func$SELECT$func$, $func$SELECT 'x'$func$ FROM t"), Some("SELECT $func$SELECT$func$, $func$SELECT ?$func$ FROM t"), Some("SELECT $func$SELECT$func$, $func$SELECT ?$func$ FROM t"), Some("SELECT $func$SELECT$func$, $func$SELECT 'x'$func$ FROM t")]),
-        (Pg, "SELECT $FUNC$SELECT 'secret'$FUNC$ FROM t",
-            [Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $FUNC$SELECT 'secret'$FUNC$ FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $FUNC$SELECT 'secret'$FUNC$ FROM t")]),
-        (Pg, "SELECT $Func$SELECT 'secret'$Func$ FROM t",
-            [Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $Func$SELECT 'secret'$Func$ FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $Func$SELECT 'secret'$Func$ FROM t")]),
-        (Pg, "SELECT $func$SELECT 'secret' FROM t",
-            [ERR, ERR, Q, Q, Some("SELECT $func$SELECT 'secret' FROM t"), Q, Q, Some("SELECT $func$SELECT 'secret' FROM t")]),
-        (Pg, "SELECT $func$$func$ FROM t",
-            [Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $func$$func$ FROM t"), Some("SELECT $func$$func$ FROM t"), Some("SELECT $func$$func$ FROM t"), Some("SELECT $func$$func$ FROM t")]),
-        (Pg, "SELECT $func$ $func$ FROM t",
-            [Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $func$$func$ FROM t"), Some("SELECT $func$$func$ FROM t"), Some("SELECT $func$$func$ FROM t"), Some("SELECT $func$$func$ FROM t")]),
-        (Pg, "SELECT $func$1$func$ FROM t",
-            [Some("SELECT ? FROM t"), Some("SELECT $func$?$func$ FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $func$1$func$ FROM t"), Some("SELECT $func$?$func$ FROM t"), Some("SELECT $func$?$func$ FROM t"), Some("SELECT $func$1$func$ FROM t")]),
-        (Pg, "SELECT $func$abc$func$ FROM t",
-            [Some("SELECT ? FROM t"), Some("SELECT $func$abc$func$ FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $func$abc$func$ FROM t"), Some("SELECT $func$abc$func$ FROM t"), Some("SELECT $func$abc$func$ FROM t"), Some("SELECT $func$abc$func$ FROM t")]),
-        (Pg, "SELECT $func$SELECT 1$func$ FROM t",
-            [Some("SELECT ? FROM t"), Some("SELECT $func$SELECT ?$func$ FROM t"), Some("SELECT ? FROM t"), Some("SELECT ? FROM t"), Some("SELECT $func$SELECT 1$func$ FROM t"), Some("SELECT $func$SELECT ?$func$ FROM t"), Some("SELECT $func$SELECT ?$func$ FROM t"), Some("SELECT $func$SELECT 1$func$ FROM t")]),
-        (Ms, "SELECT $foo FROM t",
-            [Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t")]),
-        (Ms, "OUTPUT $action, inserted.id",
-            [Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id"), Some("OUTPUT $action, inserted.id")]),
-        (Ms, "SELECT $_x FROM t",
-            [Some("SELECT $_x FROM t"), Some("SELECT $_x FROM t"), Some("SELECT $_x FROM t"), Some("SELECT $_x FROM t"), Some("SELECT $_x FROM t"), Some("SELECT $_x FROM t"), Some("SELECT $_x FROM t"), Some("SELECT $_x FROM t")]),
-        (Ms, "SELECT $@x FROM t",
-            [Some("SELECT $@x FROM t"), Some("SELECT $@x FROM t"), Some("SELECT $@x FROM t"), Some("SELECT $ @x FROM t"), Some("SELECT $ @x FROM t"), Some("SELECT $@x FROM t"), Some("SELECT $ @x FROM t"), Some("SELECT $ @x FROM t")]),
-        (Ms, "SELECT $tag$secret",
-            [Some("SELECT $tag$secret"), Some("SELECT $tag$secret"), Some("SELECT $tag$secret"), Some("SELECT $tag$secret"), Some("SELECT $tag$secret"), Some("SELECT $tag$secret"), Some("SELECT $tag$secret"), Some("SELECT $tag$secret")]),
-        (Ms, "SELECT $tag$abc$tag$",
-            [Some("SELECT $tag$abc$tag$"), Some("SELECT $tag$abc$tag$"), Some("SELECT $tag$abc$tag$"), Some("SELECT $tag$abc$tag$"), Some("SELECT $tag$abc$tag$"), Some("SELECT $tag$abc$tag$"), Some("SELECT $tag$abc$tag$"), Some("SELECT $tag$abc$tag$")]),
-        (Ms, "SELECT $$abc$$",
-            [Q, Q, Q, Q, Some("SELECT $$abc$$"), Q, Q, Some("SELECT $$abc$$")]),
-        (Gen, "SELECT $foo FROM t",
-            [ERR, ERR, Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t"), Some("SELECT $foo FROM t")]),
-        (Gen, "SELECT $tag$secret",
-            [ERR, ERR, Q, Q, Some("SELECT $tag$secret"), Q, Q, Some("SELECT $tag$secret")]),
-        (Gen, "SELECT $tag$abc$tag$",
-            [Q, Q, Q, Q, Some("SELECT $tag$abc$tag$"), Q, Q, Some("SELECT $tag$abc$tag$")]),
-        (Pg, "SELECT $€$secret value$€$",
-            [ERR, ERR, Some("SELECT $€$secret value$€$"), Some("SELECT $ € $secret value$ € $"), Some("SELECT $ € $secret value$ € $"), Some("SELECT $€$secret value$€$"), Some("SELECT $ € $secret value$ € $"), Some("SELECT $ € $secret value$ € $")]),
-        (Pg, "SELECT $का$secret value$का$",
-            [ERR, ERR, Some("SELECT $का$secret value$का$"), Some("SELECT $क ा $secret value$क ा $"), Some("SELECT $क ा $secret value$क ा $"), Some("SELECT $का$secret value$का$"), Some("SELECT $क ा $secret value$क ा $"), Some("SELECT $क ा $secret value$क ा $")]),
-        (Pg, "SELECT $a\u{2003}b$secret value$a\u{2003}b$",
-            [ERR, ERR, Some("SELECT $a\u{2003}b$secret value$a\u{2003}b$"), Some("SELECT $a \u{2003} b$secret value$a \u{2003} b$"), Some("SELECT $a \u{2003} b$secret value$a \u{2003} b$"), Some("SELECT $a\u{2003}b$secret value$a\u{2003}b$"), Some("SELECT $a \u{2003} b$secret value$a \u{2003} b$"), Some("SELECT $a \u{2003} b$secret value$a \u{2003} b$")]),
-        (Pg, "SELECT $€$secret value",
-            [ERR, ERR, Some("SELECT $€$secret value"), Some("SELECT $ € $secret value"), Some("SELECT $ € $secret value"), Some("SELECT $€$secret value"), Some("SELECT $ € $secret value"), Some("SELECT $ € $secret value")]),
-    ];
+    fn go_dollar_parity() -> Vec<GoDollarParityCase> {
+        include_str!("../tests/data/sql_dollar_quote_go_parity.jsonl")
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap_or_else(|err| panic!("{line}: {err}")))
+            .collect()
+    }
 
-    /// Where we differ from `GO_DOLLAR_PARITY` on purpose: `(dbms, input, [(column, our output)],
-    /// reason)`.
+    /// Where we differ from `go_dollar_parity` on purpose: `(dbms, input, [(config key, our
+    /// output)], reason)`.
     #[allow(clippy::type_complexity)]
-    const GO_DOLLAR_PARITY_EXCEPTIONS: &[(DbmsKind, &str, &[(usize, Option<&str>)], &str)] = &[
+    const GO_DOLLAR_PARITY_EXCEPTIONS: &[(DbmsKind, &str, &[(&str, Option<&str>)], &str)] = &[
         (
             Pg,
             "SELECT $é$secret$é$",
@@ -2800,19 +2680,28 @@ mod tests {
     #[test]
     fn test_dollar_quotes_match_go() {
         let mut errors = String::new();
-        for &(dbms, input, go) in GO_DOLLAR_PARITY {
+        let cases = go_dollar_parity();
+        for case in &cases {
+            let (dbms, input) = (case.dbms, case.input.as_str());
+            for key in case.go.keys() {
+                if !GO_DOLLAR_PARITY_CONFIGS.iter().any(|&(k, _, _)| k == key) {
+                    let _ = writeln!(errors, "{dbms:?} {input:?}: unknown config {key:?}");
+                }
+            }
             let exceptions = GO_DOLLAR_PARITY_EXCEPTIONS
                 .iter()
                 .find(|&&(d, i, _, _)| d == dbms && i == input)
                 .map_or(&[][..], |&(_, _, exceptions, _)| exceptions);
-            for (column, &(obfuscation_mode, dollar_quoted_func)) in
-                GO_DOLLAR_PARITY_CONFIGS.iter().enumerate()
-            {
-                let exception = exceptions.iter().find(|&&(c, _)| c == column);
-                if exception.is_some_and(|&(_, ours)| ours == go[column]) {
-                    let _ = writeln!(errors, "{dbms:?} {input:?}: exception {column} matches Go");
+            for &(key, obfuscation_mode, dollar_quoted_func) in &GO_DOLLAR_PARITY_CONFIGS {
+                let Some(go) = case.go.get(key).map(Option::as_deref) else {
+                    let _ = writeln!(errors, "{dbms:?} {input:?}: no Go result for {key:?}");
+                    continue;
+                };
+                let exception = exceptions.iter().find(|&&(k, _)| k == key);
+                if exception.is_some_and(|&(_, ours)| ours == go) {
+                    let _ = writeln!(errors, "{dbms:?} {input:?}: exception {key} matches Go");
                 }
-                let want = exception.map_or(go[column], |&(_, ours)| ours);
+                let want = exception.map_or(go, |&(_, ours)| ours);
                 let config = SqlConfig {
                     dollar_quoted_func,
                     obfuscation_mode,
@@ -2833,10 +2722,7 @@ mod tests {
             }
         }
         for &(dbms, input, _, _) in GO_DOLLAR_PARITY_EXCEPTIONS {
-            if !GO_DOLLAR_PARITY
-                .iter()
-                .any(|&(d, i, _)| d == dbms && i == input)
-            {
+            if !cases.iter().any(|c| c.dbms == dbms && c.input == input) {
                 let _ = writeln!(errors, "{dbms:?} {input:?}: exception without a Go result");
             }
         }
