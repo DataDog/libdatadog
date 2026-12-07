@@ -472,21 +472,22 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
         let chunk = self.1;
 
         let span_attrs_dd = span.attributes.defensive_dedup();
-        let span_keys: HashSet<&str> = span_attrs_dd.iter().map(|(k, _)| k.borrow()).collect();
-        let chunk_keys: HashSet<&str> = chunk.attrs_dd.iter().map(|(k, _)| k.borrow()).collect();
         // Precedence: span attributes override chunk attributes override payload
         // attributes. Attributes sharing a name with a "promoted" dedicated field are
         // dropped so the dedicated field always wins and each key is written at most once.
+        // Chunk/payload attribute maps are small enough in practice that linear checks against
+        // `span_attrs_dd` / `chunk.attrs_dd` are cheaper than allocating per-span `HashSet`s.
         let merged_attrs = span_attrs_dd
             .iter()
             .filter(|(k, _)| !PROMOTED_ATTR_KEYS.contains(&(*k).borrow()))
             .chain(chunk.attrs_dd.iter().filter(|(k, _)| {
-                !PROMOTED_ATTR_KEYS.contains(&(*k).borrow()) && !span_keys.contains((*k).borrow())
+                !PROMOTED_ATTR_KEYS.contains(&(*k).borrow())
+                    && !span_attrs_dd.iter().any(|(k2, _)| k2 == *k)
             }))
             .chain(chunk.payload_attrs_dd.iter().filter(|(k, _)| {
                 !PROMOTED_ATTR_KEYS.contains(&(*k).borrow())
-                    && !span_keys.contains((*k).borrow())
-                    && !chunk_keys.contains((*k).borrow())
+                    && !span_attrs_dd.iter().any(|(k2, _)| k2 == *k)
+                    && !chunk.attrs_dd.iter().any(|(k2, _)| k2 == *k)
             }));
 
         let mut meta_leaves: Vec<(String, String)> = Vec::new();
