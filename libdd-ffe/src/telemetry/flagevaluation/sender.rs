@@ -584,6 +584,7 @@ mod tests {
         .await;
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL construction")]
     #[test]
     fn endpoint_preserves_authority_overrides_path() {
         let base = Endpoint::from_url("http://agent.internal:8126/v0.4/traces".parse().unwrap());
@@ -596,6 +597,7 @@ mod tests {
         assert_eq!(ep.url().path(), EVP_FLAGEVALUATION_PATH);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL construction")]
     #[test]
     fn endpoint_rejects_agentless() {
         let base = Endpoint::from_url(

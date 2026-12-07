@@ -630,6 +630,7 @@ mod tests {
         mock_otlp.assert();
     }
 
+    #[cfg_attr(miri, ignore = "pure tag/header mapping; no unsafe in path")]
     #[test]
     fn test_add_native_export_marker() {
         let mut span = SpanBytes::default();

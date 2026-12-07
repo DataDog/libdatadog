@@ -213,6 +213,7 @@ fn parse_ip_v4(s: &str, sep: char) -> Option<(&str, &str)> {
 mod tests {
     use super::*;
 
+    #[cfg_attr(miri, ignore = "pure ip-address string parsing; no unsafe in path")]
     #[test]
     fn test_split_prefix() {
         assert_eq!(split_prefix("ip-1.1.1.1"), ("ip-", "1.1.1.1"));
@@ -222,6 +223,7 @@ mod tests {
         assert_eq!(split_prefix("foo,bar-1.1.1.1"), ("", "foo,bar-1.1.1.1"));
     }
 
+    #[cfg_attr(miri, ignore = "pure ip-address string parsing; no unsafe in path")]
     #[test]
     #[allow(clippy::cognitive_complexity)]
     fn test_quantize_peer_ip_addresses() {
@@ -330,6 +332,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure ip-address string parsing; no unsafe in path")]
     #[test]
     fn test_is_ip_v6() {
         assert!(is_ip_v6("fe80::1"));
@@ -346,6 +349,7 @@ mod tests {
         assert!(!is_ip_v6("1.2.3.4%eth0"));
     }
 
+    #[cfg_attr(miri, ignore = "pure ip-address string parsing; no unsafe in path")]
     #[test]
     #[allow(clippy::cognitive_complexity)]
     fn test_quantize_peer_ip_addresses_ipv6_zone() {
@@ -414,6 +418,7 @@ mod tests {
         assert_eq!(quantize_peer_ip_addresses("fe80::zz%eth0"), "fe80::zz%eth0");
     }
 
+    #[cfg_attr(miri, ignore = "pure ip-address string parsing; no unsafe in path")]
     #[test]
     #[allow(clippy::cognitive_complexity)]
     fn test_quantize_peer_ip_addresses_bracketed_ipv4() {
@@ -491,6 +496,7 @@ mod tests {
         assert_eq!(quantize_peer_ip_addresses("[.1.2.3.4]:80"), "[.1.2.3.4]:80");
     }
 
+    #[cfg_attr(miri, ignore = "pure ip-address string parsing; no unsafe in path")]
     #[test]
     fn test_quantize_peer_ip_addresses_borrows_unchanged_input() {
         for s in ["foo.dog,bar.dog", "[1.2.3.4]x", "fe80::1%", "127.0.0.1"] {

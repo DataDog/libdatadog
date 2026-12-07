@@ -68,6 +68,7 @@ fn suite_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ffe-system-test-data/evaluation-suites/scale")
 }
 
+#[cfg_attr(miri, ignore = "pure directory listing; no unsafe in path")]
 #[test]
 fn lists_every_case_file() {
     let mut found: Vec<String> = fs::read_dir(suite_root().join("cases"))
