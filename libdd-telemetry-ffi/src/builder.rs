@@ -163,7 +163,8 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_install_signature(
                     install_time,
                 })
             };
-    MaybeError::None
+        MaybeError::None
+    })
 }
 
 /// Sets the state of a product reported in the `app-started` event (and the extended heartbeat).
