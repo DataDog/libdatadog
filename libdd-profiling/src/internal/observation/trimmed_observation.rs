@@ -260,3 +260,133 @@ mod tests {
             })
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! Kani proofs for `TrimmedObservation` and `ObservationLength`, for observations of up to
+    //! `MAX_LEN` values, with symbolic values and lengths:
+    //! 1. An observation created from any values reads them back through `as_mut_slice`, at the
+    //!    address `new` stored, and after any values are written through it, reads back those; then
+    //!    `into_vec` and `into_boxed_slice` return exactly the current values (length and capacity
+    //!    included) in that same block, and those and `consume` free it exactly once, with the size
+    //!    it was allocated with. The emptied observation then drops without panicking.
+    //! 2. `new` panics for any length that differs from the number of values.
+    //! 3. Dropping an observation that still owns its values panics, even when it has none.
+    //! 4. `ObservationLength::eq` is `==` on the length.
+    //!
+    //! Kani's global allocator fails a proof that frees a block twice, or with a size other than
+    //! the one it was allocated with. Run with `--cbmc-args --memory-leak-check`, so that a block
+    //! that is never freed fails it too.
+
+    use super::*;
+    use crate::kani_helpers::unreachable_unless_panicked;
+
+    /// Most values in an observation; each proof picks a symbolic length up to this. Only the
+    /// length arithmetic depends on it: no values means no allocation, and three put a value
+    /// between the first and the last.
+    const MAX_LEN: usize = 3;
+    // `#[kani::unwind(25)]` must exceed the bytes of `MAX_LEN` values: CBMC unrolls the byte
+    // comparisons.
+    const _: () = if MAX_LEN * size_of::<i64>() >= 25 {
+        panic!("raise the unwind bound")
+    };
+
+    /// Any values, as `(values, len)`: the observation is `values[..len]`.
+    fn any_values() -> ([i64; MAX_LEN], usize) {
+        (kani::any(), kani::any_where(|len: &usize| *len <= MAX_LEN))
+    }
+
+    /// How `trimmed_observation_round_trips` empties the observation.
+    #[derive(kani::Arbitrary)]
+    enum Exit {
+        Consume,
+        IntoBoxedSlice,
+        IntoVec,
+    }
+
+    /// Any values round-trip through an observation, written or not, by any way out, which frees
+    /// the block exactly once; see the module docs.
+    #[kani::proof]
+    #[kani::unwind(25)]
+    fn trimmed_observation_round_trips() {
+        let (values, len) = any_values();
+        let obs_len = ObservationLength::new(len);
+        let mut observation = TrimmedObservation::new(&values[..len], obs_len);
+        let data = observation.data;
+        // SAFETY (all the calls below): `obs_len` is the length the observation was created with.
+        let slice = unsafe { observation.as_mut_slice(obs_len) };
+        assert_eq!(slice.as_ptr(), data.cast_const());
+        assert!(*slice == values[..len]);
+        let written = kani::any();
+        let expected = if written {
+            let new_values: [i64; MAX_LEN] = kani::any();
+            slice.copy_from_slice(&new_values[..len]);
+            new_values
+        } else {
+            values
+        };
+        assert!(*unsafe { observation.as_mut_slice(obs_len) } == expected[..len]);
+
+        match kani::any() {
+            Exit::Consume => {
+                unsafe { observation.consume(obs_len) };
+                kani::cover!(len > 0, "consume frees the values");
+            }
+            Exit::IntoBoxedSlice => {
+                let boxed = unsafe { observation.into_boxed_slice(obs_len) };
+                assert_eq!(boxed.as_ptr(), data.cast_const());
+                assert!(*boxed == expected[..len]);
+                kani::cover!(
+                    written && len > 0,
+                    "into_boxed_slice returns written values"
+                );
+            }
+            Exit::IntoVec => {
+                let vec = unsafe { observation.into_vec(obs_len) };
+                assert_eq!(vec.as_ptr(), data.cast_const());
+                assert_eq!(vec.capacity(), len);
+                assert!(vec[..] == expected[..len]);
+                kani::cover!(written && len > 0, "into_vec returns written values");
+            }
+        }
+        kani::cover!(len == 0, "no values");
+        kani::cover!(len == MAX_LEN, "most values");
+    }
+
+    /// `new` panics for any length other than the number of values.
+    #[kani::proof]
+    #[kani::should_panic]
+    fn trimmed_observation_new_panics_on_wrong_length() {
+        let (values, len) = any_values();
+        let wrong_len = kani::any_where(|wrong_len: &usize| *wrong_len != len);
+        kani::cover!(wrong_len < len, "fewer than the values");
+        kani::cover!(wrong_len > len, "more than the values");
+        let observation =
+            TrimmedObservation::new(&values[..len], ObservationLength::new(wrong_len));
+        // Not dropped: `Drop` would panic, and hide that `new` didn't.
+        mem::forget(observation);
+        unreachable_unless_panicked();
+    }
+
+    /// Dropping an observation that wasn't emptied panics, whether or not it has values.
+    #[kani::proof]
+    #[kani::should_panic]
+    fn trimmed_observation_drop_panics_while_owning() {
+        let (values, len) = any_values();
+        let observation = TrimmedObservation::new(&values[..len], ObservationLength::new(len));
+        kani::cover!(len == 0, "no values");
+        kani::cover!(len > 0, "some values");
+        drop(observation);
+        unreachable_unless_panicked();
+    }
+
+    /// `ObservationLength::eq` compares the length, for any lengths.
+    #[kani::proof]
+    fn observation_length_eq_is_exact() {
+        let (len, other): (usize, usize) = (kani::any(), kani::any());
+        let equal = ObservationLength::new(len).eq(other);
+        assert_eq!(equal, len == other);
+        kani::cover!(equal, "equal");
+        kani::cover!(!equal, "different");
+    }
+}

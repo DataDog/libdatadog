@@ -98,9 +98,9 @@ The library generates profiles in the pprof format, which includes:
 
 ## Formal verification
 
-Two of the unsafe collections in `src/profiles/collections/` have
-[Kani](https://github.com/model-checking/kani) proofs, in a `#[cfg(kani)] mod kani_proofs` at the
-bottom of each file:
+Two of the unsafe collections in `src/profiles/collections/`, and the trimmed observations in
+`src/internal/observation/`, have [Kani](https://github.com/model-checking/kani) proofs, in a
+`#[cfg(kani)] mod kani_proofs` at the bottom of each file:
 
 - **`thin_str.rs` (`ThinSlice`, `ThinStr`):** `ThinSlice` has an `is_valid()` invariant, which the
   unit tests also check. For slices of up to 3 elements of 1 or 2 bytes, with any contents, both
@@ -123,6 +123,11 @@ bottom of each file:
   layout. `try_clone` and `try_increment_count` fail with `ArcOverflow` exactly when the count
   exceeds `isize::MAX`, for any count, and then leave it unchanged. Kani runs a single thread, so the
   atomic orderings are not verified.
+- **`trimmed_observation.rs` (`TrimmedObservation`, `ObservationLength`):** for up to 3 values, with
+  any contents, the values written through `as_mut_slice` or not, `into_vec` and `into_boxed_slice`
+  return exactly the current values, and they and `consume` free the block exactly once, with the
+  size it was allocated with. `new` panics for any wrong length, and dropping an observation that
+  still owns its values panics, even when it has none.
 
 Every `kani::cover!` must be reached ("N of N cover properties satisfied" for each proof), so that
 no property holds vacuously; CI checks this. `--memory-leak-check` makes CBMC check that the proofs
