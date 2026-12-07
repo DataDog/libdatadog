@@ -2451,15 +2451,15 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The receiver must exit within its timeout even when the collector never
-/// writes a single byte
+/// The receiver must exit through its read timeout even when the collector
+/// never writes a single byte and keeps its end of the socket open.
 #[test]
 #[cfg_attr(miri, ignore)]
 #[cfg(unix)]
 fn test_receiver_exits_on_timeout_without_collector_input() -> anyhow::Result<()> {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let receiver = artifacts::crashtracker_receiver(BuildProfile::Debug);
     let artifacts = fetch_built_artifacts(&[&receiver])?;
@@ -2472,21 +2472,30 @@ fn test_receiver_exits_on_timeout_without_collector_input() -> anyhow::Result<()
         .spawn()
         .context("spawning receiver")?;
 
-    // Don't write anything,just hold the socket open.
-    let start = Instant::now();
-    let status = wait_or_kill(&mut child, Duration::from_secs(5));
-    let elapsed = start.elapsed();
+    // Don't write anything, just hold the socket open. The deadline is only a
+    // safety net so a regression fails instead of hanging the suite
+    let status = wait_or_kill(&mut child, Duration::from_secs(60));
 
     // Keep the collector end alive until after the receiver exits so it
     // can't see EOF from the socket closing.
     drop(collector_socket);
 
-    // The receiver may exit with a non-zero code (no data to upload), but
-    // the important thing is that it exits at all within the timeout rather
-    // than hanging forever on the blocking stdin worker.
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr)?;
+    }
+
+    // The receiver must exit on its own: being killed at the safety-net
+    // deadline (a signal, no exit code) means it hung on the blocking read.
     assert!(
-        elapsed < Duration::from_secs(3),
-        "receiver should exit within ~500ms timeout, took {elapsed:?} (status: {status:?})"
+        status.code().is_some(),
+        "receiver did not exit on its own (status: {status:?}), stderr:\n{stderr}"
+    );
+    // ...and it must have exited because the read timeout fired, not because
+    // of EOF or an IO error on stdin.
+    assert!(
+        stderr.contains("Timeout: Err(Elapsed(()))"),
+        "receiver should exit through its read timeout (status: {status:?}), stderr:\n{stderr}"
     );
     Ok(())
 }
