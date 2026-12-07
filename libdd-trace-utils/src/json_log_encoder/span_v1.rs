@@ -226,19 +226,19 @@ struct LogLinkAttrsV1<'a, T: TraceData>(&'a DedupedVecMap<'a, T::Text, Attribute
 
 impl<T: TraceData> Serialize for LogLinkAttrsV1<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let entries: Vec<_> = self
+        let count = self
             .0
             .iter()
             .filter(|(_, v)| matches!(v, AttributeValue::String(_) | AttributeValue::Bool(_)))
-            .collect();
-        let mut map = serializer.serialize_map(Some(entries.len()))?;
-        for (k, v) in entries {
+            .count();
+        let mut map = serializer.serialize_map(Some(count))?;
+        for (k, v) in self.0.iter() {
             match v {
                 AttributeValue::String(s) => map.serialize_entry(k, s)?,
                 AttributeValue::Bool(b) => {
                     map.serialize_entry(k, if *b { "true" } else { "false" })?
                 }
-                _ => unreachable!("filtered above"),
+                _ => {}
             }
         }
         map.end()
@@ -361,9 +361,9 @@ struct LogEventArrayValueV1<'a, T: TraceData>(&'a [AttributeValue<T>]);
 
 impl<T: TraceData> Serialize for LogEventArrayValueV1<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let scalars: Vec<_> = self.0.iter().filter(|e| is_scalar_array_elem(e)).collect();
-        let mut seq = serializer.serialize_seq(Some(scalars.len()))?;
-        for elem in scalars {
+        let count = self.0.iter().filter(|e| is_scalar_array_elem(e)).count();
+        let mut seq = serializer.serialize_seq(Some(count))?;
+        for elem in self.0.iter().filter(|e| is_scalar_array_elem(e)) {
             seq.serialize_element(&LogEventArrayElemV1(elem))?;
         }
         seq.end()
@@ -433,13 +433,13 @@ struct LogEventAttrsV1<'a, T: TraceData>(&'a DedupedVecMap<'a, T::Text, Attribut
 
 impl<T: TraceData> Serialize for LogEventAttrsV1<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let entries: Vec<_> = self
+        let count = self
             .0
             .iter()
             .filter(|(_, v)| is_supported_event_attr(v))
-            .collect();
-        let mut map = serializer.serialize_map(Some(entries.len()))?;
-        for (k, v) in entries {
+            .count();
+        let mut map = serializer.serialize_map(Some(count))?;
+        for (k, v) in self.0.iter().filter(|(_, v)| is_supported_event_attr(v)) {
             map.serialize_entry(k, &LogEventAttrValueV1(v))?;
         }
         map.end()
