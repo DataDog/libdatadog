@@ -21,6 +21,7 @@ sgconfig.yml                         @DataDog/apm-common-components-core @DataDo
 .gitlab/benchmarks.yml               @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 .gitlab/fuzz.yml                     @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers @DataDog/chaos-engineering
 .gitlab/impacted-crates.yml          @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
+.gitlab/benchmarks/                  @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 benchmark/                           @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 bin_tests/                           @DataDog/libdatadog-profiling @DataDog/libdatadog-crashtracking-reviewers
 build-common/                        @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
@@ -73,8 +74,8 @@ libdd-shared-runtime*/               @DataDog/apm-common-components-core
 libdd-telemetry*/                    @DataDog/apm-common-components-core
 libdd-tinybytes                      @DataDog/apm-common-components-core
 libdd-trace-model                    @DataDog/apm-common-components-core
-libdd-trace-normalization            @DataDog/apm-common-components-core
-libdd-trace-obfuscation              @DataDog/apm-common-components-core
+libdd-trace-normalization            @DataDog/agent-apm @DataDog/apm-common-components-core
+libdd-trace-obfuscation              @DataDog/agent-apm @DataDog/apm-common-components-core
 libdd-trace-protobuf                 @DataDog/serverless @DataDog/apm-common-components-core-reviewers
 libdd-trace-semantics/               @DataDog/agent-apm @DataDog/apm-common-components-core
 libdd-trace-stats                    @DataDog/apm-common-components-core

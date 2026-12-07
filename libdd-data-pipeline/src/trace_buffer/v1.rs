@@ -212,6 +212,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure size arithmetic; no unsafe in path")]
     #[test]
     fn test_v1_trace_chunk_size_impl() {
         let empty = v1_chunk(0);
@@ -232,6 +233,7 @@ mod tests {
         assert_eq!(two.byte_size(), 25 + 2 * 37);
     }
 
+    #[cfg_attr(miri, ignore = "pure size arithmetic; no unsafe in path")]
     #[test]
     fn test_v1_span_size_counts_content() {
         fn bs(s: &[u8]) -> BytesString {

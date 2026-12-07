@@ -105,6 +105,7 @@ const _: () = assert!(size_of::<Link>() == 24 && align_of::<Link>() == 1);
 mod tests {
     use super::*;
 
+    #[cfg_attr(miri, ignore = "pure link bit packing; no unsafe in path")]
     #[test]
     fn default_is_empty() {
         assert!(Link::new().is_empty());
@@ -112,6 +113,7 @@ mod tests {
         assert!(Link::from_parts(0, 0, 0).is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "pure link bit packing; no unsafe in path")]
     #[test]
     fn any_nonzero_part_makes_it_non_empty() {
         assert!(!Link::from_parts(1, 0, 0).is_empty());
@@ -119,6 +121,7 @@ mod tests {
         assert!(!Link::from_parts(0, 0, 1).is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "pure link bit packing; no unsafe in path")]
     #[test]
     fn parts_round_trip() {
         for (high, low, span) in [
@@ -134,6 +137,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure link bit packing; no unsafe in path")]
     #[test]
     fn ids_are_big_endian() {
         // Every byte differs and the top bit is set in each half, so a byte
@@ -157,6 +161,7 @@ mod tests {
         assert_eq!(link.span_id_u64(), span);
     }
 
+    #[cfg_attr(miri, ignore = "pure link bit packing; no unsafe in path")]
     #[test]
     fn a_span_without_a_trace_id_is_a_link() {
         // A runtime that tracks only span ids still links its samples.
