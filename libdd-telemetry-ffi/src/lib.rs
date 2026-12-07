@@ -414,4 +414,88 @@ mod tests {
             ddog_telemetry_handle_wait_for_shutdown(handle);
         }
     }
+
+    /// Builds a worker through the telemetry FFI, spawns it through the shared-runtime FFI,
+    /// and drives it through the telemetry handle: the full C flow without a dedicated thread.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_worker_run_on_shared_runtime() {
+        use libdd_shared_runtime::{BlockingRuntime, ForkSafeRuntime, SharedRuntime, WorkerHandle};
+        use libdd_shared_runtime_ffi::{
+            DynWorker, ddog_shared_runtime_shutdown, ddog_shared_runtime_spawn_worker,
+            ddog_shared_runtime_worker_stop,
+        };
+
+        unsafe {
+            let mut builder: MaybeUninit<Box<TelemetryWorkerBuilder>> = MaybeUninit::uninit();
+            assert_eq!(
+                ddog_telemetry_builder_instantiate(
+                    NonNull::new(&mut builder).unwrap().cast(),
+                    ffi::CharSlice::from("service_name"),
+                    ffi::CharSlice::from("language_name"),
+                    ffi::CharSlice::from("language_version"),
+                    ffi::CharSlice::from("tracer_version"),
+                ),
+                MaybeError::None
+            );
+            let mut builder = builder.assume_init();
+
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let url = format!("file://{}", f.path().as_os_str().to_str().unwrap());
+            assert_eq!(
+                ddog_telemetry_builder_with_endpoint_config_endpoint(
+                    &mut builder,
+                    ffi::CharSlice::from(url.as_str()),
+                    ffi::CharSlice::from(""),
+                    0,
+                    ffi::CharSlice::from(""),
+                    false,
+                ),
+                MaybeError::None
+            );
+
+            let runtime = ForkSafeRuntime::new().unwrap();
+            let mut handle: MaybeUninit<Box<TelemetryWorkerHandle>> = MaybeUninit::uninit();
+            let mut worker: MaybeUninit<*mut DynWorker> = MaybeUninit::uninit();
+            ddog_telemetry_builder_build_worker(
+                builder,
+                NonNull::new(&mut handle).unwrap().cast(),
+                NonNull::new(&mut worker).unwrap().cast(),
+            )
+            .unwrap_none();
+            let handle = handle.assume_init();
+            let worker = worker.assume_init();
+
+            let mut worker_handle: MaybeUninit<*mut WorkerHandle> = MaybeUninit::uninit();
+            if let Some(err) = ddog_shared_runtime_spawn_worker(
+                Some(&runtime),
+                Some(Box::from_raw(worker)),
+                NonNull::new_unchecked(worker_handle.as_mut_ptr()),
+            ) {
+                panic!("spawn failed: {:?}", err.code);
+            }
+            let worker_handle = worker_handle.assume_init();
+
+            ddog_telemetry_handle_start(&handle).unwrap_none();
+            // A stats round-trip proves the worker processes actions on the shared runtime.
+            runtime.block_on(handle.stats().unwrap()).unwrap().unwrap();
+
+            ddog_telemetry_handle_stop(&handle).unwrap_none();
+            // Stats again: the mailbox is ordered, so receiving it proves Stop was processed.
+            runtime.block_on(handle.stats().unwrap()).unwrap().unwrap();
+
+            ddog_telemetry_handle_drop(handle);
+            // Stop the worker through the shared runtime: it pauses the worker, runs the
+            // shutdown flush, and unregisters it.
+            if let Some(err) = ddog_shared_runtime_worker_stop(
+                Some(&runtime),
+                Some(Box::from_raw(worker_handle)),
+                10_000,
+            ) {
+                panic!("stop failed: {:?}", err.code);
+            }
+            let err = ddog_shared_runtime_shutdown(Some(&runtime), 10_000);
+            assert!(err.is_none(), "{:?}", err.map(|e| e.code));
+        }
+    }
 }

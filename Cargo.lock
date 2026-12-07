@@ -3680,6 +3680,8 @@ dependencies = [
  "function_name",
  "libdd-capabilities-impl",
  "libdd-regex",
+ "libdd-shared-runtime",
+ "libdd-shared-runtime-ffi",
  "libdd-telemetry",
  "libdd-types",
  "libdd-types-ffi",

@@ -14,16 +14,19 @@ crate-type = ["lib", "staticlib", "cdylib"]
 bench = false
 
 [features]
-default = ["cbindgen", "expanded_builder_macros"]
+default = ["cbindgen", "expanded_builder_macros", "catch_panic"]
 cbindgen = ["build_common/cbindgen", "libdd-types-ffi/cbindgen", "expanded_builder_macros"]
 expanded_builder_macros = []
-regex-lite = ["libdd-regex/regex-lite"]
+# Must also be listed in the `catch_panic` feature of `libdd-profiling-ffi`.
+catch_panic = ["libdd-shared-runtime-ffi/catch_panic"]
+regex-lite = ["libdd-regex/regex-lite", "libdd-shared-runtime-ffi/regex-lite"]
 
 [build-dependencies]
 build_common = { path = "../build-common" }
 
 [dependencies]
 libdd-capabilities-impl = { path = "../libdd-capabilities-impl" }
+libdd-shared-runtime-ffi = { path = "../libdd-shared-runtime-ffi", default-features = false }
 libdd-telemetry = { path = "../libdd-telemetry" }
 libdd-types = { path = "../libdd-types" }
 libdd-types-ffi = { path = "../libdd-types-ffi", default-features = false, features = ["std"] }
@@ -32,6 +35,7 @@ function_name.workspace = true
 paste.workspace = true
 
 [dev-dependencies]
+libdd-shared-runtime = { version = "8.0.0", path = "../libdd-shared-runtime" }
 tempfile.workspace = true
 serde_json.workspace = true
 

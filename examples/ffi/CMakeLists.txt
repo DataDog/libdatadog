@@ -74,6 +74,10 @@ add_executable(telemetry_metrics telemetry_metrics.c)
 target_link_libraries(telemetry_metrics PRIVATE Datadog::Profiling)
 set_vcruntime_link_type(telemetry_metrics ${VCRUNTIME_LINK_TYPE})
 
+add_executable(telemetry_shared_runtime telemetry_shared_runtime.c)
+target_link_libraries(telemetry_shared_runtime PRIVATE Datadog::Profiling)
+set_vcruntime_link_type(telemetry_shared_runtime ${VCRUNTIME_LINK_TYPE})
+
 if(NOT WIN32)
   add_executable(crashtracking crashtracking.c)
   target_link_libraries(crashtracking PRIVATE Datadog::Profiling)
