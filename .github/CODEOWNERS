@@ -34,7 +34,7 @@ Cross.toml                           @DataDog/apm-common-components-core @DataDo
 libdd-ffe                            @DataDog/feature-flagging-and-experimentation-sdk
 libdd-ffe-test-suite                 @DataDog/feature-flagging-and-experimentation-sdk
 libdd-ffe-ffi                        @DataDog/feature-flagging-and-experimentation-sdk
-libdd-ipc*/                          @DataDog/libdatadog-php
+libdd-ipc*/                          @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 libdd-live-debugger*/                @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 datadog-profiling-replayer           @DataDog/libdatadog-profiling
 libdd-remote-config                  @DataDog/libdatadog-php @DataDog/remote-config @DataDog/apm-common-components-core-reviewers
