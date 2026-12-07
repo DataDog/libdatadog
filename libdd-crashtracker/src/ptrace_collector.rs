@@ -221,11 +221,10 @@ fn wait_for_stop(tid: libc::pid_t, deadline: Instant) -> Result<(), PtraceError>
                 return Ok(());
             }
             // The thread exited or was killed (WIFEXITED / WIFSIGNALED).
-            // On kernel 3.10, PTRACE_INTERRUPT can race with a concurrent
-            // SIGKILL or group-stop, delivering an exit event instead of a
-            // ptrace-stop. waitpid already reaped the event, so the kernel
-            // has released the ptrace attachment — report as Attach (thread
-            // gone) so the caller skips this thread and continues.
+            // PTRACE_INTERRUPT can race with a concurrent SIGKILL or group-stop,
+            // delivering an exit event instead of a ptrace-stop. waitpid already
+            // reaped the event, so the kernel has released the ptrace attachment.
+            // Report as Attach (thread gone) so the caller skips this thread and continues.
             return Err(PtraceError::Attach(tid, libc::ESRCH));
         } else if ret == 0 {
             // Thread not yet stopped; check deadline before sleeping.
@@ -430,9 +429,8 @@ pub(crate) fn detach_thread(tid: libc::pid_t) -> Result<(), PtraceError> {
     if result == -1 {
         let errno = unsafe { *libc::__errno_location() };
         // ESRCH/ENOENT: the thread exited between the last ptrace op
-        // and this detach. On kernel 3.10 this can happen when
-        // PTRACE_INTERRUPT races with SIGKILL or group exit. The
-        // attachment is already gone — treat as success.
+        // and this detach. This can happen when PTRACE_INTERRUPT races with
+        // SIGKILL or group exit. The attachment is already gone so treat as success.
         if errno != libc::ESRCH && errno != libc::ENOENT {
             return Err(PtraceError::Detach(tid, errno));
         }
