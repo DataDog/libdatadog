@@ -470,7 +470,8 @@ fn add_native_export_marker_v1<T: TraceData>(attributes: &mut VecMap<T::Text, At
 mod tests {
     use super::*;
     use crate::agent_info;
-    use crate::trace_exporter::tests::{CapturingCapabilities, build_test_exporter, captured_log};
+    use crate::test_utils::build_test_exporter;
+    use crate::trace_exporter::tests::{CapturingCapabilities, captured_log};
     use crate::trace_exporter::{INFO_ENDPOINT, TraceExporterBuilder, TraceExporterInputFormat};
     use httpmock::MockServer;
     use httpmock::prelude::*;

@@ -18,6 +18,7 @@ bench = false
 [dependencies]
 libdd-remote-config = { version = "9.0.0", path = "../libdd-remote-config", default-features = false, optional = true }
 faststr = { workspace = true, features = ["serde"] }
+hashbrown.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 chrono = { workspace = true, features = ["now", "serde"] }
@@ -55,6 +56,7 @@ url = { workspace = true, features = ["std"], optional = true }
 fastrand = { workspace = true, features = ["std"], optional = true }
 
 [dev-dependencies]
+fastrand = { workspace = true, features = ["std"] }
 # Matches the sidecar's bincode version. Used by the flagevaluation bincode
 # round-trip test, which guards against `skip_serializing_if` reintroducing the
 # worker→sidecar IPC field-misalignment bug (bincode is non-self-describing).
