@@ -608,6 +608,7 @@ fn collect_attrs_v1<'a, T: TraceData>(
     let mut metrics_leaves: Vec<(Cow<'a, str>, f64)> = Vec::new();
     let mut bytes_leaves: Vec<(Cow<'a, str>, &'a [u8])> = Vec::new();
     let mut key_buf = String::new();
+    let mut had_nested = false;
     for (k, v) in merged_attrs {
         match v {
             // Common case: a top-level scalar attribute maps 1:1 onto a leaf, so its key/value
@@ -629,6 +630,7 @@ fn collect_attrs_v1<'a, T: TraceData>(
             // Nested case: the leaf key has to be built (`key.0`, `key.a.b`, ...), so it can no
             // longer borrow the original attribute name alone.
             v1::AttributeValue::Array(_) | v1::AttributeValue::KeyValueList(_) => {
+                had_nested = true;
                 key_buf.clear();
                 key_buf.push_str(k.borrow());
                 flatten_attr_into_v1(
@@ -641,15 +643,17 @@ fn collect_attrs_v1<'a, T: TraceData>(
             }
         }
     }
-    // A nested attribute can flatten into a promoted name (e.g. `span = {kind: "client"}` ->
-    // `span.kind`) even though its unflattened top-level key wasn't caught by the filter above
-    // — drop those too, so the dedicated field always wins as documented.
-    meta_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
-    metrics_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
 
-    dedup_first_wins_v1(&mut meta_leaves);
-    dedup_first_wins_v1(&mut metrics_leaves);
-    dedup_first_wins_v1(&mut bytes_leaves);
+    // Only nested attributes can flatten into a promoted name (e.g. `span = {kind: "client"}` ->
+    // `span.kind`) or collide with an existing key; scalar-only spans are already clean.
+    if had_nested {
+        meta_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
+        metrics_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
+
+        dedup_first_wins_v1(&mut meta_leaves);
+        dedup_first_wins_v1(&mut metrics_leaves);
+        dedup_first_wins_v1(&mut bytes_leaves);
+    }
 
     CollectedAttrsV1 {
         meta: meta_leaves,

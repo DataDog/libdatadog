@@ -159,6 +159,7 @@ fn encode_meta_struct_value<'a, T: TraceData>(
     key_buf: &mut String,
     meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
     metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
+    had_nested: &mut bool,
 ) -> Option<Vec<u8>> {
     let mut buf = ByteBuf::new();
     match value {
@@ -170,6 +171,7 @@ fn encode_meta_struct_value<'a, T: TraceData>(
             let mut rest = Vec::with_capacity(map.len());
             for (member, v) in map.iter() {
                 if is_meta_subtree_member(key, member.borrow()) {
+                    *had_nested = true;
                     key_buf.clear();
                     key_buf.push_str(key);
                     key_buf.push('.');
@@ -469,6 +471,7 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
     let mut metrics_leaves: Vec<(Cow<'_, str>, f64)> = Vec::new();
     let mut meta_struct: Vec<(&str, Cow<'_, [u8]>)> = Vec::new();
     let mut key_buf = String::new();
+    let mut had_nested = false;
     for (k, v) in merged_attrs {
         let key: &str = k.borrow();
         match v {
@@ -497,21 +500,25 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
                     &mut key_buf,
                     &mut meta_leaves,
                     &mut metrics_leaves,
+                    &mut had_nested,
                 ) {
                     meta_struct.push((key, Cow::Owned(encoded)));
                 }
             }
             AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
+                had_nested = true;
                 key_buf.clear();
                 key_buf.push_str(key);
                 flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
             }
         }
     }
-    // Two distinct attributes can flatten to the same dotted key (see `dedup_first_wins`);
-    // `meta` and `metrics` are separate wire maps, so dedup independently within each bucket.
-    let meta_leaves = dedup_first_wins(meta_leaves);
-    let metrics_leaves = dedup_first_wins(metrics_leaves);
+    // Two distinct attributes can only collide on a dotted key if at least one composite was
+    // flattened (otherwise `merged_attrs` already guarantees unique keys).
+    if had_nested {
+        meta_leaves = dedup_first_wins(meta_leaves);
+        metrics_leaves = dedup_first_wins(metrics_leaves);
+    }
 
     // First pass: count bucket sizes so each msgpack map header carries the exact length.
     let mut counts = BucketCounts::default();
