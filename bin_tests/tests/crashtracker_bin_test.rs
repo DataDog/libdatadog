@@ -124,6 +124,71 @@ fn test_crash_tracking_bin_errno_preservation() {
     run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
 }
 
+/// Runs a signal filter test mode: the app crashes with a null deref, then the validator checks
+/// the report's signal and the status file written by the mode's chained handler.
+fn run_signal_filter_test(mode: TestMode, expect_null_deref: bool, expected_status: &'static str) {
+    use bin_tests::modes::unix::test_024_signal_filter_skip_and_chain::STATUS_FILENAME;
+
+    let config = CrashTestConfig::new(BuildProfile::Release, mode, CrashType::NullDeref);
+    let artifacts = StandardArtifacts::new(config.profile);
+    let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
+
+    let validator: ValidatorFn = Box::new(move |payload, fixtures| {
+        PayloadValidator::new(payload).validate_counters()?;
+        let sig_info = &payload["sig_info"];
+        if expect_null_deref {
+            assert_siginfo_message(sig_info, "null_deref");
+        } else {
+            assert_siginfo_message(sig_info, "raise_sigsegv");
+            // On macOS, a SIGSEGV raised by a thread gets the si_code and si_addr of that thread's
+            // last fault (here the null deref), so only check this on other platforms.
+            #[cfg(not(target_os = "macos"))]
+            assert!(
+                sig_info["si_code_human_readable"] != "SEGV_MAPERR"
+                    && sig_info["si_code_human_readable"] != "SEGV_ACCERR",
+                "expected the report for the raised signal, got {sig_info:?}"
+            );
+        }
+        let status_path = fixtures.output_dir.join(STATUS_FILENAME);
+        let content = fs::read_to_string(&status_path)
+            .context("reading signal filter status file; chained handler may not have run")?;
+        assert_eq!(content, expected_status);
+        Ok(())
+    });
+
+    run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_skip_and_chain() {
+    run_signal_filter_test(
+        TestMode::SignalFilterSkipAndChain,
+        true,
+        "FILTER_CALLS=2 CHAINED_CALLS=2",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_handled_return() {
+    run_signal_filter_test(
+        TestMode::SignalFilterHandledReturn,
+        true,
+        "FILTER_CALLS=2 CHAINED_CALLS=1",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_reentrant() {
+    run_signal_filter_test(
+        TestMode::SignalFilterReentrant,
+        false,
+        "FILTER_CALLS=1 IN_FILTER=1",
+    );
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_crash_tracking_bin_unhandled_exception() {

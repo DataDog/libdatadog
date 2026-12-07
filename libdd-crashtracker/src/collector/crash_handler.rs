@@ -10,10 +10,13 @@ use super::saguard::{SaGuard, SuppressionMode};
 use super::signal_handler_manager::chain_signal_handler;
 use crate::StackTrace;
 use crate::crash_info::Metadata;
+use crate::runtime_callback::{
+    SignalFilterAction, SignalFilterCallback, get_signal_filter_callback,
+};
 use crate::shared::configuration::CrashtrackerConfiguration;
 use core::ptr;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize};
 use errno::{errno, set_errno};
 use libc::{c_void, pid_t, siginfo_t, ucontext_t};
 use libdd_process_utils::timeout::TimeoutManager;
@@ -222,6 +225,27 @@ pub(crate) extern "C" fn handle_posix_sigaction(
     // Save errno
     let errno = errno();
 
+    // Run the signal filter first, before any one-shot state is touched, so that a recovered
+    // signal leaves the crashtracker armed.
+    if ENABLED.load(SeqCst)
+        && let Some(callback) = get_signal_filter_callback()
+    {
+        match run_signal_filter(callback, signum, sig_info, ucontext) {
+            SignalFilterAction::SkipAndChain => {
+                set_errno(errno);
+                // SAFETY: `signum`, `sig_info` and `ucontext` are the values this handler received
+                // from the kernel, as the previous handler expects.
+                unsafe { chain_signal_handler(signum, sig_info, ucontext) };
+                return;
+            }
+            SignalFilterAction::HandledReturnImmediately => {
+                set_errno(errno);
+                return;
+            }
+            SignalFilterAction::ReportCrash => {}
+        }
+    }
+
     // Handle the signal.  Note this has a guard to ensure that we only generate
     // one crash report per process.
     let _ = handle_posix_signal_impl(sig_info, ucontext as *mut ucontext_t);
@@ -231,6 +255,45 @@ pub(crate) extern "C" fn handle_posix_sigaction(
     // SAFETY: No preconditions.
 
     unsafe { chain_signal_handler(signum, sig_info, ucontext) };
+}
+
+const MAX_SIGNAL_FILTER_THREADS: usize = 64;
+
+/// Threads currently running the signal filter callback (0 = free slot).
+/// The handler uses `SA_NODEFER`, so a fault inside the callback re-enters it on the same thread.
+static IN_SIGNAL_FILTER: [AtomicUsize; MAX_SIGNAL_FILTER_THREADS] =
+    [const { AtomicUsize::new(0) }; MAX_SIGNAL_FILTER_THREADS];
+
+/// Calls the signal filter callback, unless this thread is already inside it: then the nested
+/// signal is reported as a crash.
+fn run_signal_filter(
+    callback: SignalFilterCallback,
+    signum: i32,
+    sig_info: *mut siginfo_t,
+    ucontext: *mut c_void,
+) -> SignalFilterAction {
+    // `pthread_t` is an integer or a pointer, depending on the platform: `as usize` keeps it as an
+    // opaque identifier. 0 marks a free slot, so store `id + 1`. This is injective, and it is 0
+    // only for `usize::MAX`, which is not a valid `pthread_t`: on glibc, musl and macOS it is the
+    // address of the thread's (aligned) descriptor.
+    // SAFETY: pthread_self has no preconditions.
+    let thread_id = (unsafe { libc::pthread_self() } as usize).wrapping_add(1);
+    if IN_SIGNAL_FILTER
+        .iter()
+        .any(|slot| slot.load(SeqCst) == thread_id)
+    {
+        return SignalFilterAction::ReportCrash;
+    }
+    // If all slots are taken, still call the callback, without re-entrancy protection.
+    let slot = IN_SIGNAL_FILTER
+        .iter()
+        .find(|slot| slot.compare_exchange(0, thread_id, SeqCst, SeqCst).is_ok());
+    // SAFETY: the callback was registered for this purpose and must be async-signal-safe.
+    let action = unsafe { callback(signum, sig_info, ucontext) };
+    if let Some(slot) = slot {
+        slot.store(0, SeqCst);
+    }
+    action
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
