@@ -31,13 +31,12 @@ use crate::span::v1;
 use crate::span::v04::{AttributeAnyValue, AttributeArrayValue, Span, SpanEvent, SpanLink};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
 use crate::tracer_metadata::TracerMetadata;
+use crate::v1_downgrade_attrs::{dedup_first_wins, flatten_attr_into};
 use serde::{
     Serialize, Serializer,
     ser::{SerializeMap, SerializeSeq},
 };
 use std::borrow::{Borrow, Cow};
-use std::collections::HashSet;
-use std::fmt::Write as _;
 
 /// Maximum allowed size of a `meta` value before truncation.
 const MAX_META_VALUE_LEN: usize = 25_000;
@@ -508,75 +507,6 @@ fn span_kind_to_meta_v1(kind: v1::SpanKind) -> Option<&'static str> {
     }
 }
 
-/// Drops entries whose key was already seen, keeping the first occurrence: two distinct
-/// attributes can flatten to the same dotted key.
-fn dedup_first_wins_v1<'a, V>(leaves: &mut Vec<(Cow<'a, str>, V)>) {
-    let keep: Vec<bool> = {
-        let mut seen: HashSet<&str> = HashSet::with_capacity(leaves.len());
-        leaves
-            .iter()
-            .map(|(k, _)| seen.insert(k.as_ref()))
-            .collect()
-    };
-    let mut keep = keep.into_iter();
-    leaves.retain(|_| keep.next().unwrap_or(false));
-}
-
-/// Recursively flattens a `List`/`KeyValue` attribute into dotted-key leaf entries for `meta`,
-/// `metrics`, and `meta_struct`.
-///
-/// Only called for nested attributes, so the key is always freshly built and owned — unlike the
-/// top-level scalar fast path in [`collect_attrs_v1`], which borrows straight from the source.
-///
-/// `key` is a reused buffer: pushed to on the way down, truncated back on the way up, so it's
-/// unchanged once the call returns.
-///
-/// ## Examples
-/// ```text
-/// key="a",    v=KeyValue{b: "v"}           =>  meta_out    += ("a.b", "v")
-///
-/// key="list", v=List[String("x"), Int(2)]  =>  meta_out    += ("list.0", "x")
-///                                              metrics_out += ("list.1", 2.0)
-/// ```
-fn flatten_attr_into_v1<'a, T: TraceData>(
-    key: &mut String,
-    v: &'a v1::AttributeValue<T>,
-    meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
-    metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
-    bytes_out: &mut Vec<(Cow<'a, str>, &'a [u8])>,
-) {
-    match v {
-        v1::AttributeValue::String(s) => {
-            meta_out.push((Cow::Owned(key.clone()), Cow::Borrowed(s.borrow())))
-        }
-        v1::AttributeValue::Bool(b) => meta_out.push((
-            Cow::Owned(key.clone()),
-            Cow::Borrowed(if *b { "true" } else { "false" }),
-        )),
-        v1::AttributeValue::Int(i) => metrics_out.push((Cow::Owned(key.clone()), *i as f64)),
-        v1::AttributeValue::Float(f) => metrics_out.push((Cow::Owned(key.clone()), *f)),
-        v1::AttributeValue::Bytes(b) => bytes_out.push((Cow::Owned(key.clone()), b.borrow())),
-        v1::AttributeValue::Array(items) => {
-            let base_len = key.len();
-            for (i, item) in items.iter().enumerate() {
-                key.push('.');
-                let _ = write!(key, "{i}");
-                flatten_attr_into_v1(key, item, meta_out, metrics_out, bytes_out);
-                key.truncate(base_len);
-            }
-        }
-        v1::AttributeValue::KeyValueList(map) => {
-            let base_len = key.len();
-            for (k, v) in map.defensive_dedup().iter() {
-                key.push('.');
-                key.push_str(k.borrow());
-                flatten_attr_into_v1(key, v, meta_out, metrics_out, bytes_out);
-                key.truncate(base_len);
-            }
-        }
-    }
-}
-
 /// Leaves collected by [`collect_attrs_v1`]: `meta`, `metrics`, and `meta_struct` (`Bytes`)
 /// entries. Keys/values borrow from the source span/chunk attributes wherever possible (the
 /// common top-level scalar case); only entries produced by flattening a nested `List`/`KeyValue`
@@ -633,12 +563,14 @@ fn collect_attrs_v1<'a, T: TraceData>(
                 had_nested = true;
                 key_buf.clear();
                 key_buf.push_str(k.borrow());
-                flatten_attr_into_v1(
+                flatten_attr_into(
                     &mut key_buf,
                     v,
                     &mut meta_leaves,
                     &mut metrics_leaves,
-                    &mut bytes_leaves,
+                    &mut |key, bytes, _| {
+                        bytes_leaves.push((key, bytes));
+                    },
                 );
             }
         }
@@ -650,9 +582,9 @@ fn collect_attrs_v1<'a, T: TraceData>(
         meta_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
         metrics_leaves.retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));
 
-        dedup_first_wins_v1(&mut meta_leaves);
-        dedup_first_wins_v1(&mut metrics_leaves);
-        dedup_first_wins_v1(&mut bytes_leaves);
+        dedup_first_wins(&mut meta_leaves);
+        dedup_first_wins(&mut metrics_leaves);
+        dedup_first_wins(&mut bytes_leaves);
     }
 
     CollectedAttrsV1 {
