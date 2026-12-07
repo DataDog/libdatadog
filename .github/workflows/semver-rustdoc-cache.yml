@@ -16,7 +16,7 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   SEMVER_RUSTDOC_CACHE_DIR: ${{ github.workspace }}/.semver-rustdoc-cache
-  SEMVER_RUSTDOC_S3_URI: s3://dd-ci-artefacts-build-stable/libddprof-build/semver-rustdoc
+  SEMVER_RUSTDOC_S3_URI: s3://dd-ci-artefacts-build-stable/libdatadog/semver-rustdoc
   SEMVER_RUSTDOC_CACHE_WRITE: 'true'
 
 jobs:
