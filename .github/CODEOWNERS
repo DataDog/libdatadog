@@ -35,13 +35,13 @@ Cross.toml                           @DataDog/apm-common-components-core @DataDo
 libdd-ffe                            @DataDog/feature-flagging-and-experimentation-sdk
 libdd-ffe-test-suite                 @DataDog/feature-flagging-and-experimentation-sdk
 libdd-ffe-ffi                        @DataDog/feature-flagging-and-experimentation-sdk
-libdd-ipc*/                          @DataDog/libdatadog-php
+libdd-ipc*/                          @DataDog/libdatadog-php @DataDog/libdatadog-guild-reviewers
 libdd-live-debugger*/                @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 datadog-profiling-replayer           @DataDog/libdatadog-profiling
 libdd-remote-config                  @DataDog/libdatadog-php @DataDog/remote-config @DataDog/apm-common-components-core-reviewers
 datadog-sidecar                      @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 datadog-sidecar-ffi                  @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
-datadog-sidecar-macros               @DataDog/libdatadog-php
+datadog-sidecar-macros               @DataDog/libdatadog-php @DataDog/libdatadog-guild-reviewers
 deny.toml                            @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 /docs                                @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 /examples                            @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
@@ -133,7 +133,7 @@ examples/ffi/ffe.c                  @DataDog/feature-flagging-and-experimentatio
 examples/ffi/ffe_dependencies.c     @DataDog/feature-flagging-and-experimentation-sdk
 bin_tests/tests/test_the_tests.rs    @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 bin_tests/src/bin/test_the_tests.rs  @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
-tools/sidecar_mockgen/               @DataDog/libdatadog-php
+tools/sidecar_mockgen/               @DataDog/libdatadog-php @DataDog/libdatadog-guild-reviewers
 libdd-data-pipeline/src/otlp/                           @DataDog/apm-sdk-capabilities @DataDog/apm-common-components-core
 libdd-data-pipeline/tests/test_trace_exporter_otlp_export.rs @DataDog/apm-sdk-capabilities @DataDog/apm-common-components-core
 libdd-data-pipeline/tests/test_trace_exporter_otlp_grpc.rs @DataDog/apm-sdk-capabilities @DataDog/apm-common-components-core
