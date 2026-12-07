@@ -3,15 +3,11 @@
 # Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 # SPDX-License-Identifier: Apache-2.0
 
-# Rustdoc-JSON generation and the content-keyed baseline cache for the
-# semver pipeline (semver-level.sh) and the CI warming job. Sourced by
-# semver-level.sh; also runnable directly (see usage at the bottom).
-#
-# SEMVER_RUSTDOC_CACHE_DIR enables the local cache dir, SEMVER_RUSTDOC_S3_URI
-# the S3 one; lookups go local dir → S3 → generate. Uploads run only with
-# SEMVER_RUSTDOC_CACHE_WRITE=true, set solely on main-branch runs, matching
-# the roles' trust: every ref reads, only main writes, so a PR cannot plant
-# a rustdoc JSON that trusted builds later consume.
+# Rustdoc-JSON generation and the baseline cache for the semver pipeline
+# (semver-level.sh) and the CI warming job. Sourced by semver-level.sh;
+# also runnable directly. Lookups go local dir (SEMVER_RUSTDOC_CACHE_DIR)
+# → S3 (SEMVER_RUSTDOC_S3_URI) → generate. SEMVER_RUSTDOC_CACHE_WRITE gates
+# uploads: every ref reads, only main writes.
 
 SEMVER_RUSTDOC_CACHE_DIR=${SEMVER_RUSTDOC_CACHE_DIR:-}
 SEMVER_RUSTDOC_S3_URI=${SEMVER_RUSTDOC_S3_URI:-}
@@ -19,16 +15,16 @@ SEMVER_RUSTDOC_CACHE_WRITE=${SEMVER_RUSTDOC_CACHE_WRITE:-}
 
 log_verbose() { return 0; }   # redefined by callers that want progress logs
 
-# Shared rustdoc flags. -Zunstable-options --output-format=json needs
-# RUSTC_BOOTSTRAP=1 on stable, which is also how cargo-semver-checks emits
-# JSON from a stable toolchain.
+# -Zunstable-options --output-format=json needs RUSTC_BOOTSTRAP=1 on
+# stable, which is how cargo-semver-checks emits JSON from a stable
+# toolchain.
 base_rustdoc_flags() {
     printf -- '-Z unstable-options --output-format=json --cap-lints=allow'
 }
 
 # flavor_flags <semver|public> — the item flags each tool's own rustdoc
-# invocation passes. The public flavor must not include private or
-# doc(hidden) items: cargo-public-api has no visibility filter of its own.
+# invocation passes. The public flavor must not contain private or
+# doc(hidden) items: cargo-public-api has no visibility filter.
 flavor_flags() {
     case "$1" in
         semver) printf -- '--document-private-items --document-hidden-items' ;;
@@ -45,9 +41,8 @@ _sha256() {
     fi
 }
 
-# The lib target name of $1 per cargo metadata run in $2 (default: CWD).
-# cargo rustdoc writes target/doc/<lib name, - replaced by _>.json; a custom
-# [lib] name is already carried by the target's .name field.
+# The lib target name of $1 per cargo metadata in $2 (default: CWD);
+# cargo rustdoc writes target/doc/<lib name, - as _>.json.
 semver_rustdoc_lib_name() {
     local crate=$1 root=${2:-.}
     cargo metadata --format-version=1 --no-deps --manifest-path "$root/Cargo.toml" 2>/dev/null \
@@ -62,9 +57,8 @@ semver_rustdoc_lib_name() {
 
 # semver_rustdoc_generate <crate> <flavor> <workdir> <outfile>
 # Generate the rustdoc JSON of crate $1 from the workspace rooted at $3
-# (a repo checkout or an extracted baseline tree) into $4. Deps build into
-# $3/target, so per-crate invocations against the same tree share dep
-# artifacts.
+# into $4. Deps build into $3/target, shared across per-crate invocations
+# against the same tree.
 semver_rustdoc_generate() {
     local crate=$1 flavor=$2 workdir=$3 outfile=$4
     local lib
@@ -92,21 +86,16 @@ semver_rustdoc_generate() {
 }
 
 # effective_hash <crate> <rev> <tree-dir>
-# Print the cache key for $1's rustdoc JSON as of git revision $2, where $3 is
-# an extraction (or checkout) of that revision to read manifests from. The
-# key covers everything that can move the JSON: the crate's source subtree,
-# the subtrees of its workspace path-deps (a changed proc-macro or build
-# script changes this crate's items with its own sources untouched),
-# Cargo.lock (external dep macros can generate items in this crate), and
-# the rustdoc version.
+# Cache key for $1's rustdoc JSON as of $2, where $3 is an extraction (or
+# checkout) of that revision. Covers everything that can move the JSON:
+# the crate's subtree, its path-dep subtrees (proc-macros and build scripts
+# generate items in this crate), Cargo.lock, the root manifest, and the
+# rustdoc version.
 effective_hash() {
     local crate=$1 rev=$2 tree_dir=$3
     local repo
     repo=$(git rev-parse --show-toplevel) || return 1
 
-    # Canonicalize: warm is invoked with ".", and the jq prefix strip below
-    # is literal, so a relative root would never match cargo's absolute
-    # manifest paths.
     tree_dir=$(cd "$tree_dir" 2>/dev/null && pwd) || {
         echo "Error: no workspace at $tree_dir" >&2
         return 1
@@ -118,13 +107,9 @@ effective_hash() {
         return 1
     }
 
-    # Workspace members and their raw manifest deps: only names that are
-    # themselves members can be followed. cargo metadata reports these
-    # without resolving the graph, so this works on bare extractions. Dev
-    # deps are excluded: rustdoc builds the lib target only. The prefix is
-    # stripped with ltrimstr, not sub: a workspace path containing regex
-    # metacharacters ("." from a relative root, dots in user names) must
-    # not be read as a pattern.
+    # Members and raw manifest deps (dev deps excluded: rustdoc builds the
+    # lib only); only names that are themselves members are followed.
+    # ltrimstr, not sub: the workspace path must not be read as a regex.
     local member_lines
     member_lines=$(jq -r --arg root "$tree_dir" '
         .packages[]
@@ -134,7 +119,6 @@ effective_hash() {
                    | select((.kind // "normal") != "dev")
                    | (.rename // .name)] | join(","))' <<< "$meta") || return 1
 
-    # Transitive closure over member names, starting at $crate.
     local closure=() queue=("$crate") seen="" name line deps dep
     while (( ${#queue[@]} )); do
         name=${queue[0]}
@@ -154,7 +138,6 @@ effective_hash() {
         done
     done
 
-    # Subtree sha per closure member: any change under the dir moves it.
     local parts=() crate_name dir subtree
     while IFS=$'\t' read -r crate_name dir _; do
         subtree=$(git -C "$repo" rev-parse "$rev:$dir" 2>/dev/null) || {
@@ -164,15 +147,14 @@ effective_hash() {
         parts+=("$crate_name $subtree")
     done < <(printf '%s\n' "${closure[@]}")
 
-    # Fall back to the whole tree sha on repos without a lockfile.
+    # No lockfile: fall back to the whole tree sha.
     local locksha
     locksha=$(git -C "$repo" rev-parse "$rev:Cargo.lock" 2>/dev/null) \
         || locksha=$(git -C "$repo" rev-parse "$rev^{tree}")
 
-    # The root manifest carries [workspace.dependencies] declarations members
-    # inherit: a feature flip there changes a member's API without moving its
-    # subtree, any dep's subtree, or the lockfile (features are not recorded
-    # in Cargo.lock).
+    # The root manifest carries [workspace.dependencies] features members
+    # inherit; a flip there moves the JSON without moving any subtree or the
+    # lockfile.
     local rootsha
     rootsha=$(git -C "$repo" rev-parse "$rev:Cargo.toml" 2>/dev/null) || rootsha=""
 
@@ -184,9 +166,8 @@ effective_hash() {
     } | _sha256
 }
 
-# s3_fetch <crate> <hash> <flavor> <outfile> — 0 on hit. Any error (no role
-# assumed, no aws CLI, network down) counts as a miss: the caller
-# regenerates, so a broken cache only costs speed.
+# s3_fetch <crate> <hash> <flavor> <outfile> — 0 on hit. Any error (no
+# role assumed, no aws CLI, network down) counts as a miss.
 s3_fetch() {
     local crate=$1 hash=$2 flavor=$3 outfile=$4
     [[ -n "$SEMVER_RUSTDOC_S3_URI" ]] || return 1
@@ -196,16 +177,16 @@ s3_fetch() {
         && mv "$outfile.part" "$outfile"
 }
 
-# s3_store <crate> <hash> <flavor> <file> — upload; a no-op without
-# SEMVER_RUSTDOC_CACHE_WRITE (runs holding only the read role).
+# s3_store <crate> <hash> <flavor> <file> — no-op without
+# SEMVER_RUSTDOC_CACHE_WRITE (the read-role runs).
 s3_store() {
     local crate=$1 hash=$2 flavor=$3 file=$4
     [[ "$SEMVER_RUSTDOC_CACHE_WRITE" == "true" && -n "$SEMVER_RUSTDOC_S3_URI" ]] || return 0
     aws s3 cp --quiet "$file" "${SEMVER_RUSTDOC_S3_URI}/${crate}/${hash}.${flavor}.json"
 }
 
-# cache_entry_present <crate> <hash> <flavor> — 0 when the entry exists in
-# the local dir or in S3. An empty `aws s3 ls` listing exits 0, so the output
+# cache_entry_present <crate> <hash> <flavor> — 0 when the entry exists
+# locally or in S3. An empty `aws s3 ls` listing exits 0, so the output
 # itself is the test.
 cache_entry_present() {
     local crate=$1 hash=$2 flavor=$3

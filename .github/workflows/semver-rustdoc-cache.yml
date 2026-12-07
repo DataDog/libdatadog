@@ -5,10 +5,9 @@ on:
   push:
     branches: [main]
 
-# Produces the semver baseline cache (scripts/semver-rustdoc.sh): rustdoc
-# JSONs for every published crate at each main tip, plus sccache entries
-# from compiling with the pinned stable. Not a required check: PRs against
-# an uncovered tip regenerate what they need.
+# Produces the semver baseline cache (scripts/semver-rustdoc.sh) for each
+# main tip, plus sccache entries. Not a required check: PRs against an
+# uncovered tip regenerate what they need.
 concurrency:
   group: semver-rustdoc-cache-main
   cancel-in-progress: true
@@ -42,8 +41,8 @@ jobs:
         id: sccache
         uses: ./.github/actions/setup-sccache
 
-      # Held after the sccache setup: the sccache server is already running
-      # as a daemon with its own role and does not re-read the environment.
+      # After the sccache setup: its server runs as a daemon with its own
+      # role and does not re-read the environment.
       - name: Configure AWS credentials (semver cache)
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:

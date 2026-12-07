@@ -10,8 +10,8 @@ on:
       - release
 
 concurrency:
-  # Only pushes cancel in flight: an 'edited' run must not kill the
-  # predecessor that writes the cache it reads.
+  # Only pushes cancel in flight; other events queue behind the run that
+  # saves the cache they reuse.
   group: ci-${{ github.ref }}-semver
   cancel-in-progress: ${{ github.event.action == 'synchronize' }}
 
@@ -82,9 +82,9 @@ jobs:
           fi
 
       - name: Detect semver pipeline change
-        # A tool pin bump or a pipeline script edit breaks the same path a
-        # toolchain bump does, and such a PR changes no crate, so the heavy
-        # job would otherwise never run the smoke test that catches it.
+        # A tool-pin bump or a pipeline edit can break the same path a
+        # toolchain bump does, and such a PR changes no crate, so the smoke
+        # test would otherwise never run.
         id: pipeline
         run: |
           set -euo pipefail
@@ -161,10 +161,6 @@ jobs:
 
   semver-check:
     needs: [check-skip, detect-changes]
-    # Title/body edits, reopens and label churn change nothing the
-    # comparison reads: they try the cached result for this head and the
-    # current base tip, and recompute in full on a miss (base moved, nothing
-    # saved yet), so they can never dead-end waiting for an unrelated push.
     if: ${{ needs.check-skip.outputs.skip != 'true' && (needs.detect-changes.outputs.has_rust_changes == 'true' || needs.detect-changes.outputs.stable_toolchain_changed == 'true' || needs.detect-changes.outputs.semver_pipeline_changed == 'true') }}
     runs-on: ubuntu-latest
     permissions:
@@ -179,15 +175,17 @@ jobs:
           persist-credentials: false
 
       - name: Resolve current base tip
-        # Identity the cached result must be fresh against: cache entries are
-        # immutable, so a base tip that moved since the last computed result
-        # must be a miss, not a stale hit.
+        # Cache entries are immutable: a moved base tip must be a miss, not
+        # a stale hit.
         id: base
         env:
           GH_TOKEN: ${{ github.token }}
         run: echo "sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${{ github.base_ref }}" --jq .sha)" >> "$GITHUB_OUTPUT"
 
       - name: Restore cached semver result
+        # These events change nothing the comparison reads; a miss falls
+        # through to a full recompute.
+        id: restore-result
         if: ${{ github.event.action == 'edited' || github.event.action == 'reopened' || github.event.action == 'labeled' || github.event.action == 'unlabeled' }}
         uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # 4.2.2
         with:
@@ -210,17 +208,17 @@ jobs:
           ln -sf ~/.rustup/toolchains/${{ steps.nightly-version.outputs.version }}-x86_64-unknown-linux-gnu ~/.rustup/toolchains/nightly-x86_64-unknown-linux-gnu
 
       - name: sccache
-        # Compiles with the pinned stable, which the main-side warm job
-        # writes sccache entries for.
+        # The main-side warm job writes sccache entries for the pinned
+        # stable this compiles with.
         if: steps.restore-result.outputs.cache-hit != 'true'
         id: sccache
         uses: ./.github/actions/setup-sccache
 
-      # Held after the sccache setup: the sccache server is already running
-      # as a daemon with its own role and does not re-read the environment.
+      # After the sccache setup: its server runs as a daemon with its own
+      # role and does not re-read the environment.
       - name: Configure AWS credentials (semver cache)
-        # Forks get no OIDC token: degrade to an uncached run (s3_fetch treats
-        # every failure as a miss), the same deal setup-sccache offers.
+        # Forks get no OIDC token: fall back to an uncached run, the same
+        # deal setup-sccache offers.
         if: steps.restore-result.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
@@ -242,10 +240,9 @@ jobs:
           RUSTUP_TOOLCHAIN: ${{ steps.stable-version.outputs.version }}
 
       - name: Smoke-test the semver pipeline on the ci-toolchain.toml toolchain
-        # A stable bump can move rustdoc's JSON format past what the pinned
-        # tools parse. Run the exact pipeline path — generate both JSON
-        # flavors, hand them to both tools — with baseline and current
-        # identical, so any failure is tooling, never a real violation.
+        # Baseline and current are identical, so any failure is tooling —
+        # typically a stable bump moving rustdoc's JSON format past what a
+        # pinned tool parses.
         if: ${{ (needs.detect-changes.outputs.stable_toolchain_changed == 'true' || needs.detect-changes.outputs.semver_pipeline_changed == 'true') && steps.restore-result.outputs.cache-hit != 'true' }}
         env:
           RUSTUP_TOOLCHAIN: ${{ steps.stable-version.outputs.version }}
@@ -321,9 +318,8 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-          # Trailing newline: the reader's heredoc delimiter must land on its
-          # own line, and a restored file keeps exactly the bytes written
-          # here.
+          # Trailing newline: the reader's heredoc delimiter needs its own
+          # line.
           printf '%s\n' "$RESULT_JSON" > semver-result.json
 
       - name: Persist semver result for fast-path events
@@ -334,8 +330,7 @@ jobs:
           key: semver-result-${{ github.event.pull_request.head.sha }}-${{ steps.base.outputs.sha }}
 
       - name: Emit semver result
-        # Either path leaves semver-result.json in the workspace: written by
-        # the loop, or restored by the fast path.
+        # The file exists on either path: written by the loop or restored.
         id: result
         if: ${{ steps.restore-result.outputs.cache-hit == 'true' || steps.semver.outcome == 'success' }}
         run: |

@@ -11,9 +11,9 @@ SCRIPT_DIR=$(dirname "${BASH_SOURCE[0]}")
 # shellcheck source=semver-rustdoc.sh
 . "$SCRIPT_DIR/semver-rustdoc.sh"
 
-# One extraction per revision per invocation, shared by the passes below.
-# Memoized by directory presence, not an associative array: this script runs
-# on macOS's bash 3.2 (release-version-bumps.sh), which has no `declare -A`.
+# One extraction per revision, shared by the passes below. Memoized by
+# directory presence: this script also runs on macOS's bash 3.2
+# (release-version-bumps.sh), which has no `declare -A`.
 EXTRACT_ROOT=$(mktemp -d) || exit 1
 trap 'rm -rf "$EXTRACT_ROOT"' EXIT
 
@@ -209,8 +209,8 @@ crate_target_kinds_at_rev() {
 #   <crate> featedge    <name> <enabled>                                    per direct feature edge
 #   <crate> featclosure <name> <enabled,enabled,...>                         per feature, transitive closure
 #
-# The featedge/featclosure rows feed the no-longer-enables check in pass 2c.
-# Raw facts: the unstable-name and `default` exclusions live with the consumer.
+# The featedge/featclosure rows feed the no-longer-enables check in pass 2c;
+# the unstable-name and `default` exclusions live with the consumer.
 #
 # Each column below earns its place by preventing one specific misread.
 #
@@ -544,15 +544,11 @@ compute_semver_results() {
     # ----------------------------------------------------------------
     # 1) cargo-semver-checks (type-signature lints) — library targets only.
     #
-    # Both revisions' rustdoc JSON is generated up front and handed to the
-    # tool (--current-rustdoc/--baseline-rustdoc): the baseline JSON comes
-    # from the cache and the current JSON is shared with cargo-public-api
-    # below. Both sides are generated from extractions of $baseline and
-    # $current, so the API comparison describes the same revisions as the
-    # manifest passes. A file baseline carries no manifest, so the tool's
-    # four feature lints do not run; pass 2c mirrors the one Major finding
-    # they alone covered (the rest is Allow-level or already covered by
-    # passes 2b/2c).
+    # Both revisions' rustdoc JSON is generated from extractions of
+    # $baseline and $current and handed to the tool; the baseline comes from
+    # the cache, the current JSON is shared with cargo-public-api below.
+    # A file baseline carries no manifest, so the tool's feature lints do
+    # not run — pass 2c mirrors the one Major finding they alone covered.
     # ----------------------------------------------------------------
     local semver_level="none"
     local semver_reason=""
@@ -661,9 +657,8 @@ compute_semver_results() {
         # comparison, and under the default feature set a removed or renamed
         # feature-gated macro would be invisible and pass as a patch.
         #
-        # JSON from the shared generation above, public flavor (this tool
-        # does not document private or doc(hidden) items). Both trees are
-        # extracted already, so only this crate's rustdoc reruns.
+        # JSON from the shared generation above, public flavor: this tool
+        # does not document private or doc(hidden) items.
         local step_start=$SECONDS cur_tree cur_pub base_pub
         cur_tree=$(extract_tree_at_rev "$current") || exit 1
         log_progress "Running cargo-public-api diff"
@@ -858,9 +853,8 @@ compute_semver_results() {
     # feature_no_longer_enables_feature, which pass 1's file baseline leaves
     # the tool no manifest data to run: baseline F directly enables I, the
     # current F no longer transitively enables I (a rerouted implication is
-    # fine), both still exist, F is not `default`, and names matching the
-    # unstable-feature heuristic (unstable/nightly/bench[-_]* or _-prefixed)
-    # are excluded.
+    # fine), both still exist, F is not `default`, and unstable-named
+    # features (unstable/nightly/bench[-_]* or _-prefixed) are excluded.
     # ----------------------------------------------------------------
     if $manifest_compared; then
         local base_features now_features now_closures
@@ -877,7 +871,7 @@ compute_semver_results() {
             grep -qE '^(unstable|nightly|bench)([-_].*)?$|^_' <<< "$edge_i" && continue
             awk -F'\t' -v n="$edge_f" '$1 == n { found = 1 } END { exit !found }' <<< "$now_features" || continue
             # `default` has no `feature` row, but `foo = ["default"]` losing
-            # its default entry is still a break.
+            # the entry is still a break.
             if [[ "$edge_i" != "default" ]]; then
                 awk -F'\t' -v n="$edge_i" '$1 == n { found = 1 } END { exit !found }' <<< "$now_features" || continue
             fi
