@@ -233,7 +233,8 @@ pub(crate) extern "C" fn handle_posix_sigaction(
         match run_signal_filter(callback, signum, sig_info, ucontext) {
             SignalFilterAction::SkipAndChain => {
                 set_errno(errno);
-                // SAFETY: No preconditions.
+                // SAFETY: `signum`, `sig_info` and `ucontext` are the values this handler received
+                // from the kernel, as the previous handler expects.
                 unsafe { chain_signal_handler(signum, sig_info, ucontext) };
                 return;
             }
@@ -272,12 +273,11 @@ fn run_signal_filter(
     ucontext: *mut c_void,
 ) -> SignalFilterAction {
     // `pthread_t` is an integer or a pointer, depending on the platform: `as usize` keeps it as an
-    // opaque identifier. 0 marks a free slot, so map it to 1.
+    // opaque identifier. 0 marks a free slot, so store `id + 1`. This is injective, and it is 0
+    // only for `usize::MAX`, which is not a valid `pthread_t`: on glibc, musl and macOS it is the
+    // address of the thread's (aligned) descriptor.
     // SAFETY: pthread_self has no preconditions.
-    let thread_id = match unsafe { libc::pthread_self() } as usize {
-        0 => 1,
-        id => id,
-    };
+    let thread_id = (unsafe { libc::pthread_self() } as usize).wrapping_add(1);
     if IN_SIGNAL_FILTER
         .iter()
         .any(|slot| slot.load(SeqCst) == thread_id)

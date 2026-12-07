@@ -77,15 +77,24 @@ pub type RuntimeStacktraceStringCallback =
     unsafe extern "C" fn(emit_stacktrace_string: unsafe extern "C" fn(*const c_char));
 
 /// What the crashtracker signal handler does after a signal filter callback returns.
+///
+/// The "previous handler" is the signal handler that was installed for this signal before
+/// crashtracker was initialized (for example the runtime's own `SIGSEGV` handler). Crashtracker
+/// saves it and normally calls it ("chains" to it) after writing the crash report.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignalFilterAction {
-    /// Not a recoverable signal: report the crash, then chain to the previous handler.
+    /// Not a recoverable signal: the normal crash flow. Crashtracker writes a crash report, then
+    /// chains to the previous handler.
     ReportCrash = 0,
-    /// Recoverable signal: do not report, chain to the previous handler (which recovers).
+    /// The previous handler recovers from this signal: no crash report, chain to the previous
+    /// handler. Example: CRuby, whose own `SIGSEGV` handler turns a stack overflow into a
+    /// `SystemStackError`.
     SkipAndChain = 1,
-    /// The callback recovered (for example by editing `ucontext`): do not report, do not chain,
-    /// return from the signal handler.
+    /// The callback itself recovered from this signal, for example by rewriting `ucontext`: no
+    /// crash report, no chaining, return from the signal handler at once so that execution
+    /// resumes with the fixed context. Example: V8's `TryHandleWebAssemblyTrapPosix`, which
+    /// redirects a WebAssembly out-of-bounds trap to its landing pad.
     HandledReturnImmediately = 2,
 }
 
@@ -105,7 +114,9 @@ pub type SignalFilterCallback = unsafe extern "C" fn(
 ) -> SignalFilterAction;
 
 /// Function pointer of the signal filter callback, or 0 if none is registered.
-/// An integer instead of a `Box` so that the signal handler reads it without allocation.
+/// The function pointer is stored directly in the atomic (no `Box` around it, unlike
+/// `RUNTIME_CALLBACK`), so registering allocates nothing and the signal handler only does an
+/// atomic load, which is async-signal-safe.
 #[cfg(unix)]
 static SIGNAL_FILTER_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 

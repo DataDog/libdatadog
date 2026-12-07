@@ -195,87 +195,107 @@ pub unsafe extern "C" fn ddog_crasht_get_registered_callback_type() -> *const st
 }
 
 #[cfg(unix)]
-pub use libdd_crashtracker::SignalFilterAction;
+pub use unix::*;
 
-/// Signal filter callback, called at the start of the crashtracker signal handler, before any
-/// crash handling state is touched.
-///
-/// `sig_info` points to a `siginfo_t` and `ucontext` to a `ucontext_t`. They are `void *` so
-/// that this header does not need `<signal.h>`.
-///
-/// # Safety
-/// It runs in a signal handler: it must be async-signal-safe.
+/// Signal filter API (Unix only).
 #[cfg(unix)]
-pub type SignalFilterCallback = unsafe extern "C" fn(
-    signum: i32,
-    sig_info: *mut core::ffi::c_void,
-    ucontext: *mut core::ffi::c_void,
-) -> SignalFilterAction;
+mod unix {
+    use super::CallbackResult;
+    use core::ffi::c_void;
+    pub use libdd_crashtracker::SignalFilterAction;
 
-/// Registers a callback that decides, for each crash signal, whether the crashtracker reports it
-/// (`REPORT_CRASH`), skips it and chains to the previous handler (`SKIP_AND_CHAIN`), or skips it
-/// and returns from the signal handler (`HANDLED_RETURN_IMMEDIATELY`). A skipped signal leaves
-/// the crashtracker armed. Replaces any previous callback.
-///
-/// # Returns
-/// - `CallbackResult::Ok` if registration succeeds
-/// - `CallbackResult::Error` if `callback` is null
-///
-/// # Safety
-/// The callback must be async-signal-safe.
-#[cfg(unix)]
-#[unsafe(no_mangle)]
-// allow(ffi-panic-boundary): stores a pointer in an atomic, cannot panic.
-pub unsafe extern "C" fn ddog_crasht_register_signal_filter_callback(
-    // Same type as `Option<SignalFilterCallback>`, written out so that cbindgen emits a nullable
-    // function pointer instead of a tagged union.
-    callback: Option<
-        unsafe extern "C" fn(
-            signum: i32,
-            sig_info: *mut core::ffi::c_void,
-            ucontext: *mut core::ffi::c_void,
-        ) -> SignalFilterAction,
-    >,
-) -> CallbackResult {
-    let Some(callback) = callback else {
-        return CallbackResult::Error;
-    };
-    // SAFETY: both types have the same ABI: they only differ by the pointee type of `sig_info`.
-    let callback = unsafe {
-        core::mem::transmute::<SignalFilterCallback, libdd_crashtracker::SignalFilterCallback>(
-            callback,
-        )
-    };
-    match libdd_crashtracker::register_signal_filter_callback(callback) {
-        Ok(()) => CallbackResult::Ok,
-        Err(e) => e.into(),
+    /// Signal filter callback, called at the start of the crashtracker signal handler, before
+    /// any crash handling state is touched.
+    ///
+    /// `sig_info` points to a `siginfo_t` and `ucontext` to a `ucontext_t`. They are `void *` so
+    /// that this header does not need `<signal.h>`.
+    ///
+    /// # Safety
+    /// It runs in a signal handler: it must be async-signal-safe.
+    pub type SignalFilterCallback = unsafe extern "C" fn(
+        signum: i32,
+        sig_info: *mut c_void,
+        ucontext: *mut c_void,
+    ) -> SignalFilterAction;
+
+    /// Registers a callback that tells crashtracker, for each crash signal, what to do with it.
+    /// It replaces any previous callback.
+    ///
+    /// The "previous handler" is the signal handler that was installed before crashtracker (for
+    /// example the runtime's own `SIGSEGV` handler); crashtracker normally chains to it after the
+    /// crash report. The callback returns:
+    /// - `REPORT_CRASH`: not recoverable. Normal crash flow: crash report, then chain to the
+    ///   previous handler.
+    /// - `SKIP_AND_CHAIN`: the previous handler recovers. No crash report, chain to the previous
+    ///   handler. Example: CRuby, whose `SIGSEGV` handler turns a stack overflow into a
+    ///   `SystemStackError`.
+    /// - `HANDLED_RETURN_IMMEDIATELY`: the callback itself recovered, for example by rewriting
+    ///   `ucontext`. No crash report, no chaining: the signal handler returns at once and execution
+    ///   resumes with the fixed context. Example: V8's `TryHandleWebAssemblyTrapPosix`.
+    ///
+    /// A skipped signal leaves crashtracker armed for a later crash.
+    ///
+    /// # Returns
+    /// - `CallbackResult::Ok` if registration succeeds
+    /// - `CallbackResult::Error` if `callback` is null
+    ///
+    /// # Safety
+    /// The callback must be async-signal-safe, and its code must stay valid while it is
+    /// registered.
+    #[unsafe(no_mangle)]
+    // allow(ffi-panic-boundary): stores a pointer in an atomic, cannot panic.
+    pub unsafe extern "C" fn ddog_crasht_register_signal_filter_callback(
+        // Same type as `Option<SignalFilterCallback>`, written out so that cbindgen emits a
+        // nullable function pointer instead of a tagged union.
+        callback: Option<
+            unsafe extern "C" fn(
+                signum: i32,
+                sig_info: *mut c_void,
+                ucontext: *mut c_void,
+            ) -> SignalFilterAction,
+        >,
+    ) -> CallbackResult {
+        let Some(callback) = callback else {
+            return CallbackResult::Error;
+        };
+        // SAFETY: both types have the same ABI: they only differ by the pointee type of
+        // `sig_info`.
+        let callback = unsafe {
+            core::mem::transmute::<SignalFilterCallback, libdd_crashtracker::SignalFilterCallback>(
+                callback,
+            )
+        };
+        match libdd_crashtracker::register_signal_filter_callback(callback) {
+            Ok(()) => CallbackResult::Ok,
+            Err(e) => e.into(),
+        }
     }
-}
 
-/// Clears the signal filter callback.
-///
-/// # Safety
-/// A signal handler running on another thread may still call the previous callback, so its code
-/// must stay valid.
-#[cfg(unix)]
-#[unsafe(no_mangle)]
-// allow(ffi-panic-boundary): stores in an atomic, cannot panic.
-pub unsafe extern "C" fn ddog_crasht_clear_signal_filter_callback() -> CallbackResult {
-    unsafe { libdd_crashtracker::clear_signal_filter_callback() };
-    CallbackResult::Ok
-}
+    /// Clears the signal filter callback.
+    ///
+    /// # Safety
+    /// A signal handler running on another thread may still call the previous callback, so its
+    /// code must stay valid.
+    #[unsafe(no_mangle)]
+    // allow(ffi-panic-boundary): stores in an atomic, cannot panic.
+    pub unsafe extern "C" fn ddog_crasht_clear_signal_filter_callback() -> CallbackResult {
+        // SAFETY: same precondition as this function, passed on to the caller.
+        unsafe { libdd_crashtracker::clear_signal_filter_callback() };
+        CallbackResult::Ok
+    }
 
-/// Returns true if a signal filter callback is registered.
-#[cfg(unix)]
-#[unsafe(no_mangle)]
-// allow(ffi-panic-boundary): reads an atomic, cannot panic.
-pub extern "C" fn ddog_crasht_is_signal_filter_callback_registered() -> bool {
-    libdd_crashtracker::is_signal_filter_callback_registered()
+    /// Returns true if a signal filter callback is registered.
+    #[unsafe(no_mangle)]
+    // allow(ffi-panic-boundary): reads an atomic, cannot panic.
+    pub extern "C" fn ddog_crasht_is_signal_filter_callback_registered() -> bool {
+        libdd_crashtracker::is_signal_filter_callback_registered()
+    }
 }
 
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use core::ffi::c_void;
     use libdd_crashtracker::clear_runtime_callback;
     use std::sync::Mutex;
 
@@ -334,8 +354,8 @@ mod tests {
 
     unsafe extern "C" fn test_signal_filter_callback(
         _signum: i32,
-        _sig_info: *mut core::ffi::c_void,
-        _ucontext: *mut core::ffi::c_void,
+        _sig_info: *mut c_void,
+        _ucontext: *mut c_void,
     ) -> SignalFilterAction {
         SignalFilterAction::SkipAndChain
     }
