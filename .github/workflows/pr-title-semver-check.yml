@@ -295,26 +295,43 @@ jobs:
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
 
-          printf '%s' "$RESULT_JSON" > semver-result.json
+          # Trailing newline: the reader's heredoc delimiter must land on its
+          # own line, and a restored file keeps exactly the bytes written
+          # here.
+          printf '%s\n' "$RESULT_JSON" > semver-result.json
+
+          # Baseline identity for the validate job's cache key: cache
+          # entries are immutable, so a retargeted PR's recomputed result
+          # needs a key distinct from the original baseline's.
+          echo "base_sha=$(git rev-parse "origin/${GITHUB_BASE_REF}")" >> "$GITHUB_OUTPUT"
 
       - name: Persist semver result for title-only revalidation
         if: steps.semver.outcome == 'success'
         uses: actions/cache/save@d4323d4df104b026a6aa633fdb11d772146be0bf # 4.2.2
         with:
           path: semver-result.json
-          key: semver-result-${{ github.event.pull_request.head.sha }}
+          key: semver-result-${{ github.event.pull_request.head.sha }}-${{ steps.semver.outputs.base_sha }}
 
   validate:
     needs: [check-skip, detect-changes, semver-check]
     if: ${{ always() && needs.check-skip.outputs.skip != 'true' && needs.detect-changes.outputs.has_rust_changes == 'true' && (needs.semver-check.result == 'success' || needs.semver-check.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
+      - name: Resolve current base tip
+        # The restore key below must match the one the semver-check job saved
+        # under: cache entries are immutable, so a base tip that moved since
+        # the last computed result must be a miss, not a stale hit.
+        id: base
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "sha=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${{ github.base_ref }}" --jq .sha)" >> "$GITHUB_OUTPUT"
+
       - name: Restore semver result (title-only revalidation)
         if: needs.semver-check.result == 'skipped'
         uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # 4.2.2
         with:
           path: semver-result.json
-          key: semver-result-${{ github.event.pull_request.head.sha }}
+          key: semver-result-${{ github.event.pull_request.head.sha }}-${{ steps.base.outputs.sha }}
 
       - name: Select semver result
         env:
@@ -322,7 +339,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -n "$SEMVER_RESULT_FROM_JOB" ]]; then
-            printf '%s' "$SEMVER_RESULT_FROM_JOB" > semver-result.json
+            printf '%s\n' "$SEMVER_RESULT_FROM_JOB" > semver-result.json
           elif [[ -s semver-result.json ]]; then
             echo "semver-check skipped for this event; validating against the result cached for this head SHA."
           else
@@ -332,6 +349,9 @@ jobs:
           {
             echo "SEMVER_RESULT_JSON<<EOF"
             cat semver-result.json
+            # The writers emit a trailing newline; the bare echo keeps the
+            # delimiter on its own line regardless.
+            echo
             echo "EOF"
           } >> "$GITHUB_ENV"
 

@@ -104,6 +104,14 @@ effective_hash() {
     local repo
     repo=$(git rev-parse --show-toplevel) || return 1
 
+    # Canonicalize: warm is invoked with ".", and the jq prefix strip below
+    # is literal, so a relative root would never match cargo's absolute
+    # manifest paths.
+    tree_dir=$(cd "$tree_dir" 2>/dev/null && pwd) || {
+        echo "Error: no workspace at $tree_dir" >&2
+        return 1
+    }
+
     local meta
     meta=$(cargo metadata --format-version=1 --no-deps --manifest-path "$tree_dir/Cargo.toml" 2>/dev/null) || {
         echo "Error: could not read workspace metadata at $tree_dir" >&2
@@ -113,12 +121,15 @@ effective_hash() {
     # Workspace members and their raw manifest deps: only names that are
     # themselves members can be followed. cargo metadata reports these
     # without resolving the graph, so this works on bare extractions. Dev
-    # deps are excluded: rustdoc builds the lib target only.
+    # deps are excluded: rustdoc builds the lib target only. The prefix is
+    # stripped with ltrimstr, not sub: a workspace path containing regex
+    # metacharacters ("." from a relative root, dots in user names) must
+    # not be read as a pattern.
     local member_lines
     member_lines=$(jq -r --arg root "$tree_dir" '
         .packages[]
         | select(.source == null)
-        | .name + "\t" + (.manifest_path | sub($root + "/"; "") | sub("/Cargo.toml"; ""))
+        | .name + "\t" + (.manifest_path | ltrimstr($root + "/") | sub("/Cargo.toml$"; ""))
         + "\t" + ([.dependencies[]
                    | select((.kind // "normal") != "dev")
                    | (.rename // .name)] | join(","))' <<< "$meta") || return 1
