@@ -10,8 +10,8 @@ use std::net::TcpListener;
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
-use libdd_common::Endpoint;
 use libdd_crashtracker::{CrashInfoBuilder, ErrorKind};
+use libdd_types::Endpoint;
 
 fn spawn_connect_proxy() -> (SocketAddr, Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -64,10 +64,8 @@ async fn direct_crash_requests_use_https_proxy() -> anyhow::Result<()> {
     builder.with_kind(ErrorKind::UnixSignal)?;
     // Telemetry no longer reads its URL from the environment, so the endpoint is explicit.
     // The same endpoint is used by both the telemetry and the errors intake uploaders.
-    let endpoint = Endpoint {
-        api_key: Some("test-api-key".into()),
-        ..Endpoint::from_slice("https://telemetry.example.invalid")
-    };
+    let endpoint =
+        Endpoint::from_slice("https://telemetry.example.invalid").with_api_key("test-api-key");
     builder
         .build()?
         .async_upload_to_endpoint(&Some(endpoint))
