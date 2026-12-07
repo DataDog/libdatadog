@@ -3,7 +3,7 @@
 
 use crate::span::{BytesData, SliceData, SpanKeyParseError, TraceData};
 use crate::tracer_payload::TraceChunks;
-use libdd_trace_model::{Attributes, SPAN_LINK_FLAGS_SET_SENTINEL, f64_to_exact_i64};
+use libdd_trace_model::{AttributeRef, Attributes, SPAN_LINK_FLAGS_SET_SENTINEL, f64_to_exact_i64};
 use serde::Serialize;
 use serde::ser::SerializeStruct;
 use std::borrow::Borrow;
@@ -11,6 +11,26 @@ use std::collections::HashMap;
 use std::str::FromStr;
 
 pub use super::vec_map::VecMap;
+
+/// Wire names of the v0.4 span map keys, as raw bytes so decoders can match on them without
+/// first validating them as UTF-8.
+pub(crate) mod raw_keys {
+    pub(crate) const SERVICE: &[u8] = b"service";
+    pub(crate) const NAME: &[u8] = b"name";
+    pub(crate) const RESOURCE: &[u8] = b"resource";
+    pub(crate) const TRACE_ID: &[u8] = b"trace_id";
+    pub(crate) const SPAN_ID: &[u8] = b"span_id";
+    pub(crate) const PARENT_ID: &[u8] = b"parent_id";
+    pub(crate) const START: &[u8] = b"start";
+    pub(crate) const DURATION: &[u8] = b"duration";
+    pub(crate) const ERROR: &[u8] = b"error";
+    pub(crate) const META: &[u8] = b"meta";
+    pub(crate) const METRICS: &[u8] = b"metrics";
+    pub(crate) const TYPE: &[u8] = b"type";
+    pub(crate) const META_STRUCT: &[u8] = b"meta_struct";
+    pub(crate) const SPAN_LINKS: &[u8] = b"span_links";
+    pub(crate) const SPAN_EVENTS: &[u8] = b"span_events";
+}
 
 #[derive(Debug, PartialEq)]
 pub enum SpanKey {
@@ -35,22 +55,22 @@ impl FromStr for SpanKey {
     type Err = SpanKeyParseError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "service" => Ok(SpanKey::Service),
-            "name" => Ok(SpanKey::Name),
-            "resource" => Ok(SpanKey::Resource),
-            "trace_id" => Ok(SpanKey::TraceId),
-            "span_id" => Ok(SpanKey::SpanId),
-            "parent_id" => Ok(SpanKey::ParentId),
-            "start" => Ok(SpanKey::Start),
-            "duration" => Ok(SpanKey::Duration),
-            "error" => Ok(SpanKey::Error),
-            "meta" => Ok(SpanKey::Meta),
-            "metrics" => Ok(SpanKey::Metrics),
-            "type" => Ok(SpanKey::Type),
-            "meta_struct" => Ok(SpanKey::MetaStruct),
-            "span_links" => Ok(SpanKey::SpanLinks),
-            "span_events" => Ok(SpanKey::SpanEvents),
+        match s.as_bytes() {
+            raw_keys::SERVICE => Ok(SpanKey::Service),
+            raw_keys::NAME => Ok(SpanKey::Name),
+            raw_keys::RESOURCE => Ok(SpanKey::Resource),
+            raw_keys::TRACE_ID => Ok(SpanKey::TraceId),
+            raw_keys::SPAN_ID => Ok(SpanKey::SpanId),
+            raw_keys::PARENT_ID => Ok(SpanKey::ParentId),
+            raw_keys::START => Ok(SpanKey::Start),
+            raw_keys::DURATION => Ok(SpanKey::Duration),
+            raw_keys::ERROR => Ok(SpanKey::Error),
+            raw_keys::META => Ok(SpanKey::Meta),
+            raw_keys::METRICS => Ok(SpanKey::Metrics),
+            raw_keys::TYPE => Ok(SpanKey::Type),
+            raw_keys::META_STRUCT => Ok(SpanKey::MetaStruct),
+            raw_keys::SPAN_LINKS => Ok(SpanKey::SpanLinks),
+            raw_keys::SPAN_EVENTS => Ok(SpanKey::SpanEvents),
             _ => Err(SpanKeyParseError::new(format!("Invalid span key: {s}"))),
         }
     }
@@ -149,6 +169,14 @@ impl<T: TraceData> Attributes for Span<T> {
     fn attribute_f64(&self, key: &str) -> Option<f64> {
         self.metrics.get(key).copied()
     }
+
+    /// A `meta` string first, then a `metrics` float, as the typed getters read them.
+    fn attribute(&self, key: &str) -> Option<AttributeRef<'_, T>> {
+        if let Some(s) = self.meta.get(key) {
+            return Some(AttributeRef::String(s.borrow()));
+        }
+        self.metrics.get(key).copied().map(AttributeRef::Float)
+    }
 }
 
 impl<T: TraceData> libdd_trace_model::Span for Span<T> {
@@ -230,6 +258,12 @@ impl<T: TraceData> Attributes for SpanLink<T> {
     fn attribute_f64(&self, _key: &str) -> Option<f64> {
         None
     }
+
+    fn attribute(&self, key: &str) -> Option<AttributeRef<'_, T>> {
+        self.attributes
+            .get(key)
+            .map(|s| AttributeRef::String(s.borrow()))
+    }
 }
 
 impl<T: TraceData> libdd_trace_model::SpanLink for SpanLink<T> {
@@ -250,7 +284,8 @@ impl<T: TraceData> libdd_trace_model::SpanLink for SpanLink<T> {
     }
 }
 
-/// Typed reads only see single values; array attributes read as missing.
+/// Typed reads only see single values; array attributes read as missing, also through
+/// [`Attributes::attribute`].
 impl<T: TraceData> Attributes for SpanEvent<T> {
     type Text = T::Text;
     type Bytes = T::Bytes;
@@ -278,6 +313,19 @@ impl<T: TraceData> Attributes for SpanEvent<T> {
             AttributeAnyValue::SingleValue(AttributeArrayValue::Integer(i)) => Some(*i),
             AttributeAnyValue::SingleValue(AttributeArrayValue::Double(f)) => f64_to_exact_i64(*f),
             _ => None,
+        }
+    }
+
+    fn attribute(&self, key: &str) -> Option<AttributeRef<'_, T>> {
+        match self.attributes.get(key)? {
+            AttributeAnyValue::SingleValue(value) => Some(match value {
+                AttributeArrayValue::String(s) => AttributeRef::String(s.borrow()),
+                AttributeArrayValue::Boolean(b) => AttributeRef::Bool(*b),
+                AttributeArrayValue::Integer(i) => AttributeRef::Int(*i),
+                AttributeArrayValue::Double(f) => AttributeRef::Float(*f),
+            }),
+            // A v04 array isn't stored as the `T::Array` type.
+            AttributeAnyValue::Array(_) => None,
         }
     }
 }
@@ -504,7 +552,7 @@ mod tests {
     #[test]
     fn model_traits_expose_v04_links_and_events() {
         use libdd_trace_model::{
-            Attributes, SPAN_LINK_FLAGS_SET_SENTINEL, Span as _, SpanLink as _,
+            AttributeRef, Attributes, SPAN_LINK_FLAGS_SET_SENTINEL, Span as _, SpanLink as _,
         };
 
         let link = SpanLink::<SliceData> {
@@ -534,9 +582,22 @@ mod tests {
                     Cow::Borrowed("frac"),
                     AttributeAnyValue::SingleValue(AttributeArrayValue::Double(4.5)),
                 ),
+                (
+                    Cow::Borrowed("bool"),
+                    AttributeAnyValue::SingleValue(AttributeArrayValue::Boolean(true)),
+                ),
+                (
+                    Cow::Borrowed("array"),
+                    AttributeAnyValue::Array(vec![AttributeArrayValue::Integer(1)]),
+                ),
             ]),
             ..Default::default()
         };
+        assert_eq!(event.attribute("int"), Some(AttributeRef::Int(i64::MAX)));
+        assert_eq!(event.attribute("frac"), Some(AttributeRef::Float(4.5)));
+        assert_eq!(event.attribute("bool"), Some(AttributeRef::Bool(true)));
+        assert_eq!(event.attribute("array"), None);
+        assert_eq!(link.attribute("k"), Some(AttributeRef::String("v")));
         assert_eq!(event.attribute_i64("int"), Some(i64::MAX));
         assert_eq!(event.attribute_i64("whole"), Some(4));
         assert_eq!(event.attribute_i64("frac"), None);
@@ -545,8 +606,13 @@ mod tests {
         let span = Span::<SliceData> {
             span_links: vec![link],
             span_events: vec![event],
+            meta: vec![(Cow::Borrowed("shared"), Cow::Borrowed("str"))].into(),
+            metrics: vec![(Cow::Borrowed("shared"), 2.0), (Cow::Borrowed("m"), 3.0)].into(),
             ..Default::default()
         };
+        assert_eq!(span.attribute("shared"), Some(AttributeRef::String("str")));
+        assert_eq!(span.attribute("m"), Some(AttributeRef::Float(3.0)));
+        assert_eq!(span.attribute("missing"), None);
         assert_eq!(span.span_links().count(), 1);
         assert_eq!(span.span_events().count(), 1);
     }

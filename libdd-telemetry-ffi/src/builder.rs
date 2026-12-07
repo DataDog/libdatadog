@@ -1,7 +1,9 @@
 // Copyright 2021-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::catch_panic;
 use ffi::slice::AsBytes;
+use function_name::named;
 use libdd_capabilities_impl::NativeCapabilities;
 use libdd_common_ffi as ffi;
 use libdd_telemetry::{
@@ -128,6 +130,41 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_config(
         seq_id,
     });
     MaybeError::None
+}
+
+fn non_empty_owned(slice: ffi::CharSlice) -> Option<String> {
+    (!slice.is_empty()).then(|| slice.to_utf8_lossy().into_owned())
+}
+
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+#[named]
+/// Sets the install signature reported in the `app-started` event (and the extended heartbeat).
+///
+/// Any empty slice leaves the corresponding field unset. If all three are empty, no install
+/// signature is sent at all.
+pub unsafe extern "C" fn ddog_telemetry_builder_with_install_signature(
+    builder: &mut TelemetryWorkerBuilder,
+    install_id: ffi::CharSlice,
+    install_type: ffi::CharSlice,
+    install_time: ffi::CharSlice,
+) -> MaybeError {
+    catch_panic!({
+        let install_id = non_empty_owned(install_id);
+        let install_type = non_empty_owned(install_type);
+        let install_time = non_empty_owned(install_time);
+        builder.install_signature =
+            if install_id.is_none() && install_type.is_none() && install_time.is_none() {
+                None
+            } else {
+                Some(data::InstallSignature {
+                    install_id,
+                    install_type,
+                    install_time,
+                })
+            };
+        MaybeError::None
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -305,5 +342,60 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_endpoint_named_property(
             },
         ),
         _ => ffi::MaybeError::None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn builder() -> TelemetryWorkerBuilder {
+        TelemetryWorkerBuilder::new(
+            "host".to_string(),
+            "service".to_string(),
+            "lang".to_string(),
+            "1.0".to_string(),
+            "0.0.0".to_string(),
+        )
+    }
+
+    fn set(b: &mut TelemetryWorkerBuilder, id: &'static str, ty: &'static str, time: &'static str) {
+        let r = unsafe {
+            ddog_telemetry_builder_with_install_signature(
+                b,
+                ffi::CharSlice::from(id),
+                ffi::CharSlice::from(ty),
+                ffi::CharSlice::from(time),
+            )
+        };
+        assert!(matches!(r, MaybeError::None));
+    }
+
+    #[test]
+    fn install_signature_all_fields() {
+        let mut b = builder();
+        set(&mut b, "id-1", "ssi", "1700000000");
+        let sig = b.install_signature.expect("signature set");
+        assert_eq!(sig.install_id.as_deref(), Some("id-1"));
+        assert_eq!(sig.install_type.as_deref(), Some("ssi"));
+        assert_eq!(sig.install_time.as_deref(), Some("1700000000"));
+    }
+
+    #[test]
+    fn install_signature_partial_fields() {
+        let mut b = builder();
+        set(&mut b, "id-1", "", "");
+        let sig = b.install_signature.expect("signature set");
+        assert_eq!(sig.install_id.as_deref(), Some("id-1"));
+        assert!(sig.install_type.is_none());
+        assert!(sig.install_time.is_none());
+    }
+
+    #[test]
+    fn install_signature_all_empty_is_none() {
+        let mut b = builder();
+        set(&mut b, "id-1", "ssi", "1");
+        set(&mut b, "", "", "");
+        assert!(b.install_signature.is_none());
     }
 }

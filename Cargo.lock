@@ -750,9 +750,9 @@ checksum = "1628fb46dfa0b37568d12e5edd512553eccf6a22a78e8bde00bb4aed84d5bdbf"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -2765,9 +2765,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libc_alloc"
@@ -3037,6 +3037,7 @@ dependencies = [
  "libdd-data-pipeline",
  "libdd-regex",
  "libdd-shared-runtime",
+ "libdd-telemetry",
  "libdd-tinybytes",
  "libdd-trace-obfuscation",
  "libdd-trace-utils",
@@ -3102,6 +3103,7 @@ dependencies = [
  "faststr",
  "flate2",
  "futures-util",
+ "hashbrown 0.17.1",
  "http 1.1.0",
  "http-body-util",
  "httpdate",
@@ -3199,6 +3201,21 @@ dependencies = [
  "thiserror 2.0.17",
  "tokio",
  "tokio-rustls",
+]
+
+[[package]]
+name = "libdd-http-client-ffi"
+version = "51.0.0"
+dependencies = [
+ "build_common",
+ "httpmock",
+ "libdd-common-ffi",
+ "libdd-http-client",
+ "libdd-shared-runtime",
+ "tempfile",
+ "tokio-util",
+ "tracing",
+ "url",
 ]
 
 [[package]]
@@ -3361,11 +3378,13 @@ dependencies = [
  "http-body",
  "http-body-util",
  "httparse",
+ "httpmock",
  "hyper",
  "hyper-rustls",
  "hyper-util",
  "libdd-common",
  "libdd-process-utils",
+ "libdd-weak-waker",
  "pin-project",
  "rand 0.8.8",
  "rcgen",
@@ -3474,6 +3493,7 @@ dependencies = [
  "libdd-data-pipeline-ffi",
  "libdd-ddsketch-ffi",
  "libdd-ffe-ffi",
+ "libdd-http-client-ffi",
  "libdd-library-config-ffi",
  "libdd-log-ffi",
  "libdd-networking",
@@ -3486,6 +3506,13 @@ dependencies = [
  "symbolizer-ffi",
  "thiserror 2.0.17",
  "tokio-util",
+]
+
+[[package]]
+name = "libdd-profiling-ffi-ng"
+version = "1.0.0"
+dependencies = [
+ "libdd-profiling-ng",
 ]
 
 [[package]]
@@ -3529,6 +3556,10 @@ dependencies = [
  "cc",
  "elf",
 ]
+
+[[package]]
+name = "libdd-profiling-ng"
+version = "1.0.0"
 
 [[package]]
 name = "libdd-profiling-protobuf"
@@ -3613,6 +3644,7 @@ dependencies = [
  "libdd-capabilities-impl",
  "libdd-common",
  "libdd-regex",
+ "libdd-weak-waker",
  "tokio",
  "tracing",
  "wasm-bindgen-futures",
@@ -3705,6 +3737,9 @@ dependencies = [
 [[package]]
 name = "libdd-trace-model"
 version = "1.0.0"
+dependencies = [
+ "proptest",
+]
 
 [[package]]
 name = "libdd-trace-normalization"
@@ -3716,6 +3751,7 @@ dependencies = [
  "duplicate",
  "libdd-trace-model",
  "libdd-trace-protobuf",
+ "proptest",
  "rand 0.8.8",
 ]
 
@@ -3790,6 +3826,7 @@ dependencies = [
  "libdd-trace-model",
  "libdd-trace-obfuscation",
  "libdd-trace-protobuf",
+ "libdd-trace-semantics",
  "libdd-trace-utils",
  "rand 0.8.8",
  "rmp-serde",
@@ -3813,6 +3850,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "flate2",
+ "foldhash 0.2.0",
  "futures",
  "getrandom 0.2.15",
  "hashbrown 0.17.1",
@@ -3908,6 +3946,14 @@ dependencies = [
  "http 1.1.0",
  "wasm-bindgen-test",
  "zrip",
+]
+
+[[package]]
+name = "libdd-weak-waker"
+version = "0.1.0"
+dependencies = [
+ "futures",
+ "futures-util",
 ]
 
 [[package]]
@@ -4134,14 +4180,13 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.0.2"
+version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80e04d1dcff3aae0704555fe5fee3bcfaf3d1fdf8a7e521d5b9d2b42acb52cec"
+checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
 dependencies = [
- "hermit-abi 0.3.9",
  "libc",
  "wasi 0.11.0+wasi-snapshot-preview1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
