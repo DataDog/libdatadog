@@ -718,11 +718,26 @@ fn test_crash_tracking_thread_limit() {
             .as_array()
             .expect("error.threads should be a JSON array of thread objects");
 
+        let log_messages = payload["log_messages"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
+            })
+            .unwrap_or_default();
+
         assert!(
             thread_array.len() == THREAD_COUNT,
-            "expected {} thread entries ({THREAD_COUNT} workers), got {}",
+            "expected {} thread entries ({THREAD_COUNT} workers), got {}\n\
+             log_messages:\n  {log_messages}\n\
+             incomplete: {:?}\n\
+             counters: {:?}",
             THREAD_COUNT,
             thread_array.len(),
+            payload["incomplete"],
+            payload["counters"],
         );
 
         let crashed_threads: Vec<_> = thread_array
