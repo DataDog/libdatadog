@@ -7,15 +7,15 @@ use crate::error::{ExporterError, ExporterErrorCode as ErrorCode};
 use crate::response::ExporterResponse;
 use crate::{catch_panic, gen_error};
 use libdd_capabilities_impl::NativeCapabilities;
-use libdd_common_ffi::{
-    CharSlice,
-    {slice::AsBytes, slice::ByteSlice},
-};
 use libdd_data_pipeline::OtlpProtocol;
 use libdd_data_pipeline::trace_exporter::stats::CardinalityLimitConfig;
 use libdd_data_pipeline::trace_exporter::{
     TelemetryConfig, TelemetryInstrumentationSessions, TraceExporter as GenericTraceExporter,
     TraceExporterInputFormat, TraceExporterOutputFormat,
+};
+use libdd_types_ffi::{
+    CharSlice,
+    {slice::AsBytes, slice::ByteSlice},
 };
 
 // FFI pins the runtime parameter to `ForkSafeRuntime` for ABI stability. Rust callers that
@@ -26,9 +26,8 @@ pub(crate) type TraceExporter = GenericTraceExporter<NativeCapabilities, ForkSaf
 /// FFI-facing alias: the C ABI surface is native-only, so the worker handle is
 /// always pinned to [`NativeCapabilities`].
 type TelemetryWorkerHandle = libdd_telemetry::worker::TelemetryWorkerHandle<NativeCapabilities>;
-
-use libdd_common::mutable_metadata::MutableMetadataHandle;
 use libdd_shared_runtime::ForkSafeRuntime;
+use libdd_types::mutable_metadata::MutableMetadataHandle;
 use std::{ptr::NonNull, sync::Arc, time::Duration};
 use tracing::debug;
 
@@ -1394,7 +1393,7 @@ mod tests {
 
     #[test]
     fn config_mutable_metadata_test() {
-        use libdd_common_ffi::mutable_metadata::{
+        use libdd_types_ffi::mutable_metadata::{
             ddog_mutable_metadata_free, ddog_mutable_metadata_new,
             ddog_mutable_metadata_set_runtime_id,
         };
@@ -1420,7 +1419,7 @@ mod tests {
                     Some(metadata.as_ref()),
                     CharSlice::from("rt-3"),
                 ),
-                libdd_common_ffi::VoidResult::Ok
+                libdd_types_ffi::VoidResult::Ok
             ));
             let cfg = config.unwrap();
             let handle = cfg.mutable_metadata.as_ref().unwrap();
