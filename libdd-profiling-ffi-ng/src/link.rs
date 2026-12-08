@@ -24,6 +24,10 @@ pub const extern "C" fn ddog_prof_Link_from_parts(
 mod tests {
     use super::*;
 
+    #[cfg_attr(
+        miri,
+        ignore = "safe FFI wrapper over pure bit packing; no unsafe in path"
+    )]
     #[test]
     fn link_from_u64s() {
         let link = ddog_prof_Link_from_parts(1, 2, 3);

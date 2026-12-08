@@ -9,8 +9,8 @@ use std::{
 // (the host has no `std::time` backend); `web_time` proxies to `Date.now()`.
 use web_time as time;
 
-use libdd_common::tag::Tag;
 use libdd_ddsketch::DDSketch;
+use libdd_types::tag::Tag;
 use serde::{Deserialize, Serialize};
 
 use crate::data::{self, metrics};
@@ -248,7 +248,7 @@ impl MetricContexts {
 
 #[cfg(test)]
 mod tests {
-    use libdd_common::tag;
+    use libdd_types::tag;
     use std::fmt::Debug;
 
     use super::*;
@@ -300,6 +300,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure metrics aggregation; no unsafe in path")]
     #[test]
     fn test_bucket_flushes() {
         let mut buckets = MetricBuckets::default();
@@ -381,6 +382,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure metrics aggregation; no unsafe in path")]
     #[test]
     fn test_distributions() {
         let mut buckets = MetricBuckets::default();
@@ -475,6 +477,7 @@ mod tests {
         )
     }
 
+    #[cfg_attr(miri, ignore = "pure metrics aggregation; no unsafe in path")]
     #[test]
     fn test_stats() {
         let mut buckets = MetricBuckets::default();

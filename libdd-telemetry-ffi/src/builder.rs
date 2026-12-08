@@ -5,11 +5,11 @@ use crate::catch_panic;
 use ffi::slice::AsBytes;
 use function_name::named;
 use libdd_capabilities_impl::NativeCapabilities;
-use libdd_common_ffi as ffi;
 use libdd_telemetry::{
     config, data,
     worker::{TelemetryWorkerBuilder, TelemetryWorkerFlavor},
 };
+use libdd_types_ffi as ffi;
 use std::ptr::NonNull;
 
 /// FFI-facing alias: the C ABI surface is native-only, so the worker handle is
@@ -167,6 +167,55 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_install_signature(
     })
 }
 
+/// Sets the state of a product reported in the `app-started` event (and the extended heartbeat).
+///
+/// Call it once per product; a repeated `name` replaces the earlier entry. Unlike
+/// `ddog_telemetry_handle_add_product_change`, the product is guaranteed to be part of
+/// `app-started` instead of racing with the worker start.
+///
+/// * `version`: an empty slice means no version.
+/// * `error_message`: an empty slice means the product has no error, and `error_code` is ignored.
+///
+/// # Safety
+///
+/// * `builder` must be a valid, exclusive reference to a live `TelemetryWorkerBuilder`.
+/// * Every `CharSlice` must point to `len` readable bytes (the pointer may be null only when `len`
+///   is 0) and must not be mutated during the call. Strings that are not valid UTF-8 return an
+///   error.
+#[unsafe(no_mangle)]
+#[named]
+pub unsafe extern "C" fn ddog_telemetry_builder_with_product(
+    builder: &mut TelemetryWorkerBuilder,
+    name: ffi::CharSlice,
+    enabled: bool,
+    version: ffi::CharSlice,
+    error_code: i64,
+    error_message: ffi::CharSlice,
+) -> MaybeError {
+    catch_panic!({
+        let name = try_c!(name.try_to_string());
+        let version = try_c!(version.try_to_string_option());
+        let error = try_c!(error_message.try_to_string_option()).map(|message| data::Error {
+            code: Some(error_code),
+            message: Some(message),
+        });
+        try_c!(
+            builder
+                .products
+                .insert(
+                    name,
+                    data::ProductState {
+                        enabled,
+                        version,
+                        error
+                    }
+                )
+                .map_err(|(name, _)| format!("unable to store product {name}"))
+        );
+        MaybeError::None
+    })
+}
+
 #[unsafe(no_mangle)]
 /// Builds the telemetry worker and return a handle to it
 ///
@@ -206,7 +255,7 @@ pub unsafe extern "C" fn ddog_telemetry_builder_run_metric_logs(
 
 /// C-facing companion to [`libdd_telemetry::config::TelemetryEndpoint`]: the same
 /// shape, but with caller-owned [`ffi::CharSlice`] strings instead of `String`s,
-/// so `libdd_common::Endpoint` stays out of this crate's public API.
+/// so `libdd_types::Endpoint` stays out of this crate's public API.
 ///
 /// Empty `url`/`api_key`/`test_token` slices are treated as unset (leave the
 /// existing value unchanged); a `timeout_ms` of 0 keeps the existing/default
@@ -369,6 +418,69 @@ mod tests {
             )
         };
         assert!(matches!(r, MaybeError::None));
+    }
+
+    fn add_product(
+        b: &mut TelemetryWorkerBuilder,
+        name: &'static [u8],
+        enabled: bool,
+        version: &'static str,
+        code: i64,
+        message: &'static str,
+    ) -> MaybeError {
+        unsafe {
+            ddog_telemetry_builder_with_product(
+                b,
+                ffi::CharSlice::from_raw_parts(name.as_ptr().cast(), name.len()),
+                enabled,
+                ffi::CharSlice::from(version),
+                code,
+                ffi::CharSlice::from(message),
+            )
+        }
+    }
+
+    #[test]
+    fn product_with_version_and_error() {
+        let mut b = builder();
+        let r = add_product(&mut b, b"profiler", false, "1.2.3", 1, "unsupported");
+        assert!(matches!(r, MaybeError::None));
+        let state = b.products.get("profiler").expect("product set");
+        assert!(!state.enabled);
+        assert_eq!(state.version.as_deref(), Some("1.2.3"));
+        let error = state.error.as_ref().expect("error set");
+        assert_eq!(error.code, Some(1));
+        assert_eq!(error.message.as_deref(), Some("unsupported"));
+    }
+
+    #[test]
+    fn product_without_version_or_error_ignores_code() {
+        let mut b = builder();
+        let r = add_product(&mut b, b"appsec", true, "", 42, "");
+        assert!(matches!(r, MaybeError::None));
+        let state = b.products.get("appsec").expect("product set");
+        assert!(state.enabled);
+        assert!(state.version.is_none());
+        assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn product_with_same_name_is_replaced() {
+        let mut b = builder();
+        let _ = add_product(&mut b, b"appsec", false, "", 0, "");
+        let _ = add_product(&mut b, b"appsec", true, "2.0", 0, "");
+        assert_eq!(b.products.iter().count(), 1);
+        let state = b.products.get("appsec").expect("product set");
+        assert!(state.enabled);
+        assert_eq!(state.version.as_deref(), Some("2.0"));
+    }
+
+    #[test]
+    fn product_with_invalid_utf8_is_rejected() {
+        let mut b = builder();
+        let r = add_product(&mut b, &[0xff, 0xfe], true, "", 0, "");
+        assert!(matches!(r, MaybeError::Some(_)));
+        assert_eq!(b.products.iter().count(), 0);
     }
 
     #[test]

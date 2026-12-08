@@ -221,7 +221,7 @@ fn base_env_vars(_project_root: &Path) -> Vec<(String, String)> {
 /// receiver binary) can find them without hard-coding paths.
 fn per_test_env(name: &str, project_root: &Path, work_dir: &Path) -> Vec<(String, String)> {
     match name {
-        "crashtracking" => {
+        "crashtracking" | "crashtracking_signal_filter" => {
             let (receiver, lib_dir) = find_receiver_paths(project_root);
             let (search_var, search_val) = library_search_path_env(&lib_dir);
             vec![

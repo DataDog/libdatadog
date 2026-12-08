@@ -1074,6 +1074,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure layout arithmetic; no unsafe in path")]
     #[test]
     fn test_pre_allocated_chunk_capacity() {
         // A zero-sized chunk type gets no slots, not a division by zero.

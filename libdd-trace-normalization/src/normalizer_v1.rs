@@ -507,6 +507,7 @@ mod tests {
         assert_eq!(span.env.as_deref(), Some("prod"));
     }
 
+    #[cfg_attr(miri, ignore = "bails on zero span id before any unsafe")]
     #[test]
     fn zero_span_id_fails() {
         let mut span = TestSpan {
@@ -825,6 +826,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure status-code validation and formatting; no unsafe in path"
+    )]
     #[test]
     fn http_status_code_fast_path_matches_formatting() {
         let mut values: Vec<Value> = [-200, 0, 99, 100, 200, 599, 600, i64::MIN, i64::MAX]
@@ -991,6 +996,7 @@ mod reason_tests {
             .as_nanos() as i64
     }
 
+    #[cfg_attr(miri, ignore = "pure enum-to-string mapping; no unsafe in path")]
     #[test]
     fn reason_tag_values() {
         let drops: Vec<_> = DropReason::ALL.iter().map(|r| r.as_str()).collect();
@@ -1019,6 +1025,10 @@ mod reason_tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "every case bails on zero id or empty trace before any unsafe"
+    )]
     #[test]
     fn wrappers_keep_the_error_messages() {
         let mut span = TestSpan {
@@ -1215,6 +1225,7 @@ mod reason_tests {
         assert_eq!(s.resource, "unnamed_operation");
     }
 
+    #[cfg_attr(miri, ignore = "bails on zero span id before any unsafe")]
     #[test]
     fn test_normalize_no_span_id_v1() {
         let mut s = TestSpan {
@@ -1482,6 +1493,7 @@ mod reason_tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "bails on empty trace before any unsafe")]
     #[test]
     fn test_normalize_trace_empty() {
         let mut chunk = new_test_chunk(Vec::new());
@@ -1552,6 +1564,7 @@ mod reason_tests {
         assert_eq!(chunk.spans[3].resource, "");
     }
 
+    #[cfg_attr(miri, ignore = "pure duplicate-span-id scan; no unsafe in path")]
     #[test]
     fn count_duplicate_span_ids_clears_seen() {
         let chunk = new_test_chunk(vec![new_test_span_v1()]);

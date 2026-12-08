@@ -45,8 +45,6 @@ use http::Uri;
 use http::header::HeaderMap;
 use http::uri::PathAndQuery;
 use libdd_capabilities::{HttpClientCapability, LogWriterCapability, MaybeSend, SleepCapability};
-use libdd_common::Endpoint;
-use libdd_common::tag::Tag;
 use libdd_dogstatsd_client::DogStatsDClient;
 #[cfg(not(target_arch = "wasm32"))]
 use libdd_shared_runtime::BlockingRuntime;
@@ -57,6 +55,8 @@ use libdd_trace_utils::msgpack_decoder;
 use libdd_trace_utils::send_with_retry::{
     CompressionStrategy, RetryStrategy, SendWithRetryError, SendWithRetryResult, send_with_retry,
 };
+use libdd_types::Endpoint;
+use libdd_types::tag::Tag;
 use std::collections::BTreeMap;
 use std::io;
 use std::str::FromStr;
@@ -929,6 +929,7 @@ mod tests {
     use libdd_trace_utils::trace_utils::TracerHeaderTags;
     use std::net;
 
+    #[cfg_attr(miri, ignore = "pure tag/header mapping; no unsafe in path")]
     #[test]
     fn grpc_retry_delay_applies_backoff_and_cap() {
         let retry_after = Duration::new(2, 250_000_000);
@@ -959,12 +960,14 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure tag/header mapping; no unsafe in path")]
     #[test]
     fn grpc_retry_delay_adds_bounded_jitter() {
         let delay = grpc_retry_delay(1, None, Duration::from_millis(50));
         assert_eq!(delay, Some(Duration::from_millis(150)));
     }
 
+    #[cfg_attr(miri, ignore = "pure tag/header mapping; no unsafe in path")]
     #[test]
     fn test_from_tracer_tags_to_tracer_header_tags() {
         let tracer_tags = TracerMetadata {
@@ -989,6 +992,7 @@ mod tests {
         assert!(tracer_header_tags.generic.client_computed_top_level);
     }
 
+    #[cfg_attr(miri, ignore = "pure tag/header mapping; no unsafe in path")]
     #[test]
     fn test_from_tracer_tags_to_hashmap() {
         let tracer_tags = TracerMetadata {
@@ -1069,7 +1073,7 @@ mod tests {
         assert_eq!(
             exporter
                 .effective_output_format()
-                .add_path(&exporter.endpoint.url)
+                .add_path(exporter.endpoint.url())
                 .to_string(),
             "http://127.0.0.1:8126/v1.0/traces"
         );
@@ -1974,7 +1978,7 @@ mod tests {
             .build::<NativeCapabilities>()
             .unwrap();
 
-        assert_eq!(exporter.endpoint.timeout_ms, Endpoint::default().timeout_ms);
+        assert_eq!(exporter.endpoint.timeout_ms(), Endpoint::DEFAULT_TIMEOUT);
 
         let timeout = Some(42);
         let mut builder = TraceExporter::<NativeCapabilities, ForkSafeRuntime>::builder();
@@ -1982,7 +1986,7 @@ mod tests {
 
         let exporter = builder.build::<NativeCapabilities>().unwrap();
 
-        assert_eq!(exporter.endpoint.timeout_ms, 42);
+        assert_eq!(exporter.endpoint.timeout_ms(), 42);
     }
 
     #[test]
