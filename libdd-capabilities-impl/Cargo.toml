@@ -5,7 +5,6 @@
 name = "libdd-capabilities-impl"
 version = "9.0.0"
 description = "Native implementations of libdd-capabilities traits"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-capabilities-impl"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-capabilities-impl"
 edition.workspace = true
 rust-version.workspace = true
@@ -36,3 +35,5 @@ tokio = { workspace = true, features = ["fs", "macros", "rt", "time"] }
 default = ["https"]
 https = ["libdd-networking/https"]
 fips = ["libdd-networking/fips"]
+
+[lints]

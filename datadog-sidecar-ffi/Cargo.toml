@@ -50,3 +50,5 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     "cfg(coverage_nightly)",
     'cfg(feature, values("prefer_dynamic"))',
 ] }
+
+[lints]

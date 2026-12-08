@@ -7,7 +7,6 @@ version = "0.1.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-host-identity"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-host-identity"
 description = "Host identity detection: container/entity IDs, machine ID, and Azure App Services context"
 
@@ -39,3 +38,5 @@ default = []
 # Enable stubbing of the cgroup path so end-to-end tests can inject a fake
 # /proc/self/cgroup (php uses this for their e2e tests).
 cgroup_testing = []
+
+[lints]

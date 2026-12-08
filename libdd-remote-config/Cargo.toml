@@ -5,7 +5,6 @@ version = "9.0.0"
 rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-remote-config"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-remote-config"
 description = "Datadog Remote Configuration client and config parsers"
 
@@ -105,3 +104,5 @@ libc.workspace = true
 
 [lib]
 bench = false
+
+[lints]

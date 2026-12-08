@@ -5,7 +5,6 @@
 name = "libdd-profiling-heap-allocator"
 version = "1.2.0"
 description = "Rust GlobalAlloc wrapper that drives libdd-profiling-heap-sampler."
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-profiling-heap-allocator"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-profiling-heap-allocator"
 edition.workspace = true
 rust-version.workspace = true
@@ -32,3 +31,5 @@ libc.workspace = true
 [[bench]]
 name = "sampler_overhead"
 harness = false
+
+[lints]

@@ -5,7 +5,6 @@
 name = "libdd-telemetry"
 version= "12.0.0"
 description = "Telemetry client allowing to send data as described in https://docs.datadoghq.com/tracing/configure_data_security/?tab=net#telemetry-collection"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-telemetry"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-telemetry"
 edition.workspace = true
 rust-version.workspace = true
@@ -129,3 +128,5 @@ libdd-capabilities-impl = { path = "../libdd-capabilities-impl" }
 tools = { path = "../tools", default-features = false, features = ["test-utils"] }
 httpmock.workspace = true
 serde_json = { workspace = true, features = ["std"] }
+
+[lints]

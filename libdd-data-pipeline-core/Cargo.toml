@@ -2,7 +2,6 @@
 name = "libdd-data-pipeline-core"
 version = "5.0.0"
 description = "Runtime-independent operations for Datadog APM data pipelines."
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-data-pipeline-core"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-data-pipeline-core"
 rust-version.workspace = true
 edition.workspace = true
@@ -35,3 +34,5 @@ stats-obfuscation = ["dep:anyhow", "dep:libdd-trace-stats", "libdd-trace-stats/s
 
 [package.metadata.cargo-machete]
 ignored = ["libdd-regex"]
+
+[lints]

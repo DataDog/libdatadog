@@ -61,3 +61,5 @@ bench = false
 name = "prebuild"
 path = "src/bin/prebuild.rs"
 bench = false
+
+[lints]

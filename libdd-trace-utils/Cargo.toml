@@ -5,7 +5,6 @@
 name = "libdd-trace-utils"
 version = "16.0.0"
 description = "Trace utilities including span processing, MessagePack encoding/decoding, payload handling, and HTTP transport with retry logic for Datadog APM"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-utils"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-utils"
 edition.workspace = true
 rust-version.workspace = true
@@ -132,3 +131,5 @@ compression = ["zstd"]
 zstd = ["dep:zstd", "dep:zrip"]
 # FIPS mode uses the FIPS-compliant cryptographic provider (Unix only)
 fips = ["libdd-networking?/fips"]
+
+[lints]

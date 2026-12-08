@@ -52,3 +52,5 @@ libdd-library-config = { path = "../libdd-library-config", default-features = fa
 
 [package.metadata.cargo-machete]
 ignored = ["libdd-regex"]
+
+[lints]
