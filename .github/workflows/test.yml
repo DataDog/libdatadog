@@ -128,6 +128,14 @@ jobs:
       - name: Configure git long paths (Windows)
         if: runner.os == 'Windows'
         run: git config --global core.longpaths true
+      - name: Link with rust-lld (Windows)
+        # rust-lld (shipped in the toolchain) replaces link.exe for every test
+        # binary the leg builds (~190 per feature shape). Linker flags are
+        # part of the sccache key: expect one cold wave after this change,
+        # until main repopulates the cache.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
       - name: "[${{ steps.rust-version.outputs.version}}] cargo build"
         shell: bash
         run: |
@@ -266,7 +274,7 @@ jobs:
         shell: bash
         run: cargo nextest run --package test_spawn_from_lib --features prefer-dynamic -E '!test(tracing_integration_tests::)'
         env:
-          RUSTFLAGS: "-C prefer-dynamic"
+          RUSTFLAGS: "-C prefer-dynamic ${{ runner.os == 'Windows' && '-C linker=rust-lld -C linker-flavor=lld-link' || '' }}"
           RUST_BACKTRACE: full
       - name: Add file attributes to JUnit XML
         if: success() || failure()
@@ -394,6 +402,11 @@ jobs:
       - name: Configure git long paths (Windows)
         if: runner.os == 'Windows'
         run: git config --global core.longpaths true
+      - name: Link with rust-lld (Windows)
+        # See the same-named step in the `test` job.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
       - name: "[${{ steps.rust-version.outputs.version}}] cargo nextest run --all-features"
         shell: bash
         run: |
