@@ -15,7 +15,7 @@ jobs:
       fuzz-dirs: ${{ steps.set-dirs.outputs.fuzz-dirs }}
       fuzz-dirs-count: ${{ steps.set-dirs.outputs.fuzz-dirs-count }}
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
       with:
         fetch-depth: 0
     - name: Get crates report
@@ -52,7 +52,7 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
     - name: Read nightly version from ci-toolchain.toml
       id: nightly-version
       run: echo "version=$(grep -Po '^nightly = "\K[^"]+' ci-toolchain.toml)" >> $GITHUB_OUTPUT
@@ -61,7 +61,7 @@ jobs:
         set -e
         rustup set profile minimal
         rustup toolchain install ${{ steps.nightly-version.outputs.version }}
-    - uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+    - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # 2.90.11
       with:
         tool: cargo-bolero
     - name: sccache

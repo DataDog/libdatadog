@@ -16,7 +16,7 @@ jobs:
     outputs:
       crates: ${{ steps.set-crates.outputs.crates }}
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
       with:
         fetch-depth: 0
     - name: Get crates report
@@ -57,7 +57,7 @@ jobs:
       PROPTEST_CASES: 1
     steps:
       - name: Free Disk Space (Ubuntu only)
-        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # 1.3.1
+        uses: jlumbroso/free-disk-space@ceedf095f4ec1a097402bc6bd80831f2e1a6fde6 # 2.0.0
         with:
           tool-cache: false
           android: true
@@ -66,7 +66,7 @@ jobs:
           large-packages: false
           docker-images: false
           swap-storage: true
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
         with:
           submodules: recursive
       - name: Read nightly version from ci-toolchain.toml
@@ -77,12 +77,12 @@ jobs:
           set -e
           rustup set profile minimal
           rustup toolchain install ${{ steps.nightly-version.outputs.version }} --component miri
-      - uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+      - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # 2.90.11
         with:
           tool: nextest@0.9.96
       - name: Cache [rust]
         id: rust-cache
-        uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # 2.8.1
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # 2.9.3
         with:
           cache-targets: true # cache build artifacts
           cache-bin: true # cache the ~/.cargo/bin directory

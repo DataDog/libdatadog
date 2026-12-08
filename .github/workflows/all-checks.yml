@@ -11,7 +11,7 @@ jobs:
             checks: read
             contents: read
         steps:
-          - uses: wechuli/allcheckspassed@f4669eca31dbad8fea1a0eb91c419d02c5b42200 # 1.1.1
+          - uses: wechuli/allcheckspassed@1e77c91db5ec91faa94bf441f91b91327d269ab0 # 2.6.0
             with:
                 delay: '1'
                 retries: '90'
