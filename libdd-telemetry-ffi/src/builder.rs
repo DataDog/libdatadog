@@ -257,14 +257,14 @@ pub unsafe extern "C" fn ddog_telemetry_builder_run_metric_logs(
 /// Builds the telemetry worker and its handle, without starting a thread or a runtime.
 ///
 /// Returns the worker as a `ddog_DynWorker`, meant to be spawned on a shared runtime with
-/// `ddog_shared_runtime_spawn_worker` from the shared-runtime library. Until the worker runs,
+/// `ddog_shared_runtime_spawn_worker` from the shared-runtime FFI. Until the worker runs,
 /// the handle only queues messages.
 ///
 /// Stop the worker through the shared runtime: flush with `ddog_shared_runtime_worker_flush`,
 /// stop it with `ddog_shared_runtime_worker_stop` (which runs the final flush), or tear the
 /// whole runtime down with `ddog_shared_runtime_shutdown`.
-/// `ddog_telemetry_handle_wait_for_shutdown` never returns in this mode: only the thread
-/// mode (`ddog_telemetry_builder_run`) notifies it.
+/// `ddog_telemetry_handle_wait_for_shutdown` and `ddog_telemetry_handle_wait_for_shutdown_ms`
+/// log an error and return without blocking in this mode.
 ///
 /// # Safety
 /// * `out_handle` and `out_worker` must be non-null pointers to uninitialized (or disposable)

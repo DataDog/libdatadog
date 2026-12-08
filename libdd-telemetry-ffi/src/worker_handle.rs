@@ -347,13 +347,21 @@ pub unsafe extern "C" fn ddog_telemetry_handle_add_point_with_tags(
 }
 
 #[unsafe(no_mangle)]
-/// This function takes ownership of the handle. It should not be used after calling it
+/// This function takes ownership of the handle. It should not be used after calling it.
+///
+/// Logs an error and returns without blocking if the worker was built with
+/// `ddog_telemetry_builder_build_worker`: stop it with `ddog_shared_runtime_worker_stop`
+/// instead.
 pub extern "C" fn ddog_telemetry_handle_wait_for_shutdown(handle: Box<TelemetryWorkerHandle>) {
     handle.wait_for_shutdown()
 }
 
 #[unsafe(no_mangle)]
-/// This function takes ownership of the handle. It should not be used after calling it
+/// This function takes ownership of the handle. It should not be used after calling it.
+///
+/// Logs an error and returns without blocking if the worker was built with
+/// `ddog_telemetry_builder_build_worker`: stop it with `ddog_shared_runtime_worker_stop`
+/// instead.
 pub extern "C" fn ddog_telemetry_handle_wait_for_shutdown_ms(
     handle: Box<TelemetryWorkerHandle>,
     wait_for_ms: u64,

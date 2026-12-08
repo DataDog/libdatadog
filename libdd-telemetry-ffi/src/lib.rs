@@ -484,7 +484,9 @@ mod tests {
             // Stats again: the mailbox is ordered, so receiving it proves Stop was processed.
             runtime.block_on(handle.stats().unwrap()).unwrap().unwrap();
 
-            ddog_telemetry_handle_drop(handle);
+            // The handle has no runtime in this mode: waiting returns instead of blocking
+            // forever. The call also consumes the handle.
+            ddog_telemetry_handle_wait_for_shutdown(handle);
             // Stop the worker through the shared runtime: it pauses the worker, runs the
             // shutdown flush, and unregisters it.
             if let Some(err) = ddog_shared_runtime_worker_stop(

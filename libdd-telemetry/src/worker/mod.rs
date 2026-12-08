@@ -1245,6 +1245,8 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>
     }
 
     /// Schedule a deferred `CancellationToken::cancel()` to fire after `deadline`.
+    ///
+    /// Logs an error and does nothing when the worker runs on a `SharedRuntime`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn cancel_requests_with_deadline(&self, deadline: time::Instant) {
         let token = self.cancellation_token.clone();
@@ -1259,6 +1261,8 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>
 
     /// Sync wrapper: schedule a cancellation deadline and block the current
     /// thread until shutdown finishes.
+    ///
+    /// Logs an error and returns without blocking when the worker runs on a `SharedRuntime`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_for_shutdown_deadline(&self, deadline: time::Instant) {
         self.cancel_requests_with_deadline(deadline);
@@ -1368,8 +1372,19 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>
         self.metric_ring.try_push(value, *context, extra_tags)
     }
 
+    /// Block the current thread until the worker shuts down.
+    ///
+    /// Logs an error and returns without blocking when the worker runs on a `SharedRuntime`,
+    /// since it would never be notified.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_for_shutdown(&self) {
+        if self.runtime.is_none() {
+            tracing::error!(
+                "Cannot wait for telemetry worker shutdown: it runs on a shared runtime, stop it \
+                 through its worker handle"
+            );
+            return;
+        }
         self.shutdown.wait_for_shutdown();
     }
 
@@ -1980,6 +1995,26 @@ mod tests {
         );
     }
 
+    // A worker built for a SharedRuntime has no runtime on its handle: the shutdown helpers
+    // must return instead of blocking forever.
+    #[cfg_attr(miri, ignore)] // reqwest in build_worker
+    #[test]
+    fn shutdown_helpers_return_without_runtime() {
+        let (handle, _worker) = TelemetryWorkerBuilder::new(
+            "h".into(),
+            "svc".into(),
+            "lang".into(),
+            "1".into(),
+            "tv".into(),
+        )
+        .build_worker::<NativeCapabilities>();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+
+        handle.cancel_requests_with_deadline(deadline);
+        handle.wait_for_shutdown_deadline(deadline);
+        handle.wait_for_shutdown();
+    }
+
     #[cfg_attr(miri, ignore)]
     #[tokio::test]
     async fn builder_products_are_reported_in_app_started() {
@@ -2138,7 +2173,6 @@ mod tests {
                 "1.0.0".to_string(),
                 "1.0.0".to_string(),
             );
-            // The worker runs under its own steam in these tests; no runtime handle needed.
             builder.build_worker::<NativeCapabilities>()
         }
 

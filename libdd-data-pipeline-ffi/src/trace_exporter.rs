@@ -1644,7 +1644,7 @@ mod tests {
                 "1".into(),
                 "tv".into(),
             )
-            .build_worker::<NativeCapabilities>(None);
+            .build_worker::<NativeCapabilities>();
 
             // Null exporter -> InvalidArgument.
             let error = ddog_trace_exporter_set_telemetry_handle(None, Some(&telemetry_handle));

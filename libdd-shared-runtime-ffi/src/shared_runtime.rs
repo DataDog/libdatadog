@@ -12,11 +12,15 @@ use std::sync::Arc;
 
 /// An owned [`Worker`] trait object that can cross the C ABI.
 ///
-/// `Box<dyn Worker>` is a fat pointer, so it cannot move between C libraries as a single
-/// value. Wrapping it in a plain struct gives FFI callers a thin, opaque pointer: one library
-/// builds the worker (for example the telemetry FFI), and this library spawns it with
-/// [`ddog_shared_runtime_spawn_worker`], which unwraps it before handing the boxed worker to
-/// the `libdd-shared-runtime` crate.
+/// `Box<dyn Worker>` is a fat pointer, so it cannot cross the C ABI as a single value.
+/// Wrapping it in a plain struct gives FFI callers a thin, opaque pointer: an FFI module
+/// builds the worker (for example the telemetry FFI), and
+/// [`ddog_shared_runtime_spawn_worker`] unwraps it and spawns it on the runtime.
+///
+/// The module that builds the worker and this one must be linked into the same Rust
+/// artifact (as in `libdatadog_profiling`): the box and its vtable are only valid inside the
+/// library that created them. Passing a `DynWorker` between two separately built Rust
+/// libraries is undefined behavior.
 ///
 /// C only ever handles it through pointers, so it has no `#[repr(C)]` layout to keep stable.
 /// cbindgen emits it as an opaque forward declaration, like the runtime and handle types.
@@ -135,6 +139,30 @@ macro_rules! panic_error {
             "panic",
         )))
     };
+}
+
+/// Blocks on a worker operation, bounded by `timeout_ms` (`0` means no timeout).
+///
+/// Returns `None` on success, or the runtime, timeout, or worker error.
+fn block_on_worker_op(
+    runtime: &ForkSafeRuntime,
+    op: impl std::future::Future<Output = Result<(), WorkerHandleError>>,
+    timeout_ms: u64,
+) -> Option<Box<SharedRuntimeFFIError>> {
+    let result = if timeout_ms > 0 {
+        runtime
+            .block_on_with_timeout(op, std::time::Duration::from_millis(timeout_ms))
+            .map_err(SharedRuntimeFFIError::from)
+    } else {
+        runtime.block_on(op).map_err(|err| {
+            SharedRuntimeFFIError::new(SharedRuntimeErrorCode::RuntimeUnavailable, &err.to_string())
+        })
+    };
+    match result {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(Box::new(SharedRuntimeFFIError::from(err))),
+        Err(err) => Some(Box::new(err)),
+    }
 }
 
 /// Frees a `SharedRuntimeFFIError`. After this call the pointer is invalid.
@@ -377,26 +405,7 @@ pub unsafe extern "C" fn ddog_shared_runtime_worker_flush(
                 Ok(token) => token,
                 Err(err) => return Some(Box::new(SharedRuntimeFFIError::from(err))),
             };
-            let result = if timeout_ms > 0 {
-                runtime
-                    .block_on_with_timeout(
-                        token.wait(),
-                        std::time::Duration::from_millis(timeout_ms),
-                    )
-                    .map_err(SharedRuntimeFFIError::from)
-            } else {
-                runtime.block_on(token.wait()).map_err(|err| {
-                    SharedRuntimeFFIError::new(
-                        SharedRuntimeErrorCode::RuntimeUnavailable,
-                        &err.to_string(),
-                    )
-                })
-            };
-            match result {
-                Ok(Ok(())) => None,
-                Ok(Err(err)) => Some(Box::new(SharedRuntimeFFIError::from(err))),
-                Err(err) => Some(Box::new(err)),
-            }
+            block_on_worker_op(runtime, token.wait(), timeout_ms)
         },
         panic_error!()
     )
@@ -407,11 +416,6 @@ pub unsafe extern "C" fn ddog_shared_runtime_worker_flush(
 /// `worker` is consumed on success and on error: the caller never frees it. On success
 /// `*out_handle` receives an owned worker handle. Free it with
 /// [`ddog_shared_runtime_worker_handle_free`] when done with it.
-///
-/// The worker restarts in a fork child: [`ddog_shared_runtime_after_fork_child`] resets and
-/// restarts it on a fresh runtime.
-///
-/// The handle must have been initialized with [`ddog_shared_runtime_new`].
 ///
 /// # Safety
 /// `runtime` is null or a handle produced by [`ddog_shared_runtime_new`] whose `Arc` is
@@ -426,7 +430,6 @@ pub unsafe extern "C" fn ddog_shared_runtime_spawn_worker(
     unsafe {
         catch_panic!(
             {
-                let (runtime, worker) = (runtime, worker);
                 let runtime = match runtime {
                     Some(runtime) => runtime,
                     // Consume the worker so the caller has nothing left to free on this error path.
@@ -444,9 +447,9 @@ pub unsafe extern "C" fn ddog_shared_runtime_spawn_worker(
                         "worker is null",
                     )));
                 };
-                // SAFETY: handle was produced by Arc::into_raw and the Arc is still alive.
                 match runtime.spawn_worker(worker.into_worker(), true) {
                     Ok(handle) => {
+                        // SAFETY: the caller guarantees `out_handle` points to a writable slot.
                         out_handle.as_ptr().write(Box::into_raw(Box::new(handle)));
                         None
                     }
@@ -475,9 +478,9 @@ pub unsafe extern "C" fn ddog_shared_runtime_worker_handle_free(handle: Option<B
 /// Stop a worker and block until its shutdown logic completed.
 ///
 /// `worker` is consumed on success and on error. Stopping pauses the worker, runs its
-/// shutdown logic (which flushes by default), and unregisters it from the runtime. This is
-/// how a single worker on a shared runtime is torn down without shutting the whole runtime
-/// down (see [`ddog_shared_runtime_shutdown`] for that).
+/// shutdown logic, and unregisters it from the runtime. This is how a single worker on a
+/// shared runtime is torn down without shutting the whole runtime down (see
+/// [`ddog_shared_runtime_shutdown`] for that).
 ///
 /// `timeout_ms` bounds the wait, in milliseconds; pass `0` for no timeout. If the timeout
 /// elapses, the stop is cancelled midway and the worker can end up mid-stop. Shut the
@@ -500,7 +503,6 @@ pub unsafe extern "C" fn ddog_shared_runtime_worker_stop(
 ) -> Option<Box<SharedRuntimeFFIError>> {
     catch_panic!(
         {
-            let (runtime, worker) = (runtime, worker);
             let runtime = match runtime {
                 Some(runtime) => runtime,
                 // Consume the worker so the caller has nothing left to free on this error path.
@@ -518,24 +520,7 @@ pub unsafe extern "C" fn ddog_shared_runtime_worker_stop(
                     "worker is null",
                 )));
             };
-            let stop = (*worker).stop();
-            let result = if timeout_ms > 0 {
-                runtime
-                    .block_on_with_timeout(stop, std::time::Duration::from_millis(timeout_ms))
-                    .map_err(SharedRuntimeFFIError::from)
-            } else {
-                runtime.block_on(stop).map_err(|err| {
-                    SharedRuntimeFFIError::new(
-                        SharedRuntimeErrorCode::RuntimeUnavailable,
-                        &err.to_string(),
-                    )
-                })
-            };
-            match result {
-                Ok(Ok(())) => None,
-                Ok(Err(err)) => Some(Box::new(SharedRuntimeFFIError::from(err))),
-                Err(err) => Some(Box::new(err)),
-            }
+            block_on_worker_op(runtime, (*worker).stop(), timeout_ms)
         },
         panic_error!()
     )

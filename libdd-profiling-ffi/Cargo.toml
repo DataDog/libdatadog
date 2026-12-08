@@ -40,10 +40,9 @@ catch_panic = [
   "libdd-http-client-ffi?/catch_panic",
   "libdd-library-config-ffi?/catch_panic",
   "libdd-shared-runtime-ffi?/catch_panic",
-  "libdd-telemetry-ffi?/catch_panic",
 ]
 cbindgen = ["build_common/cbindgen", "libdd-types-ffi/cbindgen", "libdd-shared-runtime-ffi?/cbindgen", "libdd-otel-thread-ctx-ffi?/cbindgen", "libdd-http-client-ffi?/cbindgen"]
-ddtelemetry-ffi = ["dep:libdd-telemetry-ffi"]
+ddtelemetry-ffi = ["dep:libdd-telemetry-ffi", "shared-runtime"]
 datadog-log-ffi = ["dep:libdd-log-ffi"]
 symbolizer = ["symbolizer-ffi"]
 data-pipeline-ffi = ["dep:libdd-data-pipeline-ffi"]

@@ -59,9 +59,8 @@ int main(void) {
   TRY(ddog_telemetry_handle_stop(handle));
 
   // Drop the telemetry handle, then stop the worker through the shared runtime: it pauses
-  // the worker, runs the shutdown logic (a final flush), and unregisters it. Only the
-  // thread mode (ddog_telemetry_builder_run) supports
-  // ddog_telemetry_handle_wait_for_shutdown.
+  // the worker, runs the shutdown logic (a final flush), and unregisters it.
+  // ddog_telemetry_handle_wait_for_shutdown logs an error and returns in this mode.
   ddog_telemetry_handle_drop(handle);
   if (!check_runtime_error(
           ddog_shared_runtime_worker_stop(runtime, worker_handle, 10000), "worker stop")) {
