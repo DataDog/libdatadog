@@ -47,27 +47,6 @@ pub fn crashtracker_unix_socket_receiver(profile: BuildProfile) -> ArtifactsBuil
     }
 }
 
-/// Creates an ArtifactsBuild for the test_the_tests binary.
-pub fn test_the_tests(profile: BuildProfile) -> ArtifactsBuild {
-    ArtifactsBuild {
-        name: "test_the_tests".to_owned(),
-        build_profile: profile,
-        artifact_type: ArtifactType::Bin,
-        ..Default::default()
-    }
-}
-
-/// Creates an ArtifactsBuild for the libdd-profiling-ffi CDylib.
-pub fn profiling_ffi(profile: BuildProfile) -> ArtifactsBuild {
-    ArtifactsBuild {
-        name: "libdd-profiling-ffi".to_owned(),
-        lib_name_override: Some("datadog_profiling_ffi".to_owned()),
-        build_profile: profile,
-        artifact_type: ArtifactType::CDylib,
-        ..Default::default()
-    }
-}
-
 /// Standard artifacts used in most crash tracking tests.
 pub struct StandardArtifacts {
     pub crashtracker_bin: ArtifactsBuild,
@@ -88,6 +67,11 @@ impl StandardArtifacts {
 }
 
 /// Returns all artifacts that should be pre-built for bin_tests.
+///
+/// Every entry is built on every wave and every platform, so this list must
+/// stay limited to the artifacts tests actually fetch: `fetch_built_artifacts`
+/// fails loudly when an entry is missing, but nothing notices an unused one —
+/// an entry here with no fetcher is pure CI time.
 pub fn all_prebuild_artifacts() -> Vec<ArtifactsBuild> {
     let mut artifacts = Vec::new();
 
@@ -96,8 +80,6 @@ pub fn all_prebuild_artifacts() -> Vec<ArtifactsBuild> {
         artifacts.push(crashtracker_bin_test(profile));
         artifacts.push(crashtracker_receiver(profile));
         artifacts.push(crashtracker_unix_socket_receiver(profile));
-        artifacts.push(test_the_tests(profile));
-        artifacts.push(profiling_ffi(profile));
         artifacts.push(crashing_app(profile));
     }
 
