@@ -878,7 +878,7 @@ mod tests {
               "allocations":[{"key":"parent-allocation","doLog":true,"splits":[{"variationKey":"on","shards":[]}]}]},
             "root":{"key":"root","enabled":true,"variationType":"BOOLEAN",
               "variations":{"on":{"key":"on","value":true}},
-              "allocations":[{"key":"root-allocation","rules":[{"conditions":[
+              "allocations":[{"key":"root-allocation","doLog":true,"rules":[{"conditions":[
                 {"flagEvaluation":{"key":"parent"},"operator":"ONE_OF","value":["on"]},
                 {"flagEvaluation":{"key":"parent"},"operator":"ONE_OF","value":["on"]}
               ]}],"splits":[{"variationKey":"on","shards":[]}]}]}

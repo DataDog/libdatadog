@@ -45,7 +45,7 @@ static ALLOCATOR: CountingAllocator = CountingAllocator;
 fn bench_dependencies(c: &mut Criterion) {
     let parent = json!({"key":"parent","enabled":true,"variationType":"BOOLEAN",
         "variations":{"on":{"key":"on","value":true}},
-        "allocations":[{"key":"default","splits":[{"shards":[],"variationKey":"on"}]}]});
+        "allocations":[{"key":"default","doLog":true,"splits":[{"shards":[],"variationKey":"on"}]}]});
     for (name, repeated) in [
         ("legacy", 0),
         ("one_prerequisite", 1),

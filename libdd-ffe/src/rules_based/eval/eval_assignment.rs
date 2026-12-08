@@ -786,7 +786,7 @@ mod opt_out_tests {
                         "off": {"key": "off", "value": false}
                     },
                     "allocations": [{
-                        "key": "experiment",
+                        "key": "experiment", "doLog": true,
                         "splits": [{"variationKey": "on", "shards": [{
                             "salt": "test", "totalShards": 10000, "ranges": [{"start": 0, "end": 5000}]
                         }]}]
@@ -1045,7 +1045,7 @@ mod tests {
                   "variationType": "STRING",
                   "variations": {"on": {"key": "on", "value": "on"}},
                   "allocations": [{
-                    "key": "static",
+                    "key": "static", "doLog": true,
                     "splits": [{
                       "variationKey": "on",
                       "shards": [],
@@ -1064,7 +1064,7 @@ mod tests {
                   "variationType": "STRING",
                   "variations": {"on": {"key": "on", "value": "on"}},
                   "allocations": [{
-                    "key": "static",
+                    "key": "static", "doLog": true,
                     "splits": [{"variationKey": "on", "shards": []}]
                   }]
                 }
@@ -1113,7 +1113,7 @@ mod tests {
                   "variationType": "STRING",
                   "variations": {"trap": {"key": "trap", "value": "trap"}},
                   "allocations": [{
-                    "key": "invalid",
+                    "key": "invalid", "doLog": true,
                     "rules": [{"conditions": [{
                       "attribute": "email",
                       "operator": "MATCHES",
@@ -1128,7 +1128,7 @@ mod tests {
                   "variationType": "STRING",
                   "variations": {"on": {"key": "on", "value": "valid"}},
                   "allocations": [{
-                    "key": "static",
+                    "key": "static", "doLog": true,
                     "splits": [{"variationKey": "on", "shards": []}]
                   }]
                 }
