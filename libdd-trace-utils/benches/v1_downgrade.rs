@@ -16,7 +16,7 @@
 use std::alloc::System;
 
 use criterion::measurement::Measurement;
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box};
 use libdd_common::mutable_metadata::MutableMetadataHandle;
 use libdd_tinybytes::{Bytes, BytesString};
 use libdd_trace_utils::agentless_encoder;
@@ -295,12 +295,18 @@ fn bench_v1_downgrade<M: Measurement + MeasurementName + 'static>(c: &mut Criter
     group.finish();
 }
 
-criterion_group!(v1_downgrade_benches, bench_v1_downgrade);
-
-// Not `criterion_group!`: its `config =` would be overridden by CLI flags.
-fn v1_downgrade_alloc_benches() {
+// Not a `criterion_group!`: the allocation runner builds its own allocator-reporting
+// `Criterion`; the wall-clock `Criterion` passed by `bench_main_skip_ci!` is ignored.
+fn v1_downgrade_alloc_benches(_wall_time: &mut Criterion) {
     let mut criterion = memory_allocated_criterion(&GLOBAL);
     bench_v1_downgrade(&mut criterion);
 }
 
-criterion_main!(v1_downgrade_benches, v1_downgrade_alloc_benches);
+// Allocation results are only meaningful on a developer machine: CI runners would report
+// noise, and the bench is too expensive to run twice per pipeline. Skip both runners in CI.
+tools::bench_main_skip_ci!(
+    bench_v1_downgrade,
+    v1_downgrade_alloc_benches,
+    ;
+    skip = all
+);
