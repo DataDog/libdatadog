@@ -47,6 +47,27 @@ pub fn crashtracker_unix_socket_receiver(profile: BuildProfile) -> ArtifactsBuil
     }
 }
 
+/// Creates an ArtifactsBuild for the test_the_tests binary.
+pub fn test_the_tests(profile: BuildProfile) -> ArtifactsBuild {
+    ArtifactsBuild {
+        name: "test_the_tests".to_owned(),
+        build_profile: profile,
+        artifact_type: ArtifactType::Bin,
+        ..Default::default()
+    }
+}
+
+/// Creates an ArtifactsBuild for the libdd-profiling-ffi CDylib.
+pub fn profiling_ffi(profile: BuildProfile) -> ArtifactsBuild {
+    ArtifactsBuild {
+        name: "libdd-profiling-ffi".to_owned(),
+        lib_name_override: Some("datadog_profiling_ffi".to_owned()),
+        build_profile: profile,
+        artifact_type: ArtifactType::CDylib,
+        ..Default::default()
+    }
+}
+
 /// Standard artifacts used in most crash tracking tests.
 pub struct StandardArtifacts {
     pub crashtracker_bin: ArtifactsBuild,
@@ -82,6 +103,12 @@ pub fn all_prebuild_artifacts() -> Vec<ArtifactsBuild> {
         artifacts.push(crashtracker_unix_socket_receiver(profile));
         artifacts.push(crashing_app(profile));
     }
+
+    // Fetched by the unix-only tests/test_the_tests.rs. Only Debug is
+    // prebuilt: the Release variants are fetched solely by the `#[ignore]`d
+    // test_the_tests_release, which fails loudly if opted in without them.
+    artifacts.push(profiling_ffi(BuildProfile::Debug));
+    artifacts.push(test_the_tests(BuildProfile::Debug));
 
     // Panic abort variants (used by panic hook tests)
     artifacts.push(crashtracker_bin_test(BuildProfile::PanicAbort));
