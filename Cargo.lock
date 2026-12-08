@@ -3099,7 +3099,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "strum",
- "strum_macros",
+ "strum_macros 0.28.0",
  "thiserror 2.0.17",
  "tokio",
  "tokio-util",
@@ -3211,7 +3211,7 @@ dependencies = [
  "serde",
  "spawn_worker",
  "strum",
- "strum_macros",
+ "strum_macros 0.28.0",
  "tempfile",
  "tokio",
  "tracing",
@@ -3293,7 +3293,7 @@ dependencies = [
  "serde_json",
  "smallvec",
  "strum",
- "strum_macros",
+ "strum_macros 0.28.0",
  "sys-info",
  "tokio",
  "uuid",
@@ -3582,7 +3582,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "strum",
- "strum_macros",
+ "strum_macros 0.28.0",
  "tempfile",
  "thiserror 2.0.17",
  "tokio",
@@ -3660,7 +3660,7 @@ dependencies = [
  "serde-json-core",
  "serde_json",
  "strum",
- "strum_macros",
+ "strum_macros 0.28.0",
  "sys-info",
  "thiserror 2.0.17",
  "tokio",
@@ -6000,7 +6000,7 @@ version = "0.26.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8fec0f0aef304996cf250b31b5a10dee7980c85da9d759361292b8bca5a18f06"
 dependencies = [
- "strum_macros",
+ "strum_macros 0.26.4",
 ]
 
 [[package]]
@@ -6013,6 +6013,18 @@ dependencies = [
  "proc-macro2",
  "quote",
  "rustversion",
+ "syn 2.0.87",
+]
+
+[[package]]
+name = "strum_macros"
+version = "0.28.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ab85eea0270ee17587ed4156089e10b9e6880ee688791d45a905f5b1ca36f664"
+dependencies = [
+ "heck",
+ "proc-macro2",
+ "quote",
  "syn 2.0.87",
 ]
 
