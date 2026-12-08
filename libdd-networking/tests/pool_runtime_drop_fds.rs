@@ -86,6 +86,7 @@ mod single_threaded_tests {
 
     /// fd counts are process-wide, so all checks share one test: two tests would run in
     /// parallel under the standard test harness.
+    #[cfg_attr(miri, ignore = "tokio TCP machinery; no crate unsafe in path")]
     #[test]
     fn pooled_clients_release_driver_fds_after_runtime_drop() {
         let server = start_server();

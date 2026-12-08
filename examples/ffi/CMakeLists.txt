@@ -80,6 +80,12 @@ if(NOT WIN32)
 
   add_executable(crashtracking_unhandled_exception crashtracking_unhandled_exception.c)
   target_link_libraries(crashtracking_unhandled_exception PRIVATE Datadog::Profiling)
+
+  add_executable(crashtracking_signal_filter crashtracking_signal_filter.c)
+  target_link_libraries(crashtracking_signal_filter PRIVATE Datadog::Profiling)
+  # Check that the crashtracker header builds as strict C11 (no compiler extensions).
+  set_target_properties(crashtracking_signal_filter PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 endif()
 
 add_executable(trace_exporter trace_exporter.c)

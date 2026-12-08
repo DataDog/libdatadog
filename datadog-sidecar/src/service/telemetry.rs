@@ -6,7 +6,7 @@ use crate::service::{
 };
 use crate::shm_path::keyed_shm_path;
 use anyhow::Result;
-use libdd_common::MutexExt;
+use libdd_types::MutexExt;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
@@ -21,8 +21,8 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 use libdd_capabilities_impl::NativeCapabilities;
-use libdd_common::tag::Tag;
 use libdd_telemetry::worker::TelemetryWorkerBuilder;
+use libdd_types::tag::Tag;
 use serde::{Deserialize, Serialize};
 use std::ops::Sub;
 use std::time::SystemTime;
@@ -886,6 +886,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "shm path string derivation; no unsafe in path")]
     #[test]
     fn shm_paths_distinguish_services_and_environments() {
         let path = path_for_telemetry("service-a", "env-a");
@@ -901,7 +902,7 @@ mod tests {
         let mut config = Config::default();
         config
             .set_endpoint_uri(
-                libdd_common::parse_uri(&format!("file://{}", path.display())).unwrap(),
+                libdd_types::parse_uri(&format!("file://{}", path.display())).unwrap(),
             )
             .unwrap();
         let client = TelemetryCachedClient::new(
@@ -1013,6 +1014,10 @@ mod tests {
     }
 
     /// A delayed removal must not evict a newer client stored under the same key.
+    #[cfg_attr(
+        miri,
+        ignore = "client-cache logic over tokio channels; no unsafe in path"
+    )]
     #[test]
     fn stale_client_removal_preserves_replacement() {
         let clients = TelemetryCachedClientSet {
@@ -1040,6 +1045,10 @@ mod tests {
         assert!(clients.inner.lock_or_panic().is_empty());
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "client-cache logic over tokio channels; no unsafe in path"
+    )]
     #[test]
     fn in_process_client_keeps_instance_and_rebinds_application() {
         let (sender, mut receiver) = mpsc::channel(2);

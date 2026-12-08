@@ -46,6 +46,10 @@ int main(void) {
       builder, DDOG_CHARSLICE_C("example-install-id"), DDOG_CHARSLICE_C("example-install-type"),
       DDOG_CHARSLICE_C("1700000000")));
 
+  // Reported in the products field of app-started.
+  TRY(ddog_telemetry_builder_with_product(builder, DDOG_CHARSLICE_C("appsec"), true,
+                                          DDOG_CHARSLICE_C("1.0.0"), 0, DDOG_CHARSLICE_C("")));
+
   ddog_TelemetryWorkerHandle *handle;
   TRY(ddog_telemetry_builder_run(builder, &handle));
   TRY(ddog_telemetry_handle_start(handle));

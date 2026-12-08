@@ -448,6 +448,7 @@ mod tests {
     use super::*;
     use duplicate::duplicate_item;
 
+    #[cfg_attr(miri, ignore = "pure i64 arithmetic; no unsafe in path")]
     #[test]
     fn test_normalize_span_start_duration_handles_min_start() {
         let mut start = i64::MIN;
@@ -457,6 +458,7 @@ mod tests {
         assert!(start > YEAR_2000_NANOSEC_TS);
     }
 
+    #[cfg_attr(miri, ignore = "pure i64 arithmetic; no unsafe in path")]
     #[test]
     fn test_normalize_span_start_duration_handles_max_start() {
         let mut start = i64::MAX;
@@ -593,6 +595,7 @@ mod tests {
         assert_eq!(v, "a".repeat(50));
     }
 
+    #[cfg_attr(miri, ignore = "pure ascii byte scan; no unsafe in path")]
     #[test]
     fn test_is_normalized_ascii_tag() {
         // (input, as a tag value, as a tag)
@@ -769,6 +772,10 @@ mod tests {
         assert_eq!(v, "");
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "truncation uses floor_char_boundary only; no unsafe in path"
+    )]
     #[test]
     fn test_normalize_span_type_with_reason() {
         let mut v = "sql".repeat(1000);
@@ -901,16 +908,19 @@ mod proptests {
             invariants::check_normalize_service(&s, &lang);
         }
 
+        #[cfg_attr(miri, ignore = "truncation uses floor_char_boundary only; no unsafe in path")]
         #[test]
         fn span_type(s in tricky_string()) {
             invariants::check_normalize_span_type(&s);
         }
 
+        #[cfg_attr(miri, ignore = "truncate_utf8 uses floor_char_boundary only; no unsafe in path")]
         #[test]
         fn truncate(s in tricky_string(), limit in 0usize..700) {
             invariants::check_truncate_utf8(&s, limit);
         }
 
+        #[cfg_attr(miri, ignore = "pure i64 arithmetic; no unsafe in path")]
         #[test]
         fn start_duration(
             start in prop_oneof![

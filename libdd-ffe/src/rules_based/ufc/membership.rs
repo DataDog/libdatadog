@@ -119,6 +119,7 @@ mod tests {
         MembershipValues::new(items.iter().map(|it| Box::from(*it)).collect())
     }
 
+    #[cfg_attr(miri, ignore = "pure membership index logic; no unsafe in path")]
     #[test]
     fn indexes_lists_of_two_or_more() {
         assert!(!values(&[]).is_indexed());
@@ -126,6 +127,7 @@ mod tests {
         assert!(values(&["a", "b"]).is_indexed());
     }
 
+    #[cfg_attr(miri, ignore = "pure membership index logic; no unsafe in path")]
     #[test]
     fn contains() {
         for list in [values(&[]), values(&["a"]), values(&["a", "b", "a", ""])] {
@@ -140,6 +142,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure membership index logic; no unsafe in path")]
     #[test]
     fn large_list() {
         let len = if cfg!(miri) { 500 } else { 10_000 };

@@ -885,6 +885,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_aggregation_key_from_span() {
         let test_cases: Vec<(SpanBytes, OwnedAggregationKey)> = vec![
@@ -1764,6 +1765,7 @@ mod tests {
     /// - spans with an absent, empty, or internal kind and a non-empty _dd.base_service use only
     ///   _dd.base_service;
     /// - server and unknown kinds get no peer tags, even when _dd.base_service is configured.
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_base_service_peer_tag_selection_in_aggregation_key() {
         // (span.kind (None = absent), _dd.base_service (None = absent), configured
@@ -1960,6 +1962,7 @@ mod tests {
     /// V1 counterpart of `test_base_service_peer_tag_selection_in_aggregation_key`, covering what
     /// differs from v0.4: the kind is the dedicated `span_kind` field (`Internal` reads as unset),
     /// and both the kind and `_dd.base_service` fall back to the chunk's attributes.
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_base_service_peer_tag_selection_v1() {
         use libdd_trace_utils::span::v1::{
@@ -2055,6 +2058,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_peer_tag_ip_quantization_in_aggregation_key() {
         let peer_tag_keys = vec!["peer.hostname".to_string(), "db.instance".to_string()];
@@ -2132,6 +2136,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_grpc_status_str_to_int_value() {
         // Numeric strings parse directly
@@ -2213,6 +2218,7 @@ mod tests {
         key_of(&view, &[])
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_http_method_registry_precedence() {
         use libdd_trace_utils::span::v1::AttributeValue;
@@ -2262,6 +2268,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_http_endpoint_precedence() {
         use libdd_trace_utils::span::v1::AttributeValue;
@@ -2320,6 +2327,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_http_status_code_registry_behavior() {
         use libdd_trace_utils::span::v1::AttributeValue;
@@ -2514,6 +2522,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_grpc_status_code_registry_behavior() {
         use libdd_trace_utils::span::v1::AttributeValue;

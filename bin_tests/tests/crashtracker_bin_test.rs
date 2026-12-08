@@ -124,6 +124,71 @@ fn test_crash_tracking_bin_errno_preservation() {
     run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
 }
 
+/// Runs a signal filter test mode: the app crashes with a null deref, then the validator checks
+/// the report's signal and the status file written by the mode's chained handler.
+fn run_signal_filter_test(mode: TestMode, expect_null_deref: bool, expected_status: &'static str) {
+    use bin_tests::modes::unix::test_024_signal_filter_skip_and_chain::STATUS_FILENAME;
+
+    let config = CrashTestConfig::new(BuildProfile::Release, mode, CrashType::NullDeref);
+    let artifacts = StandardArtifacts::new(config.profile);
+    let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
+
+    let validator: ValidatorFn = Box::new(move |payload, fixtures| {
+        PayloadValidator::new(payload).validate_counters()?;
+        let sig_info = &payload["sig_info"];
+        if expect_null_deref {
+            assert_siginfo_message(sig_info, "null_deref");
+        } else {
+            assert_siginfo_message(sig_info, "raise_sigsegv");
+            // On macOS, a SIGSEGV raised by a thread gets the si_code and si_addr of that thread's
+            // last fault (here the null deref), so only check this on other platforms.
+            #[cfg(not(target_os = "macos"))]
+            assert!(
+                sig_info["si_code_human_readable"] != "SEGV_MAPERR"
+                    && sig_info["si_code_human_readable"] != "SEGV_ACCERR",
+                "expected the report for the raised signal, got {sig_info:?}"
+            );
+        }
+        let status_path = fixtures.output_dir.join(STATUS_FILENAME);
+        let content = fs::read_to_string(&status_path)
+            .context("reading signal filter status file; chained handler may not have run")?;
+        assert_eq!(content, expected_status);
+        Ok(())
+    });
+
+    run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_skip_and_chain() {
+    run_signal_filter_test(
+        TestMode::SignalFilterSkipAndChain,
+        true,
+        "FILTER_CALLS=2 CHAINED_CALLS=2",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_handled_return() {
+    run_signal_filter_test(
+        TestMode::SignalFilterHandledReturn,
+        true,
+        "FILTER_CALLS=2 CHAINED_CALLS=1",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_reentrant() {
+    run_signal_filter_test(
+        TestMode::SignalFilterReentrant,
+        false,
+        "FILTER_CALLS=1 IN_FILTER=1",
+    );
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_crash_tracking_bin_unhandled_exception() {
@@ -653,11 +718,26 @@ fn test_crash_tracking_thread_limit() {
             .as_array()
             .expect("error.threads should be a JSON array of thread objects");
 
+        let log_messages = payload["log_messages"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
+            })
+            .unwrap_or_default();
+
         assert!(
             thread_array.len() == THREAD_COUNT,
-            "expected {} thread entries ({THREAD_COUNT} workers), got {}",
+            "expected {} thread entries ({THREAD_COUNT} workers), got {}\n\
+             log_messages:\n  {log_messages}\n\
+             incomplete: {:?}\n\
+             counters: {:?}",
             THREAD_COUNT,
             thread_array.len(),
+            payload["incomplete"],
+            payload["counters"],
         );
 
         let crashed_threads: Vec<_> = thread_array
@@ -707,7 +787,7 @@ fn wait_for_socket(path: &str, timeout: std::time::Duration) -> bool {
 
 /// Wait for a child process to exit within a timeout. If it doesn't exit in time,
 /// kill it and return the exit status.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn wait_or_kill(child: &mut process::Child, timeout: std::time::Duration) -> process::ExitStatus {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -2449,6 +2529,143 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     );
 
     Ok(())
+}
+
+/// The receiver must exit through its read timeout even when the collector
+/// never writes a single byte and keeps its end of the socket open.
+#[test]
+#[cfg_attr(miri, ignore)]
+#[cfg(unix)]
+fn test_receiver_exits_on_timeout_without_collector_input() -> anyhow::Result<()> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let receiver = artifacts::crashtracker_receiver(BuildProfile::Debug);
+    let artifacts = fetch_built_artifacts(&[&receiver])?;
+    let (collector_socket, receiver_socket) = UnixStream::pair()?;
+    let mut child = process::Command::new(&artifacts[&receiver])
+        .stdin(process::Stdio::from(OwnedFd::from(receiver_socket)))
+        .stderr(process::Stdio::piped())
+        .stdout(process::Stdio::null())
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", "500")
+        .spawn()
+        .context("spawning receiver")?;
+
+    // Don't write anything, just hold the socket open. The deadline is only a
+    // safety net so a regression fails instead of hanging the suite
+    let status = wait_or_kill(&mut child, Duration::from_secs(60));
+
+    // Keep the collector end alive until after the receiver exits so it
+    // can't see EOF from the socket closing.
+    drop(collector_socket);
+
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr)?;
+    }
+
+    // The receiver must exit on its own: being killed at the safety-net
+    // deadline (a signal, no exit code) means it hung on the blocking read.
+    assert!(
+        status.code().is_some(),
+        "receiver did not exit on its own (status: {status:?}), stderr:\n{stderr}"
+    );
+    // ...and it must have exited because the read timeout fired, not because
+    // of EOF or an IO error on stdin.
+    assert!(
+        stderr.contains("Timeout: Err(Elapsed(()))"),
+        "receiver should exit through its read timeout (status: {status:?}), stderr:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// The sidecar collector skips ptracing the crashing thread to prevent
+/// deadlocks. Verify the crashing thread's entry in error.threads still
+/// gets the collector's local backtrace (from error.stack) even when
+/// unwind_from_ucontext is false.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg_attr(miri, ignore)]
+fn test_sidecar_crashing_thread_has_stack_without_ucontext() {
+    const RECEIVER_TIMEOUT_MS: &str = "15000";
+    const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let profile = BuildProfile::Release;
+    let socket_receiver = artifacts::crashtracker_unix_socket_receiver(profile);
+    let artifacts = StandardArtifacts::new(profile);
+    let all_artifacts: Vec<&ArtifactsBuild> = vec![
+        &artifacts.crashtracker_bin,
+        &artifacts.crashtracker_receiver,
+        &socket_receiver,
+    ];
+    let artifacts_map = fetch_built_artifacts(&all_artifacts).unwrap();
+
+    let fixtures = bin_tests::test_runner::TestFixtures::new().unwrap();
+    let socket_path = fixtures.output_dir.join("crashtracker.sock");
+    let socket_path_str = socket_path.to_str().unwrap();
+
+    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
+        .arg(socket_path_str)
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+        .spawn()
+        .unwrap();
+
+    assert!(
+        wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
+        "Sidecar receiver did not bind socket within timeout"
+    );
+
+    // Explicitly not set DD_TEST_UNWIND_FROM_UCONTEXT.
+    let mut cmd = process::Command::new(&artifacts_map[&artifacts.crashtracker_bin]);
+    cmd.arg(format!("file://{}", fixtures.crash_profile_path.display()))
+        .arg(&artifacts_map[&artifacts.crashtracker_receiver])
+        .arg(&fixtures.output_dir)
+        .arg(TestMode::SidecarMultiThreadCollection.as_str())
+        .arg(CrashType::NullDeref.as_str())
+        .env("DD_TEST_UNIX_SOCKET_PATH", socket_path_str)
+        .env("DD_TEST_RECEIVER_PID", receiver_proc.id().to_string())
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS);
+
+    let mut child = cmd.spawn().unwrap();
+    let exit_status = child.wait().unwrap();
+    assert!(
+        !exit_status.success(),
+        "Expected crash, got: {exit_status:?}"
+    );
+
+    let receiver_status = wait_or_kill(&mut receiver_proc, RECEIVER_WAIT_TIMEOUT);
+    assert!(
+        receiver_status.success(),
+        "Sidecar receiver error: {receiver_status:?}"
+    );
+
+    let crash_payload =
+        bin_tests::validation::read_and_parse_crash_payload(&fixtures.crash_profile_path).unwrap();
+
+    // Find the crashed thread.
+    let all_threads = crash_payload["error"]["threads"]
+        .as_array()
+        .expect("error.threads should be an array");
+    let crashed = all_threads
+        .iter()
+        .find(|t| t["crashed"].as_bool() == Some(true))
+        .expect("no crashed thread found");
+
+    // The crashing thread should have a non-empty stack from the collector's
+    // local backtrace, even though unwind_from_ucontext is off and the
+    // collector skipped ptracing it.
+    let frames = crashed["stack"]["frames"]
+        .as_array()
+        .expect("crashed thread stack.frames should be an array");
+    assert!(
+        !frames.is_empty(),
+        "crashed thread should have a non-empty stack from the collector's local backtrace \
+         (recover_received_stack fallback), got empty stack"
+    );
 }
 
 #[test]

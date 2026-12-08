@@ -36,6 +36,7 @@ function convert_benchmarks() {
       mkdir -p "${output}"
       local params="{\
         \"config\":\"${config}\", \
+        \"baseline_or_candidate\":\"${config}\", \
         \"cpu_model\":\"$CPU_MODEL\", \
         \"ci_job_date\":\"$CI_JOB_DATE\", \
         \"ci_job_id\":\"$CI_JOB_ID\", \

@@ -6,7 +6,6 @@
 use super::config::AgentlessTraceConfig;
 use http::HeaderMap;
 use libdd_capabilities::{HttpClientCapability, SleepCapability};
-use libdd_common::Endpoint;
 use libdd_trace_utils::send_with_retry::{
     CompressionStrategy, RetryBackoffType, RetryStrategy, SendWithRetryError, SendWithRetryResult,
     send_with_retry_and_size,
@@ -15,6 +14,7 @@ use libdd_trace_utils::span::span_pool::PooledChunks;
 use libdd_trace_utils::span::v1::span_pool::PooledTraceChunks;
 use libdd_trace_utils::span::{TraceData, trace_utils::compute_top_level_span, trace_utils_v1};
 use libdd_trace_utils::tracer_metadata::TracerMetadata;
+use libdd_types::Endpoint;
 use thiserror::Error;
 
 const AGENTLESS_MAX_RETRIES: u32 = 2;
@@ -201,13 +201,10 @@ where
         http::HeaderValue::from_str(&config.api_key).map_err(|_| AgentlessError::InvalidApiKey)?;
     headers.insert(http::HeaderName::from_static("dd-api-key"), api_key);
 
-    let url = libdd_common::parse_uri(&config.endpoint_url)
+    let url = libdd_types::parse_uri(&config.endpoint_url)
         .map_err(|error| AgentlessError::InvalidEndpoint(error.to_string()))?;
-    let target = Endpoint {
-        url,
-        timeout_ms: u64::try_from(config.timeout.as_millis()).unwrap_or(u64::MAX),
-        ..Endpoint::default()
-    };
+    let mut target = Endpoint::from_url(url);
+    target.set_timeout_ms(u64::try_from(config.timeout.as_millis()).unwrap_or(u64::MAX));
     let retry_strategy = RetryStrategy::new(
         AGENTLESS_MAX_RETRIES,
         AGENTLESS_RETRY_DELAY_MS,
@@ -239,7 +236,7 @@ fn build_agentless_headers(metadata: &TracerMetadata, trace_count: usize) -> Hea
     let mut headers: HeaderMap = metadata.into();
     headers.insert(
         http::header::CONTENT_TYPE,
-        libdd_common::header::APPLICATION_JSON,
+        libdd_types::header::APPLICATION_JSON,
     );
     headers.insert(
         http::HeaderName::from_static("x-datadog-trace-count"),
@@ -342,6 +339,7 @@ mod tests {
         body
     }
 
+    #[cfg_attr(miri, ignore = "tinybytes unsafe covered by its own miri tests")]
     #[test]
     fn sends_decoded_traces_with_top_level_tags() {
         let capabilities = TestCapabilities::default();
@@ -366,6 +364,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "tinybytes unsafe covered by its own miri tests")]
     #[test]
     fn reports_final_send_result_and_payload_size() {
         let capabilities = TestCapabilities::default();
@@ -385,6 +384,7 @@ mod tests {
         assert!(payload_size > 0);
     }
 
+    #[cfg_attr(miri, ignore = "tinybytes unsafe covered by its own miri tests")]
     #[test]
     fn reports_redirects_as_failed_sends() {
         for status in [
@@ -421,6 +421,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure header building; no unsafe in path")]
     #[test]
     fn json_request_uses_configured_api_key() {
         let capabilities = TestCapabilities::default();
@@ -442,6 +443,7 @@ mod tests {
         assert_eq!(requests[0].headers()["dd-api-key"], "test-api-key");
     }
 
+    #[cfg_attr(miri, ignore = "pure header validation; no unsafe in path")]
     #[test]
     fn json_request_rejects_invalid_api_key() {
         let capabilities = TestCapabilities::default();
@@ -459,6 +461,7 @@ mod tests {
         assert!(matches!(error, AgentlessError::InvalidApiKey));
     }
 
+    #[cfg_attr(miri, ignore = "pure debug formatting; no unsafe in path")]
     #[test]
     fn debug_output_redacts_agentless_secrets() {
         assert!(!format!("{:?}", config()).contains("test-api-key"));

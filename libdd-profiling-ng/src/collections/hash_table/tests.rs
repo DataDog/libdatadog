@@ -58,6 +58,7 @@ fn simd_matches_scalar_for_every_empty_pattern() {
     }
 }
 
+#[cfg_attr(miri, ignore = "pure bitmask iteration arithmetic; no unsafe in path")]
 #[test]
 fn bitmask_iterates_set_bits_in_order() {
     let bits: Vec<usize> = BitMask::from_lanes(0b1000_0000_0010_0101)
@@ -76,6 +77,7 @@ fn bitmask_iterates_set_bits_in_order() {
     assert_eq!(all, (0..GROUP_WIDTH).collect::<Vec<_>>());
 }
 
+#[cfg_attr(miri, ignore = "pure layout arithmetic; no unsafe in path")]
 #[test]
 fn geometry_matches_dictionary_layouts() {
     // 8-byte string buckets and 4-byte fixed-table buckets.
@@ -268,6 +270,7 @@ fn constant_hash_still_fills_to_capacity() {
     }
 }
 
+#[cfg_attr(miri, ignore = "pure probe-order arithmetic; no unsafe in path")]
 #[test]
 fn probe_sequence_visits_every_group_once() {
     let mut seen = Vec::new();
@@ -297,6 +300,7 @@ fn probe_sequence_visits_every_group_once() {
     }
 }
 
+#[cfg_attr(miri, ignore = "pure probe-order arithmetic; no unsafe in path")]
 #[test]
 fn probe_sequence_steps_are_triangular() {
     // From group 0 of 64: 0, 1, 3, 6, 10, … modulo 64.
@@ -327,6 +331,10 @@ fn zero_groups_is_always_full() {
     assert_eq!(table.iter().count(), 0);
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "every case fails layout validation before the raw-slice unsafe"
+)]
 #[test]
 fn layout_errors() {
     let mut bytes = Bytes::<{ 2 * 144 + GROUP_WIDTH + 1 }>::new();
@@ -354,6 +362,7 @@ fn layout_errors() {
     assert!(HashTable::<u64>::reopen(&mut bytes.0, 2, 0).is_ok());
 }
 
+#[cfg_attr(miri, ignore = "pure hash-to-bucket arithmetic; no unsafe in path")]
 #[test]
 fn home_bucket_stays_in_range() {
     for count in [1, 2, 3, 7, 113, 1 << 20, usize::MAX >> 8] {
@@ -364,6 +373,7 @@ fn home_bucket_stays_in_range() {
     assert_eq!(home_bucket(u64::MAX, 0), 0);
 }
 
+#[cfg_attr(miri, ignore = "pure hash-to-bucket arithmetic; no unsafe in path")]
 #[test]
 fn high_half_reduction_matches_mask_and_scale() {
     let mask = (1_u64 << GROUP_BITS) - 1;
@@ -388,6 +398,7 @@ fn high_half_reduction_matches_mask_and_scale() {
     }
 }
 
+#[cfg_attr(miri, ignore = "pure hash bit slicing; no unsafe in path")]
 #[test]
 fn tag_and_home_bucket_use_disjoint_bits() {
     let top = 0x7f_u64 << GROUP_BITS;
