@@ -226,15 +226,7 @@ struct LogLinkAttrsV1<'a, T: TraceData>(&'a DedupedVecMap<'a, T::Text, Attribute
 
 impl<T: TraceData> Serialize for LogLinkAttrsV1<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // [^pre-sizing]: Making an additional pass to properly pre-size the map has shown
-        // beneficial in benchmarks.
-        let count = self
-            .0
-            .iter()
-            .filter(|(_, v)| matches!(v, AttributeValue::String(_) | AttributeValue::Bool(_)))
-            .count();
-        let mut map = serializer.serialize_map(Some(count))?;
-
+        let mut map = serializer.serialize_map(None)?;
         for (k, v) in self.0.iter() {
             match v {
                 AttributeValue::String(s) => map.serialize_entry(k, s)?,
@@ -364,10 +356,7 @@ struct LogEventArrayValueV1<'a, T: TraceData>(&'a [AttributeValue<T>]);
 
 impl<T: TraceData> Serialize for LogEventArrayValueV1<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // See [^pre-sizing].
-        let count = self.0.iter().filter(|e| is_scalar_array_elem(e)).count();
-        let mut seq = serializer.serialize_seq(Some(count))?;
-
+        let mut seq = serializer.serialize_seq(None)?;
         for elem in self.0.iter().filter(|e| is_scalar_array_elem(e)) {
             seq.serialize_element(&LogEventArrayElemV1(elem))?;
         }
@@ -438,14 +427,7 @@ struct LogEventAttrsV1<'a, T: TraceData>(&'a DedupedVecMap<'a, T::Text, Attribut
 
 impl<T: TraceData> Serialize for LogEventAttrsV1<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // See [^pre-sizing].
-        let count = self
-            .0
-            .iter()
-            .filter(|(_, v)| is_supported_event_attr(v))
-            .count();
-        let mut map = serializer.serialize_map(Some(count))?;
-
+        let mut map = serializer.serialize_map(None)?;
         for (k, v) in self.0.iter().filter(|(_, v)| is_supported_event_attr(v)) {
             map.serialize_entry(k, &LogEventAttrValueV1(v))?;
         }

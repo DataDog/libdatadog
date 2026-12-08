@@ -1052,11 +1052,7 @@ fn encode_event_attr_value_v1<T: TraceData, S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match v {
         v1::AttributeValue::Array(items) => {
-            // Making an additional pass to properly pre-size the sequence has shown beneficial in
-            // benches.
-            let count = items.iter().filter(|e| is_scalar_array_elem_v1(e)).count();
-            let mut seq = ser.serialize_seq(Some(count))?;
-
+            let mut seq = ser.serialize_seq(None)?;
             for elem in items.iter().filter(|e| is_scalar_array_elem_v1(e)) {
                 seq.serialize_element(
                     &ser_fn!(<T: TraceData> |ser, elem: &'a v1::AttributeValue<T>| {
