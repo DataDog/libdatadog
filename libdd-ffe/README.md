@@ -127,7 +127,7 @@ Connections with identical registrations share one poller. Closing the last
 connection cancels polling and releases its credentials and publisher; existing
 readers retain their parsed last-good configuration under the normal RC rules.
 
-`CdnEndpoint` wraps `libdd_common::Endpoint` while retaining CDN validation,
+`CdnEndpoint` wraps `libdd_types::Endpoint` while retaining CDN validation,
 credential isolation and redacted diagnostics. URL credentials remain
 case-sensitive in subscription identity. The endpoint IPC representation is
 unchanged; `CdnConfig::request_timeout` remains the request deadline. Request
