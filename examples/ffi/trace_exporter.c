@@ -266,7 +266,7 @@ int verify_v1_trace_chunks(void) {
         .tracestate = DDOG_CHARSLICE_C("dd=s:1"),
         .flags = (1u << 31) | 1, // flags set, sampled
     }};
-    const char bad_utf8[] = {(char)0xff, (char)0xfe};
+    const char bad_utf8[] = {'\xff', '\xfe'};
 
     if (failed(ddog_tracer_trace_chunks_v1_begin_chunk(chunks, &chunk_fields)) ||
         failed(ddog_tracer_trace_chunks_v1_set_attr_string(chunks, DDOG_CHARSLICE_C("_dd.p.dm"),
