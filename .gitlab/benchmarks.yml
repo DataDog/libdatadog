@@ -39,7 +39,8 @@ benchmarks:
       optional: true
   image:
     name: $BASE_CI_IMAGE
-  rules: *benchmark_run_rules
+  rules:
+    - when: always
   timeout: 80m
   retry:
     max: 2
@@ -262,7 +263,8 @@ benchmarks_combine:
       optional: true
   image:
     name: $BASE_CI_IMAGE
-  rules: *benchmark_run_rules
+  rules:
+    - when: never
   script:
     - |
       if ! ls -d "${CI_PROJECT_DIR}"/reports-*/ >/dev/null 2>&1; then
