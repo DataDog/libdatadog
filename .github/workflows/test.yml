@@ -402,19 +402,14 @@ jobs:
       - name: Configure git long paths (Windows)
         if: runner.os == 'Windows'
         run: git config --global core.longpaths true
-      - name: Link with rust-lld (Windows)
-        # See the same-named step in the `test` job.
-        if: runner.os == 'Windows'
-        shell: bash
-        run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
       - name: "[${{ steps.rust-version.outputs.version}}] cargo nextest run --all-features"
         shell: bash
         run: |
           if [[ -z "$PACKAGES" ]]; then
-            cargo nextest run --workspace --all-features --exclude test_spawn_from_lib --verbose --no-tests=pass -E '!test(tracing_integration_tests::)'
+            cargo nextest run --workspace --all-features --exclude test_spawn_from_lib --profile ci --verbose --no-tests=pass -E '!test(tracing_integration_tests::)'
           else
             # shellcheck disable=SC2086
-            cargo nextest run $PACKAGES --all-features --verbose --no-tests=pass -E '!test(tracing_integration_tests::) & !package(test_spawn_from_lib)'
+            cargo nextest run $PACKAGES --all-features --profile ci --verbose --no-tests=pass -E '!test(tracing_integration_tests::) & !package(test_spawn_from_lib)'
           fi
         env:
           RUST_BACKTRACE: full
