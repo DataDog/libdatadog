@@ -24,16 +24,20 @@ use libdd_trace_utils::span::v04::{
 use std::collections::HashMap;
 use std::ptr::NonNull;
 
-type TokioCancellationToken = tokio_util::sync::CancellationToken;
+pub(crate) type TokioCancellationToken = tokio_util::sync::CancellationToken;
 
 #[inline]
-fn slice_to_rust_slice<'a, T>(s: Slice<'a, T>) -> Result<&'a [T], Option<Box<ExporterError>>> {
+pub(crate) fn slice_to_rust_slice<'a, T>(
+    s: Slice<'a, T>,
+) -> Result<&'a [T], Option<Box<ExporterError>>> {
     s.try_as_slice()
         .map_err(|_| gen_error!(ErrorCode::InvalidArgument))
 }
 
 #[inline]
-fn charslice_to_bytesstring(s: CharSlice) -> Result<BytesString, Option<Box<ExporterError>>> {
+pub(crate) fn charslice_to_bytesstring(
+    s: CharSlice,
+) -> Result<BytesString, Option<Box<ExporterError>>> {
     let bytes = s
         .try_as_bytes()
         .map_err(|_| gen_error!(ErrorCode::InvalidArgument))?;
@@ -48,7 +52,7 @@ fn charslice_to_bytesstring(s: CharSlice) -> Result<BytesString, Option<Box<Expo
 pub struct TracerSpan(SpanBytes);
 
 /// Opaque, owned span event under construction.
-pub struct TracerSpanEvent(SpanEventBytes);
+pub struct TracerSpanEvent(pub(crate) SpanEventBytes);
 
 /// FFI-safe bundle of scalar fields for creating a [`TracerSpan`].
 ///

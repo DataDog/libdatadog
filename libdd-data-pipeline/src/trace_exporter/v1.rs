@@ -92,7 +92,7 @@ impl<
 
     /// Send chunks, giving up with an `Interrupted` error once the token is cancelled.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn send_trace_chunks_cancellable_v1<T: TraceData>(
+    pub(super) async fn send_trace_chunks_cancellable_v1<T: TraceData>(
         &self,
         trace_chunks: PooledTraceChunks<'_, T>,
         cancellation_token: Option<&CancellationToken>,

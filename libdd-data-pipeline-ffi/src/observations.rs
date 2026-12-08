@@ -10,6 +10,7 @@ use crate::error::{ExporterError, ExporterErrorCode as ErrorCode};
 use crate::response::ExporterResponse;
 use crate::trace_exporter::{TraceExporter, TraceExporterConfig};
 use crate::tracer::TracerTraceChunks;
+use crate::tracer_v1::TracerTraceChunksV1;
 use crate::{catch_panic, gen_error};
 use libdd_data_pipeline::trace_exporter::TraceExporterBuilder;
 use libdd_data_pipeline::trace_exporter::observations::TraceExporterObservations;
@@ -96,6 +97,63 @@ pub unsafe extern "C" fn ddog_trace_exporter_send_trace_chunks_observed(
             };
             let (result, report) =
                 exporter.send_trace_chunks_observed(PooledChunks::unpooled(chunks.0), cancel);
+            *observations_out = report;
+            match result {
+                Ok(response) => {
+                    if let Some(out) = response_out {
+                        unsafe {
+                            out.as_ptr()
+                                .write(Some(Box::new(ExporterResponse::from(response))));
+                        }
+                    }
+                    None
+                }
+                Err(error) => Some(Box::new(ExporterError::from(error))),
+            }
+        },
+        {
+            *observations_out = TraceExporterObservations::default();
+            gen_error!(ErrorCode::Panic)
+        }
+    )
+}
+
+/// V1 counterpart of [`ddog_trace_exporter_send_trace_chunks_observed`], sending chunks built
+/// with the `ddog_tracer_v1_*` functions. Same output, ownership and safety contract.
+///
+/// # Safety
+/// Non-null pointers must be valid for their types. Output slots must be writable,
+/// unaliased, and contain no live owned response. Free a returned response with
+/// `ddog_trace_exporter_response_free`; observations require no cleanup.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_trace_exporter_send_trace_chunks_v1_observed(
+    exporter: Option<&TraceExporter>,
+    chunks: Option<Box<TracerTraceChunksV1>>,
+    response_out: Option<NonNull<Option<Box<ExporterResponse>>>>,
+    observations_out: Option<NonNull<TraceExporterObservations>>,
+    cancel: Option<&TokioCancellationToken>,
+) -> Option<Box<ExporterError>> {
+    if let Some(out) = response_out {
+        unsafe {
+            out.as_ptr().write(None);
+        }
+    }
+    let Some(mut observations_out) = observations_out else {
+        return gen_error!(ErrorCode::InvalidArgument);
+    };
+    unsafe {
+        observations_out
+            .as_ptr()
+            .write(TraceExporterObservations::default());
+    }
+    let observations_out = unsafe { observations_out.as_mut() };
+    catch_panic!(
+        {
+            let (Some(exporter), Some(chunks)) = (exporter, chunks) else {
+                return gen_error!(ErrorCode::InvalidArgument);
+            };
+            let (result, report) =
+                exporter.send_trace_chunks_observed_v1(chunks.into_pooled(), cancel);
             *observations_out = report;
             match result {
                 Ok(response) => {
