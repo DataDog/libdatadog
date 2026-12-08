@@ -1,29 +1,13 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! FFI functions for building native V1 spans and trace chunks and sending them through the
-//! in-process [`TraceExporter`].
+//! FFI functions for building native V1 spans and trace chunks, and sending them through the
+//! in-process [`TraceExporter`]. V1 counterpart of [`crate::tracer`], with the same conventions.
 //!
-//! Unlike the v0.4 handles of [`crate::tracer`], these build the V1 model
-//! (`libdd_trace_utils::span::v1`) directly, so no v0.4 → V1 conversion happens at encode time:
+//! - [`TracerSpanV1`] wraps a V1 `Span<BytesData>`; it has no trace id, which belongs to the chunk.
+//! - [`TracerTraceChunksV1`] wraps `Vec<TraceChunk<BytesData>>`, with chunk-level fields.
 //!
-//! - [`TracerSpanV1`] wraps a V1 `Span<BytesData>`. It carries `env`, `version`, `component` and
-//!   `span_kind` as first-class fields and typed `attributes` instead of `meta` / `metrics` /
-//!   `meta_struct`. It has no `trace_id`: in V1 the trace id belongs to the chunk.
-//! - [`TracerTraceChunksV1`] wraps `Vec<TraceChunk<BytesData>>`. Each chunk carries its own trace
-//!   id, sampling priority, origin, sampling mechanism and attributes.
-//!
-//! Payload-level metadata (language, tracer version, runtime id, hostname, env, app version,
-//! container id) is not built here: the exporter fills it from its own configuration.
-//!
-//! Span events and links reuse the v0.4 FFI types ([`TracerSpanEvent`], [`TracerSpanLink`]) so
-//! callers can share that code between both paths.
-//!
-//! Conventions are the same as in [`crate::tracer`]:
-//! - every string is copied, invalid UTF-8 is rejected with `InvalidInput`;
-//! - every fallible function returns `NULL` on success or an owned [`ExporterError`];
-//! - functions taking a `Box` consume it on every return path;
-//! - panics are contained and reported as `Panic` errors.
+//! Payload-level metadata comes from the exporter's configuration.
 
 use crate::error::{ExporterError, ExporterErrorCode as ErrorCode};
 use crate::response::ExporterResponse;
@@ -34,8 +18,6 @@ use crate::tracer::{
     slice_to_rust_slice,
 };
 use crate::{catch_panic, gen_error};
-use libdd_common_ffi::CharSlice;
-use libdd_common_ffi::slice::{AsBytes, ByteSlice, Slice};
 use libdd_tinybytes::{Bytes, BytesString};
 use libdd_trace_utils::span::BytesData;
 use libdd_trace_utils::span::v1::span_pool::PooledTraceChunks;
@@ -46,6 +28,8 @@ use libdd_trace_utils::span::v04::{
     AttributeAnyValueBytes, AttributeArrayValueBytes, SpanEventBytes as SpanEventV04Bytes,
 };
 use libdd_trace_utils::span::vec_map::VecMap;
+use libdd_types_ffi::CharSlice;
+use libdd_types_ffi::slice::{AsBytes, ByteSlice, Slice};
 use std::ptr::NonNull;
 
 type FfiResult<T> = Result<T, Option<Box<ExporterError>>>;
@@ -65,7 +49,7 @@ pub struct TracerSpanV1(pub(crate) SpanBytes);
 
 /// FFI-safe bundle of scalar fields for creating a [`TracerSpanV1`].
 ///
-/// Passed by reference to [`ddog_tracer_v1_span_new`] so that adding fields does not break the
+/// Passed by reference to [`ddog_tracer_span_v1_new`] so that adding fields does not break the
 /// function signature.
 #[derive(Debug)]
 #[repr(C)]
@@ -99,7 +83,7 @@ pub struct TracerSpanV1Fields<'a> {
 /// `out_handle` must point to valid, writable memory for a `Box<TracerSpanV1>`. All `CharSlice`
 /// fields in `fields` must point to valid memory for their stated length.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_new(
+pub unsafe extern "C" fn ddog_tracer_span_v1_new(
     out_handle: NonNull<Box<TracerSpanV1>>,
     fields: Option<&TracerSpanV1Fields>,
 ) -> Option<Box<ExporterError>> {
@@ -137,11 +121,11 @@ pub unsafe extern "C" fn ddog_tracer_v1_span_new(
 ///
 /// # Safety
 ///
-/// `handle` must have been created by [`ddog_tracer_v1_span_new`] and must not be used after
+/// `handle` must have been created by [`ddog_tracer_span_v1_new`] and must not be used after
 /// this call.
 // allow(ffi-panic-boundary): only drops owned span data (strings, maps, vecs), which cannot panic.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_free(handle: Option<Box<TracerSpanV1>>) {
+pub unsafe extern "C" fn ddog_tracer_span_v1_free(handle: Option<Box<TracerSpanV1>>) {
     drop(handle);
 }
 
@@ -194,7 +178,7 @@ fn span_attributes(span: Option<&mut TracerSpanV1>) -> Option<&mut AttributeMap>
 ///
 /// `span` must be a valid `TracerSpanV1` or null. Slices must point to valid memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_string(
+pub unsafe extern "C" fn ddog_tracer_span_v1_set_attr_string(
     span: Option<&mut TracerSpanV1>,
     key: CharSlice,
     value: CharSlice,
@@ -212,7 +196,7 @@ pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_string(
 ///
 /// `span` must be a valid `TracerSpanV1` or null. `key` must point to valid memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_double(
+pub unsafe extern "C" fn ddog_tracer_span_v1_set_attr_double(
     span: Option<&mut TracerSpanV1>,
     key: CharSlice,
     value: f64,
@@ -231,7 +215,7 @@ pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_double(
 ///
 /// `span` must be a valid `TracerSpanV1` or null. `key` must point to valid memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_int(
+pub unsafe extern "C" fn ddog_tracer_span_v1_set_attr_int(
     span: Option<&mut TracerSpanV1>,
     key: CharSlice,
     value: i64,
@@ -250,7 +234,7 @@ pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_int(
 ///
 /// `span` must be a valid `TracerSpanV1` or null. `key` must point to valid memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_bool(
+pub unsafe extern "C" fn ddog_tracer_span_v1_set_attr_bool(
     span: Option<&mut TracerSpanV1>,
     key: CharSlice,
     value: bool,
@@ -270,7 +254,7 @@ pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_bool(
 ///
 /// `span` must be a valid `TracerSpanV1` or null. Slices must point to valid memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_bytes(
+pub unsafe extern "C" fn ddog_tracer_span_v1_set_attr_bytes(
     span: Option<&mut TracerSpanV1>,
     key: CharSlice,
     value: ByteSlice,
@@ -290,7 +274,7 @@ pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_bytes(
 /// `span` must be a valid `TracerSpanV1` or null. `tokens` and every byte slice they reference
 /// must remain valid for this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_set_attr_structured(
+pub unsafe extern "C" fn ddog_tracer_span_v1_set_attr_structured(
     span: Option<&mut TracerSpanV1>,
     key: CharSlice,
     tokens: Slice<TracerValueToken<'_>>,
@@ -335,7 +319,7 @@ fn convert_link(link: &TracerSpanLink) -> FfiResult<SpanLinkBytes> {
 ///
 /// `span` must be a valid `TracerSpanV1` or null. All slices must point to valid memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_set_links(
+pub unsafe extern "C" fn ddog_tracer_span_v1_set_links(
     span: Option<&mut TracerSpanV1>,
     links: Slice<TracerSpanLink>,
 ) -> Option<Box<ExporterError>> {
@@ -393,7 +377,7 @@ fn convert_event(event: SpanEventV04Bytes) -> SpanEventBytes {
 ///
 /// `span` must be a valid `TracerSpanV1` or null. `event` must not be used after this call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_span_add_event(
+pub unsafe extern "C" fn ddog_tracer_span_v1_add_event(
     span: Option<&mut TracerSpanV1>,
     event: Option<Box<TracerSpanEvent>>,
 ) -> Option<Box<ExporterError>> {
@@ -422,7 +406,7 @@ impl TracerTraceChunksV1 {
     }
 }
 
-/// FFI-safe bundle of chunk-level fields for [`ddog_tracer_v1_trace_chunks_begin_chunk`].
+/// FFI-safe bundle of chunk-level fields for [`ddog_tracer_trace_chunks_v1_begin_chunk`].
 #[derive(Debug)]
 #[repr(C)]
 pub struct TracerTraceChunkV1Fields<'a> {
@@ -448,7 +432,7 @@ pub struct TracerTraceChunkV1Fields<'a> {
 ///
 /// `out_handle` must point to valid, writable memory for a `Box<TracerTraceChunksV1>`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_new(
+pub unsafe extern "C" fn ddog_tracer_trace_chunks_v1_new(
     capacity: usize,
     out_handle: NonNull<Box<TracerTraceChunksV1>>,
 ) -> Option<Box<ExporterError>> {
@@ -467,11 +451,11 @@ pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_new(
 ///
 /// # Safety
 ///
-/// `handle` must have been created by [`ddog_tracer_v1_trace_chunks_new`] and must not be used
+/// `handle` must have been created by [`ddog_tracer_trace_chunks_v1_new`] and must not be used
 /// after this call.
 // allow(ffi-panic-boundary): only drops owned chunk data (strings, maps, vecs), which cannot panic.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_free(
+pub unsafe extern "C" fn ddog_tracer_trace_chunks_v1_free(
     handle: Option<Box<TracerTraceChunksV1>>,
 ) {
     drop(handle);
@@ -479,8 +463,8 @@ pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_free(
 
 /// Start a new chunk (trace) inside the container.
 ///
-/// Subsequent [`ddog_tracer_v1_trace_chunks_push_span`] and
-/// `ddog_tracer_v1_trace_chunks_set_attr_*` calls apply to this chunk until the next
+/// Subsequent [`ddog_tracer_trace_chunks_v1_push_span`] and
+/// `ddog_tracer_trace_chunks_v1_set_attr_*` calls apply to this chunk until the next
 /// `begin_chunk` call. The container is unchanged on error.
 ///
 /// # Safety
@@ -488,7 +472,7 @@ pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_free(
 /// `handle` must be a valid `TracerTraceChunksV1` or null. `fields.origin` must point to valid
 /// memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_begin_chunk(
+pub unsafe extern "C" fn ddog_tracer_trace_chunks_v1_begin_chunk(
     handle: Option<&mut TracerTraceChunksV1>,
     fields: Option<&TracerTraceChunkV1Fields>,
 ) -> Option<Box<ExporterError>> {
@@ -528,7 +512,7 @@ fn current_chunk_attributes(handle: Option<&mut TracerTraceChunksV1>) -> Option<
 ///
 /// `handle` must be a valid `TracerTraceChunksV1` or null. Slices must point to valid memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_set_attr_string(
+pub unsafe extern "C" fn ddog_tracer_trace_chunks_v1_set_attr_string(
     handle: Option<&mut TracerTraceChunksV1>,
     key: CharSlice,
     value: CharSlice,
@@ -549,7 +533,7 @@ pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_set_attr_string(
 ///
 /// `handle` must be a valid `TracerTraceChunksV1` or null. `key` must point to valid memory.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_set_attr_double(
+pub unsafe extern "C" fn ddog_tracer_trace_chunks_v1_set_attr_double(
     handle: Option<&mut TracerTraceChunksV1>,
     key: CharSlice,
     value: f64,
@@ -572,7 +556,7 @@ pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_set_attr_double(
 /// `handle` must be a valid `TracerTraceChunksV1` or null. `span` must not be used after this
 /// call.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_tracer_v1_trace_chunks_push_span(
+pub unsafe extern "C" fn ddog_tracer_trace_chunks_v1_push_span(
     handle: Option<&mut TracerTraceChunksV1>,
     span: Option<Box<TracerSpanV1>>,
 ) -> Option<Box<ExporterError>> {
@@ -671,7 +655,7 @@ mod tests {
     fn new_span(fields: &TracerSpanV1Fields) -> Box<TracerSpanV1> {
         let mut handle = MaybeUninit::<Box<TracerSpanV1>>::uninit();
         let out = NonNull::new(handle.as_mut_ptr()).unwrap();
-        let err = unsafe { ddog_tracer_v1_span_new(out, Some(fields)) };
+        let err = unsafe { ddog_tracer_span_v1_new(out, Some(fields)) };
         assert!(err.is_none());
         unsafe { handle.assume_init() }
     }
@@ -679,7 +663,7 @@ mod tests {
     fn new_chunks() -> Box<TracerTraceChunksV1> {
         let mut handle = MaybeUninit::<Box<TracerTraceChunksV1>>::uninit();
         let out = NonNull::new(handle.as_mut_ptr()).unwrap();
-        assert!(unsafe { ddog_tracer_v1_trace_chunks_new(0, out) }.is_none());
+        assert!(unsafe { ddog_tracer_trace_chunks_v1_new(0, out) }.is_none());
         unsafe { handle.assume_init() }
     }
 
@@ -703,29 +687,29 @@ mod tests {
     fn null_handles_and_invalid_input_are_rejected() {
         let mut handle = MaybeUninit::<Box<TracerSpanV1>>::uninit();
         let out = NonNull::new(handle.as_mut_ptr()).unwrap();
-        let err = unsafe { ddog_tracer_v1_span_new(out, None) }.unwrap();
+        let err = unsafe { ddog_tracer_span_v1_new(out, None) }.unwrap();
         assert_eq!(err.code, ErrorCode::InvalidArgument);
 
         let bad = [0xff_u8, 0xfe];
         let mut f = fields();
         f.service = CharSlice::from_bytes(&bad);
-        let err = unsafe { ddog_tracer_v1_span_new(out, Some(&f)) }.unwrap();
+        let err = unsafe { ddog_tracer_span_v1_new(out, Some(&f)) }.unwrap();
         assert_eq!(err.code, ErrorCode::InvalidInput);
 
         unsafe {
-            let err = ddog_tracer_v1_span_set_attr_string(None, cs("k"), cs("v")).unwrap();
+            let err = ddog_tracer_span_v1_set_attr_string(None, cs("k"), cs("v")).unwrap();
             assert_eq!(err.code, ErrorCode::InvalidArgument);
 
             let mut chunks = new_chunks();
-            let err = ddog_tracer_v1_trace_chunks_begin_chunk(Some(&mut chunks), None).unwrap();
+            let err = ddog_tracer_trace_chunks_v1_begin_chunk(Some(&mut chunks), None).unwrap();
             assert_eq!(err.code, ErrorCode::InvalidArgument);
             // No chunk started yet: pushing (which still consumes the span) and chunk attributes
             // are rejected.
             let span = new_span(&fields());
-            let err = ddog_tracer_v1_trace_chunks_push_span(Some(&mut chunks), Some(span)).unwrap();
+            let err = ddog_tracer_trace_chunks_v1_push_span(Some(&mut chunks), Some(span)).unwrap();
             assert_eq!(err.code, ErrorCode::InvalidArgument);
             let err =
-                ddog_tracer_v1_trace_chunks_set_attr_string(Some(&mut chunks), cs("k"), cs("v"))
+                ddog_tracer_trace_chunks_v1_set_attr_string(Some(&mut chunks), cs("k"), cs("v"))
                     .unwrap();
             assert_eq!(err.code, ErrorCode::InvalidArgument);
             assert!(chunks.0.is_empty());
@@ -741,7 +725,7 @@ mod tests {
         unset.origin = cs("");
         unsafe {
             assert!(
-                ddog_tracer_v1_trace_chunks_begin_chunk(Some(&mut chunks), Some(&unset)).is_none()
+                ddog_tracer_trace_chunks_v1_begin_chunk(Some(&mut chunks), Some(&unset)).is_none()
             );
         }
         let chunk = &chunks.0[0];
@@ -792,7 +776,12 @@ mod tests {
         v04: Endpoint,
     }
 
-    fn capture(path: &'static str, server: &'static MockServer, status: u16) -> Endpoint {
+    fn capture(
+        path: &'static str,
+        server: &'static MockServer,
+        status: u16,
+        delay: std::time::Duration,
+    ) -> Endpoint {
         let last_body = Arc::new(Mutex::new(None));
         let sink = last_body.clone();
         let mock = server.mock(move |when, then| {
@@ -803,16 +792,26 @@ mod tests {
                 },
             );
             then.status(status)
+                .delay(delay)
                 .body(r#"{"rate_by_service":{"service:,env:":0.5}}"#);
         });
         Endpoint { mock, last_body }
     }
 
     fn mock_agent(endpoints: &str, traces_status: u16) -> MockAgent {
+        mock_agent_with_delay(endpoints, traces_status, std::time::Duration::ZERO)
+    }
+
+    /// Like [`mock_agent`], with traces endpoints answering only after `delay`.
+    fn mock_agent_with_delay(
+        endpoints: &str,
+        traces_status: u16,
+        delay: std::time::Duration,
+    ) -> MockAgent {
         // Leaked so the endpoints' `Mock<'static>` can live next to it; test-only.
         let server: &'static MockServer = Box::leak(Box::new(MockServer::start()));
-        let v1 = capture("/v1.0/traces", server, traces_status);
-        let v04 = capture("/v0.4/traces", server, traces_status);
+        let v1 = capture("/v1.0/traces", server, traces_status, delay);
+        let v04 = capture("/v0.4/traces", server, traces_status, delay);
         server.mock(|when, then| {
             when.method(GET).path("/info");
             then.status(200)
@@ -883,11 +882,11 @@ mod tests {
         let mut chunks = new_chunks();
         unsafe {
             assert!(
-                ddog_tracer_v1_trace_chunks_begin_chunk(Some(&mut chunks), Some(&chunk_fields()))
+                ddog_tracer_trace_chunks_v1_begin_chunk(Some(&mut chunks), Some(&chunk_fields()))
                     .is_none()
             );
             assert!(
-                ddog_tracer_v1_trace_chunks_set_attr_string(
+                ddog_tracer_trace_chunks_v1_set_attr_string(
                     Some(&mut chunks),
                     cs("_dd.p.dm"),
                     cs("-3")
@@ -895,7 +894,7 @@ mod tests {
                 .is_none()
             );
             assert!(
-                ddog_tracer_v1_trace_chunks_set_attr_double(
+                ddog_tracer_trace_chunks_v1_set_attr_double(
                     Some(&mut chunks),
                     cs("_dd.rule_psr"),
                     0.5
@@ -908,31 +907,31 @@ mod tests {
             root_fields.parent_id = 0;
             let mut root = new_span(&root_fields);
             let r = Some(&mut *root);
-            assert!(ddog_tracer_v1_span_set_attr_string(r, cs("http.method"), cs("GET")).is_none());
+            assert!(ddog_tracer_span_v1_set_attr_string(r, cs("http.method"), cs("GET")).is_none());
             let r = Some(&mut *root);
-            assert!(ddog_tracer_v1_span_set_attr_double(r, cs("_sample_rate"), 0.25).is_none());
+            assert!(ddog_tracer_span_v1_set_attr_double(r, cs("_sample_rate"), 0.25).is_none());
             let r = Some(&mut *root);
-            assert!(ddog_tracer_v1_span_set_attr_int(r, cs("http.status_code"), 200).is_none());
+            assert!(ddog_tracer_span_v1_set_attr_int(r, cs("http.status_code"), 200).is_none());
             let r = Some(&mut *root);
-            assert!(ddog_tracer_v1_span_set_attr_bool(r, cs("cached"), true).is_none());
+            assert!(ddog_tracer_span_v1_set_attr_bool(r, cs("cached"), true).is_none());
             let r = Some(&mut *root);
             assert!(
-                ddog_tracer_v1_span_set_attr_bytes(r, cs("blob"), ByteSlice::from(&[9u8, 8][..]))
+                ddog_tracer_span_v1_set_attr_bytes(r, cs("blob"), ByteSlice::from(&[9u8, 8][..]))
                     .is_none()
             );
             // Duplicated keys: the last write must be what goes on the wire.
             let r = Some(&mut *root);
-            assert!(ddog_tracer_v1_span_set_attr_string(r, cs("dup"), cs("old")).is_none());
+            assert!(ddog_tracer_span_v1_set_attr_string(r, cs("dup"), cs("old")).is_none());
             let r = Some(&mut *root);
-            assert!(ddog_tracer_v1_span_set_attr_string(r, cs("dup"), cs("new")).is_none());
+            assert!(ddog_tracer_span_v1_set_attr_string(r, cs("dup"), cs("new")).is_none());
             let r = Some(&mut *root);
-            assert!(ddog_tracer_v1_span_set_attr_double(r, cs("dup_num"), 1.0).is_none());
+            assert!(ddog_tracer_span_v1_set_attr_double(r, cs("dup_num"), 1.0).is_none());
             let r = Some(&mut *root);
-            assert!(ddog_tracer_v1_span_set_attr_double(r, cs("dup_num"), 2.0).is_none());
+            assert!(ddog_tracer_span_v1_set_attr_double(r, cs("dup_num"), 2.0).is_none());
             // Structured value: {"a": 1}
             let r = Some(&mut *root);
             assert!(
-                ddog_tracer_v1_span_set_attr_structured(
+                ddog_tracer_span_v1_set_attr_structured(
                     r,
                     cs("_dd.stack"),
                     Slice::from(&structured_map_a_1()[..])
@@ -952,7 +951,7 @@ mod tests {
             links[0].attributes = Slice::from(&link_attrs[..]);
             links[0].tracestate = cs("dd=s:1");
             let r = Some(&mut *root);
-            assert!(ddog_tracer_v1_span_set_links(r, Slice::from(&links[..])).is_none());
+            assert!(ddog_tracer_span_v1_set_links(r, Slice::from(&links[..])).is_none());
 
             let mut event = MaybeUninit::<Box<TracerSpanEvent>>::uninit();
             let out = NonNull::new(event.as_mut_ptr()).unwrap();
@@ -968,9 +967,9 @@ mod tests {
                 )
                 .is_none()
             );
-            assert!(ddog_tracer_v1_span_add_event(Some(&mut root), Some(event)).is_none());
+            assert!(ddog_tracer_span_v1_add_event(Some(&mut root), Some(event)).is_none());
 
-            assert!(ddog_tracer_v1_trace_chunks_push_span(Some(&mut chunks), Some(root)).is_none());
+            assert!(ddog_tracer_trace_chunks_v1_push_span(Some(&mut chunks), Some(root)).is_none());
 
             let mut child_fields = fields();
             child_fields.span_id = 2;
@@ -979,7 +978,7 @@ mod tests {
             child_fields.error = false;
             let child = new_span(&child_fields);
             assert!(
-                ddog_tracer_v1_trace_chunks_push_span(Some(&mut chunks), Some(child)).is_none()
+                ddog_tracer_trace_chunks_v1_push_span(Some(&mut chunks), Some(child)).is_none()
             );
         }
         chunks
@@ -1154,13 +1153,29 @@ mod tests {
             libdd_trace_utils::msgpack_decoder::v04::from_bytes(Bytes::from(body)).unwrap();
         assert_eq!(traces.len(), 1);
         assert_eq!(traces[0].len(), 2);
-        // The V1 → v0.4 field mapping is covered by the encoder's own tests in libdd-trace-utils;
-        // here we only check the downgraded payload is the one we built.
         let root = &traces[0][0];
+        let meta = |k: &str| root.meta.get(k).map(|v| v.as_str());
+        let metric = |k: &str| root.metrics.get(k).copied();
         assert_eq!((root.span_id, root.parent_id), (1, 0));
+        assert_eq!(meta("http.method"), Some("GET"));
+        // v0.4 carries the low 64 bits on the span and the high 64 bits in `_dd.p.tid`.
+        assert_eq!(root.trace_id, 0xdead);
+        assert_eq!(meta("_dd.p.tid"), Some("0000000000000001"));
+        // Read by the agent for stats weighting, so it must stay a span metric.
+        assert_eq!(metric("_sample_rate"), Some(0.25));
+        // Keys written twice keep the last value.
+        assert_eq!(meta("dup"), Some("new"));
+        assert_eq!(metric("dup_num"), Some(2.0));
+        // The structured value lands in `meta_struct`, still encoding {"a": 1}.
+        let stack = root
+            .meta_struct
+            .get("_dd.stack")
+            .expect("structured value missing from meta_struct");
+        let decoded: std::collections::HashMap<String, i64> =
+            rmp_serde::from_slice(stack.as_ref()).unwrap();
         assert_eq!(
-            root.meta.get("http.method").map(|v| v.as_str()),
-            Some("GET")
+            decoded,
+            std::collections::HashMap::from([("a".to_owned(), 1)])
         );
     }
 
@@ -1185,6 +1200,7 @@ mod tests {
         fn send_observed(
             exporter: Option<&TraceExporter>,
             chunks: Option<Box<TracerTraceChunksV1>>,
+            cancel: Option<&TokioCancellationToken>,
         ) -> (
             Option<Box<ExporterError>>,
             Option<Box<ExporterResponse>>,
@@ -1203,7 +1219,7 @@ mod tests {
                     chunks,
                     NonNull::new(response.as_mut_ptr()),
                     NonNull::new(observations.as_mut_ptr()),
-                    None,
+                    cancel,
                 )
             };
             unsafe { (err, response.assume_init(), observations.assume_init()) }
@@ -1211,7 +1227,7 @@ mod tests {
 
         #[test]
         fn observed_rejects_null_arguments_and_initialises_outputs() {
-            let (err, response, observations) = send_observed(None, Some(new_chunks()));
+            let (err, response, observations) = send_observed(None, Some(new_chunks()), None);
             assert_eq!(err.unwrap().code, ErrorCode::InvalidArgument);
             assert!(response.is_none());
             assert_eq!(observations.requests_count, 0);
@@ -1224,7 +1240,7 @@ mod tests {
             let agent = mock_agent(V1_AND_V04, 200);
             let exporter = v1_exporter(&agent);
             let (err, response, observations) =
-                send_observed(Some(exporter.as_ref()), Some(rich_chunks()));
+                send_observed(Some(exporter.as_ref()), Some(rich_chunks()), None);
             free_exporter(exporter);
             assert!(err.is_none(), "send failed: {err:?}");
 
@@ -1252,7 +1268,7 @@ mod tests {
             let agent = mock_agent(V1_AND_V04, 400);
             let exporter = v1_exporter(&agent);
             let (err, response, observations) =
-                send_observed(Some(exporter.as_ref()), Some(rich_chunks()));
+                send_observed(Some(exporter.as_ref()), Some(rich_chunks()), None);
             free_exporter(exporter);
 
             assert!(err.is_some(), "a 400 must surface as an error");
@@ -1264,6 +1280,53 @@ mod tests {
             assert_eq!(observations.chunks_sent, 0);
             assert_eq!(observations.chunks_dropped_send_failure, 1);
             assert_eq!(observations.spans_dropped_api_error, 2);
+        }
+
+        /// Cancelling while the request is blocked on the agent interrupts the send, returns no
+        /// response, and does not invent a terminal HTTP result (same contract as v0.4).
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn observed_cancellation_interrupts_an_in_flight_v1_send() {
+            use std::time::{Duration, Instant};
+
+            const AGENT_DELAY: Duration = Duration::from_secs(30);
+            let agent = mock_agent_with_delay(V1_AND_V04, 200, AGENT_DELAY);
+            let exporter = v1_exporter(&agent);
+            let token = TokioCancellationToken::new();
+
+            let started = Instant::now();
+            let (err, response, observations) = std::thread::scope(|scope| {
+                let canceller = token.clone();
+                let request_received = agent.v1.last_body.clone();
+                scope.spawn(move || {
+                    // Cancel once the agent holds the request.
+                    while request_received.lock().unwrap().is_none() {
+                        assert!(
+                            started.elapsed() < AGENT_DELAY,
+                            "request never reached the agent"
+                        );
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    canceller.cancel();
+                });
+                send_observed(Some(exporter.as_ref()), Some(rich_chunks()), Some(&token))
+            });
+            assert!(
+                started.elapsed() < AGENT_DELAY,
+                "the send waited for the agent"
+            );
+            free_exporter(exporter);
+
+            let err = err.expect("a cancelled send must return an error");
+            assert_eq!(err.code, ErrorCode::IoError);
+            assert!(response.is_none());
+            // No terminal result: the request never completed.
+            assert_eq!(
+                (observations.status_code, observations.responses_count),
+                (0, 0)
+            );
+            assert_eq!(observations.errors_status_code, 0);
+            assert_eq!(observations.chunks_sent, 0);
         }
     }
 

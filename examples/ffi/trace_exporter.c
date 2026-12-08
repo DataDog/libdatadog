@@ -193,9 +193,116 @@ int verify_mutable_identity(void) {
     return 0;
 }
 
+// Returns 1 and reports the error if `err` is set.
+static int failed(ddog_TraceExporterError *err) {
+    if (err == NULL) return 0;
+    handle_error(err);
+    return 1;
+}
+
+// Returns 1 unless `err` carries the `expected` code; frees `err`.
+static int expect_error(ddog_TraceExporterError *err, ddog_TraceExporterErrorCode expected,
+                        const char *what) {
+    int ok = err != NULL && err->code == expected;
+    if (!ok) fprintf(stderr, "%s: expected error %d, got %d\n", what, expected,
+                     err ? (int)err->code : -1);
+    ddog_trace_exporter_error_free(err);
+    return !ok;
+}
+
+static ddog_TracerSpanV1 *new_span_v1(uint64_t span_id, uint64_t parent_id) {
+    ddog_TracerSpanV1Fields fields = {
+        .service = DDOG_CHARSLICE_C("my-service"),
+        .name = DDOG_CHARSLICE_C("rack.request"),
+        .resource = DDOG_CHARSLICE_C("GET /users"),
+        .span_type = DDOG_CHARSLICE_C("web"),
+        .env = DDOG_CHARSLICE_C("prod"),
+        .version = DDOG_CHARSLICE_C("1.0.0"),
+        .component = DDOG_CHARSLICE_C("rack"),
+        .span_id = span_id,
+        .parent_id = parent_id,
+        .start = 1700000000000000000,
+        .duration = 25000000,
+        .span_kind = 2, // server
+    };
+    ddog_TracerSpanV1 *span = NULL;
+    return failed(ddog_tracer_span_v1_new(&span, &fields)) ? NULL : span;
+}
+
+// Builds native V1 spans and chunks the way a tracer would before calling
+// `ddog_trace_exporter_send_trace_chunks_v1`, covering ownership and error paths without an agent.
+int verify_v1_trace_chunks(void) {
+    ddog_TracerTraceChunksV1 *chunks = NULL;
+    if (failed(ddog_tracer_trace_chunks_v1_new(1, &chunks))) return 1;
+
+    // Pushing before any chunk is started is rejected, and still consumes the span.
+    ddog_TracerSpanV1 *orphan = new_span_v1(99, 0);
+    if (orphan == NULL ||
+        expect_error(ddog_tracer_trace_chunks_v1_push_span(chunks, orphan),
+                     DDOG_TRACE_EXPORTER_ERROR_CODE_INVALID_ARGUMENT, "push without chunk")) {
+        ddog_tracer_trace_chunks_v1_free(chunks);
+        return 1;
+    }
+
+    ddog_TracerTraceChunkV1Fields chunk_fields = {
+        .trace_id_low = 42,
+        .trace_id_high = 0x6578000000000000ULL,
+        .priority = 1,
+        .has_priority = true,
+        .origin = DDOG_CHARSLICE_C(""),
+        .sampling_mechanism = 3,
+        .has_sampling_mechanism = true,
+        .span_capacity = 1,
+    };
+    ddog_TracerSpanV1 *span = NULL;
+    ddog_TracerSpanEvent *event = NULL;
+    ddog_TracerSpanLinkAttribute link_attrs[] = {
+        {.key = DDOG_CHARSLICE_C("link.kind"), .value = DDOG_CHARSLICE_C("follows_from")},
+    };
+    ddog_TracerSpanLink links[] = {{
+        .trace_id_low = 42,
+        .span_id = 7,
+        .attributes = {.ptr = link_attrs, .len = 1},
+        .tracestate = DDOG_CHARSLICE_C("dd=s:1"),
+        .flags = (1u << 31) | 1, // flags set, sampled
+    }};
+    const char bad_utf8[] = {(char)0xff, (char)0xfe};
+
+    if (failed(ddog_tracer_trace_chunks_v1_begin_chunk(chunks, &chunk_fields)) ||
+        failed(ddog_tracer_trace_chunks_v1_set_attr_string(chunks, DDOG_CHARSLICE_C("_dd.p.dm"),
+                                                           DDOG_CHARSLICE_C("-3"))) ||
+        (span = new_span_v1(1, 0)) == NULL ||
+        failed(ddog_tracer_span_v1_set_attr_string(span, DDOG_CHARSLICE_C("http.method"),
+                                                   DDOG_CHARSLICE_C("GET"))) ||
+        failed(ddog_tracer_span_v1_set_attr_int(span, DDOG_CHARSLICE_C("http.status_code"), 200)) ||
+        failed(ddog_tracer_span_v1_set_links(
+            span, (ddog_Slice_TracerSpanLink){.ptr = links, .len = 1})) ||
+        // Invalid UTF-8 is rejected and leaves the span usable.
+        expect_error(ddog_tracer_span_v1_set_attr_string(
+                         span, DDOG_CHARSLICE_C("k"),
+                         (ddog_CharSlice){.ptr = bad_utf8, .len = sizeof(bad_utf8)}),
+                     DDOG_TRACE_EXPORTER_ERROR_CODE_INVALID_INPUT, "invalid UTF-8") ||
+        // Events are built with the same API as for v0.4 spans.
+        failed(ddog_tracer_span_event_new(&event, DDOG_CHARSLICE_C("exception"), 1)) ||
+        failed(ddog_tracer_span_v1_add_event(span, event))) { // consumes `event`
+        ddog_tracer_span_v1_free(span);
+        ddog_tracer_trace_chunks_v1_free(chunks);
+        return 1;
+    }
+    if (failed(ddog_tracer_trace_chunks_v1_push_span(chunks, span))) { // consumes `span`
+        ddog_tracer_trace_chunks_v1_free(chunks);
+        return 1;
+    }
+
+    // Sending always consumes the chunks, even when the exporter is missing.
+    return expect_error(ddog_trace_exporter_send_trace_chunks_v1(NULL, chunks, NULL, NULL),
+                        DDOG_TRACE_EXPORTER_ERROR_CODE_INVALID_ARGUMENT, "send without exporter");
+}
+
 int main(int argc, char** argv)
 {
     if (verify_mutable_identity() != 0) return 1;
+    if (verify_v1_trace_chunks() != 0) return 1;
     if (verify_structured_value_encoder() != 0) return 1;
     if (verify_structured_value_encoder_rejects_invalid() != 0) return 1;
 

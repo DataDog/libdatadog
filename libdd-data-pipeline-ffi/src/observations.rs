@@ -119,7 +119,8 @@ pub unsafe extern "C" fn ddog_trace_exporter_send_trace_chunks_observed(
 }
 
 /// V1 counterpart of [`ddog_trace_exporter_send_trace_chunks_observed`], sending chunks built
-/// with the `ddog_tracer_v1_*` functions. Same output, ownership and safety contract.
+/// with the `ddog_tracer_span_v1_*` and `ddog_tracer_trace_chunks_v1_*` functions. Same output,
+/// ownership and safety contract.
 ///
 /// # Safety
 /// Non-null pointers must be valid for their types. Output slots must be writable,
