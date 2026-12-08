@@ -20,7 +20,9 @@
 use crate::span::v1::{AttributeValue, Span, SpanEvent, SpanKind, SpanLink, TraceChunk};
 use crate::span::vec_map::{DedupedVecMap, VecMap};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
-use crate::v1_downgrade_attrs::{dedup_first_wins, flatten_attr_into};
+use crate::stack_alloc::ScratchBump;
+use crate::v1_downgrade_attrs::{V1DowngradeScratch, dedup_first_wins_in, flatten_attr_into};
+use allocator_api2::vec::Vec as AllocVec;
 use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 use std::borrow::{Borrow, Cow};
@@ -92,17 +94,17 @@ fn span_kind_to_meta(kind: SpanKind) -> Option<&'static str> {
 }
 
 /// Serializes the `meta` object: promoted string fields, then flattened string/bool leaves.
-struct LogMetaV1<'a> {
+struct LogMetaV1<'a, 's> {
     env: &'a str,
     version: &'a str,
     component: &'a str,
     kind: Option<&'static str>,
     origin: &'a str,
     sampling_mechanism: Option<u32>,
-    leaves: &'a [(Cow<'a, str>, Cow<'a, str>)],
+    leaves: &'s [(Cow<'s, str>, Cow<'a, str>)],
 }
 
-impl Serialize for LogMetaV1<'_> {
+impl Serialize for LogMetaV1<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let count = !self.env.is_empty() as usize
             + !self.version.is_empty() as usize
@@ -141,9 +143,9 @@ impl Serialize for LogMetaV1<'_> {
 
 /// Serializes the `metrics` object: the chunk's sampling priority, then flattened numeric
 /// leaves.
-struct LogMetricsV1<'a> {
+struct LogMetricsV1<'s> {
     priority: Option<i32>,
-    leaves: &'a [(Cow<'a, str>, f64)],
+    leaves: &'s [(Cow<'s, str>, f64)],
 }
 
 impl Serialize for LogMetricsV1<'_> {
@@ -402,16 +404,30 @@ impl<I, W: Serialize> Serialize for LogSeqV1<'_, I, W> {
     }
 }
 
-/// Wraps a v1 [`Span`] (with its chunk context) so that [`serde_json`] emits the Datadog
-/// Forwarder log shape — the same external wire contract as [`super::span::LogSpan`], but
-/// downgrading v1's unified attribute model back to `meta`/`metrics` at serialization time.
-pub(crate) struct LogSpanV1<'a, T: TraceData>(pub &'a Span<T>, pub &'a ChunkContextV1<'a, T>);
+/// Wraps a v1 [`Span`] (with its chunk context and pre-lowered attribute leaves stored in the
+/// payload's [`V1DowngradeScratch`]) so that [`serde_json`] emits the Datadog Forwarder log shape
+/// — the same external wire contract as [`super::span::LogSpan`], but downgrading v1's unified
+/// attribute model back to `meta`/`metrics` at serialization time.
+pub(crate) struct LogSpanV1<'a, 's, T: TraceData> {
+    span: &'a Span<T>,
+    chunk: &'a ChunkContextV1<'a, T>,
+    meta_leaves: AllocVec<(Cow<'s, str>, Cow<'a, str>), &'s ScratchBump>,
+    metrics_leaves: AllocVec<(Cow<'s, str>, f64), &'s ScratchBump>,
+}
 
-impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let span = self.0;
-        let chunk = self.1;
-
+impl<'a, 's, T: TraceData> LogSpanV1<'a, 's, T>
+where
+    'a: 's,
+{
+    /// Resets `scratch` and lowers `span`'s merged attributes into `scratch.bump` so
+    /// [`Serialize::serialize`] can emit the span without per-span heap allocations.
+    pub(crate) fn prepare(
+        span: &'a Span<T>,
+        chunk: &'a ChunkContextV1<'a, T>,
+        scratch: &'s mut V1DowngradeScratch,
+    ) -> Self {
+        scratch.reset();
+        let V1DowngradeScratch { bump, key_buf } = scratch;
         let span_attrs_dd = span.attributes.defensive_dedup();
         // Precedence: span attributes override chunk attributes override payload
         // attributes. Attributes sharing a name with a "promoted" dedicated field are
@@ -431,12 +447,15 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                     && !chunk.attrs_dd.iter().any(|(k2, _)| k2 == *k)
             }));
 
-        let mut meta_leaves: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
-        let mut metrics_leaves: Vec<(Cow<'_, str>, f64)> = Vec::new();
-        let mut key_buf = String::new();
+        let total_attrs = span_attrs_dd.len() + chunk.attrs_dd.len() + chunk.payload_attrs_dd.len();
+        let mut meta_leaves: AllocVec<(Cow<'s, str>, Cow<'a, str>), _> =
+            AllocVec::with_capacity_in(total_attrs.min(32), &*bump);
+        let mut metrics_leaves: AllocVec<(Cow<'s, str>, f64), _> =
+            AllocVec::with_capacity_in((total_attrs / 2).min(16), &*bump);
         let mut had_nested = false;
+
         for (k, v) in merged_attrs {
-            let key: &str = k.borrow();
+            let key: &'a str = k.borrow();
             match v {
                 AttributeValue::String(s) => {
                     meta_leaves.push((Cow::Borrowed(key), Cow::Borrowed(s.borrow())));
@@ -463,8 +482,9 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                     key_buf.push_str(key);
                     // Nested `Bytes` have no JSON log representation either, so ignore them.
                     flatten_attr_into(
-                        &mut key_buf,
+                        key_buf,
                         v,
+                        &*bump,
                         &mut meta_leaves,
                         &mut metrics_leaves,
                         &mut |_, _, _| {},
@@ -473,9 +493,25 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
             }
         }
         if had_nested {
-            dedup_first_wins(&mut meta_leaves);
-            dedup_first_wins(&mut metrics_leaves);
+            dedup_first_wins_in(&mut meta_leaves, &*bump);
+            dedup_first_wins_in(&mut metrics_leaves, &*bump);
         }
+
+        Self {
+            span,
+            chunk,
+            meta_leaves,
+            metrics_leaves,
+        }
+    }
+}
+
+impl<T: TraceData> Serialize for LogSpanV1<'_, '_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let span = self.span;
+        let chunk = self.chunk;
+        let meta_leaves = self.meta_leaves.as_slice();
+        let metrics_leaves = self.metrics_leaves.as_slice();
 
         let kind_meta = span_kind_to_meta(span.span_kind);
         // `env`/`version` fall back to the payload-level value when the span doesn't set
@@ -544,7 +580,7 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                     kind: kind_meta,
                     origin,
                     sampling_mechanism: chunk.sampling_mechanism,
-                    leaves: &meta_leaves,
+                    leaves: meta_leaves,
                 },
             )?;
         }
@@ -553,7 +589,7 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                 "metrics",
                 &LogMetricsV1 {
                     priority: chunk.priority,
-                    leaves: &metrics_leaves,
+                    leaves: metrics_leaves,
                 },
             )?;
         }

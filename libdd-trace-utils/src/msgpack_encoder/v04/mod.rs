@@ -266,9 +266,14 @@ fn encode_payload_from_v1<W: RmpWrite, T: TraceData>(
     payload: &TracerPayload<T>,
     opts: V1DowngradeOptions,
 ) -> Result<(), ValueWriteError<W::Error>> {
+    use crate::v1_downgrade_attrs::V1DowngradeScratch;
     use span_v1::{ChunkContext, encode_span};
 
     write_array_len(writer, payload.chunks.len() as u32)?;
+    if payload.chunks.is_empty() {
+        return Ok(());
+    }
+    let mut scratch = V1DowngradeScratch::new();
     for chunk in &payload.chunks {
         // `dropped_trace` is agent-owned and not mapped, see `TraceChunk::dropped_trace`.
         let ctx = ChunkContext::new(
@@ -285,7 +290,15 @@ fn encode_payload_from_v1<W: RmpWrite, T: TraceData>(
         let root_idx = get_root_span_index(&chunk.spans).unwrap_or(0);
         write_array_len(writer, chunk.spans.len() as u32)?;
         for (i, span) in chunk.spans.iter().enumerate() {
-            encode_span(writer, span, &ctx, i == root_idx, i == 0, opts)?;
+            encode_span(
+                writer,
+                span,
+                &ctx,
+                i == root_idx,
+                i == 0,
+                opts,
+                &mut scratch,
+            )?;
         }
     }
     Ok(())
