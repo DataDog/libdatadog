@@ -3,12 +3,12 @@
 
 use bytes::Bytes;
 use http::Method;
-use libdd_common::Endpoint;
-use libdd_common::MutexExt;
 use libdd_host_identity::entity_id::EntityHeadersExt;
 use libdd_networking::endpoint::EndpointExt;
 use libdd_networking::http_common;
 use libdd_remote_config::config::agent_task::AgentTaskFile;
+use libdd_types::Endpoint;
+use libdd_types::MutexExt;
 use std::{
     collections::HashMap,
     fs::File,
@@ -415,10 +415,7 @@ impl TracerFlareManager {
             }
         };
 
-        let target = Endpoint {
-            url: agent_url,
-            ..Default::default()
-        };
+        let target = Endpoint::from_url(agent_url);
 
         let payload = Bytes::from(payload);
         let mut req = target
@@ -437,7 +434,7 @@ impl TracerFlareManager {
 
         let req = http_common::new_default_client().request(req);
 
-        match tokio::time::timeout(Duration::from_millis(target.timeout_ms), req).await {
+        match tokio::time::timeout(Duration::from_millis(target.timeout_ms()), req).await {
             Ok(resp) => match resp {
                 Ok(body) => {
                     let response = http_common::into_response(body);
@@ -487,6 +484,7 @@ mod tests {
         ]
     }
 
+    #[cfg_attr(miri, ignore = "std fs + external zip crate; no unsafe in path")]
     #[test]
     fn test_zip_files() {
         // Create a temporary directory with test files
@@ -532,6 +530,7 @@ mod tests {
         assert_eq!(content, "sub sub file content");
     }
 
+    #[cfg_attr(miri, ignore = "std fs + external zip crate; no unsafe in path")]
     #[test]
     fn test_zip_files_with_invalid_path() {
         let result = zip_files(vec!["/invalid/path".to_string()]);
@@ -539,6 +538,7 @@ mod tests {
         assert!(matches!(result.unwrap_err(), FlareError::ZipError(_)));
     }
 
+    #[cfg_attr(miri, ignore = "pure multipart payload building; no unsafe in path")]
     #[test]
     fn test_generate_payload_fields_headers_and_order() {
         let mut zip_file = tempfile().unwrap();
@@ -602,6 +602,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure multipart payload building; no unsafe in path")]
     #[test]
     fn test_generate_payload_filename_format() {
         let mut zip_file = tempfile().unwrap();
@@ -641,6 +642,7 @@ mod tests {
         assert!(timestamp.chars().all(|c| c.is_ascii_digit()));
     }
 
+    #[cfg_attr(miri, ignore = "url rejected before send; no unsafe in path")]
     #[tokio::test]
     async fn test_send_invalid_url_returns_error() {
         let manager = TracerFlareManager::new("http://[::1", "rust");
@@ -660,6 +662,7 @@ mod tests {
         assert!(matches!(result, Err(FlareError::SendError(_))));
     }
 
+    #[cfg_attr(miri, ignore = "rejected before any send; no unsafe in path")]
     #[tokio::test]
     async fn test_zip_and_send_requires_send_action() {
         let manager = TracerFlareManager::new("http://localhost:8126", "rust");

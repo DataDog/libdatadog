@@ -16,7 +16,7 @@ Iterate fastest with `cargo check -p <crate>` while editing; validate each affec
 
 2. **Format and lint** — run for every crate that was touched, before finishing:
    ```bash
-   cargo +nightly-2026-07-26 fmt --all -- --check
+   cargo +nightly-2026-08-21 fmt --all -- --check
    cargo +stable clippy -p <crate> --all-targets -- -D warnings
    ./scripts/run-ast-grep.sh
    ```
@@ -53,12 +53,12 @@ Iterate fastest with `cargo check -p <crate>` while editing; validate each affec
 ### Per-crate test notes
 
 - **crashtracker**: needs `--features libdd-crashtracker/generate-unit-test-files` for unit tests.
-- **http-client**: ships two alternative backend features (`reqwest-backend` is the default, `hyper-backend` is the alternative). Cargo does not enforce exclusivity, but each backend must be exercised independently when this crate is touched:
+- **http-client**: ships two alternative backend features (`hyper-backend` is the default, `reqwest-backend` is the alternative). Cargo does not enforce exclusivity, and reqwest wins when both are enabled, so each backend must be exercised independently when this crate is touched:
   ```bash
-  # Default (reqwest) backend — covered by the workspace test run
+  # Default (hyper) backend
   cargo nextest run -p libdd-http-client
-  # Hyper backend
-  cargo nextest run -p libdd-http-client --no-default-features --features hyper-backend,https
+  # reqwest backend
+  cargo nextest run -p libdd-http-client --no-default-features --features reqwest-backend,https
   ```
 - **otel-thread-ctx**: ships two mutually exclusive ownership modes (`owned-context` is the
   default, `shared-context` is the alternative). Only one of them is compiled at a time, so the
@@ -180,7 +180,7 @@ All code source files (e.g. `.rs`, `.sh`) and TOML files (e.g. `Cargo.toml`) mus
   ```bash
   cargo run --bin release -- --out output-folder
   ```
-  Feature flags control what's built: `crashtracker`, `profiling`, `telemetry`, `data-pipeline`, `symbolizer`, `library-config`, `log`, `ddsketch`, `ffe`
+  Feature flags control what's built: `crashtracker`, `profiling`, `telemetry`, `data-pipeline`, `symbolizer`, `library-config`, `log`, `ddsketch`, `ffe`, `http-client`
 
   `--file-version <major.minor.patch>` overrides the `FileVersion` embedded in the Windows artifacts' `VERSIONINFO` resource, forwarded to the build as `LIBDATADOG_PACKAGE_VERSION`. It exists for redistributors that ship these artifacts under a version of their own (libdatadog-dotnet), because `FileVersion` is what Windows Installer compares when deciding whether to replace a file on upgrade. Omit it — as every libdatadog build and all of CI does — and both `FileVersion` and `ProductVersion` are the workspace release version. It has no effect on non-Windows targets.
 - **tools** — dev binaries: header dedup, FFI test runner, JUnit attribute injection

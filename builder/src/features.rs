@@ -23,6 +23,7 @@ pub struct Selection {
     pub ffe: bool,
     pub shared_runtime: bool,
     pub otel_thread_ctx: bool,
+    pub http_client: bool,
     /// Return panics at the FFI boundary as errors instead of aborting the process. A
     /// `builder` default; projects opting out of those defaults must ask for it explicitly.
     pub catch_panic: bool,
@@ -47,14 +48,15 @@ impl Selection {
             ffe: cfg!(feature = "ffe"),
             shared_runtime: cfg!(feature = "shared-runtime"),
             otel_thread_ctx: cfg!(feature = "otel-thread-ctx"),
+            http_client: cfg!(feature = "http-client"),
             catch_panic: cfg!(feature = "catch_panic"),
         }
     }
 }
 
-/// Needed whatever else is selected. `ddcommon-ffi` is here because it is a *default* of
+/// Needed whatever else is selected. `ddtypes-ffi` is here because it is a *default* of
 /// `libdd-profiling-ffi`, which `--no-default-features` discards.
-const ALWAYS: &[&str] = &["cbindgen", "ddcommon-ffi"];
+const ALWAYS: &[&str] = &["cbindgen", "ddtypes-ffi"];
 
 /// The complete `--features` list for `cargo rustc -p libdd-profiling-ffi`.
 ///
@@ -112,6 +114,9 @@ pub fn profiling_features(selection: &Selection) -> Vec<String> {
     if selection.otel_thread_ctx {
         features.push("otel-thread-ctx-ffi");
     }
+    if selection.http_client {
+        features.push("http-client-ffi");
+    }
 
     features.into_iter().map(str::to_string).collect()
 }
@@ -139,6 +144,7 @@ mod tests {
         |s| s.ffe = true,
         |s| s.shared_runtime = true,
         |s| s.otel_thread_ctx = true,
+        |s| s.http_client = true,
     ];
 
     fn selection_from_bits(bits: u32) -> Selection {
@@ -181,6 +187,7 @@ mod tests {
 
     /// Exhaustive struct literal on purpose, no `..Default::default()`: adding a field to
     /// [`Selection`] breaks this until it also gets a branch and a `MODULE_SETTERS` entry.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure feature-flag logic")]
     #[test]
     fn all_fields_set_emits_every_module_feature() {
         let everything = Selection {
@@ -197,6 +204,7 @@ mod tests {
             ffe: true,
             shared_runtime: true,
             otel_thread_ctx: true,
+            http_client: true,
             catch_panic: true,
         };
 
@@ -204,7 +212,7 @@ mod tests {
             profiling_features(&everything),
             vec![
                 "cbindgen",
-                "ddcommon-ffi",
+                "ddtypes-ffi",
                 "catch_panic",
                 "ddtelemetry-ffi",
                 "data-pipeline-ffi",
@@ -222,6 +230,7 @@ mod tests {
                 "libdd-ffe-ffi",
                 "shared-runtime",
                 "otel-thread-ctx-ffi",
+                "http-client-ffi",
             ]
         );
     }
@@ -242,6 +251,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure feature-flag logic")]
     #[test]
     fn crashtracker_pulls_in_its_sub_features() {
         let selection = Selection {
@@ -259,10 +269,11 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure feature-flag logic")]
     #[test]
     fn no_module_selected_emits_no_module_features() {
         let features = profiling_features(&Selection::default());
-        assert_eq!(features, vec!["cbindgen", "ddcommon-ffi"]);
+        assert_eq!(features, vec!["cbindgen", "ddtypes-ffi"]);
     }
 
     #[cfg_attr(miri, ignore)] // exhaustive feature combinations are prohibitively slow under Miri
@@ -313,6 +324,7 @@ mod tests {
             .unwrap_or_default()
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure feature-flag logic")]
     #[test]
     fn builder_defaults_to_panic_containment() {
         let builder = manifest(&workspace_root().join("builder/Cargo.toml"));

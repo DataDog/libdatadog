@@ -13,14 +13,13 @@ repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-http-client"
 bench = false
 
 [features]
-default = ["https", "reqwest-backend"]
+default = ["https", "hyper-backend"]
 # Use rustls-no-provider to avoid reqwest forcing aws-lc-rs. Ring provider is
 # installed explicitly by libdd-networking's connector init, or by this crate's own
 # TLS configuration when libdd-networking is not in the dependency graph.
 # rustls-platform-verifier and the compromised-key distrust wrapper mirror
 # libdd-networking's `connector::https::build_tls_config` (see src/tls.rs).
 https = [
-  "dep:reqwest",
   "reqwest?/rustls-no-provider",
   "libdd-networking?/https",
   "dep:rustls",
@@ -30,7 +29,7 @@ https = [
 ]
 reqwest-backend = ["dep:reqwest", "reqwest?/hickory-dns", "reqwest?/multipart"]
 hyper-backend = [
-    "dep:libdd-common",
+    "dep:libdd-types",
     "dep:libdd-networking",
     "libdd-networking/http-client",
     "dep:hyper",
@@ -57,7 +56,7 @@ tokio = { workspace = true, features = ["rt", "time"] }
 reqwest = { workspace = true, optional = true }
 rustls = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
-libdd-common = { version = "10.0.0", path = "../libdd-common", default-features = false, features = ["std"], optional = true }
+libdd-types = { version = "0.1.0", path = "../libdd-types", default-features = false, features = ["std"], optional = true }
 libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false, optional = true }
 hyper = { workspace = true, optional = true, features = ["http1", "client"] }
 hyper-util = { workspace = true, optional = true, features = ["http1", "client", "client-legacy", "tokio"] }

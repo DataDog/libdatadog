@@ -3,8 +3,8 @@
 
 use crate::health_metrics::{HealthMetric, SendResult};
 use either::Either;
-use libdd_common::tag::Tag;
 use libdd_dogstatsd_client::{DogStatsDAction, DogStatsDClient};
+use libdd_types::tag::Tag;
 use tracing::debug;
 
 /// Handles emission of health metrics to DogStatsD
@@ -82,8 +82,9 @@ impl<'a> MetricsEmitter<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use libdd_common::tag;
+    use libdd_types::tag;
 
+    #[cfg_attr(miri, ignore = "pure metrics construction; no unsafe in path")]
     #[test]
     fn test_metrics_emitter_new() {
         let tags = vec![tag!("service", "test")];
@@ -94,6 +95,7 @@ mod tests {
         assert_eq!(emitter.common_tags[0], tag!("service", "test"));
     }
 
+    #[cfg_attr(miri, ignore = "pure metrics construction; no unsafe in path")]
     #[test]
     fn test_metrics_emitter_emit_no_client() {
         let tags = vec![tag!("env", "test")];

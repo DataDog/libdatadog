@@ -14,7 +14,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 const TEST_AGENT_IMAGE_NAME: &str = "ghcr.io/datadog/dd-apm-test-agent/ddapm-test-agent";
-const TEST_AGENT_IMAGE_TAG: &str = "v1.62.0";
+const TEST_AGENT_IMAGE_TAG: &str = "v1.69.1";
 const TEST_AGENT_READY_MSG: &str =
     "INFO:ddapm_test_agent.agent:Trace request stall seconds setting set to 0.0.";
 
@@ -218,11 +218,11 @@ impl DatadogAgentContainerBuilder {
 /// ```no_run
 /// use libdd_capabilities::HttpClientCapability;
 /// use libdd_capabilities_impl::NativeCapabilities;
-/// use libdd_common::Endpoint;
 /// use libdd_trace_utils::send_data::SendData;
 /// use libdd_trace_utils::test_utils::datadog_test_agent::DatadogTestAgent;
 /// use libdd_trace_utils::trace_utils::TracerHeaderTags;
 /// use libdd_trace_utils::tracer_payload::TracerPayloadCollection;
+/// use libdd_types::Endpoint;
 ///
 /// use tokio;
 ///
@@ -299,7 +299,7 @@ impl DatadogTestAgent {
     }
 
     pub async fn get_base_uri(&self) -> http::Uri {
-        libdd_common::parse_uri(&if let Some(path) = &self.socket_path {
+        libdd_types::parse_uri(&if let Some(path) = &self.socket_path {
             format!("unix://{path}")
         } else {
             self.container.trace_agent_uri().unwrap()

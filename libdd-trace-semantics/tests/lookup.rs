@@ -8,8 +8,10 @@ extern crate alloc;
 use alloc::borrow::Cow;
 use std::collections::HashMap;
 
-use libdd_trace_model::{AttributeValue, Attributes, StringData};
-use libdd_trace_semantics::{Concept, lookup_f64, lookup_i64, lookup_str};
+use libdd_trace_model::{AttributeRef, AttributeValue, Attributes, StringData};
+use libdd_trace_semantics::{
+    Concept, LookupValue, lookup_f64, lookup_i64, lookup_str, lookup_value,
+};
 
 type V = AttributeValue<StringData>;
 
@@ -42,6 +44,10 @@ impl Attributes for Typed {
 
     fn attribute_i64(&self, key: &str) -> Option<i64> {
         self.0.get(key)?.as_i64()
+    }
+
+    fn attribute(&self, key: &str) -> Option<AttributeRef<'_, StringData>> {
+        self.0.get(key).map(Into::into)
     }
 }
 
@@ -76,8 +82,16 @@ impl Attributes for V04 {
     fn attribute_f64(&self, key: &str) -> Option<f64> {
         self.metrics.get(key).copied()
     }
+
+    fn attribute(&self, key: &str) -> Option<AttributeRef<'_, StringData>> {
+        self.meta
+            .get(key)
+            .map(|v| AttributeRef::String(v))
+            .or_else(|| self.metrics.get(key).copied().map(AttributeRef::Float))
+    }
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn string_lookup_follows_precedence() {
     let both = Typed::new([
@@ -98,6 +112,7 @@ fn string_lookup_follows_precedence() {
     assert_eq!(lookup_str(&Typed::default(), Concept::HttpMethod), None);
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn string_lookup_skips_empty_strings() {
     let attrs = Typed::new([("http.request.method", s("")), ("http.method", s("GET"))]);
@@ -107,6 +122,7 @@ fn string_lookup_skips_empty_strings() {
     );
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn string_lookup_borrows_strings() {
     let attrs = Typed::new([("http.method", s("GET"))]);
@@ -116,6 +132,7 @@ fn string_lookup_borrows_strings() {
     ));
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn string_lookup_formats_numbers() {
     // http.status_code: int64 first, then string.
@@ -147,6 +164,7 @@ fn string_lookup_formats_numbers() {
     }
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn string_lookup_ignores_values_of_another_type() {
     // http.method only has string entries.
@@ -158,6 +176,77 @@ fn string_lookup_ignores_values_of_another_type() {
         lookup_str(&attrs, Concept::HttpMethod).as_deref(),
         Some("GET")
     );
+}
+
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
+#[test]
+fn value_lookup_types_values_by_entry() {
+    // http.method: string entries.
+    let method = Typed::new([("http.method", s("GET"))]);
+    assert_eq!(
+        lookup_value(&method, Concept::HttpMethod),
+        Some(LookupValue::String("GET"))
+    );
+
+    // http.status_code: int64 first, then string.
+    let int = Typed::new([("http.status_code", V::Int(200))]);
+    assert_eq!(
+        lookup_value(&int, Concept::HttpStatusCode),
+        Some(LookupValue::Int(200))
+    );
+    let v04 = V04::new([], [("http.status_code", 404.0)]);
+    assert_eq!(
+        lookup_value(&v04, Concept::HttpStatusCode),
+        Some(LookupValue::Int(404))
+    );
+    let meta = V04::new([("http.status_code", "200")], []);
+    assert_eq!(
+        lookup_value(&meta, Concept::HttpStatusCode),
+        Some(LookupValue::String("200"))
+    );
+
+    // _dd.top_level is float64.
+    let float = Typed::new([("_dd.top_level", V::Float(1.5))]);
+    assert_eq!(
+        lookup_value(&float, Concept::DdTopLevel),
+        Some(LookupValue::Float(1.5))
+    );
+
+    assert_eq!(lookup_value(&Typed::default(), Concept::HttpMethod), None);
+}
+
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
+#[test]
+fn value_lookup_skips_empty_strings() {
+    let attrs = Typed::new([("http.request.method", s("")), ("http.method", s("GET"))]);
+    assert_eq!(
+        lookup_value(&attrs, Concept::HttpMethod),
+        Some(LookupValue::String("GET"))
+    );
+}
+
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
+#[test]
+fn value_lookup_checks_conditions() {
+    let grpc = Typed::new([
+        ("rpc.response.status_code", V::Int(7)),
+        ("rpc.system.name", s("grpc")),
+    ]);
+    assert_eq!(
+        lookup_value(&grpc, Concept::RpcGrpcStatusCode),
+        Some(LookupValue::Int(7))
+    );
+
+    let jsonrpc = Typed::new([
+        ("rpc.response.status_code", V::Int(7)),
+        ("rpc.system.name", s("jsonrpc")),
+    ]);
+    assert_eq!(lookup_value(&jsonrpc, Concept::RpcGrpcStatusCode), None);
+
+    assert_eq!(lookup_i64(&grpc, Concept::RpcGrpcStatusCode), Some(7));
+    assert_eq!(lookup_i64(&jsonrpc, Concept::RpcGrpcStatusCode), None);
+    assert_eq!(lookup_f64(&grpc, Concept::RpcGrpcStatusCode), Some(7.0));
+    assert_eq!(lookup_f64(&jsonrpc, Concept::RpcGrpcStatusCode), None);
 }
 
 #[test]
@@ -182,6 +271,7 @@ fn int_lookup_reads_typed_values_and_strings() {
     assert_eq!(lookup_i64(&big, Concept::HttpStatusCode), Some(i64::MAX));
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn int_lookup_falls_through_invalid_values() {
     // Each invalid http.status_code value is skipped in favor of http.response.status_code.
@@ -216,6 +306,7 @@ fn int_lookup_falls_through_invalid_values() {
     }
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn int_lookup_parses_decimal_strings() {
     // Each string wins over the http.response.status_code fallback.
@@ -240,6 +331,7 @@ fn int_lookup_parses_decimal_strings() {
     }
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn float_lookup() {
     let int = Typed::new([("http.status_code", V::Int(200))]);
@@ -258,6 +350,7 @@ fn float_lookup() {
     assert_eq!(lookup_f64(&fractional, Concept::HttpStatusCode), Some(1.5));
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn float_lookup_falls_through_invalid_strings() {
     // Each invalid http.status_code string is skipped in favor of http.response.status_code.
@@ -288,6 +381,7 @@ fn float_lookup_falls_through_invalid_strings() {
     }
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn float_lookup_parses_decimal_strings() {
     // Each string wins over the http.response.status_code fallback.
@@ -313,6 +407,7 @@ fn float_lookup_parses_decimal_strings() {
     }
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn float_entries_return_stored_values() {
     // Only strings are checked for finiteness: a stored NaN is returned as is, like the Agent.
@@ -320,6 +415,7 @@ fn float_entries_return_stored_values() {
     assert!(lookup_f64(&attrs, Concept::DdTopLevel).is_some_and(f64::is_nan));
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn float_entries_read_large_integers_exactly() {
     // _dd.top_level is a float64 entry. Above 2^53, going through f64 would round.
@@ -330,6 +426,7 @@ fn float_entries_read_large_integers_exactly() {
     );
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn float_entries_also_match_integers() {
     // Known difference with the Agent's V1 accessor, which only matches doubles for float64
@@ -338,6 +435,7 @@ fn float_entries_also_match_integers() {
     assert_eq!(lookup_i64(&attrs, Concept::DdTopLevel), Some(1));
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn grpc_status_code_conditional_fallback() {
     // Same cases as the Agent's TestGRPCStatusCodeConditionalFallback.
@@ -417,6 +515,7 @@ fn grpc_status_code_conditional_fallback() {
     assert_eq!(lookup_i64(&typed, Concept::RpcGrpcStatusCode), Some(7));
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn conditions_treat_empty_strings_as_absent() {
     // rpc.system.name is empty, so the legacy rpc.system=grpc branch applies.

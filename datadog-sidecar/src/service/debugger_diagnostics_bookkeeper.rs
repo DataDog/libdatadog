@@ -1,7 +1,7 @@
 // Copyright 2021-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
-use libdd_common::MutexExt;
 use libdd_live_debugger::debugger_defs::{DebuggerData, DebuggerPayload, Diagnostics, ProbeStatus};
+use libdd_types::MutexExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -172,6 +172,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure bookkeeper state machine; no unsafe in path")]
     #[cfg_attr(all(miri, target_os = "macos"), ignore)]
     #[tokio::test]
     async fn test_bookkeeper() {

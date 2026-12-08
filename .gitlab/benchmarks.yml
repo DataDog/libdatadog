@@ -1,3 +1,19 @@
+include:
+  - project: "DataDog/benchmarking-platform-tools"
+    file: "images/templates/gitlab/build-ci-images.template.yml"
+
+# Builds the benchmarks image from .gitlab/benchmarks/container. Manual: run it on your branch,
+# then pin the printed tag (plus its sha256 digest) as BASE_CI_IMAGE in .gitlab-ci.yml.
+# The job-level BASE_CI_IMAGE override is required: the root .gitlab-ci.yml pins BASE_CI_IMAGE for
+# the jobs that consume the image, and root globals shadow the template's globals, so without this
+# the build would push to the pinned consumer reference.
+build-benchmark-ci-images:
+  stage: benchmarks
+  variables:
+    BASE_CI_IMAGE_SUFFIX: "libdatadog-${CI_PIPELINE_ID}"
+    BASE_CI_IMAGE_CONTAINER_DIR: ".gitlab/benchmarks/container"
+    BASE_CI_IMAGE: "registry.ddbuild.io/ci/benchmarking-platform:${BASE_CI_IMAGE_SUFFIX}"
+
 .benchmark_run_rules: &benchmark_run_rules
   - !reference [.untrusted_ref_guard, rules]
   - if: '$CI_COMMIT_BRANCH =~ /^mq-working-branch-/'
@@ -9,22 +25,6 @@
   - if: '$CI_COMMIT_BRANCH == "main"'
     interruptible: false
   - interruptible: true
-
-.clone_benchmarking_platform:
-  script:
-    # Wrapped in a subshell so `set -euo pipefail` stays local.
-    - |
-      (
-        set -euo pipefail
-        git clone --branch libdatadog/benchmarks \
-          "https://gitlab-ci-token:${CI_JOB_TOKEN}@gitlab.ddbuild.io/DataDog/benchmarking-platform" /platform
-        git -C /platform checkout --detach "${BENCHMARKING_PLATFORM_SHA}"
-        # Drop the credential-bearing remote. Neither job pushes, and code from the tested commit
-        # runs later in this same container -- leaving $CI_JOB_TOKEN in /platform/.git/config would
-        # hand it to that code for free.
-        git -C /platform remote set-url origin "https://gitlab.ddbuild.io/DataDog/benchmarking-platform"
-      )
-    - unset CI_JOB_TOKEN
 
 # The benchmark suite is sharded across parallel jobs to reduce wall-clock time. Each shard runs
 # both candidate and baseline for its assigned crates on the same runner (so the comparison stays
@@ -76,12 +76,13 @@ benchmarks:
       esac
     - export CACHE_FAILURES_LOG="${CI_PROJECT_DIR}/.cache-failures.log" && rm -f "${CACHE_FAILURES_LOG}"
     - export ARTIFACTS_DIR="$(pwd)/reports" && (mkdir "${ARTIFACTS_DIR}" || :)
-    - !reference [.clone_benchmarking_platform, script]
-    - cd /platform
-    - ./steps/capture-hardware-software-info.sh
+    # Code from the tested commit runs later in this same container; it must not see the job token.
+    - unset CI_JOB_TOKEN
+    - export STEPS_DIR="${CI_PROJECT_DIR}/.gitlab/benchmarks/steps"
+    - "${STEPS_DIR}/capture-hardware-software-info.sh"
     - |
-      SCRIPT_DIR="$(pwd)/steps"
-      source ./steps/config-benchmark-env.sh
+      SCRIPT_DIR="${STEPS_DIR}"
+      source "${SCRIPT_DIR}/config-benchmark-env.sh"
 
       checkout_source_with_submodules() {
         local repo_url=$1
@@ -185,13 +186,13 @@ benchmarks:
         fi
       fi
 
-      # Refresh benchmark-platform's derived baseline after candidate checkout.
-      VERBOSE="true" source ./steps/config-benchmark-env.sh
+      # Refresh the derived baseline after candidate checkout.
+      VERBOSE="true" source "${SCRIPT_DIR}/config-benchmark-env.sh"
       checkout_source_with_submodules "${UPSTREAM_REPO_URL}" "${BASELINE_PATH}" "${BASELINE_IDENTIFIER}"
-    - ./steps/run-benchmarks.sh
-    - ./steps/analyze-results.sh
-    - "./steps/upload-results-to-s3.sh || :"
-    - "./steps/upload-results-to-benchmarking-api.sh || :"
+    - "${STEPS_DIR}/run-benchmarks.sh"
+    - "${STEPS_DIR}/analyze-results.sh"
+    - "${STEPS_DIR}/upload-results-to-s3.sh || :"
+    - "${STEPS_DIR}/upload-results-to-benchmarking-api.sh || :"
     # Fail loudly if the run produced no candidate results (e.g. a step exited 0 without actually
     # benchmarking); a legitimate skip exits earlier and never reaches here.
     - |
@@ -241,7 +242,7 @@ benchmarks:
     # Required: candidate and baseline compile at different absolute paths, and
     # without a basedir sccache keys on the path, so they would share nothing.
     # Both leaf dirs, not the parent: sccache keys on the unmatched remainder.
-    SCCACHE_BASEDIRS: /platform/workspace/candidate:/platform/workspace/baseline
+    SCCACHE_BASEDIRS: ${CI_PROJECT_DIR}/workspace/candidate:${CI_PROJECT_DIR}/workspace/baseline
     # Incompatible with a shared compiler cache.
     CARGO_INCREMENTAL: "0"
     # Align every function to 64 bytes so that unchanged code keeps the same placement within
@@ -268,7 +269,6 @@ benchmarks_combine:
         echo "No shard reports produced -> nothing to combine."
         exit 0
       fi
-    - !reference [.clone_benchmarking_platform, script]
     - |
       # Assemble the files post-pr-comment.sh reads by concatenating each shard's markdown.
       export ARTIFACTS_DIR="${CI_PROJECT_DIR}/reports"
@@ -276,7 +276,7 @@ benchmarks_combine:
       cat "${CI_PROJECT_DIR}"/reports-*/comparison-baseline-vs-candidate.md > "${ARTIFACTS_DIR}/comparison-baseline-vs-candidate.md" 2>/dev/null || :
       cat "${CI_PROJECT_DIR}"/reports-*/candidate/analysis-candidate.md     > "${ARTIFACTS_DIR}/candidate/analysis-candidate.md"     2>/dev/null || :
       cat "${CI_PROJECT_DIR}"/reports-*/baseline/analysis-baseline.md       > "${ARTIFACTS_DIR}/baseline/analysis-baseline.md"       2>/dev/null || :
-      (cd /platform && ./steps/post-pr-comment.sh) || :
+      "${CI_PROJECT_DIR}/.gitlab/benchmarks/steps/post-pr-comment.sh" || :
   artifacts:
     name: "reports-combined"
     paths:
