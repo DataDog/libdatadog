@@ -1,56 +1,29 @@
 name: Trace mappings provenance
 on:
-  pull_request_target:
+  push:
     branches: [main]
-    types: [opened, synchronize, reopened, edited]
+    paths:
+      - libdd-trace-semantics/mappings.json
+      - .github/scripts/check-trace-mappings.sh
+      - .github/workflows/trace-mappings-provenance.yml
 
 permissions: {}
 
 jobs:
   trace-mappings-provenance:
     name: Trace mappings provenance
-    if: >-
-      github.repository == 'DataDog/libdatadog' &&
-      github.event_name == 'pull_request_target' &&
-      github.event.pull_request.base.ref == 'main'
+    if: github.repository == 'DataDog/libdatadog'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
-      pull-requests: read
       id-token: write
     steps:
-      # Never check out or execute the PR's code, including its guard or workflow.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
         with:
-          ref: main
-          fetch-depth: 0
+          ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Detect mappings changes and prepare the merge result
-        id: mappings
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
-            jq -e --arg head "$HEAD_SHA" \
-              '.state == "open" and .head.sha == $head and .base.ref == "main"' > /dev/null
-          base=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)
-          git fetch --no-tags origin "$base" "+refs/pull/$PR_NUMBER/head:refs/guard/head"
-          [[ "$(git rev-parse refs/guard/head)" == "$HEAD_SHA" ]]
-          merge_base=$(git merge-base "$base" "$HEAD_SHA")
-          if git diff --quiet "$merge_base" "$HEAD_SHA" -- libdd-trace-semantics/mappings.json; then
-            echo 'changed=false' >> "$GITHUB_OUTPUT"
-          else
-            tree=$(git merge-tree --write-tree "$base" "$HEAD_SHA")
-            echo 'changed=true' >> "$GITHUB_OUTPUT"
-            echo "tree=$tree" >> "$GITHUB_OUTPUT"
-          fi
-          echo "base=$base" >> "$GITHUB_OUTPUT"
       - name: Read published Semantic Core mappings
-        if: steps.mappings.outputs.changed == 'true'
         uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
         with:
           role-to-assume: arn:aws:iam::486234852809:role/libdatadog-semantic-core-mappings-reader
@@ -58,21 +31,7 @@ jobs:
           aws-region: us-east-1
           role-duration-seconds: 900
           role-session-name: trace-mappings-${{ github.run_id }}
-      - name: Compare merged mappings with the published artifact
-        if: steps.mappings.outputs.changed == 'true'
+      - name: Compare mappings with the matching published version
         env:
-          CANDIDATE_TREE: ${{ steps.mappings.outputs.tree }}
           AWS_MAX_ATTEMPTS: '3'
-        run: bash .github/scripts/check-trace-mappings.sh "$CANDIDATE_TREE"
-      - name: Reject a changed PR head or base
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BASE_SHA: ${{ steps.mappings.outputs.base }}
-        run: |
-          set -euo pipefail
-          gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" |
-            jq -e --arg head "$HEAD_SHA" \
-              '.state == "open" and .head.sha == $head and .base.ref == "main"' > /dev/null
-          [[ "$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq .object.sha)" == "$BASE_SHA" ]]
+        run: bash .github/scripts/check-trace-mappings.sh "$GITHUB_SHA"
