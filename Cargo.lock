@@ -1439,7 +1439,7 @@ dependencies = [
  "tracing",
  "tracing-log",
  "tracing-subscriber",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "zwohash",
 ]
 
@@ -2821,7 +2821,7 @@ dependencies = [
  "allocator-api2",
  "bolero",
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3148,7 +3148,7 @@ dependencies = [
  "libdd-regex",
  "maplit",
  "tempfile",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3215,7 +3215,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
  "zwohash",
 ]
 
@@ -3399,7 +3399,7 @@ dependencies = [
  "nix 0.29.0",
  "tempfile",
  "thiserror 2.0.17",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3963,7 +3963,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fc2f4eb4bc735547cfed7c0a4922cbd04a4655978c09b54f1f7b228750664c34"
 dependencies = [
  "cfg-if",
- "windows-targets 0.52.6",
+ "windows-targets 0.48.5",
 ]
 
 [[package]]
@@ -5961,7 +5961,7 @@ dependencies = [
  "rlimit",
  "tempfile",
  "windows 0.51.1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6601,7 +6601,7 @@ dependencies = [
  "tokio",
  "toml",
  "wait-timeout",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
