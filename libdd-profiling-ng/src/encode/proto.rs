@@ -7,12 +7,18 @@
 //! moved up to make room for its length prefix. That costs a `memmove` of the
 //! body, and needs no temporary buffer and no second pass over the input.
 
+#![cfg_attr(
+    not(feature = "otel"),
+    allow(dead_code, reason = "some field kinds only OTLP writes")
+)]
+
 use crate::collections::alloc::Global;
 use crate::collections::vec::TryVec;
 use crate::encode::oom;
 use crate::error::Error;
 
 const VARINT: u32 = 0;
+const FIXED64: u32 = 1;
 const LEN: u32 = 2;
 
 // Lengths are written as `u64` varints; widening a `usize` must not truncate.
@@ -80,12 +86,29 @@ impl Writer {
         self.uint64(field, value.cast_unsigned())
     }
 
+    /// A `fixed64` field; zero is omitted.
+    pub fn fixed64(&mut self, field: u32, value: u64) -> Result<(), Error> {
+        if value == 0 {
+            return Ok(());
+        }
+        self.tag(field, FIXED64)?;
+        self.raw(&value.to_le_bytes())
+    }
+
     /// A `bytes` or `string` field, written even when empty (repeated
     /// string tables need their empty entries).
     pub fn bytes(&mut self, field: u32, value: &[u8]) -> Result<(), Error> {
         self.tag(field, LEN)?;
         self.varint(len64(value.len()))?;
         self.raw(value)
+    }
+
+    /// A `string` field; empty is omitted.
+    pub fn string(&mut self, field: u32, value: &str) -> Result<(), Error> {
+        if value.is_empty() {
+            return Ok(());
+        }
+        self.bytes(field, value.as_bytes())
     }
 
     /// A packed repeated varint field from `values`; empty is omitted.
@@ -106,6 +129,21 @@ impl Writer {
         self.reserve(len)?;
         for value in values {
             self.varint(value)?;
+        }
+        Ok(())
+    }
+
+    /// A packed repeated `fixed64` field; empty is omitted.
+    pub fn packed_fixed64(&mut self, field: u32, values: &[u64]) -> Result<(), Error> {
+        if values.is_empty() {
+            return Ok(());
+        }
+        let len = values.len().checked_mul(8).ok_or(Error::Full)?;
+        self.tag(field, LEN)?;
+        self.varint(len64(len))?;
+        self.reserve(len)?;
+        for value in values {
+            self.raw(&value.to_le_bytes())?;
         }
         Ok(())
     }
@@ -195,7 +233,7 @@ mod tests {
         let mut w = Writer::new(1 << 20);
         w.message(1, |w| {
             w.uint64(1, 150)?;
-            w.message(2, |w| w.bytes(1, b"hi"))
+            w.message(2, |w| w.string(1, "hi"))
         })
         .unwrap();
         // field 1 len, { field1 varint 150, field 2 len { field 1 "hi" } }

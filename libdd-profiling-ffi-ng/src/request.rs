@@ -96,10 +96,14 @@ pub struct ddog_prof_Resource {
     pub runtime_name: ddog_prof_Str,
     /// The language runtime's version.
     pub runtime_version: ddog_prof_Str,
+    /// OTLP only: `process.runtime.description`.
+    pub runtime_description: ddog_prof_Str,
     /// The profiler's version.
     pub profiler_version: ddog_prof_Str,
     /// The container the process runs in, if known.
     pub container_id: ddog_prof_Str,
+    /// OTLP only: `datadog.container.cgroup_inode`; 0 for none.
+    pub cgroup_inode: u64,
     /// The process id; 0 for none.
     pub process_id: u32,
     /// Further tags, passed through as-is.
@@ -108,8 +112,9 @@ pub struct ddog_prof_Resource {
     pub tags_len: usize,
 }
 
-/// `ddog_prof_EncodeOptions::compression`: zstd when built in, else gzip when
-/// built in, else none.
+/// `ddog_prof_EncodeOptions::compression`: the format chooses. For the
+/// Datadog intake, zstd when built in, else gzip when built in, else none;
+/// for OTLP, none.
 pub const DDOG_PROF_COMPRESSION_AUTO: u32 = 0;
 /// `ddog_prof_EncodeOptions::compression`: no compression.
 pub const DDOG_PROF_COMPRESSION_NONE: u32 = 1;
@@ -253,8 +258,10 @@ unsafe fn resource<'a>(
             language: text(resource.language)?,
             runtime_name: text(resource.runtime_name)?,
             runtime_version: text(resource.runtime_version)?,
+            runtime_description: text(resource.runtime_description)?,
             profiler_version: text(resource.profiler_version)?,
             container_id: text(resource.container_id)?,
+            cgroup_inode: resource.cgroup_inode,
             process_id: resource.process_id,
             tags,
         })
@@ -282,8 +289,10 @@ unsafe fn put(
     ddog_prof_Status::Ok
 }
 
+#[cfg(feature = "pprof")]
 pub use pprof::*;
 
+#[cfg(feature = "pprof")]
 mod pprof {
     use super::{
         Error, Global, Request, TryVec, ddog_prof_Bytes, ddog_prof_EncodeOptions, ddog_prof_Period,
@@ -439,6 +448,139 @@ mod pprof {
                     headers: TryVec::new_in(Global),
                     body,
                 })
+            })()
+        };
+        // SAFETY: `out` was checked writable above.
+        unsafe { put(request, out) }
+    }
+}
+
+#[cfg(feature = "otel")]
+pub use otel::*;
+
+#[cfg(feature = "otel")]
+mod otel {
+    use super::{
+        Error, Global, TryVec, ddog_prof_EncodeOptions, ddog_prof_Period, ddog_prof_Profile,
+        ddog_prof_Request, ddog_prof_Resource, ddog_prof_Status, ddog_prof_Str, ddog_prof_Tag,
+        encode_options, handle, items, pairs, period, put, resource, text,
+    };
+    use libdd_profiling_ng::encode::otlp::{OtlpSampleType, ProfileSpec, Scope};
+    use libdd_profiling_ng::profile::SampleTypeIndex;
+    use libdd_profiling_ng::request;
+
+    /// `ddog_prof_OtlpProfile::sample_type`: `cpu-time`, in nanoseconds.
+    pub const DDOG_PROF_OTLP_CPU_TIME: u32 = 0;
+    /// `ddog_prof_OtlpProfile::sample_type`: `alloc-size`, in bytes.
+    pub const DDOG_PROF_OTLP_ALLOC_SIZE: u32 = 1;
+    /// `ddog_prof_OtlpProfile::sample_type`: `alloc-samples`, a count.
+    pub const DDOG_PROF_OTLP_ALLOC_SAMPLES: u32 = 2;
+    /// `ddog_prof_OtlpProfile::sample_type`: `heap-live-size`, in bytes.
+    pub const DDOG_PROF_OTLP_HEAP_LIVE_SIZE: u32 = 3;
+    /// `ddog_prof_OtlpProfile::sample_type`: `heap-live-samples`, a count.
+    pub const DDOG_PROF_OTLP_HEAP_LIVE_SAMPLES: u32 = 4;
+
+    /// The OTLP instrumentation scope: the profiler.
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct ddog_prof_Scope {
+        /// The instrumentation scope's name: the profiler's.
+        pub name: ddog_prof_Str,
+        /// Its version.
+        pub version: ddog_prof_Str,
+        /// Further scope attributes.
+        pub attributes: *const ddog_prof_Tag,
+        /// How many attributes `attributes` points to.
+        pub attributes_len: usize,
+    }
+
+    /// One OTLP profile to write: the profile's sample type at `source`, as
+    /// the sanctioned `sample_type` (a `DDOG_PROF_OTLP_*` constant), with an
+    /// optional period (null for none).
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug)]
+    pub struct ddog_prof_OtlpProfile {
+        /// The position of the profile's sample type to send.
+        pub source: u32,
+        /// What it is sent as: a `DDOG_PROF_OTLP_*` constant.
+        pub sample_type: u32,
+        /// The sampling period; null for none.
+        pub period: *const ddog_prof_Period,
+    }
+
+    const fn sample_type(value: u32) -> Result<OtlpSampleType, Error> {
+        Ok(match value {
+            DDOG_PROF_OTLP_CPU_TIME => OtlpSampleType::CpuTime,
+            DDOG_PROF_OTLP_ALLOC_SIZE => OtlpSampleType::AllocSize,
+            DDOG_PROF_OTLP_ALLOC_SAMPLES => OtlpSampleType::AllocSamples,
+            DDOG_PROF_OTLP_HEAP_LIVE_SIZE => OtlpSampleType::HeapLiveSize,
+            DDOG_PROF_OTLP_HEAP_LIVE_SAMPLES => OtlpSampleType::HeapLiveSamples,
+            _ => return Err(Error::InvalidInput),
+        })
+    }
+
+    /// Encodes the profile, which ends at `end_ns` (Unix nanoseconds), as an
+    /// OTLP/HTTP profiles request.
+    ///
+    /// The request has one OTLP profile per entry of `profiles`, and nothing
+    /// else. It is compressed as `encode` says, with `Content-Encoding` set.
+    /// `*out` is set to null on failure.
+    ///
+    /// # Safety
+    ///
+    /// Every pointer argument is null or valid for its type and length, as the
+    /// parameters say; each handle came from this library and has not been
+    /// dropped; and a `*mut` handle is used by no other call at the same time.
+    // allow(ffi-panic-boundary): arguments are checked before use, nothing indexes or does
+    // fallible arithmetic, and allocation is fallible; the no-panic link check covers it.
+    #[unsafe(no_mangle)]
+    pub unsafe extern "C" fn ddog_prof_Profile_otlp_request(
+        profile: *const ddog_prof_Profile,
+        end_ns: i64,
+        resource_ptr: *const ddog_prof_Resource,
+        scope: *const ddog_prof_Scope,
+        profiles: *const ddog_prof_OtlpProfile,
+        profiles_len: usize,
+        encode: *const ddog_prof_EncodeOptions,
+        out: *mut *mut ddog_prof_Request,
+    ) -> ddog_prof_Status {
+        clear_out!(out, core::ptr::null_mut());
+        // SAFETY: the caller's contract.
+        let request = unsafe {
+            (|| {
+                let (encode, compression) = encode_options(encode)?;
+                let profile = handle(profile).ok_or(Error::InvalidInput)?;
+                let res = handle(resource_ptr).ok_or(Error::InvalidInput)?;
+                let scope = handle(scope).ok_or(Error::InvalidInput)?;
+                let tags = pairs(res.tags, res.tags_len)?;
+                let resource = resource(res, &tags)?;
+                let attributes = pairs(scope.attributes, scope.attributes_len)?;
+                let scope = Scope {
+                    name: text(scope.name)?,
+                    version: text(scope.version)?,
+                    attributes: &attributes,
+                };
+                let profiles = items(profiles, profiles_len)?;
+                let mut specs = TryVec::try_with_capacity_in(profiles.len(), Global)
+                    .map_err(|_| Error::OutOfMemory)?;
+                for p in profiles {
+                    let spec = ProfileSpec {
+                        source: SampleTypeIndex::from_index(p.source),
+                        sample_type: sample_type(p.sample_type)?,
+                        period: period(p.period)?,
+                    };
+                    // Capacity for every profile was reserved above.
+                    let _ = specs.push_within_capacity(spec);
+                }
+                request::otlp(
+                    profile.profile(),
+                    end_ns,
+                    &resource,
+                    &scope,
+                    &specs,
+                    encode,
+                    compression,
+                )
             })()
         };
         // SAFETY: `out` was checked writable above.
