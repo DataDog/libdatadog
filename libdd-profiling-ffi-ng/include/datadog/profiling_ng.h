@@ -17,6 +17,27 @@
 #include <stdbool.h>
 
 /**
+ * `ddog_prof_EncodeOptions::compression`: zstd when built in, else gzip when
+ * built in, else none.
+ */
+#define DDOG_PROF_COMPRESSION_AUTO 0
+
+/**
+ * `ddog_prof_EncodeOptions::compression`: no compression.
+ */
+#define DDOG_PROF_COMPRESSION_NONE 1
+
+/**
+ * `ddog_prof_EncodeOptions::compression`: gzip, if built in.
+ */
+#define DDOG_PROF_COMPRESSION_GZIP 2
+
+/**
+ * `ddog_prof_EncodeOptions::compression`: zstd, if built in.
+ */
+#define DDOG_PROF_COMPRESSION_ZSTD 3
+
+/**
  * `ddog_prof_Label::kind`: the value is the UTF-8 string `string`, `string_len`
  * bytes long. The profile keeps its own copy until the next reset.
  */
@@ -27,6 +48,11 @@
  * (0 for none).
  */
 #define DDOG_PROF_LABEL_NUM 1
+
+/**
+ * 20 MiB.
+ */
+#define EncodeOptions_DEFAULT_MAX_BYTES (20 << 20)
 
 /**
  * `Ok` is 0, and all other values are errors. More codes will be added, so
@@ -106,6 +132,12 @@ typedef struct ddog_prof_MappingTable ddog_prof_MappingTable;
  * Opaque: a profile. Changes need exclusive access (`*mut`).
  */
 typedef struct ddog_prof_Profile ddog_prof_Profile;
+
+/**
+ * A request ready to send. Read it with `ddog_prof_Request_*`, and drop it
+ * with `ddog_prof_Request_drop`.
+ */
+typedef struct ddog_prof_Request ddog_prof_Request;
 
 /**
  * Opaque: a table of stacks of any kind.
@@ -345,6 +377,197 @@ typedef struct {
    */
   int64_t timestamp_ns;
 } ddog_prof_Sample;
+
+/**
+ * A UTF-8 string, not NUL-terminated. `ptr` may be null when `len` is 0.
+ */
+typedef struct {
+  /**
+   * The first byte; may be null when `len` is 0.
+   */
+  const uint8_t *ptr;
+  /**
+   * The length in bytes.
+   */
+  size_t len;
+} ddog_prof_Str;
+
+/**
+ * Bytes. `ptr` may be null when `len` is 0.
+ */
+typedef struct {
+  /**
+   * The first byte; may be null when `len` is 0.
+   */
+  const uint8_t *ptr;
+  /**
+   * The length in bytes.
+   */
+  size_t len;
+} ddog_prof_Bytes;
+
+/**
+ * A `key:value` pair.
+ */
+typedef struct {
+  /**
+   * The tag's key.
+   */
+  ddog_prof_Str key;
+  /**
+   * The tag's value.
+   */
+  ddog_prof_Str value;
+} ddog_prof_Tag;
+
+/**
+ * What produced the profile. Empty strings and a zero process id are
+ * omitted.
+ */
+typedef struct {
+  /**
+   * The service's name.
+   */
+  ddog_prof_Str service;
+  /**
+   * The deployment environment, such as `prod`.
+   */
+  ddog_prof_Str env;
+  /**
+   * The service's version.
+   */
+  ddog_prof_Str version;
+  /**
+   * The host's name.
+   */
+  ddog_prof_Str host_name;
+  /**
+   * This process's runtime id.
+   */
+  ddog_prof_Str runtime_id;
+  /**
+   * The language the profiled code is written in.
+   */
+  ddog_prof_Str language;
+  /**
+   * The language runtime's name.
+   */
+  ddog_prof_Str runtime_name;
+  /**
+   * The language runtime's version.
+   */
+  ddog_prof_Str runtime_version;
+  /**
+   * The profiler's version.
+   */
+  ddog_prof_Str profiler_version;
+  /**
+   * The container the process runs in, if known.
+   */
+  ddog_prof_Str container_id;
+  /**
+   * The process id; 0 for none.
+   */
+  uint32_t process_id;
+  /**
+   * Further tags, passed through as-is.
+   */
+  const ddog_prof_Tag *tags;
+  /**
+   * How many tags `tags` points to.
+   */
+  size_t tags_len;
+} ddog_prof_Resource;
+
+/**
+ * A named attachment for the Datadog intake, such as
+ * `code-provenance.json`.
+ */
+typedef struct {
+  /**
+   * The attachment's file name, such as `code-provenance.json`.
+   */
+  ddog_prof_Str name;
+  /**
+   * Its contents.
+   */
+  ddog_prof_Bytes bytes;
+} ddog_prof_Attachment;
+
+/**
+ * A sampling period: what is counted between samples, and how much.
+ */
+typedef struct {
+  /**
+   * What is counted between samples, such as `cpu-time`.
+   */
+  ddog_prof_Str name;
+  /**
+   * Its unit, such as `nanoseconds`.
+   */
+  ddog_prof_Str unit;
+  /**
+   * How much is counted between two samples.
+   */
+  int64_t value;
+} ddog_prof_Period;
+
+/**
+ * Extra inputs of a Datadog intake request. Empty strings are omitted.
+ */
+typedef struct {
+  /**
+   * `DD-EVP-ORIGIN`: the library sending the profile.
+   */
+  ddog_prof_Str library_name;
+  /**
+   * `DD-EVP-ORIGIN-VERSION`.
+   */
+  ddog_prof_Str library_version;
+  /**
+   * The profiler family, such as the language.
+   */
+  ddog_prof_Str family;
+  /**
+   * A JSON object for `event.json`'s `internal`.
+   */
+  ddog_prof_Str internal_json;
+  /**
+   * A JSON object for `event.json`'s `info`.
+   */
+  ddog_prof_Str info_json;
+  /**
+   * Process tags, sent in `event.json`.
+   */
+  ddog_prof_Str process_tags;
+  /**
+   * Files sent alongside the profile.
+   */
+  const ddog_prof_Attachment *attachments;
+  /**
+   * How many attachments `attachments` points to.
+   */
+  size_t attachments_len;
+  /**
+   * The pprof's sampling period; null for none.
+   */
+  const ddog_prof_Period *period;
+} ddog_prof_DatadogOptions;
+
+/**
+ * How to encode: the size limit and compression.
+ */
+typedef struct {
+  /**
+   * The largest encoded (uncompressed) profile; 0 means 20 MiB.
+   */
+  size_t max_bytes;
+  /**
+   * One of the `DDOG_PROF_COMPRESSION_*` constants. One not built in
+   * fails the call with `Unsupported`.
+   */
+  uint32_t compression;
+} ddog_prof_EncodeOptions;
 
 #ifdef __cplusplus
 extern "C" {
@@ -947,6 +1170,119 @@ ddog_prof_Status ddog_prof_Profile_sample_count(const ddog_prof_Profile *profile
  * and a `*mut` handle is used by no other call at the same time.
  */
 void ddog_prof_Profile_drop(ddog_prof_Profile *profile);
+
+/**
+ * The request's method, such as `POST`.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Request_method(const ddog_prof_Request *request, ddog_prof_Str *out);
+
+/**
+ * The request's path, relative to the destination's base URL.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Request_path(const ddog_prof_Request *request, ddog_prof_Str *out);
+
+/**
+ * How many headers the request has.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Request_header_count(const ddog_prof_Request *request, size_t *out);
+
+/**
+ * Header `index`'s name and value. They live as long as the request.
+ * `NotFound` for an index past the last header.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Request_header(const ddog_prof_Request *request,
+                                          size_t index,
+                                          ddog_prof_Str *name,
+                                          ddog_prof_Str *value);
+
+/**
+ * The request body. It lives as long as the request.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Request_body(const ddog_prof_Request *request, ddog_prof_Bytes *out);
+
+/**
+ * Frees a request. Null is ignored.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+void ddog_prof_Request_drop(ddog_prof_Request *request);
+
+/**
+ * Encodes the profile, which ends at `end_ns` (Unix nanoseconds), as a
+ * Datadog intake request: a multipart form with `event.json` and
+ * `profile.pprof`.
+ *
+ * `encode` (null for the defaults) sets the size limit, and its
+ * compression applies to the profile and the attachments. `*out` is set to
+ * null on failure.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been
+ * dropped; and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_datadog_request(const ddog_prof_Profile *profile,
+                                                   int64_t end_ns,
+                                                   const ddog_prof_Resource *resource_ptr,
+                                                   const ddog_prof_DatadogOptions *options,
+                                                   const ddog_prof_EncodeOptions *encode,
+                                                   ddog_prof_Request **out);
+
+/**
+ * Encodes the profile as pprof alone, without the intake envelope, for a
+ * file.
+ *
+ * Read it with `ddog_prof_Request_body`; the method and path are empty
+ * and there are no headers. Compressed as `encode` says (`AUTO` as
+ * for `ddog_prof_Profile_datadog_request`). `*out` is set to null on
+ * failure.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been
+ * dropped; and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_encode_pprof(const ddog_prof_Profile *profile,
+                                                int64_t end_ns,
+                                                const ddog_prof_Period *period_ptr,
+                                                const ddog_prof_EncodeOptions *encode,
+                                                ddog_prof_Request **out);
 
 /**
  * Creates a stack table that is safe from several threads **and** across

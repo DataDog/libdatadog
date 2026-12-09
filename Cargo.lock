@@ -3544,6 +3544,8 @@ dependencies = [
  "flate2",
  "foldhash 0.2.0",
  "libc",
+ "prost",
+ "serde_json",
  "zstd",
  "zstd-sys",
 ]

@@ -683,6 +683,20 @@ where
     pub fn endpoint_counts(&self) -> impl Iterator<Item = (&str, i64)> + '_ {
         self.log.endpoint_counts()
     }
+
+    /// The profile as the encoders read it: its tables behind trait objects,
+    /// and its log.
+    #[cfg(feature = "pprof")]
+    pub(crate) fn view(&self) -> View<'_> {
+        View {
+            strings: &self.strings,
+            functions: &self.functions,
+            mappings: &self.mappings,
+            locations: &self.locations,
+            stacks: &self.stacks,
+            log: &self.log,
+        }
+    }
 }
 
 impl Log {
@@ -755,6 +769,67 @@ impl Log {
         self.endpoint_counts
             .iter()
             .map(|(&e, &c)| (self.own_string(e), c))
+    }
+
+    /// The label at `index` in the profile's label table, resolved.
+    #[cfg(feature = "pprof")]
+    pub(crate) fn label(&self, index: u32) -> Option<Label<'_>> {
+        let label = self.labels.get_index(usize::try_from(index).ok()?)?;
+        Some(resolve_label(label, &self.own_strings))
+    }
+
+    /// Every sample, in the order it was added, with its labels as indices
+    /// into the profile's label table (see [`Self::label`]).
+    #[cfg(feature = "pprof")]
+    pub(crate) fn rows(&self) -> impl ExactSizeIterator<Item = RawRow<'_>> + Clone + '_ {
+        let width = self.sample_types.len();
+        self.rows.iter().map(move |row| {
+            let values = usize_from(row.values);
+            let labels = usize_from(row.labels);
+            RawRow {
+                key: row.key,
+                labels: self
+                    .row_labels
+                    .get(labels..labels.saturating_add(usize_from(row.labels_len)))
+                    .unwrap_or(&[]),
+                values: self
+                    .values
+                    .get(values..values.saturating_add(width))
+                    .unwrap_or(&[]),
+                timestamp_ns: row.timestamp_ns,
+            }
+        })
+    }
+}
+
+/// A sample as the encoders read it: [`SampleRow`] with its labels left as
+/// indices, so equal label lists compare as slices.
+#[cfg(feature = "pprof")]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RawRow<'p> {
+    pub key: SampleKey,
+    pub labels: &'p [u32],
+    pub values: &'p [i64],
+    pub timestamp_ns: i64,
+}
+
+/// A profile as the encoders read it. See [`Profile::view`].
+#[cfg(feature = "pprof")]
+#[derive(Clone, Copy)]
+pub(crate) struct View<'p> {
+    pub strings: &'p dyn Resolve<str>,
+    pub functions: &'p dyn Resolve<Function>,
+    pub mappings: &'p dyn Resolve<Mapping>,
+    pub locations: &'p dyn Resolve<Location>,
+    pub stacks: &'p dyn Resolve<[LocationIndex]>,
+    pub log: &'p Log,
+}
+
+#[cfg(feature = "pprof")]
+impl<'p> View<'p> {
+    /// A string of the profile's string table; empty if unknown.
+    pub fn string(&self, index: StringIndex) -> &'p str {
+        self.strings.resolve(index).unwrap_or("")
     }
 }
 

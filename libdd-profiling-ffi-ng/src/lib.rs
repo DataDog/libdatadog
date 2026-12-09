@@ -21,6 +21,10 @@
 //!   access lock around it. A profile can be moved between threads.
 //! - **`ddog_prof_Profile_new` takes ownership** of the five table handles it is given. To keep
 //!   using a shared table, clone it first and pass the clone.
+//! - **Requests, not transport.** With the `pprof` feature, a profile is encoded into a complete
+//!   HTTP request (`ddog_prof_Request`: method, path, headers and body) for the Datadog intake. The
+//!   library does no networking: the caller sends the request with its own client and adds its own
+//!   credentials.
 //! - **Out-parameters on failure.** A function that fails leaves each out-parameter holding its
 //!   empty value: a null handle, index 0, or a null pointer with length 0. It is written first,
 //!   before any other check, so this holds for every failure but an unusable out-pointer itself.
@@ -35,8 +39,7 @@
 //! - **No panics.** Every exported function checks its pointers and returns a
 //!   [`status::ddog_prof_Status`]. Allocation is fallible. The functions carry an
 //!   `allow(ffi-panic-boundary)` comment because this crate is `no_std`: the check that no panic
-//!   path survives optimization is a link test of the built library (`no-panic/check.sh`, run in CI
-//!   by the "Profiling ng FFI" workflow).
+//!   path survives optimization is a link test of the built library.
 
 #![no_std]
 // The exported names are the C API's, not Rust's.
@@ -53,6 +56,8 @@ pub mod link;
 pub mod location_table;
 pub mod mapping_table;
 pub mod profile;
+#[cfg(feature = "pprof")]
+pub mod request;
 pub mod stack_table;
 pub mod status;
 pub mod string_table;
