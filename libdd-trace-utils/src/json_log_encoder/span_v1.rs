@@ -497,6 +497,8 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
         let mut meta_leaves: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
         let mut metrics_leaves: Vec<(Cow<'_, str>, f64)> = Vec::new();
         let mut key_buf = String::new();
+        let mut had_nested = false;
+
         for (k, v) in merged_attrs {
             let key: &str = k.borrow();
             match v {
@@ -520,14 +522,19 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                     // emitted for v0.4 — see `super::span::LogSpan`'s doc comment).
                 }
                 AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
+                    had_nested = true;
                     key_buf.clear();
                     key_buf.push_str(key);
+
                     flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
                 }
             }
         }
-        let meta_leaves = dedup_first_wins(meta_leaves);
-        let metrics_leaves = dedup_first_wins(metrics_leaves);
+
+        if had_nested {
+            meta_leaves = dedup_first_wins(meta_leaves);
+            metrics_leaves = dedup_first_wins(metrics_leaves);
+        }
 
         let kind_meta = span_kind_to_meta(span.span_kind);
         // `env`/`version` fall back to the payload-level value when the span doesn't set
