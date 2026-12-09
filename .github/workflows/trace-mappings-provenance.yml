@@ -1,0 +1,37 @@
+name: Trace mappings provenance
+on:
+  push:
+    branches: [main]
+    paths:
+      - libdd-trace-semantics/mappings.json
+      - .github/scripts/check-trace-mappings.sh
+      - .github/workflows/trace-mappings-provenance.yml
+
+permissions: {}
+
+jobs:
+  trace-mappings-provenance:
+    name: Trace mappings provenance
+    if: github.repository == 'DataDog/libdatadog'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Read published Semantic Core mappings
+        uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4.3.1
+        with:
+          role-to-assume: arn:aws:iam::486234852809:role/libdatadog-semantic-core-mappings-reader
+          allowed-account-ids: '486234852809'
+          aws-region: us-east-1
+          role-duration-seconds: 900
+          role-session-name: trace-mappings-${{ github.run_id }}
+      - name: Compare mappings with the matching published version
+        env:
+          AWS_MAX_ATTEMPTS: '3'
+        run: bash .github/scripts/check-trace-mappings.sh "$GITHUB_SHA"
