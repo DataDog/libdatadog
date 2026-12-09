@@ -17,7 +17,6 @@ use std::alloc::System;
 
 use criterion::measurement::Measurement;
 use criterion::{BenchmarkId, Criterion, Throughput, black_box};
-use libdd_common::mutable_metadata::MutableMetadataHandle;
 use libdd_tinybytes::{Bytes, BytesString};
 use libdd_trace_utils::agentless_encoder;
 use libdd_trace_utils::json_log_encoder;
@@ -28,6 +27,7 @@ use libdd_trace_utils::span::v1::{
 };
 use libdd_trace_utils::span::vec_map::VecMap;
 use libdd_trace_utils::tracer_metadata::TracerMetadata;
+use libdd_types::mutable_metadata::MutableMetadataHandle;
 use thin_vec::ThinVec;
 use tools::bench_utils::{MeasurementName, ReportingAllocator, memory_allocated_criterion};
 
