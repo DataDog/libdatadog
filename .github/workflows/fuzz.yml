@@ -27,7 +27,7 @@ jobs:
         CHANGED_CRATES_STATUS: ${{ steps.changed-crates.outputs.status }}
         AFFECTED_CRATES: ${{ steps.changed-crates.outputs.affected_crates }}
       run: |
-        ALL_FUZZ='["libdd-alloc", "libdd-profiling", "libdd-common-ffi", "libdd-trace-utils"]'
+        ALL_FUZZ='["libdd-alloc", "libdd-profiling", "libdd-types-ffi", "libdd-trace-utils"]'
         if [[ "$CHANGED_CRATES_STATUS" == "success" ]]; then
           FILTERED=$(echo "$AFFECTED_CRATES" | jq -c --argjson affected "$ALL_FUZZ" '[.[] | select(IN($affected[]))]')
           COUNT=$(echo "$FILTERED" | jq 'length')
@@ -61,7 +61,7 @@ jobs:
         set -e
         rustup set profile minimal
         rustup toolchain install ${{ steps.nightly-version.outputs.version }}
-    - uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+    - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # 2.90.17
       with:
         tool: cargo-bolero
     - name: sccache

@@ -33,8 +33,8 @@ impl std::str::FromStr for OtlpProtocol {
 impl OtlpProtocol {
     pub(crate) fn content_type(&self) -> Option<http::HeaderValue> {
         match self {
-            OtlpProtocol::HttpJson => Some(libdd_common::header::APPLICATION_JSON),
-            OtlpProtocol::HttpProtobuf => Some(libdd_common::header::APPLICATION_PROTOBUF),
+            OtlpProtocol::HttpJson => Some(libdd_types::header::APPLICATION_JSON),
+            OtlpProtocol::HttpProtobuf => Some(libdd_types::header::APPLICATION_PROTOBUF),
             OtlpProtocol::Grpc => None,
         }
     }
@@ -92,6 +92,7 @@ pub struct OtlpGrpcTraceConfig {
 mod tests {
     use super::*;
     use std::str::FromStr;
+    #[cfg_attr(miri, ignore = "pure protocol parsing; no unsafe in path")]
     #[test]
     fn protocol_from_str() {
         assert_eq!(
@@ -106,15 +107,16 @@ mod tests {
         assert!(OtlpProtocol::from_str("nonsense").is_err());
     }
 
+    #[cfg_attr(miri, ignore = "pure protocol parsing; no unsafe in path")]
     #[test]
     fn protocol_content_types() {
         assert_eq!(
             OtlpProtocol::HttpJson.content_type(),
-            Some(libdd_common::header::APPLICATION_JSON)
+            Some(libdd_types::header::APPLICATION_JSON)
         );
         assert_eq!(
             OtlpProtocol::HttpProtobuf.content_type(),
-            Some(libdd_common::header::APPLICATION_PROTOBUF)
+            Some(libdd_types::header::APPLICATION_PROTOBUF)
         );
         assert_eq!(OtlpProtocol::Grpc.content_type(), None);
     }

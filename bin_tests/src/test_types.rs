@@ -26,6 +26,10 @@ pub enum TestMode {
     SidecarMultiThreadCollection,
     UnhandledExceptionMultiThread,
     OtelThreadCtx,
+    SidecarOtelThreadCtx,
+    SignalFilterSkipAndChain,
+    SignalFilterHandledReturn,
+    SignalFilterReentrant,
 }
 
 impl TestMode {
@@ -53,6 +57,10 @@ impl TestMode {
             Self::SidecarMultiThreadCollection => "sidecar_multi_thread_collection",
             Self::UnhandledExceptionMultiThread => "unhandled_exception_multi_thread",
             Self::OtelThreadCtx => "otel_thread_ctx",
+            Self::SidecarOtelThreadCtx => "sidecar_otel_thread_ctx",
+            Self::SignalFilterSkipAndChain => "signal_filter_skip_and_chain",
+            Self::SignalFilterHandledReturn => "signal_filter_handled_return",
+            Self::SignalFilterReentrant => "signal_filter_reentrant",
         }
     }
 
@@ -80,6 +88,10 @@ impl TestMode {
             Self::SidecarMultiThreadCollection,
             Self::UnhandledExceptionMultiThread,
             Self::OtelThreadCtx,
+            Self::SidecarOtelThreadCtx,
+            Self::SignalFilterSkipAndChain,
+            Self::SignalFilterHandledReturn,
+            Self::SignalFilterReentrant,
         ]
     }
 }
@@ -116,6 +128,10 @@ impl std::str::FromStr for TestMode {
             "sidecar_multi_thread_collection" => Ok(Self::SidecarMultiThreadCollection),
             "unhandled_exception_multi_thread" => Ok(Self::UnhandledExceptionMultiThread),
             "otel_thread_ctx" => Ok(Self::OtelThreadCtx),
+            "sidecar_otel_thread_ctx" => Ok(Self::SidecarOtelThreadCtx),
+            "signal_filter_skip_and_chain" => Ok(Self::SignalFilterSkipAndChain),
+            "signal_filter_handled_return" => Ok(Self::SignalFilterHandledReturn),
+            "signal_filter_reentrant" => Ok(Self::SignalFilterReentrant),
             _ => Err(format!("Unknown test mode: {}", s)),
         }
     }
@@ -235,6 +251,7 @@ impl std::str::FromStr for CrashType {
 mod tests {
     use super::*;
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure enum/parse logic")]
     #[test]
     fn test_mode_str_roundtrip() {
         for mode in TestMode::all() {
@@ -244,6 +261,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure enum/parse logic")]
     #[test]
     fn test_crash_type_signal_info() {
         assert_eq!(CrashType::NullDeref.signal_name(), "SIGSEGV");
@@ -256,6 +274,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure enum/parse logic")]
     #[test]
     fn test_crash_type_expects_success() {
         assert!(!CrashType::NullDeref.expects_success());
