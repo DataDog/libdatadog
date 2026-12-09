@@ -28,11 +28,6 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    if !args.input.exists() {
-        eprintln!("{} does not exist; nothing to do", args.input.display());
-        return Ok(());
-    }
-
     // Build target lookup from cargo metadata
     let (targets, workspace_root) = build_target_lookup(args.manifest_path.as_deref())?;
 
