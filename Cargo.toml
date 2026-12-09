@@ -355,6 +355,7 @@ winver = { version = "1.0.0", default-features = false }
 zip = { version = "4.0.0", default-features = false }
 zrip = { version = "=0.8.21", default-features = false }
 zstd = { version = "0.14.3", default-features = false }
+zstd-sys = { version = "2.1", default-features = false }
 zwohash = { version = "0.1.2", default-features = false }
 
 [profile.dev]

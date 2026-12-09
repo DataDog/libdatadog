@@ -3536,6 +3536,8 @@ dependencies = [
  "equivalent",
  "foldhash 0.2.0",
  "libc",
+ "zstd",
+ "zstd-sys",
 ]
 
 [[package]]
