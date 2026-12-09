@@ -9,7 +9,7 @@
 //!
 //! | v1::Span field / attribute            | v0.4 field                                  |
 //! |---------------------------------------|---------------------------------------------|
-//! | `env` / `version` / `component`       | `meta["env"]` / `meta["version"]` / ...  (`env`/`version` fall back to the payload-level `env`/`app_version` when unset on the span) |
+//! | `env` / `version` / `component`       | `meta["env"]` / `meta["version"]` / ...  (`env`/`version` fall back to the chunk's `env`/`version` attribute, then to the payload-level `env`/`app_version`, when unset on the span) |
 //! | `span_kind`                           | `meta["span.kind"]` (lowercase; omitted when `Unspecified`) |
 //! | `AttributeValue::String` / `Bool`     | `meta[k]` (`"true"` / `"false"` for bool)   |
 //! | `AttributeValue::Float` / `Int`       | `metrics[k]` (Int cast to `f64`)            |
@@ -24,7 +24,7 @@
 //! | Chunk `priority`                      | `metrics["_sampling_priority_v1"]`          |
 //! | Chunk `sampling_mechanism`            | `meta["_dd.p.dm"]` (`"-{mechanism}"`)       |
 //! | Chunk `attributes`                    | Applied to every span in the chunk          |
-//! | Payload `env` / `app_version`         | Fallback for `meta["env"]` / `meta["version"]` when the span leaves them unset |
+//! | Payload `env` / `app_version`         | Fallback for `meta["env"]` / `meta["version"]` when neither the span nor a chunk attribute sets them |
 //! | Payload `hostname`                    | `meta["_dd.hostname"]` on the root span     |
 //! | Payload `attributes`                  | Applied to every span, lowest precedence (span > chunk > payload); `_dd.tags.process` / `_dd.sdk.otlp_export` only to the first span of each chunk, `_dd.git.*` only to its root span |
 //! | Chunk `dropped_trace`                 | Not mapped: agent-owned, set by the agent's samplers |
@@ -194,10 +194,10 @@ fn encode_meta_struct_value<T: TraceData>(
 
 /// Chunk-level context propagated into the spans of a chunk when downgrading to v0.4. Built once
 /// per chunk by the top-level encoder and passed by reference to `encode_span`. Also carries
-/// payload-level fields (`payload_env`, `payload_app_version`, `payload_hostname`,
-/// `payload_attributes`), which apply as a fallback when the span itself doesn't set the
-/// equivalent field. v0.4 has neither a chunk nor a payload concept, so both levels collapse
-/// onto the spans.
+/// payload-level fields (`payload_hostname`, `payload_attributes`, and `env` / `app_version` in
+/// `fallback_env` / `fallback_version`), which apply as a fallback when the span itself doesn't
+/// set the equivalent field. v0.4 has neither a chunk nor a payload concept, so both levels
+/// collapse onto the spans.
 ///
 /// Generic chunk/payload attributes (and env/version fallbacks) collapse onto every span, but the
 /// trace-level tags `trace_id` high half (`_dd.p.tid`), `origin` (`_dd.origin`),
@@ -212,8 +212,10 @@ pub(super) struct ChunkContext<'a, T: TraceData> {
     pub priority: Option<i32>,
     pub origin: &'a T::Text,
     pub sampling_mechanism: Option<u32>,
-    pub payload_env: &'a T::Text,
-    pub payload_app_version: &'a T::Text,
+    /// The chunk's `env` / `version` attribute if it's a non-empty string, else the payload's
+    /// `env` / `app_version`: the agent and the intake prefer the chunk value too.
+    pub fallback_env: &'a str,
+    pub fallback_version: &'a str,
     pub payload_hostname: &'a T::Text,
     pub chunk_attrs_dd: DedupedVecMap<'a, T::Text, AttributeValue<T>>,
     pub payload_attrs_dd: DedupedVecMap<'a, T::Text, AttributeValue<T>>,
@@ -237,13 +239,26 @@ impl<'a, T: TraceData> ChunkContext<'a, T> {
             priority,
             origin,
             sampling_mechanism,
-            payload_env,
-            payload_app_version,
+            fallback_env: chunk_or_payload_value(attributes, ENV_KEY, payload_env),
+            fallback_version: chunk_or_payload_value(attributes, VERSION_KEY, payload_app_version),
             payload_hostname,
             chunk_attrs_dd: attributes.defensive_dedup(),
             payload_attrs_dd: payload_attributes.defensive_dedup(),
         }
     }
+}
+
+/// The non-empty string `key` chunk attribute, else `payload_value`.
+fn chunk_or_payload_value<'a, T: TraceData>(
+    attributes: &'a VecMap<T::Text, AttributeValue<T>>,
+    key: &str,
+    payload_value: &'a T::Text,
+) -> &'a str {
+    attributes
+        .get(key)
+        .and_then(AttributeValue::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(payload_value.borrow())
 }
 
 /// Maps a `SpanKind` to its v0.4 `span.kind` meta string. Returns `None` for `Unspecified` so
@@ -396,18 +411,18 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
     let span_events_json = (!opts.native_span_events && !span.span_events.is_empty())
         .then(|| span_events_to_legacy_json(&span.span_events));
 
-    // `env`/`version` fall back to the payload-level value when the span doesn't set its own —
-    // mirrors how a v1 tracer can set these once at the payload level instead of duplicating
-    // them on every span/chunk.
+    // `env`/`version` fall back to the chunk attribute, then to the payload-level value, when the
+    // span doesn't set its own — mirrors how a v1 tracer can set these once at the payload level
+    // instead of duplicating them on every span/chunk.
     let env: &str = if !span.env.borrow().is_empty() {
         span.env.borrow()
     } else {
-        chunk.payload_env.borrow()
+        chunk.fallback_env
     };
     let version: &str = if !span.version.borrow().is_empty() {
         span.version.borrow()
     } else {
-        chunk.payload_app_version.borrow()
+        chunk.fallback_version
     };
 
     // An attribute named like a dedicated field is dropped only when that field is set (the
@@ -2408,6 +2423,81 @@ mod tests {
         let traces = encode_and_decode(&payload);
         let meta = map_get(&traces[0][0], "meta").expect("meta present");
         assert_eq!(map_get(meta, "env").unwrap().as_str(), Some("staging"));
+    }
+
+    #[test]
+    fn chunk_env_and_version_attributes_take_precedence_over_payload() {
+        let chunk = |env: AttributeValueBytes, spans| {
+            let mut attributes: VecMap<BytesString, AttributeValueBytes> = VecMap::new();
+            attributes.insert(bs("env"), env);
+            attributes.insert(bs("version"), AttributeValue::String(bs("2.0.0")));
+            TraceChunkBytes {
+                trace_id: [0u8; 16],
+                attributes,
+                spans,
+                ..Default::default()
+            }
+        };
+        let payload = TracerPayloadBytes {
+            env: bs("prod"),
+            app_version: bs("1.0.0"),
+            chunks: vec![
+                // A span's own env still wins over the chunk's.
+                chunk(
+                    AttributeValue::String(bs("staging")),
+                    vec![
+                        minimal_span(),
+                        SpanBytes {
+                            span_id: 2,
+                            env: bs("dev"),
+                            ..minimal_span()
+                        },
+                    ],
+                ),
+                // Empty and non-string chunk values are ignored, as the agent does.
+                chunk(AttributeValue::String(bs("")), vec![minimal_span()]),
+                chunk(AttributeValue::Int(1), vec![minimal_span()]),
+                TraceChunkBytes {
+                    trace_id: [0u8; 16],
+                    spans: vec![minimal_span()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let traces = encode_and_decode(&payload);
+        fn env_and_version(span: &Value) -> (Option<&str>, Option<&str>) {
+            let meta = map_get(span, "meta").expect("meta present");
+            let count = |key| {
+                meta.as_map()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| k.as_str() == Some(key))
+                    .count()
+            };
+            assert_eq!((count("env"), count("version")), (1, 1), "{meta:?}");
+            (
+                map_get(meta, "env").unwrap().as_str(),
+                map_get(meta, "version").unwrap().as_str(),
+            )
+        }
+        assert_eq!(
+            env_and_version(&traces[0][0]),
+            (Some("staging"), Some("2.0.0"))
+        );
+        assert_eq!(env_and_version(&traces[0][1]), (Some("dev"), Some("2.0.0")));
+        assert_eq!(
+            env_and_version(&traces[1][0]),
+            (Some("prod"), Some("2.0.0"))
+        );
+        assert_eq!(
+            env_and_version(&traces[2][0]),
+            (Some("prod"), Some("2.0.0"))
+        );
+        assert_eq!(
+            env_and_version(&traces[3][0]),
+            (Some("prod"), Some("1.0.0"))
+        );
     }
 
     #[test]

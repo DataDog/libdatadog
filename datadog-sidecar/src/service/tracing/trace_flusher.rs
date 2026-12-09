@@ -278,9 +278,15 @@ impl TraceFlusher {
             (traces.send_data, std::mem::take(&mut data.v1_agent_infos))
         };
         (
-            trace_utils::coalesce_send_data(trace_buffer)
-                .into_iter()
-                .collect(),
+            trace_utils::coalesce_send_data_with(trace_buffer, |endpoint| {
+                // Agentless stays off: only agents 7.87+ are known to read the chunk attributes.
+                endpoint.api_key().is_none()
+                    && v1_agent_infos
+                        .get(endpoint)
+                        .is_some_and(|info| info.v1_chunk_env_version())
+            })
+            .into_iter()
+            .collect(),
             v1_agent_infos,
         )
     }
@@ -380,9 +386,14 @@ impl TraceFlusher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::service::agent_info::AgentInfos;
     use httpmock::MockServer;
+    use libdd_tinybytes::BytesString;
     use libdd_trace_utils::send_with_retry::{RetryBackoffType, RetryStrategy};
+    use libdd_trace_utils::span::v1;
     use libdd_trace_utils::test_utils::{create_send_data, poll_for_mock_hit};
+    use libdd_trace_utils::trace_utils::TracerHeaderTags;
+    use libdd_trace_utils::tracer_payload::TracerPayloadCollection;
     use std::sync::Arc;
 
     #[cfg_attr(miri, ignore)]
@@ -528,6 +539,68 @@ mod tests {
         trace_flusher.enqueue(send_data_1, Duration::MAX, None);
 
         assert!(poll_for_mock_hit(&mut mock, 5, 250, 0, true).await);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    // Test scenario: V1 payloads differing only in env are sent as one request to an agent 7.87+,
+    // but not agentless, even with that agent's info.
+    async fn test_v1_env_merge_is_gated_on_the_agent() {
+        let trace_flusher = Arc::new(TraceFlusher {
+            interval_ms: AtomicU64::new(20_000),
+            ..TraceFlusher::default()
+        });
+        let server = MockServer::start();
+        server
+            .mock_async(|when, then| {
+                when.path("/info");
+                then.status(200)
+                    .header("content-type", "application/json")
+                    .body(r#"{"version":"7.87.0","endpoints":["/v1.0/traces"]}"#);
+            })
+            .await;
+        let agent_mock = server
+            .mock_async(|when, then| {
+                when.path("/v1.0/traces");
+                then.status(200).body("{}");
+            })
+            .await;
+        let agentless_mock = server
+            .mock_async(|when, then| {
+                when.path("/api/v0.2/traces");
+                then.status(202).body("{}");
+            })
+            .await;
+        let agent = Endpoint::from_url(server.url("/v1.0/traces").parse().unwrap());
+        let agentless = Endpoint::from_url(server.url("/api/v0.2/traces").parse().unwrap())
+            .with_api_key("test-key");
+        let agent_info = Arc::new(AgentInfos::default().query_for(agent.clone()));
+        agent_info.get().await;
+        assert!(agent_info.v1_chunk_env_version());
+
+        for endpoint in [&agent, &agentless] {
+            for env in ["prod", "staging"] {
+                let payload = v1::TracerPayload {
+                    env: BytesString::from_static(env),
+                    chunks: vec![v1::TraceChunk {
+                        spans: vec![v1::Span::default()],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                let send_data = SendData::new(
+                    100,
+                    TracerPayloadCollection::V1(Box::new(payload)),
+                    TracerHeaderTags::default(),
+                    endpoint,
+                );
+                trace_flusher.enqueue(send_data, Duration::MAX, Some(agent_info.clone()));
+            }
+        }
+        trace_flusher.flush().await;
+
+        agent_mock.assert_calls_async(1).await;
+        agentless_mock.assert_calls_async(2).await;
     }
 
     #[cfg_attr(miri, ignore)]
