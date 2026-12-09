@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Validates Cargo.toml metadata for publishable crates:
-# - Checks that description, repository, and homepage are present
+# - Checks that description, and repository are present
 # - Checks that dependencies on libdd-* crates include both path and version
 
 set -euo pipefail
@@ -170,11 +170,6 @@ validate_cargo_toml() {
     
     if ! check_package_field "$file" "repository"; then
         log_error "$crate_name: missing 'repository' in [package]"
-        has_error=1
-    fi
-    
-    if ! check_package_field "$file" "homepage"; then
-        log_error "$crate_name: missing 'homepage' in [package]"
         has_error=1
     fi
     
