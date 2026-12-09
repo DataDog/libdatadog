@@ -3529,6 +3529,11 @@ dependencies = [
 [[package]]
 name = "libdd-profiling-ng"
 version = "1.0.0"
+dependencies = [
+ "equivalent",
+ "foldhash 0.2.0",
+ "libc",
+]
 
 [[package]]
 name = "libdd-profiling-protobuf"

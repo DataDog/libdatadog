@@ -13,4 +13,19 @@ extern crate alloc as rust_alloc;
 extern crate std;
 
 pub mod collections;
+pub mod error;
 pub mod link;
+#[cfg(any(test, feature = "alloc"))]
+pub mod profile;
+pub mod tables;
+
+// Indices and counts are stored as `u32`; widening one to `usize` must never
+// truncate.
+const _: () = assert!(usize::BITS >= u32::BITS);
+
+/// Widens a stored `u32` index or count to `usize`. Lossless: the assertion
+/// above rules out targets where `usize` is narrower than `u32`.
+#[inline]
+pub(crate) const fn usize_from(index: u32) -> usize {
+    index as usize
+}
