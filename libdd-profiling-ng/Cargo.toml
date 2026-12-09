@@ -21,10 +21,13 @@ default = []
 # the profile, which stores samples in allocated memory. The intern tables and
 # the collections that live in caller-provided memory don't need it.
 alloc = []
-# zstd compression of request bodies.
+# Compressors for request bodies.
+gzip = ["alloc", "dep:compcol"]
 zstd = ["alloc", "dep:zstd-sys"]
 
 [dependencies]
+# Safe-Rust deflate that allocates nothing itself, for gzip.
+compcol = { workspace = true, features = ["gzip", "embed"], optional = true }
 # HashMap's key-lookup trait, the same one hashbrown and indexmap use.
 equivalent = { workspace = true }
 foldhash = { workspace = true }
@@ -36,7 +39,8 @@ zstd-sys = { workspace = true, features = ["experimental"], optional = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-# An independent decoder for the round-trip tests.
+# Independent decoders for the round-trip tests.
+flate2 = { workspace = true }
 zstd = { workspace = true }
 
 [lints]
