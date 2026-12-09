@@ -385,7 +385,7 @@ jobs:
             cargo clippy $CHECK_PACKAGES --all-targets -- -D warnings
           fi
       - name: Install cargo nextest
-        uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # 2.90.17
         with:
           tool: nextest@0.9.96
       - name: Run tests
