@@ -1,12 +1,5 @@
 # Changelog
 
-## Unreleased
-
-### Added
-
-- Optional protobuf rules ingestion into the existing evaluator, with isolated
-  unsupported flags and preserved assignment and privacy metadata.
-
 
 
 ## [2.0.0](https://github.com/datadog/libdatadog/compare/libdd-ffe-v1.0.0..libdd-ffe-v2.0.0) - 2026-09-08

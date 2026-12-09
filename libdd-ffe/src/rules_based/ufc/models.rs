@@ -60,6 +60,16 @@ where
     Ok(value.as_bool().unwrap_or(false))
 }
 
+fn deserialize_lenient_reason<'de, D>(
+    deserializer: D,
+) -> Result<Option<super::AssignmentReason>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// `TryParse` allows the subfield to fail parsing without failing the parsing of the whole
 /// structure.
 ///
@@ -157,7 +167,12 @@ pub(crate) struct VariationWire {
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct AllocationWire {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// libdd-ffe extension preserving protobuf's exclusive time range end.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub end_at_exclusive: bool,
     pub key: Str,
     #[serde(default)]
@@ -795,7 +810,12 @@ where
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct SplitWire {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// libdd-ffe extension preserving the protobuf assignment reason.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub reason: Option<super::AssignmentReason>,
     pub shards: Vec<ShardWire>,
     pub variation_key: Str,
@@ -809,7 +829,12 @@ pub(crate) struct SplitWire {
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct ShardWire {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    /// libdd-ffe extension: protobuf salts already contain any separator.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
     pub salt_includes_separator: bool,
     pub salt: String,
     pub total_shards: NonZeroU32,
@@ -832,6 +857,50 @@ impl ShardRange {
 #[cfg(test)]
 mod tests {
     use super::{Feature, FeatureValue, TryParse, UniversalFlagConfigWire};
+
+    #[test]
+    fn protobuf_json_extensions_do_not_reject_previously_ignored_values() {
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("FUTURE_REASON"),
+            serde_json::json!(42),
+            serde_json::json!({"future":true}),
+        ] {
+            let allocation: super::AllocationWire = serde_json::from_value(serde_json::json!({
+                "key":"allocation", "endAtExclusive":value, "splits":[{
+                    "variationKey":"on", "reason":value, "shards":[{
+                        "salt":"salt", "saltIncludesSeparator":value, "totalShards":100,
+                        "ranges":[{"start":0,"end":100}]
+                    }]
+                }]
+            }))
+            .unwrap();
+            assert!(!allocation.end_at_exclusive);
+            assert!(allocation.splits[0].reason.is_none());
+            assert!(!allocation.splits[0].shards[0].salt_includes_separator);
+        }
+    }
+
+    #[test]
+    fn known_protobuf_json_extensions_round_trip() {
+        let value = serde_json::json!({
+            "key":"allocation", "endAtExclusive":true, "splits":[{
+                "variationKey":"on", "reason":"UNKNOWN", "shards":[{
+                    "salt":"salt", "saltIncludesSeparator":true, "totalShards":100,
+                    "ranges":[{"start":0,"end":100}]
+                }]
+            }]
+        });
+        let allocation: super::AllocationWire = serde_json::from_value(value).unwrap();
+        let roundtrip: super::AllocationWire =
+            serde_json::from_slice(&serde_json::to_vec(&allocation).unwrap()).unwrap();
+        assert!(roundtrip.end_at_exclusive);
+        assert_eq!(
+            roundtrip.splits[0].reason,
+            Some(super::super::AssignmentReason::Unknown)
+        );
+        assert!(roundtrip.splits[0].shards[0].salt_includes_separator);
+    }
 
     fn parse_features(features_json: &str) -> Vec<Feature> {
         let json = format!(

@@ -241,9 +241,11 @@ and bincode round-trip maximum-depth errors on a 64 KiB thread stack.
 The `dependent-flags` benchmark includes 127- and 255-edge success and terminal-failure
 chains. It reports latency plus allocation requests and total bytes requested per
 evaluation, excluding configuration compilation and benchmark bookkeeping.
-# Portable protobuf rules
 
-Enable the optional `protobuf` feature and pass decoded response bytes to
+## Portable protobuf rules
+
+Enable the optional `protobuf` feature and pass the encoded protobuf
+`FlagsConfiguration` message bytes to
 `UniversalFlagConfig::from_protobuf()`, then use
 `Configuration::from_server_response()` and the existing evaluation APIs.
 Decoding does not start a source, thread, writer, or network request. Language
@@ -251,7 +253,9 @@ SDKs own the versioned ConfigurationWire envelope and retrieval metadata.
 
 The ingestion adapter preserves variation types (including exact 64-bit integers
 and JSON null), explicit split reasons, serial IDs, exposure eligibility, split
-features, activation timestamps, and the full-evaluation-data privacy flag.
+features with valid values and destinations, activation timestamps, and the
+full-evaluation-data privacy flag. Missing, non-finite, or otherwise malformed
+split features are omitted. Unspecified or unknown split reasons produce `UNKNOWN`.
 Malformed protobuf and invalid top-level timestamps reject the response with
 structured, input-free errors. An invalid or unsupported flag remains a
 flag-scoped configuration error without discarding valid siblings.
@@ -259,14 +263,29 @@ flag-scoped configuration error without discarding valid siblings.
 This initial adapter covers the existing JSON evaluator's numeric, regex,
 membership, presence, version, and dependent-flag operations, bounded AND/OR
 expressions, time ranges, and targeting-key MD5 sharding. It rejects hashed
-comparisons, string-prefix/suffix comparisons, nested attribute paths, explicit
+comparisons, string-contains/prefix/suffix comparisons, nested attribute paths, explicit
 targeting-key conditions, the JSON evaluator's reserved `id` attribute, and
 attribute-based sharding. These are not silently omitted or treated as a
 non-match. This is not full browser evaluator parity.
 
-Condition expansion is bounded to 64 levels, 4096 visits, and 128 disjunctive
-rules; exceeding a bound invalidates that flag. Unknown feature levels and
-unknown condition/partition variants also invalidate only their flag.
+Condition expansion is bounded to 64 levels, 4096 visits per flag, 128 disjunctive
+rules per expression, and 4096 retained conditions per flag. Expansion uses
+condition references rather than copying leaf values, and consecutive splits
+with the same time window share their targeting rules. Exceeding a flag limit
+invalidates that flag. A response-wide accounting budget also bounds condition
+visits and copied data, including referenced strings and repeated membership values. Its allowance
+is 64 times the input size, with a 1 MiB minimum and 64 MiB maximum; charges include
+JSON escaping and object overhead. Exhausting this budget rejects the entire
+response with `ProtobufConfigurationError::ResourceLimit`, independent of flag
+iteration order. These are ingestion safety limits, not evaluation limits.
+Unknown feature levels and unknown condition/partition variants also invalidate
+only their flag.
+
+`get_flags_configuration()`/`to_json()` output from protobuf ingestion contains
+libdd-ffe JSON extensions for sharding, time bounds, and reasons. Use a reader
+that supports those extensions; older JSON readers can silently change evaluation
+or metadata. This output is not a transport format for older readers. Language
+SDKs should keep the original protobuf in the portable ConfigurationWire envelope.
 
 The schema is copied from `packages/core/proto/ufc.proto` in
 [openfeature-js-client](https://github.com/DataDog/openfeature-js-client).

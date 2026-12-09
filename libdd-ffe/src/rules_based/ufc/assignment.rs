@@ -21,6 +21,8 @@ pub enum AssignmentReason {
     Default,
     /// Assignment was made as a static/default value.
     Static,
+    /// The response did not specify a recognized assignment reason.
+    Unknown,
 }
 
 /// Result of assignment evaluation.
