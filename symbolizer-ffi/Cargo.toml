@@ -18,3 +18,5 @@ bench = false
 [target.'cfg(not(target_os = "windows"))'.dependencies]
 # Should be kept in sync with the libdatadog crashtracker crate (also using blasesym)
 blazesym-c = { workspace = true, features = ["dwarf"] }
+
+[lints]
