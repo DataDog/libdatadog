@@ -58,6 +58,7 @@ default = ["https"]
 stats-obfuscation = []
 # Enable zstd compression for the agentless intake stats sender.
 compression = ["libdd-trace-utils/compression"]
+host-compression = ["libdd-trace-utils/host-compression"]
 telemetry = ["libdd-telemetry"]
 dogstatsd = ["libdd-dogstatsd-client"]
 https = ["libdd-capabilities-impl/https", "libdd-shared-runtime/https", "libdd-telemetry?/https"]
