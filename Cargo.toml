@@ -27,6 +27,8 @@ members = [
   "libdd-otel-thread-ctx-ffi",
   "libdd-profiling",
   "libdd-profiling-ffi",
+  "libdd-profiling-ng",
+  "libdd-profiling-ffi-ng",
   "libdd-profiling-protobuf",
   "datadog-profiling-replayer",
   "libdd-remote-config",
@@ -42,8 +44,8 @@ members = [
   "libdd-capabilities",
   "libdd-capabilities-impl",
   "libdd-regex",
-  "libdd-common",
-  "libdd-common-ffi",
+  "libdd-types",
+  "libdd-types-ffi",
   "libdd-env",
   "libdd-host-identity",
   "libdd-process-utils",
@@ -74,14 +76,6 @@ members = [
   "libdd-trace-semantics",
   "libdd-networking",
   "libdd-weak-waker",
-]
-
-# The next-generation profiling crates (version 3) are excluded from the
-# workspace and live beside their current-major namesakes so git dependencies
-# can pick either major version.
-exclude = [
-  "libdd-profiling-ng",
-  "libdd-profiling-ffi-ng",
 ]
 
 # https://doc.rust-lang.org/cargo/reference/resolver.html
@@ -126,7 +120,7 @@ ignored = [
 [workspace.package]
 rust-version = "1.91.1"
 edition = "2024"
-version = "51.0.0"
+version = "52.0.0"
 license = "Apache-2.0"
 authors = ["Datadog Inc. <info@datadoghq.com>"]
 

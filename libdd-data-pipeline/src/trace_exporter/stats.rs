@@ -10,14 +10,13 @@
 pub use libdd_trace_stats::span_concentrator::CardinalityLimitConfig;
 use libdd_trace_utils::span::span_pool::PooledChunks;
 use libdd_trace_utils::span::trace_utils::compute_top_level_span;
+use std::borrow::Cow;
 
 use super::TracerMetadata;
 use super::add_path;
 use crate::agent_info::schema::AgentInfo;
 use arc_swap::ArcSwap;
 use libdd_capabilities::{HttpClientCapability, MaybeSend, SleepCapability};
-use libdd_common::Endpoint;
-use libdd_common::MutexExt;
 use libdd_shared_runtime::{SharedRuntime, WorkerHandle};
 #[cfg(feature = "stats-obfuscation")]
 use libdd_trace_obfuscation::obfuscation_config::SqlConfig;
@@ -31,6 +30,8 @@ use libdd_trace_stats::stats_exporter::{
     FlushableStatsExport, SharedStatsExporter, StatsExporter, StatsMetadata,
 };
 use libdd_trace_utils::trace_filter::TraceFilterer;
+use libdd_types::Endpoint;
+use libdd_types::MutexExt;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -184,14 +185,17 @@ fn create_and_start_stats_worker<
     client_side_stats: &StatsComputationConfig,
 ) -> anyhow::Result<()> {
     let bucket_size = stats_concentrator.lock_or_panic().get_bucket_size();
+    let mut stats_endpoint = Endpoint::from_url(add_path(ctx.endpoint.url(), STATS_ENDPOINT));
+    stats_endpoint.set_test_token(
+        ctx.endpoint
+            .test_token()
+            .map(|token| Cow::Owned(token.to_string())),
+    );
     let stats_exporter = StatsExporter::<C>::new(
         bucket_size,
         stats_concentrator.clone(),
         StatsMetadata::from(ctx.metadata.clone()),
-        Endpoint {
-            test_token: ctx.endpoint.test_token.clone(),
-            ..Endpoint::from_url(add_path(&ctx.endpoint.url, STATS_ENDPOINT))
-        },
+        stats_endpoint,
         capabilities.clone(),
         #[cfg(feature = "stats-obfuscation")]
         SUPPORTED_OBFUSCATION_VERSION_STR,
@@ -542,12 +546,14 @@ mod tests {
             }
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn supported_when_all_requirements_met() {
             let info = make_agent_info(Some(true), Some(vec!["/v0.4/traces", STATS_ENDPOINT]));
             assert!(is_stats_computation_supported(&info));
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn unsupported_when_client_drop_p0s_missing_or_false() {
             let info = make_agent_info(None, Some(vec![STATS_ENDPOINT]));
@@ -557,6 +563,7 @@ mod tests {
             assert!(!is_stats_computation_supported(&info));
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn unsupported_when_stats_endpoint_absent() {
             let info = make_agent_info(Some(true), Some(vec!["/v0.4/traces"]));
@@ -616,6 +623,7 @@ mod tests {
                 .sum()
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_aggregates_eligible_spans_across_chunks() {
             let stats_concentrator = new_concentrator();
@@ -635,6 +643,7 @@ mod tests {
             assert_eq!(total_hits(&stats_concentrator), 2);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_skips_ineligible_spans() {
             let stats_concentrator = new_concentrator();
@@ -653,6 +662,7 @@ mod tests {
             assert_eq!(total_hits(&stats_concentrator), 0);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_falls_back_to_chunk_attributes_for_eligibility() {
             // The span itself is not top-level/measured and has a dedicated span_kind of
@@ -677,6 +687,7 @@ mod tests {
             assert_eq!(total_hits(&stats_concentrator), 1);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_falls_back_to_chunk_attributes_for_aggregation() {
             // The span is eligible via `_top_level` and has no own "http.method" attribute; the
@@ -705,6 +716,7 @@ mod tests {
             assert_eq!(http_methods, vec!["POST"]);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_reads_synthetics_from_chunk_origin() {
             let stats_concentrator = new_concentrator();
@@ -729,6 +741,7 @@ mod tests {
             assert_eq!(synthetics, vec![true]);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_uses_dedicated_span_kind_for_eligibility() {
             // The span itself is not top-level/measured and has no "span.kind" attribute; it's
@@ -749,6 +762,7 @@ mod tests {
             assert_eq!(total_hits(&stats_concentrator), 1);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn process_traces_for_stats_v1_is_noop_when_disabled() {
             let client_side_stats = ArcSwap::new(Arc::new(StatsComputationStatus::Disabled));

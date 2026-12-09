@@ -35,7 +35,7 @@ The existing `ddog_ffe_get_assignment_with_options` interface and boolean layout
 Enable `cdn,https` to fetch managed or custom CDN configuration on an existing
 Tokio runtime using ring. For FIPS builds, disable default features and select
 `cdn,fips` instead; initialize the FIPS crypto provider before constructing the
-fetcher, as required by `libdd-common`. `cdn` itself does not select a TLS
+fetcher, as required by `libdd-networking`. `cdn` itself does not select a TLS
 provider and enables the shared connector's `HTTP_PROXY`, `HTTPS_PROXY`, and
 `NO_PROXY` support. Implement `ConfigurationSink` to publish accepted
 configuration; return `ApplyError` if publication fails so the ETag stays at the
@@ -127,7 +127,7 @@ Connections with identical registrations share one poller. Closing the last
 connection cancels polling and releases its credentials and publisher; existing
 readers retain their parsed last-good configuration under the normal RC rules.
 
-`CdnEndpoint` wraps `libdd_common::Endpoint` while retaining CDN validation,
+`CdnEndpoint` wraps `libdd_types::Endpoint` while retaining CDN validation,
 credential isolation and redacted diagnostics. URL credentials remain
 case-sensitive in subscription identity. The endpoint IPC representation is
 unchanged; `CdnConfig::request_timeout` remains the request deadline. Request

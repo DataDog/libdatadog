@@ -16,7 +16,7 @@ includes = ["common.h"]
 
 [parse]
 parse_deps = true
-include = ["libdd-common-ffi", "libdd-shared-runtime"]
+include = ["libdd-types-ffi", "libdd-shared-runtime"]
 
 [export]
 prefix = "ddog_"
