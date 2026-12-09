@@ -45,6 +45,7 @@ use crate::span::trace_utils::{
 };
 use crate::span::v1::{AttributeValue, Span, SpanEvent, SpanKind, SpanLink};
 use crate::span::vec_map::{DedupedVecMap, VecMap};
+use crate::v1_downgrade_attrs::{dedup_first_wins, flatten_attr_into};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use libdd_types::ResultInfallibleExt;
@@ -54,8 +55,6 @@ use rmp::encode::{
 };
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::borrow::{Borrow, Cow};
-use std::collections::HashSet;
-use std::fmt::Write as _;
 
 /// Payload attributes that v0.4 carries on the first span of each trace only, as tracers wrote
 /// them before V1 (process tags, the OTLP export marker), rather than on every span.
@@ -178,7 +177,9 @@ fn encode_meta_struct_value<'a, T: TraceData>(
                     key_buf.push('.');
                     key_buf.push_str(member.borrow());
 
-                    flatten_attr_into(key_buf, v, meta_out, metrics_out);
+                    flatten_attr_into(key_buf, v, meta_out, metrics_out, &mut |k, bytes, meta| {
+                        meta.push((k, Cow::Owned(BASE64_STANDARD.encode(bytes))));
+                    });
                 } else {
                     rest.push((member, v));
                 }
@@ -283,81 +284,6 @@ struct BucketCounts {
     meta: u32,
     metrics: u32,
     meta_struct: u32,
-}
-
-/// Drops entries whose key was already seen, keeping the first occurrence. Two distinct
-/// attributes can flatten to the same dotted key (e.g. a literal `"a.0"` attribute alongside a
-/// `List` attribute named `"a"`, whose first element also flattens to `"a.0"`); msgpack doesn't
-/// forbid duplicate map keys, but doesn't define decoder precedence for them either, so we
-/// enforce "each key written at most once" ourselves rather than leaving it to chance.
-fn dedup_first_wins<K: AsRef<str>, V>(mut leaves: Vec<(K, V)>) -> Vec<(K, V)> {
-    // Same two-pass technique as `VecMap::dedup`: collect a keep/drop bitmap using borrowed
-    // `&str`s (no per-key clone), then `retain` in place (no full re-collect into a new `Vec`).
-    let keep: Vec<bool> = {
-        let mut seen: HashSet<&str> = HashSet::with_capacity(leaves.len());
-        leaves
-            .iter()
-            .map(|(k, _)| seen.insert(k.as_ref()))
-            .collect()
-    };
-    let mut keep = keep.into_iter();
-    leaves.retain(|_| keep.next().unwrap_or(false));
-    leaves
-}
-
-/// Recursively flattens a `List`/`KeyValue` attribute into dotted-key leaf entries for the v0.4
-/// `meta` (string-valued) and `metrics` (numeric) maps — matching how intake/the UI expect nested
-/// V1 attributes to be exploded: list elements become `key.0`, `key.1`, ... and `KeyValue`
-/// members become `key.<member>` (recursively, for nested `KeyValue`/`List` values). Scalars
-/// (`String`/`Bool`/`Int`/`Float`) are leaves in their own right and produce a single entry under
-/// `key`. Nested `Bytes` leaves are base64-encoded into `meta`, as the intake flattens them;
-/// callers route top-level `Bytes` to `meta_struct` instead.
-fn flatten_attr_into<'a, T: TraceData>(
-    key: &mut String,
-    v: &'a AttributeValue<T>,
-    meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
-    metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
-) {
-    match v {
-        AttributeValue::String(s) => {
-            meta_out.push((Cow::Owned(key.clone()), Cow::Borrowed(s.borrow())));
-        }
-        AttributeValue::Bool(b) => {
-            meta_out.push((
-                Cow::Owned(key.clone()),
-                Cow::Borrowed(if *b { "true" } else { "false" }),
-            ));
-        }
-        AttributeValue::Int(i) => metrics_out.push((Cow::Owned(key.clone()), *i as f64)),
-        AttributeValue::Float(f) => metrics_out.push((Cow::Owned(key.clone()), *f)),
-        AttributeValue::Bytes(b) => {
-            meta_out.push((
-                Cow::Owned(key.clone()),
-                Cow::Owned(BASE64_STANDARD.encode(b.borrow())),
-            ));
-        }
-        AttributeValue::Array(items) => {
-            // Reuse `key`'s buffer across siblings instead of allocating a new `String` per
-            // recursion level: append the suffix, recurse, then truncate back before the next
-            // sibling. Only leaves actually need an owned `String` (via `.clone()` above).
-            let base_len = key.len();
-            for (i, item) in items.iter().enumerate() {
-                key.push('.');
-                let _ = write!(key, "{i}");
-                flatten_attr_into(key, item, meta_out, metrics_out);
-                key.truncate(base_len);
-            }
-        }
-        AttributeValue::KeyValueList(map) => {
-            let base_len = key.len();
-            for (k, v) in map.defensive_dedup().iter() {
-                key.push('.');
-                key.push_str(k.borrow());
-                flatten_attr_into(key, v, meta_out, metrics_out);
-                key.truncate(base_len);
-            }
-        }
-    }
 }
 
 /// Encodes a [`v1::Span`](crate::span::v1::Span) into the v0.4 msgpack wire format
@@ -512,15 +438,23 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
                 had_nested = true;
                 key_buf.clear();
                 key_buf.push_str(key);
-                flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
+                flatten_attr_into(
+                    &mut key_buf,
+                    v,
+                    &mut meta_leaves,
+                    &mut metrics_leaves,
+                    &mut |k, bytes, meta| {
+                        meta.push((k, Cow::Owned(BASE64_STANDARD.encode(bytes))));
+                    },
+                );
             }
         }
     }
     // Two distinct attributes can only collide on a dotted key if at least one composite was
     // flattened (otherwise `merged_attrs` already guarantees unique keys).
     if had_nested {
-        meta_leaves = dedup_first_wins(meta_leaves);
-        metrics_leaves = dedup_first_wins(metrics_leaves);
+        dedup_first_wins(&mut meta_leaves);
+        dedup_first_wins(&mut metrics_leaves);
     }
 
     // First pass: count bucket sizes so each msgpack map header carries the exact length.
@@ -786,7 +720,7 @@ fn event_attrs<T: TraceData>(event: &SpanEvent<T>) -> Vec<(Cow<'_, str>, &Attrib
         }
     }
     if flattened {
-        attrs = dedup_first_wins(attrs);
+        dedup_first_wins(&mut attrs);
     }
     attrs
 }
@@ -808,9 +742,10 @@ fn flatten_event_attr<'a, T: TraceData>(
             }
         }
         AttributeValue::Array(items) if !is_native_event_attr(v) => {
+            let mut itoa_buf = itoa::Buffer::new();
             for (i, item) in items.iter().enumerate() {
                 key.push('.');
-                let _ = write!(key, "{i}");
+                key.push_str(itoa_buf.format(i));
                 flatten_event_attr(key, item, out);
                 key.truncate(base_len);
             }
