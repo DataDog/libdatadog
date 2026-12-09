@@ -17,13 +17,13 @@ bench = false
 
 [features]
 default = []
-# `collections::alloc::Global`, the allocator backed by the `alloc` crate, and
-# the profile, which stores samples in allocated memory. The intern tables and
+# The profile, which stores samples in allocated memory. The intern table and
 # the collections that live in caller-provided memory don't need it.
 alloc = []
-# The pprof encoder, for the Datadog intake, and the HTTP request that
-# carries it.
+# Encoders: pprof for the Datadog intake, and the OpenTelemetry profiles
+# signal (OTLP). Each also builds the HTTP request that carries it.
 pprof = ["alloc"]
+otel = ["alloc"]
 # Compressors for request bodies.
 gzip = ["alloc", "dep:compcol"]
 zstd = ["alloc", "dep:zstd-sys"]
@@ -42,7 +42,7 @@ zstd-sys = { workspace = true, features = ["experimental"], optional = true }
 libc = { workspace = true }
 
 [dev-dependencies]
-# Independent decoders for the round-trip tests.
+# Independent decoders for the encoders' round-trip tests.
 flate2 = { workspace = true }
 prost = { workspace = true, features = ["derive", "std"] }
 serde_json = { workspace = true, features = ["std"] }

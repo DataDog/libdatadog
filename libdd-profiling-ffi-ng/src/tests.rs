@@ -1279,7 +1279,7 @@ fn a_profile_owns_its_five_tables_of_any_kind() {
 
 /// A profile through the C API, with one sample in a span, for the request
 /// builders.
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 fn profile_with_a_sample() -> *mut ddog_prof_Profile {
     let mut h = Handles {
         strings: make(Kind::Threaded),
@@ -1357,13 +1357,13 @@ fn profile_with_a_sample() -> *mut ddog_prof_Profile {
     profile
 }
 
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 fn text(s: crate::request::ddog_prof_Str) -> &'static str {
     // SAFETY: the request outlives each use in these tests.
     core::str::from_utf8(unsafe { core::slice::from_raw_parts(s.ptr, s.len) }).unwrap()
 }
 
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 fn s(text: &'static str) -> crate::request::ddog_prof_Str {
     crate::request::ddog_prof_Str {
         ptr: text.as_ptr(),
@@ -1371,7 +1371,7 @@ fn s(text: &'static str) -> crate::request::ddog_prof_Str {
     }
 }
 
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 fn empty_resource() -> crate::request::ddog_prof_Resource {
     let e = s("");
     crate::request::ddog_prof_Resource {
@@ -1383,8 +1383,10 @@ fn empty_resource() -> crate::request::ddog_prof_Resource {
         language: e,
         runtime_name: e,
         runtime_version: e,
+        runtime_description: e,
         profiler_version: e,
         container_id: e,
+        cgroup_inode: 0,
         process_id: 0,
         tags: null(),
         tags_len: 0,
@@ -1392,7 +1394,7 @@ fn empty_resource() -> crate::request::ddog_prof_Resource {
 }
 
 /// The request's headers, method, path and body, read through the C API.
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 fn read_request(
     request: *const crate::request::ddog_prof_Request,
 ) -> (
@@ -1561,6 +1563,88 @@ fn a_profile_becomes_a_datadog_request() {
         ddog_prof_Request_drop(file);
         ddog_prof_Profile_drop(profile);
     }
+}
+
+#[cfg(feature = "otel")]
+#[test]
+fn a_profile_becomes_an_otlp_request() {
+    use crate::request::*;
+    let profile = profile_with_a_sample();
+    let resource = empty_resource();
+    let scope = ddog_prof_Scope {
+        name: s("profiler"),
+        version: s("1.0"),
+        attributes: null(),
+        attributes_len: 0,
+    };
+    let specs = [ddog_prof_OtlpProfile {
+        source: 0,
+        sample_type: DDOG_PROF_OTLP_CPU_TIME,
+        period: null(),
+    }];
+    let mut request = null_mut();
+    // SAFETY: live handles and valid arguments.
+    unsafe {
+        assert_eq!(
+            ddog_prof_Profile_otlp_request(
+                profile,
+                2_000,
+                &raw const resource,
+                &raw const scope,
+                specs.as_ptr(),
+                specs.len(),
+                null(),
+                &raw mut request
+            ),
+            Status::Ok
+        );
+    }
+    let (headers, method, path, body) = read_request(request);
+    assert_eq!((method, path), ("POST", "/v1development/profiles"));
+    assert!(headers.contains(&("Content-Type", "application/x-protobuf")));
+    assert!(body.windows(4).any(|w| w == b"main"));
+    // SAFETY: a live request, dropped once.
+    unsafe { ddog_prof_Request_drop(request) };
+
+    // An unknown sample type, no profiles, or a compressor not built in.
+    let unknown = [ddog_prof_OtlpProfile {
+        sample_type: 77,
+        ..specs[0]
+    }];
+    let zstd = ddog_prof_EncodeOptions {
+        max_bytes: 0,
+        compression: DDOG_PROF_COMPRESSION_ZSTD,
+    };
+    let zstd_status = if cfg!(feature = "zstd") {
+        Status::Ok
+    } else {
+        Status::Unsupported
+    };
+    for (specs, len, encode, want) in [
+        (unknown.as_ptr(), 1, null(), Status::InvalidInput),
+        (specs.as_ptr(), 0, null(), Status::InvalidInput),
+        (specs.as_ptr(), 1, &raw const zstd, zstd_status),
+    ] {
+        let mut out = null_mut();
+        // SAFETY: the bad arguments are what is being tested.
+        let status = unsafe {
+            ddog_prof_Profile_otlp_request(
+                profile,
+                2_000,
+                &raw const resource,
+                &raw const scope,
+                specs,
+                len,
+                encode,
+                &raw mut out,
+            )
+        };
+        assert_eq!(status, want);
+        // SAFETY: null or a live request, dropped once.
+        unsafe { ddog_prof_Request_drop(out) };
+    }
+    // SAFETY: a live profile, dropped once.
+    unsafe { ddog_prof_Profile_drop(profile) };
 }
 
 /// The C fork hooks take a threaded table's thread lock: interning a new
