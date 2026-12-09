@@ -249,7 +249,7 @@ impl<'a, T: TraceData> ChunkContext<'a, T> {
 }
 
 /// The non-empty string `key` chunk attribute, else `payload_value`.
-fn chunk_or_payload_value<'a, T: TraceData>(
+pub(crate) fn chunk_or_payload_value<'a, T: TraceData>(
     attributes: &'a VecMap<T::Text, AttributeValue<T>>,
     key: &str,
     payload_value: &'a T::Text,

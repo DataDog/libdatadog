@@ -13,10 +13,13 @@
 //! `meta_struct` is never emitted for v0.4 — see [`super::span::LogSpan`]'s doc comment).
 //!
 //! Like the msgpack downgrade encoder, payload-level `env`/`app_version`/`attributes` are
-//! propagated into every span as the lowest-precedence fallback (span > chunk > payload) —
-//! see [`crate::msgpack_encoder::v04::span_v1`]'s mapping table for the msgpack-side sibling
-//! of this convention.
+//! propagated into every span as the lowest-precedence fallback (span > chunk > payload); a
+//! non-empty string chunk `env`/`version` attribute overrides the payload value for those two
+//! fields — see [`crate::msgpack_encoder::v04::span_v1`]'s mapping table for the msgpack-side
+//! sibling of this convention.
 
+use crate::msgpack_encoder::v04::chunk_or_payload_value;
+use crate::span::trace_utils::{ENV_KEY, VERSION_KEY};
 use crate::span::v1::{AttributeValue, Span, SpanEvent, SpanKind, SpanLink, TraceChunk};
 use crate::span::vec_map::{DedupedVecMap, VecMap};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
@@ -45,16 +48,19 @@ const PROMOTED_ATTR_KEYS: &[&str] = &[
 
 /// Chunk-level context propagated into every span when downgrading to the JSON log shape.
 /// Built once per chunk and passed by reference to [`LogSpanV1`]. Also carries
-/// payload-level fields (`payload_env`, `payload_app_version`, `payload_attrs_dd`), which
-/// apply as a fallback when the span/chunk don't set the equivalent field — mirrors
+/// payload-level fields (`payload_attrs_dd`, and `env` / `app_version` in `fallback_env` /
+/// `fallback_version`), which apply as a fallback when the span/chunk don't set the equivalent
+/// field — mirrors
 /// `crate::msgpack_encoder::v04::span_v1::ChunkContext`.
 pub(super) struct ChunkContextV1<'a, T: TraceData> {
     pub trace_id: &'a [u8; 16],
     pub priority: Option<i32>,
     pub origin: &'a T::Text,
     pub sampling_mechanism: Option<u32>,
-    pub payload_env: &'a T::Text,
-    pub payload_app_version: &'a T::Text,
+    /// The chunk's `env` / `version` attribute if it's a non-empty string, else the payload's
+    /// `env` / `app_version`.
+    pub fallback_env: &'a str,
+    pub fallback_version: &'a str,
     pub attrs_dd: DedupedVecMap<'a, T::Text, AttributeValue<T>>,
     pub payload_attrs_dd: DedupedVecMap<'a, T::Text, AttributeValue<T>>,
 }
@@ -72,8 +78,12 @@ impl<'a, T: TraceData> ChunkContextV1<'a, T> {
             priority: chunk.priority,
             origin: &chunk.origin,
             sampling_mechanism: chunk.sampling_mechanism,
-            payload_env,
-            payload_app_version,
+            fallback_env: chunk_or_payload_value(&chunk.attributes, ENV_KEY, payload_env),
+            fallback_version: chunk_or_payload_value(
+                &chunk.attributes,
+                VERSION_KEY,
+                payload_app_version,
+            ),
             attrs_dd: chunk.attributes.defensive_dedup(),
             payload_attrs_dd: payload_attributes.defensive_dedup(),
         }
@@ -506,18 +516,18 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
         let metrics_leaves = dedup_first_wins(metrics_leaves);
 
         let kind_meta = span_kind_to_meta(span.span_kind);
-        // `env`/`version` fall back to the payload-level value when the span doesn't set
-        // its own — same convention as
+        // `env`/`version` fall back to the chunk attribute, then the payload-level value, when
+        // the span doesn't set its own — same convention as
         // `crate::msgpack_encoder::v04::span_v1::encode_span`.
         let env: &str = if !span.env.borrow().is_empty() {
             span.env.borrow()
         } else {
-            chunk.payload_env.borrow()
+            chunk.fallback_env
         };
         let version: &str = if !span.version.borrow().is_empty() {
             span.version.borrow()
         } else {
-            chunk.payload_app_version.borrow()
+            chunk.fallback_version
         };
         let component: &str = span.component.borrow();
         let origin: &str = chunk.origin.borrow();
@@ -815,6 +825,62 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         let v: Value = serde_json::from_str(text.lines().next().unwrap()).expect("valid json");
         assert_eq!(v["traces"][0][0]["meta"]["env"], "staging");
+    }
+
+    #[test]
+    fn chunk_env_and_version_attributes_take_precedence_over_payload() {
+        let chunk = |env: AttributeValueBytes, spans| {
+            let mut attributes: VecMap<BytesString, AttributeValueBytes> = VecMap::new();
+            attributes.insert(bs("env"), env);
+            attributes.insert(bs("version"), AttributeValue::String(bs("2.0.0")));
+            TraceChunkBytes {
+                trace_id: [0u8; 16],
+                attributes,
+                spans,
+                ..Default::default()
+            }
+        };
+        let payload = TracerPayloadBytes {
+            env: bs("prod"),
+            app_version: bs("1.0.0"),
+            chunks: vec![
+                // A span's own env still wins over the chunk's.
+                chunk(
+                    AttributeValue::String(bs("staging")),
+                    vec![
+                        minimal_span(),
+                        SpanBytes {
+                            span_id: 2,
+                            env: bs("dev"),
+                            ..minimal_span()
+                        },
+                    ],
+                ),
+                // Empty and non-string chunk values are ignored, as the agent does.
+                chunk(AttributeValue::String(bs("")), vec![minimal_span()]),
+                chunk(AttributeValue::Int(1), vec![minimal_span()]),
+                minimal_chunk([0u8; 16], minimal_span()),
+            ],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        encode_traces_v1(&payload, &mut out, MAX).expect("encode ok");
+        let text = String::from_utf8(out).expect("utf8");
+        let v: Value = serde_json::from_str(text.lines().next().unwrap()).expect("valid json");
+        // All spans land on the same line, in chunk order.
+        let env_and_version = |span: usize| {
+            let meta = v["traces"][0][span]["meta"].as_object().unwrap();
+            (
+                meta["env"].as_str().unwrap().to_owned(),
+                meta["version"].as_str().unwrap().to_owned(),
+            )
+        };
+        let expected = |env: &str, version: &str| (env.to_owned(), version.to_owned());
+        assert_eq!(env_and_version(0), expected("staging", "2.0.0"));
+        assert_eq!(env_and_version(1), expected("dev", "2.0.0"));
+        assert_eq!(env_and_version(2), expected("prod", "2.0.0"));
+        assert_eq!(env_and_version(3), expected("prod", "2.0.0"));
+        assert_eq!(env_and_version(4), expected("prod", "1.0.0"));
     }
 
     #[test]
