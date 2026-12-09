@@ -22,7 +22,7 @@ jobs:
       crates_count: ${{ steps.changed-crates.outputs.crates_count }}
       base_ref: ${{ steps.changed-crates.outputs.base_ref }}
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
       with:
         fetch-depth: 0  # Need full history for git diff
     - id: changed-crates
@@ -36,7 +36,7 @@ jobs:
       !contains(github.event.pull_request.labels.*.name, 'skip-metadata-check')
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
       with:
         fetch-depth: 0  # Need full history for git diff
     - name: Check Cargo.toml version is not changed in the PR
@@ -105,7 +105,7 @@ jobs:
       id-token: write
       contents: read
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
     - name: Read stable version from ci-toolchain.toml
       id: stable-version
       run: echo "version=$(grep -Po '^stable = "\K[^"]+' ci-toolchain.toml)" >> $GITHUB_OUTPUT
@@ -176,7 +176,7 @@ jobs:
         exit 1
 
     - name: Find existing comment
-      uses: peter-evans/find-comment@3eae4d37986fb5a8592848f6a574fdf654e61f9e # v3.1.0
+      uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad # v4.0.0
       id: find-comment
       with:
         issue-number: ${{ github.event.pull_request.number }}
@@ -184,7 +184,7 @@ jobs:
         body-includes: '## 📚 Documentation Check Results'
         
     - name: Create or update PR comment
-      uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 # v4.0.0
+      uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
       with:
         comment-id: ${{ steps.find-comment.outputs.comment-id }}
         issue-number: ${{ github.event.pull_request.number }}
@@ -199,14 +199,14 @@ jobs:
       pull-requests: write
     steps:
     - name: Find existing comment
-      uses: peter-evans/find-comment@3eae4d37986fb5a8592848f6a574fdf654e61f9e # v3.1.0
+      uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad # v4.0.0
       id: find-comment
       with:
         issue-number: ${{ github.event.pull_request.number }}
         comment-author: 'github-actions[bot]'
         body-includes: '## 📚 Documentation Check Results'
     - name: Delete existing docs comment
-      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       if: steps.find-comment.outputs.comment-id != ''
       with:
         script: |
@@ -223,7 +223,7 @@ jobs:
       !contains(github.event.pull_request.labels.*.name, 'skip-changelog-check')
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
       with:
         fetch-depth: 0  # Need full history for git diff
     - name: Check for CHANGELOG.md changes in publishable crates
@@ -281,7 +281,7 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-    - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
     - name: Read stable version from ci-toolchain.toml
       id: stable-version
       run: echo "version=$(grep -Po '^stable = "\K[^"]+' ci-toolchain.toml)" >> $GITHUB_OUTPUT
@@ -289,7 +289,7 @@ jobs:
     - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c #stable
       with:
         toolchain: ${{ steps.stable-version.outputs.version }}
-    - uses: taiki-e/cache-cargo-install-action@7447f04c51f2ba27ca35e7f1e28fab848c5b3ba7 # 2.3.1
+    - uses: taiki-e/cache-cargo-install-action@9ee83daaa7b96a6fab930949ecf1122bba04a389 # 3.0.8
       with:
         tool: cargo-deny
       env:
@@ -359,7 +359,7 @@ jobs:
         echo "total_errors=$TOTAL_ERRORS" >> "$GITHUB_OUTPUT"
         
     - name: Find existing comment
-      uses: peter-evans/find-comment@3eae4d37986fb5a8592848f6a574fdf654e61f9e # v3.1.0
+      uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad # v4.0.0
       id: find-comment
       with:
         issue-number: ${{ github.event.pull_request.number }}
@@ -367,7 +367,7 @@ jobs:
         body-includes: '## 🔒 Cargo Deny Results'
         
     - name: Create or update PR comment
-      uses: peter-evans/create-or-update-comment@71345be0265236311c031f5c7866368bd1eff043 # v4.0.0
+      uses: peter-evans/create-or-update-comment@e8674b075228eee787fea43ef493e45ece1004c9 # v5.0.0
       with:
         comment-id: ${{ steps.find-comment.outputs.comment-id }}
         issue-number: ${{ github.event.pull_request.number }}
@@ -388,14 +388,14 @@ jobs:
       pull-requests: write
     steps:
     - name: Find existing comment
-      uses: peter-evans/find-comment@3eae4d37986fb5a8592848f6a574fdf654e61f9e # v3.1.0
+      uses: peter-evans/find-comment@b30e6a3c0ed37e7c023ccd3f1db5c6c0b0c23aad # v4.0.0
       id: find-comment
       with:
         issue-number: ${{ github.event.pull_request.number }}
         comment-author: 'github-actions[bot]'
         body-includes: '## 🔒 Cargo Deny Results'
     - name: Delete existing dependency check comment
-      uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8.0.0
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
       if: steps.find-comment.outputs.comment-id != ''
       with:
         script: |

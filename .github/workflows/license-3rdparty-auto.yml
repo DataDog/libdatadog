@@ -29,7 +29,7 @@ jobs:
       changed: ${{ steps.patch.outputs.changed }}
     steps:
       - name: Checkout pull request sources
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
         with:
           # Pin to the head SHA rather than the branch: the commit job pushes on top of
           # this exact revision.
@@ -40,7 +40,7 @@ jobs:
       # Keep version in sync with: scripts/update_license_3rdparty.sh (TOOL_VERSION),
       # scripts/Dockerfile.license (ARG TOOL_VERSION) and .github/workflows/lint.yml.
       - name: Restore dd-rust-license-tool cache
-        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # 4.2.2
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # 6.1.0
         with:
           path: |
             ~/.cargo/registry/
@@ -71,7 +71,7 @@ jobs:
           fi
       - name: Upload license patch
         if: steps.patch.outputs.changed == 'true'
-        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # 4.6.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # 7.0.2
         with:
           name: license-3rdparty-patch
           path: license.patch
@@ -86,12 +86,12 @@ jobs:
       contents: read
     steps:
       - name: Checkout the pull request revision
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # 7.0.1
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           persist-credentials: false
       - name: Download license patch
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # 4.3.0
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # 8.0.2
         with:
           name: license-3rdparty-patch
           path: ${{ runner.temp }}/license-3rdparty-patch
@@ -108,7 +108,7 @@ jobs:
             exit 1
           fi
       - name: Get GitHub App token
-        uses: DataDog/dd-octo-sts-action@acaa02eee7e3bb0839e4272dacb37b8f3b58ba80 # v1.0.3
+        uses: DataDog/dd-octo-sts-action@c85802a58e202b7e764b5441e4378c76043c8108 # v1.0.5
         id: octo-sts
         with:
           scope: DataDog/libdatadog
