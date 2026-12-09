@@ -29,3 +29,9 @@ pub const RL_EFFECTIVE_RATE: &str = "_dd.limit_psr";
 
 /// Knuth Sampling Rate propagated tag key.
 pub const SAMPLING_KNUTH_RATE_TAG_KEY: &str = "_dd.p.ksr";
+
+pub const SPAN_SAMPLING_MECHANISM_TAG_KEY: &str = "_dd.span_sampling.mechanism";
+
+pub const SPAN_SAMPLING_RULE_RATE_TAG_KEY: &str = "_dd.span_sampling.rule_rate";
+
+pub const SPAN_SAMPLING_MAX_PER_SECOND_TAG_KEY: &str = "_dd.span_sampling.max_per_second";

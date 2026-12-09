@@ -1,0 +1,498 @@
+// Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+//! Single span sampling, configured with `DD_SPAN_SAMPLING_RULES`: keeps some spans of a trace
+//! whose sampling decision is to drop it.
+
+use crate::dd_constants::{
+    SPAN_SAMPLING_MAX_PER_SECOND_TAG_KEY, SPAN_SAMPLING_MECHANISM_TAG_KEY,
+    SPAN_SAMPLING_RULE_RATE_TAG_KEY,
+};
+use crate::dd_sampling::mechanism;
+use crate::glob_matcher::GlobMatcher;
+use crate::rate_limiter::{Clock, RateLimiter};
+use crate::rate_sampler::RateSampler;
+use crate::types::{SpanProperties, SpanSamplingData, TraceIdLike};
+use serde::{Deserialize, Serialize};
+use std::fmt::Display;
+use std::ops::Deref;
+use std::str::FromStr;
+
+const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SpanSamplingRuleConfig {
+    /// Glob pattern of the service name, any service if `None`. An empty pattern only matches
+    /// an empty service.
+    #[serde(default)]
+    pub service: Option<String>,
+
+    /// Glob pattern of the operation name, any name if `None`. An empty pattern only matches an
+    /// empty name.
+    #[serde(default)]
+    pub name: Option<String>,
+
+    /// The fraction of the matching spans to keep, from 0.0 to 1.0
+    #[serde(default = "default_sample_rate")]
+    pub sample_rate: f64,
+
+    /// The maximum number of matching spans to keep per second, no limit if `None`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_per_second: Option<f64>,
+}
+
+fn default_sample_rate() -> f64 {
+    1.0
+}
+
+impl Default for SpanSamplingRuleConfig {
+    /// A rule keeping every span, without limit
+    fn default() -> Self {
+        Self {
+            service: None,
+            name: None,
+            sample_rate: default_sample_rate(),
+            max_per_second: None,
+        }
+    }
+}
+
+/// `DD_SPAN_SAMPLING_RULES`: a JSON array of [`SpanSamplingRuleConfig`]
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct ParsedSpanSamplingRules {
+    pub rules: Vec<SpanSamplingRuleConfig>,
+}
+
+impl Deref for ParsedSpanSamplingRules {
+    type Target = [SpanSamplingRuleConfig];
+
+    fn deref(&self) -> &Self::Target {
+        &self.rules
+    }
+}
+
+impl From<ParsedSpanSamplingRules> for Vec<SpanSamplingRuleConfig> {
+    fn from(parsed: ParsedSpanSamplingRules) -> Self {
+        parsed.rules
+    }
+}
+
+impl FromStr for ParsedSpanSamplingRules {
+    type Err = serde_json::Error;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.trim().is_empty() {
+            return Ok(Self::default());
+        }
+        Ok(Self {
+            rules: serde_json::from_str(s)?,
+        })
+    }
+}
+
+impl Display for ParsedSpanSamplingRules {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{}",
+            serde_json::to_string(&self.rules).unwrap_or_default()
+        )
+    }
+}
+
+/// The decision to keep a span, with the rule keeping it
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpanSamplingDecision {
+    sample_rate: f64,
+    max_per_second: Option<f64>,
+}
+
+impl SpanSamplingDecision {
+    /// The metrics to set on the kept span: `_dd.span_sampling.mechanism`,
+    /// `_dd.span_sampling.rule_rate`, and `_dd.span_sampling.max_per_second` if the rule has a
+    /// limit.
+    pub fn metrics(&self) -> impl Iterator<Item = (&'static str, f64)> {
+        [
+            Some((
+                SPAN_SAMPLING_MECHANISM_TAG_KEY,
+                f64::from(mechanism::SPAN_SAMPLING_RULE.into_u8()),
+            )),
+            Some((SPAN_SAMPLING_RULE_RATE_TAG_KEY, self.sample_rate)),
+            self.max_per_second
+                .map(|max_per_second| (SPAN_SAMPLING_MAX_PER_SECOND_TAG_KEY, max_per_second)),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// The span id, hashed like the trace id of a trace sampling rule
+#[derive(PartialEq, Eq)]
+struct SpanId(u64);
+
+impl TraceIdLike for SpanId {
+    fn to_u128(&self) -> u128 {
+        u128::from(self.0)
+    }
+}
+
+/// Unlike a trace sampling rule's, an empty pattern isn't ignored: it only matches an empty
+/// value.
+#[derive(Debug)]
+struct SpanSamplingRule {
+    service_matcher: Option<GlobMatcher>,
+    name_matcher: Option<GlobMatcher>,
+    sample_rate: f64,
+    rate_sampler: RateSampler,
+    max_per_second: Option<f64>,
+    rate_limiter: Option<RateLimiter>,
+}
+
+impl SpanSamplingRule {
+    fn new(config: &SpanSamplingRuleConfig, clock: &Clock) -> Self {
+        let rate_limiter = config
+            .max_per_second
+            .map(|max_per_second| rate_limiter(max_per_second, clock.clone()));
+        Self {
+            service_matcher: config.service.as_deref().map(GlobMatcher::new),
+            name_matcher: config.name.as_deref().map(GlobMatcher::new),
+            sample_rate: config.sample_rate,
+            rate_sampler: RateSampler::new(config.sample_rate),
+            max_per_second: config.max_per_second,
+            rate_limiter,
+        }
+    }
+
+    fn matches(&self, span: &impl SpanProperties) -> bool {
+        self.service_matcher
+            .as_ref()
+            .is_none_or(|matcher| matcher.matches(&span.service()))
+            && self
+                .name_matcher
+                .as_ref()
+                .is_none_or(|matcher| matcher.matches(&span.operation_name()))
+    }
+}
+
+/// A limiter of `max_per_second` spans per second. A fractional limit allows one span per
+/// `1 / max_per_second` seconds.
+fn rate_limiter(max_per_second: f64, clock: Clock) -> RateLimiter {
+    if max_per_second.fract() == 0.0 || max_per_second <= 0.0 {
+        let rate_limit = max_per_second.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+        RateLimiter::new_with_clock(clock, rate_limit, None)
+    } else {
+        let time_window_ns = (NANOS_PER_SECOND / max_per_second).max(1.0) as u64;
+        RateLimiter::new_with_clock(clock, 1, Some(time_window_ns))
+    }
+}
+
+/// Applies span sampling rules to the spans of a trace whose sampling decision is to drop it
+#[derive(Debug, Default)]
+pub struct SpanSampler {
+    rules: Vec<SpanSamplingRule>,
+}
+
+impl SpanSampler {
+    pub fn new(rules: &[SpanSamplingRuleConfig]) -> Self {
+        Self::new_with_clock(rules, &Clock::system())
+    }
+
+    fn new_with_clock(rules: &[SpanSamplingRuleConfig], clock: &Clock) -> Self {
+        Self {
+            rules: rules
+                .iter()
+                .map(|config| SpanSamplingRule::new(config, clock))
+                .collect(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        !self.rules.is_empty()
+    }
+
+    /// Samples the span with the first rule matching its service and name. Returns a decision if
+    /// the rule keeps it: when the rule's sample rate keeps the span id, and its limit isn't
+    /// reached. The caller then sets the decision's metrics on the span.
+    pub fn sample(&self, span: &impl SpanSamplingData) -> Option<SpanSamplingDecision> {
+        let properties = span.properties();
+        let rule = self.rules.iter().find(|rule| rule.matches(&properties))?;
+        if !rule.rate_sampler.sample(&SpanId(span.span_id())) {
+            return None;
+        }
+        if let Some(rate_limiter) = &rule.rate_limiter
+            && !rate_limiter.is_allowed()
+        {
+            return None;
+        }
+        Some(SpanSamplingDecision {
+            sample_rate: rule.sample_rate,
+            max_per_second: rule.max_per_second,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::{AttributeLike, ValueLike};
+    use std::borrow::Cow;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy)]
+    struct TestSpan {
+        name: &'static str,
+        service: &'static str,
+    }
+
+    struct NoValue;
+
+    impl ValueLike for NoValue {
+        fn as_float(&self) -> Option<f64> {
+            None
+        }
+        fn as_str(&self) -> Option<Cow<'_, str>> {
+            None
+        }
+    }
+
+    struct NoAttribute;
+
+    impl AttributeLike for NoAttribute {
+        type Value = NoValue;
+        fn key(&self) -> &str {
+            ""
+        }
+        fn value(&self) -> &NoValue {
+            &NoValue
+        }
+    }
+
+    impl SpanProperties for TestSpan {
+        type Attribute<'a>
+            = NoAttribute
+        where
+            Self: 'a;
+
+        fn operation_name(&self) -> Cow<'_, str> {
+            Cow::Borrowed(self.name)
+        }
+        fn service(&self) -> Cow<'_, str> {
+            Cow::Borrowed(self.service)
+        }
+        fn env(&self) -> Cow<'_, str> {
+            Cow::Borrowed("")
+        }
+        fn resource(&self) -> Cow<'_, str> {
+            Cow::Borrowed("")
+        }
+        fn status_code(&self) -> Option<u32> {
+            None
+        }
+        fn attributes(&self) -> impl Iterator<Item = NoAttribute> + '_ {
+            std::iter::empty()
+        }
+        fn get_alternate_key<'b>(&self, _key: &'b str) -> Option<Cow<'b, str>> {
+            None
+        }
+    }
+
+    const WEB_REQUEST: TestSpan = TestSpan {
+        name: "web.request",
+        service: "webserver",
+    };
+
+    struct TestSpanData {
+        span: TestSpan,
+        span_id: u64,
+    }
+
+    impl SpanSamplingData for TestSpanData {
+        type Properties<'a> = TestSpan;
+
+        fn properties(&self) -> TestSpan {
+            self.span
+        }
+        fn span_id(&self) -> u64 {
+            self.span_id
+        }
+    }
+
+    /// The metrics to set on the span if `sampler` keeps it
+    fn sample(
+        sampler: &SpanSampler,
+        span: &TestSpan,
+        span_id: u64,
+    ) -> Option<Vec<(&'static str, f64)>> {
+        let data = TestSpanData {
+            span: *span,
+            span_id,
+        };
+        sampler
+            .sample(&data)
+            .map(|decision| decision.metrics().collect())
+    }
+
+    fn sampler(rules: &str) -> SpanSampler {
+        SpanSampler::new(&rules.parse::<ParsedSpanSamplingRules>().unwrap())
+    }
+
+    #[test]
+    fn test_parse_rules() {
+        let rules: ParsedSpanSamplingRules =
+            r#"[{"service": "webse*", "name": "web.re?uest"}, {"sample_rate": 0.5, "max_per_second": 2}]"#
+                .parse()
+                .unwrap();
+        assert_eq!(
+            rules.rules,
+            [
+                SpanSamplingRuleConfig {
+                    service: Some("webse*".into()),
+                    name: Some("web.re?uest".into()),
+                    sample_rate: 1.0,
+                    max_per_second: None,
+                },
+                SpanSamplingRuleConfig {
+                    service: None,
+                    name: None,
+                    sample_rate: 0.5,
+                    max_per_second: Some(2.0),
+                },
+            ]
+        );
+        assert_eq!(
+            rules.to_string(),
+            r#"[{"service":"webse*","name":"web.re?uest","sample_rate":1.0},{"service":null,"name":null,"sample_rate":0.5,"max_per_second":2.0}]"#
+        );
+        assert!("".parse::<ParsedSpanSamplingRules>().unwrap().is_empty());
+        assert!("{".parse::<ParsedSpanSamplingRules>().is_err());
+    }
+
+    #[test]
+    fn test_default_rule_matches_parsed_empty_rule() {
+        let parsed: ParsedSpanSamplingRules = "[{}]".parse().unwrap();
+        assert_eq!(parsed.rules, vec![SpanSamplingRuleConfig::default()]);
+    }
+
+    #[test]
+    fn test_matching_rule_keeps_span() {
+        for rules in [
+            r#"[{"service": "webserver", "name": "web.request"}]"#,
+            r#"[{"service": "webse*", "name": "web.re?uest"}]"#,
+            r#"[{"service": "webserver"}]"#,
+            r#"[{}]"#,
+        ] {
+            assert_eq!(
+                sample(&sampler(rules), &WEB_REQUEST, 1),
+                Some(vec![
+                    ("_dd.span_sampling.mechanism", 8.0),
+                    ("_dd.span_sampling.rule_rate", 1.0),
+                ]),
+                "{rules}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_matching_rule() {
+        assert!(!SpanSampler::default().is_enabled());
+        assert_eq!(sample(&SpanSampler::default(), &WEB_REQUEST, 1), None);
+        for rules in [
+            r#"[{"service": "notmatching", "name": "notmatching"}]"#,
+            r#"[{"name": "no_match"}]"#,
+        ] {
+            assert_eq!(sample(&sampler(rules), &WEB_REQUEST, 1), None, "{rules}");
+        }
+    }
+
+    #[test]
+    fn test_empty_pattern_only_matches_empty_value() {
+        let unnamed = TestSpan {
+            name: "",
+            service: "",
+        };
+        for rules in [r#"[{"service": ""}]"#, r#"[{"name": ""}]"#] {
+            let sampler = sampler(rules);
+            assert_eq!(sample(&sampler, &WEB_REQUEST, 1), None, "{rules}");
+            assert!(sample(&sampler, &unnamed, 1).is_some(), "{rules}");
+        }
+
+        // An empty pattern doesn't shadow the later rules
+        let sampler = sampler(r#"[{"service": "", "sample_rate": 0}, {"service": "webserver"}]"#);
+        assert!(sample(&sampler, &WEB_REQUEST, 1).is_some());
+    }
+
+    #[test]
+    fn test_first_matching_rule_decides() {
+        let keep_then_drop = sampler(
+            r#"[{"service": "webserver", "sample_rate": 1.0}, {"service": "webserver", "sample_rate": 0}]"#,
+        );
+        assert!(sample(&keep_then_drop, &WEB_REQUEST, 1).is_some());
+
+        let drop_then_keep = sampler(
+            r#"[{"service": "webserver", "sample_rate": 0}, {"service": "webserver", "sample_rate": 1.0}]"#,
+        );
+        assert_eq!(sample(&drop_then_keep, &WEB_REQUEST, 1), None);
+    }
+
+    #[test]
+    fn test_sample_rate_hashes_span_id() {
+        let sampler = sampler(r#"[{"sample_rate": 0.5}]"#);
+        let kept = (1..=10_000u64)
+            .filter(|&span_id| sample(&sampler, &WEB_REQUEST, span_id).is_some())
+            .count();
+        assert!((4_500..=5_500).contains(&kept), "{kept}");
+        // The decision only depends on the span id
+        for span_id in 1..=100 {
+            assert_eq!(
+                sample(&sampler, &WEB_REQUEST, span_id),
+                sample(&sampler, &WEB_REQUEST, span_id)
+            );
+        }
+    }
+
+    #[test]
+    fn test_max_per_second() {
+        let clock = Clock::mock();
+        let rules: ParsedSpanSamplingRules =
+            r#"[{"service": "webserver", "max_per_second": 2}, {"max_per_second": 1}]"#
+                .parse()
+                .unwrap();
+        let sampler = SpanSampler::new_with_clock(&rules, &clock);
+        let other = TestSpan {
+            name: "other",
+            service: "other",
+        };
+
+        assert_eq!(
+            sample(&sampler, &WEB_REQUEST, 1),
+            Some(vec![
+                ("_dd.span_sampling.mechanism", 8.0),
+                ("_dd.span_sampling.rule_rate", 1.0),
+                ("_dd.span_sampling.max_per_second", 2.0),
+            ])
+        );
+        assert!(sample(&sampler, &WEB_REQUEST, 2).is_some());
+        assert_eq!(sample(&sampler, &WEB_REQUEST, 3), None);
+        // Each rule has its own limiter
+        assert!(sample(&sampler, &other, 4).is_some());
+        assert_eq!(sample(&sampler, &other, 5), None);
+
+        clock.advance(Duration::from_secs(1));
+        assert!(sample(&sampler, &WEB_REQUEST, 6).is_some());
+        assert!(sample(&sampler, &other, 7).is_some());
+    }
+
+    #[test]
+    fn test_fractional_max_per_second() {
+        let clock = Clock::mock();
+        let rules: ParsedSpanSamplingRules = r#"[{"max_per_second": 0.5}]"#.parse().unwrap();
+        let sampler = SpanSampler::new_with_clock(&rules, &clock);
+
+        assert!(sample(&sampler, &WEB_REQUEST, 1).is_some());
+        assert_eq!(sample(&sampler, &WEB_REQUEST, 2), None);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(sample(&sampler, &WEB_REQUEST, 3), None);
+        clock.advance(Duration::from_secs(1));
+        assert!(sample(&sampler, &WEB_REQUEST, 4).is_some());
+    }
+}

@@ -49,7 +49,9 @@ use std::borrow::{Borrow, Cow};
 
 use libdd_trace_utils::span::{TraceData, v04::Span};
 
-use crate::types::{AttributeFactory, AttributeLike, SamplingData, SpanProperties, ValueLike};
+use crate::types::{
+    AttributeFactory, AttributeLike, SamplingData, SpanProperties, SpanSamplingData, ValueLike,
+};
 
 /// A span attribute value sourced from either `span.meta` (string) or `span.metrics` (f64).
 pub enum SpanAttributeValue<'a> {
@@ -172,6 +174,21 @@ impl<T: TraceData> SpanProperties for V04SpanProperties<'_, T> {
     }
 }
 
+impl<T: TraceData> SpanSamplingData for Span<T> {
+    type Properties<'a>
+        = V04SpanProperties<'a, T>
+    where
+        Self: 'a;
+
+    fn properties(&self) -> V04SpanProperties<'_, T> {
+        V04SpanProperties::from_span(self)
+    }
+
+    fn span_id(&self) -> u64 {
+        self.span_id
+    }
+}
+
 /// Wraps a v04 `Span<T>` reference with parent sampling context.
 ///
 /// `is_parent_sampled` should be `Some(true)`/`Some(false)` when a parent span exists,
@@ -244,7 +261,7 @@ mod tests {
     use libdd_trace_utils::span::{SliceData, v04::Span};
 
     use super::*;
-    use crate::{DatadogSampler, priority};
+    use crate::{DatadogSampler, ParsedSpanSamplingRules, SamplingRule, SpanSampler, priority};
 
     fn make_span(
         name: &'static str,
@@ -536,5 +553,112 @@ mod tests {
 
         // The sampling priority should have been inserted into metrics
         assert!(out_span.metrics.contains_key("_sampling_priority_v1"));
+    }
+
+    fn span_sampler(rules: &str) -> SpanSampler {
+        SpanSampler::new(&rules.parse::<ParsedSpanSamplingRules>().unwrap())
+    }
+
+    /// Samples the chunk with `sampler`, then, if the trace is dropped, sets the metrics of the
+    /// spans kept by `span_sampler`.
+    fn sample_chunk(
+        sampler: &DatadogSampler,
+        span_sampler: &SpanSampler,
+        chunk: &mut [Span<SliceData<'static>>],
+    ) {
+        let data = V04SamplingData {
+            is_parent_sampled: None,
+            span: &chunk[0],
+        };
+        if sampler.sample(&data).get_priority().is_keep() {
+            return;
+        }
+        for span in chunk {
+            let Some(decision) = span_sampler.sample(span) else {
+                continue;
+            };
+            for (key, value) in decision.metrics() {
+                span.metrics.insert(Cow::Borrowed(key), value);
+            }
+        }
+    }
+
+    fn span_sampling_metrics<'a>(span: &'a Span<SliceData<'static>>) -> Vec<(&'a str, f64)> {
+        let mut metrics: Vec<_> = span
+            .metrics
+            .iter()
+            .filter(|(key, _)| key.starts_with("_dd.span_sampling."))
+            .map(|(key, value)| (key.as_ref(), *value))
+            .collect();
+        metrics.sort_by(|a, b| a.0.cmp(b.0));
+        metrics
+    }
+
+    fn chunk(root: &'static str, child: &'static str) -> Vec<Span<SliceData<'static>>> {
+        let mut root = make_span(root, "webserver", "res");
+        root.span_id = 1;
+        let mut child = make_span(child, "webserver", "res");
+        child.span_id = 2;
+        child.parent_id = 1;
+        vec![root, child]
+    }
+
+    fn dropping_sampler() -> DatadogSampler {
+        DatadogSampler::new(
+            vec![SamplingRule::new(0.0, None, None, None, None, None)],
+            100,
+        )
+    }
+
+    #[test]
+    fn test_integration_span_sampler_keeps_root_of_dropped_trace() {
+        let mut chunk = chunk("web.request", "db.query");
+        sample_chunk(
+            &dropping_sampler(),
+            &span_sampler(r#"[{"service": "webse*", "name": "web.re?uest"}]"#),
+            &mut chunk,
+        );
+
+        assert_eq!(
+            span_sampling_metrics(&chunk[0]),
+            [
+                ("_dd.span_sampling.mechanism", 8.0),
+                ("_dd.span_sampling.rule_rate", 1.0),
+            ]
+        );
+        assert_eq!(span_sampling_metrics(&chunk[1]), []);
+    }
+
+    #[test]
+    fn test_integration_span_sampler_keeps_child_of_dropped_trace() {
+        let mut chunk = chunk("parent", "child");
+        sample_chunk(
+            &dropping_sampler(),
+            &span_sampler(r#"[{"service": "webserver", "name": "child", "max_per_second": 50}]"#),
+            &mut chunk,
+        );
+
+        assert_eq!(span_sampling_metrics(&chunk[0]), []);
+        assert_eq!(
+            span_sampling_metrics(&chunk[1]),
+            [
+                ("_dd.span_sampling.max_per_second", 50.0),
+                ("_dd.span_sampling.mechanism", 8.0),
+                ("_dd.span_sampling.rule_rate", 1.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_integration_span_sampler_skips_kept_trace() {
+        let mut chunk = chunk("web.request", "db.query");
+        sample_chunk(
+            &DatadogSampler::new(vec![], 100),
+            &span_sampler(r#"[{"service": "webserver"}]"#),
+            &mut chunk,
+        );
+
+        assert_eq!(span_sampling_metrics(&chunk[0]), []);
+        assert_eq!(span_sampling_metrics(&chunk[1]), []);
     }
 }
