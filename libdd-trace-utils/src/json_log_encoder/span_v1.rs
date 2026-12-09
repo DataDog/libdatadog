@@ -514,9 +514,9 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                 }
                 AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
                     had_nested = true;
+
                     key_buf.clear();
                     key_buf.push_str(key);
-
                     flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
                 }
             }
