@@ -29,7 +29,7 @@ no-panic-check = []
 canary = ["no-panic-check"]
 
 [dependencies]
-libdd-profiling-ffi-ng = { path = ".." }
+libdd-profiling-ffi-ng = { path = "..", features = ["pprof", "gzip", "zstd"] }
 libdd-profiling-ng = { path = "../../libdd-profiling-ng", features = ["alloc"] }
 libc = { version = "0.2", default-features = false }
 
