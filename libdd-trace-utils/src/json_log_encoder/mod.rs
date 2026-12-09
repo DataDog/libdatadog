@@ -25,6 +25,7 @@ mod span_v1;
 use crate::span::TraceData;
 use crate::span::v1::TracerPayload;
 use crate::span::v04::Span;
+use crate::v1_downgrade_attrs::V1DowngradeScratch;
 use span::LogSpan;
 use span_v1::{ChunkContextV1, LogSpanV1};
 use std::io::Write;
@@ -173,6 +174,7 @@ pub fn encode_traces_v1<T: TraceData>(
     let mut line: Vec<u8> = Vec::with_capacity(max_line_size.min(64 * 1024));
     line.extend_from_slice(TRACE_PREFIX);
     let mut line_span_count: usize = 0;
+    let mut scratch = V1DowngradeScratch::new();
 
     for chunk in &payload.chunks {
         let ctx = ChunkContextV1::new(
@@ -183,8 +185,8 @@ pub fn encode_traces_v1<T: TraceData>(
         );
         for span in &chunk.spans {
             span_buf.clear();
-            serde_json::to_writer(&mut span_buf, &LogSpanV1(span, &ctx))
-                .map_err(std::io::Error::other)?;
+            let log_span = LogSpanV1::prepare(span, &ctx, &mut scratch);
+            serde_json::to_writer(&mut span_buf, &log_span).map_err(std::io::Error::other)?;
             let span_len = span_buf.len();
 
             // A span that cannot fit on a line by itself is dropped rather than
