@@ -45,8 +45,6 @@ use http::Uri;
 use http::header::HeaderMap;
 use http::uri::PathAndQuery;
 use libdd_capabilities::{HttpClientCapability, LogWriterCapability, MaybeSend, SleepCapability};
-use libdd_common::Endpoint;
-use libdd_common::tag::Tag;
 use libdd_dogstatsd_client::DogStatsDClient;
 #[cfg(not(target_arch = "wasm32"))]
 use libdd_shared_runtime::BlockingRuntime;
@@ -57,6 +55,8 @@ use libdd_trace_utils::msgpack_decoder;
 use libdd_trace_utils::send_with_retry::{
     CompressionStrategy, RetryStrategy, SendWithRetryError, SendWithRetryResult, send_with_retry,
 };
+use libdd_types::Endpoint;
+use libdd_types::tag::Tag;
 use std::collections::BTreeMap;
 use std::io;
 use std::str::FromStr;
@@ -918,6 +918,7 @@ mod tests {
     use self::error::AgentErrorKind;
     use super::v04::add_native_export_marker;
     use super::*;
+    use crate::test_utils::build_test_exporter;
     use httpmock::MockServer;
     use httpmock::prelude::*;
     use libdd_capabilities_impl::NativeCapabilities;
@@ -928,6 +929,7 @@ mod tests {
     use libdd_trace_utils::trace_utils::TracerHeaderTags;
     use std::net;
 
+    #[cfg_attr(miri, ignore = "pure tag/header mapping; no unsafe in path")]
     #[test]
     fn grpc_retry_delay_applies_backoff_and_cap() {
         let retry_after = Duration::new(2, 250_000_000);
@@ -958,12 +960,14 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure tag/header mapping; no unsafe in path")]
     #[test]
     fn grpc_retry_delay_adds_bounded_jitter() {
         let delay = grpc_retry_delay(1, None, Duration::from_millis(50));
         assert_eq!(delay, Some(Duration::from_millis(150)));
     }
 
+    #[cfg_attr(miri, ignore = "pure tag/header mapping; no unsafe in path")]
     #[test]
     fn test_from_tracer_tags_to_tracer_header_tags() {
         let tracer_tags = TracerMetadata {
@@ -988,6 +992,7 @@ mod tests {
         assert!(tracer_header_tags.generic.client_computed_top_level);
     }
 
+    #[cfg_attr(miri, ignore = "pure tag/header mapping; no unsafe in path")]
     #[test]
     fn test_from_tracer_tags_to_hashmap() {
         let tracer_tags = TracerMetadata {
@@ -1068,7 +1073,7 @@ mod tests {
         assert_eq!(
             exporter
                 .effective_output_format()
-                .add_path(&exporter.endpoint.url)
+                .add_path(exporter.endpoint.url())
                 .to_string(),
             "http://127.0.0.1:8126/v1.0/traces"
         );
@@ -1175,45 +1180,6 @@ mod tests {
             add_native_export_marker(&mut chunk[0]);
         }
         msgpack_encoder::v04::to_vec_from_v04(&marked).len()
-    }
-
-    pub(crate) fn build_test_exporter(
-        url: String,
-        dogstatsd_url: Option<String>,
-        input: TraceExporterInputFormat,
-        output: TraceExporterOutputFormat,
-        enable_telemetry: bool,
-        enable_health_metrics: bool,
-    ) -> TraceExporter<NativeCapabilities, ForkSafeRuntime> {
-        let mut builder = TraceExporterBuilder::default();
-        builder
-            .set_url(&url)
-            .set_service("test")
-            .set_env("staging")
-            .set_tracer_version("v0.1")
-            .set_language("nodejs")
-            .set_language_version("1.0")
-            .set_language_interpreter("v8")
-            .set_input_format(input)
-            .set_output_format(output);
-
-        if enable_health_metrics {
-            builder.enable_health_metrics();
-        }
-
-        if let Some(url) = dogstatsd_url {
-            builder.set_dogstatsd_url(&url);
-        };
-
-        if enable_telemetry {
-            #[cfg(feature = "telemetry")]
-            builder.enable_telemetry(TelemetryConfig {
-                heartbeat: 100,
-                ..Default::default()
-            });
-        }
-
-        builder.build::<NativeCapabilities>().unwrap()
     }
 
     // Capturing capabilities: delegate HTTP/sleep to the native impls, but capture
@@ -2012,7 +1978,7 @@ mod tests {
             .build::<NativeCapabilities>()
             .unwrap();
 
-        assert_eq!(exporter.endpoint.timeout_ms, Endpoint::default().timeout_ms);
+        assert_eq!(exporter.endpoint.timeout_ms(), Endpoint::DEFAULT_TIMEOUT);
 
         let timeout = Some(42);
         let mut builder = TraceExporter::<NativeCapabilities, ForkSafeRuntime>::builder();
@@ -2020,7 +1986,7 @@ mod tests {
 
         let exporter = builder.build::<NativeCapabilities>().unwrap();
 
-        assert_eq!(exporter.endpoint.timeout_ms, 42);
+        assert_eq!(exporter.endpoint.timeout_ms(), 42);
     }
 
     #[test]
@@ -2062,7 +2028,9 @@ mod tests {
 #[cfg(feature = "telemetry")]
 mod telemetry_metrics_tests {
     use super::*;
-    use crate::trace_exporter::tests::build_test_exporter;
+    use crate::telemetry::TelemetryClientBuilder;
+    use crate::test_utils::build_test_exporter;
+    use httpmock::Mock;
     use httpmock::MockServer;
     use httpmock::prelude::*;
     use libdd_capabilities_impl::NativeCapabilities;
@@ -2239,6 +2207,108 @@ mod telemetry_metrics_tests {
             std::thread::sleep(Duration::from_millis(100));
         }
         metrics_endpoint.assert_calls(1);
+    }
+
+    /// Waits until `mock` records a hit, or fails after `timeout`.
+    fn wait_for_hits(mock: &Mock, timeout: Duration) {
+        let deadline = std::time::Instant::now() + timeout;
+        while mock.calls() == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for a request on the telemetry endpoint"
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_set_telemetry_handle_uses_new_client() {
+        let server = MockServer::start();
+        let traces_endpoint = server.mock(|when, then| {
+            when.method(POST).path(V04_TRACES_ENDPOINT);
+            then.status(200)
+                .header("content-type", "application/json")
+                .body("{}");
+        });
+        let telemetry_path = "/telemetry/proxy/api/v2/apmtelemetry";
+        let first_client_endpoint = server.mock(|when, then| {
+            when.method(POST)
+                .path(telemetry_path)
+                .body_includes("\"env\":\"env-one\"")
+                .body_includes("\"metric\":\"trace_api.requests\"");
+            then.status(200).body("");
+        });
+        let second_client_endpoint = server.mock(|when, then| {
+            when.method(POST)
+                .path(telemetry_path)
+                .body_includes("\"env\":\"env-two\"")
+                .body_includes("\"metric\":\"trace_api.requests\"");
+            then.status(200).body("");
+        });
+
+        // The exporter builds its own telemetry client, tagged with env-one.
+        let shared_runtime = Arc::new(ForkSafeRuntime::new().unwrap());
+        let mut builder = TraceExporter::<NativeCapabilities, ForkSafeRuntime>::builder();
+        builder
+            .set_shared_runtime(shared_runtime.clone())
+            .set_url(&server.url("/"))
+            .set_service("foo")
+            .set_env("env-one")
+            .set_tracer_version("v0.1")
+            .set_language("nodejs")
+            .set_language_version("1.0")
+            .enable_telemetry(TelemetryConfig {
+                heartbeat: 100,
+                ..Default::default()
+            });
+        let exporter = builder.build::<NativeCapabilities>().unwrap();
+
+        // The first send produces metrics reported by the first client.
+        let traces = msgpack_encoder::v04::to_vec_from_v04(&[vec![SpanBytes::default()]]);
+        exporter.send(traces.as_ref()).unwrap();
+        traces_endpoint.assert_calls(1);
+        wait_for_hits(&first_client_endpoint, Duration::from_secs(30));
+        // A flush can span more than one heartbeat tick. Wait out several idle
+        // ticks, so the first client drains every metric of the first send
+        // before the switch.
+        std::thread::sleep(Duration::from_millis(500));
+        let first_client_calls = first_client_endpoint.calls();
+        assert!(
+            first_client_calls >= 1,
+            "the first client must report the first send"
+        );
+
+        // Build a second client with another env and hand its handle to the exporter.
+        let (second_client, second_worker) = TelemetryClientBuilder::default()
+            .set_service_name("foo")
+            .set_env("env-two")
+            .set_language("nodejs")
+            .set_language_version("1.0")
+            .set_tracer_version("v0.1")
+            .set_url(&server.url("/"))
+            .set_heartbeat(100)
+            .build::<NativeCapabilities>()
+            .unwrap();
+        let second_worker_handle = shared_runtime.spawn_worker(second_worker, false).unwrap();
+        second_client.start().unwrap();
+        exporter.set_telemetry_handle(Some(second_client.clone_handle()));
+
+        // The new client must report the second send, and only it.
+        exporter.send(traces.as_ref()).unwrap();
+        traces_endpoint.assert_calls(2);
+        wait_for_hits(&second_client_endpoint, Duration::from_secs(30));
+        // The first client held no metrics at the switch and receives none
+        // after it. Wait out a few ticks: it must stay silent.
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(
+            first_client_endpoint.calls(),
+            first_client_calls,
+            "the first client must not report metrics after the handle switch"
+        );
+
+        exporter.shutdown(Some(Duration::from_secs(5))).unwrap();
+        let _ = shared_runtime.block_on(second_worker_handle.stop());
     }
 }
 

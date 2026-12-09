@@ -58,12 +58,19 @@ impl DDSketch {
 
     /// Add a point with value `point` to the sketch
     /// `point` must be positive
+    #[inline]
     pub fn add(&mut self, point: f64) -> Result<(), Box<dyn std::error::Error>> {
+        if point >= self.mapping.min_indexable_value && point.is_finite() {
+            let index = self.mapping.index(point);
+            *self.store.bin_mut(index) += 1.0;
+            return Ok(());
+        }
         self.add_with_count(point, 1.0)
     }
 
     /// Add `count` point with value `point` to the sketch
     /// `count` and `point` must be positive
+    #[inline]
     pub fn add_with_count(
         &mut self,
         point: f64,
@@ -218,7 +225,29 @@ impl LowCollapsingDenseStore {
     }
 
     /// Return a mutable reference to the bin at index `bin_index`
+    #[inline]
     fn bin_mut(&mut self, bin_index: i32) -> &mut f64 {
+        // Fast path: `bin_index` already lies inside `[offset, offset + bins.len())`.
+        //
+        // `bin_index.wrapping_sub(self.offset) as u32` is the true difference
+        // `bin_index - offset` taken modulo 2^32, so `idx < bins.len()` holds exactly when that
+        // difference is in `[0, bins.len())`, provided the store's last bin index
+        // `offset + bins.len() - 1` fits in an `i32`, which the rest of the store already relies
+        // on (e.g. `offset + bins.len() as i32` in `bin_idx_to_store_idx`):
+        // - difference non-negative (at most `2^32 - 1`): `idx` is the difference itself;
+        // - difference negative: it is at least `i32::MIN - offset >= bins.len() - 2^32`, so `idx`
+        //   (difference + 2^32) is at least `bins.len()` and we take the slow path. The
+        //   intermediate `i32` may come out positive (e.g. `i32::MIN - 5`), but the bound holds.
+        // An empty store has `bins.len() == 0`, so it always takes the slow path.
+        let idx = bin_index.wrapping_sub(self.offset) as u32 as usize;
+        if idx < self.bins.len() {
+            return &mut self.bins[idx];
+        }
+        self.bin_mut_slow(bin_index)
+    }
+
+    #[inline(never)]
+    fn bin_mut_slow(&mut self, bin_index: i32) -> &mut f64 {
         let store_index = self.bin_idx_to_store_idx(bin_index);
         &mut self.bins[store_index]
     }
@@ -261,8 +290,9 @@ impl LowCollapsingDenseStore {
             debug_assert!(self.bins.len() as i32 <= self.max_size);
 
             let store_index = bin_index - self.offset;
-            for _ in 0..(store_index - self.bins.len() as i32 + 1) {
-                self.bins.push_back(0.0);
+            let new_len = store_index as usize + 1;
+            if new_len > self.bins.len() {
+                self.bins.resize(new_len, 0.0);
             }
             store_index as usize
         }
@@ -333,6 +363,7 @@ impl LogMapping {
     }
 
     /// Returns the index of the bucket containing `value`
+    #[inline]
     fn index(&self, value: f64) -> i32 {
         (value.ln() * self.multiplier + self.index_offset).floor() as i32
     }
@@ -386,6 +417,7 @@ mod test {
         };
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure mapping arithmetic")]
     #[test]
     fn test_exponential_mapping_within_tolerances() {
         let mapping = LogMapping::default();
@@ -399,6 +431,7 @@ mod test {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure mapping arithmetic")]
     #[test]
     fn test_exponential_mapping_relative_accuracy() {
         let mapping = LogMapping::default();
@@ -410,6 +443,7 @@ mod test {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
     fn test_sketch_add() {
         let mut sketch = DDSketch::default();
@@ -436,18 +470,21 @@ mod test {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
     fn test_skecth_add_negative() {
         let mut sketch = DDSketch::default();
         assert!(sketch.add(-1.0).is_err());
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
     fn test_skecth_add_nan() {
         let mut sketch = DDSketch::default();
         assert!(sketch.add(f64::NAN).is_err());
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
     fn test_sketch_count_add_with_count() {
         let mut sketch = DDSketch::default();
@@ -461,6 +498,7 @@ mod test {
         assert_within!(sketch.count(), 21.0, f64::EPSILON);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
     #[test]
     fn a_custom_mapping_is_what_the_protobuf_reports() {
         let mut sketch = DDSketch::with_log_mapping(1.015625, 1.8761281912861705).unwrap();
@@ -475,6 +513,7 @@ mod test {
 
     /// Counting a point into the bin `bin_index` names has to leave the sketch exactly as
     /// adding the point itself would.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
     fn adding_to_a_bin_matches_adding_its_points() {
         let points: &[f64] = &[1e-6, 0.003, 0.1, 2.0, 10.0, 25.0, 10000.0];
@@ -489,6 +528,7 @@ mod test {
         assert_eq!(by_point.into_pb(), by_bin.into_pb());
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
     fn points_counted_as_zero_have_no_bin() {
         let sketch = DDSketch::default();
@@ -499,6 +539,7 @@ mod test {
         assert!(sketch.bin_index(1.0).is_some());
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
     fn bins_only_take_positive_finite_counts() {
         let mut sketch = DDSketch::default();
@@ -510,6 +551,7 @@ mod test {
         assert_eq!(sketch.count(), 1.0);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure mapping arithmetic")]
     #[test]
     fn bins_only_take_indices_the_mapping_produces() {
         let mut sketch = DDSketch::default();
@@ -527,6 +569,7 @@ mod test {
         assert_eq!(sketch.count(), 2.0);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
     fn test_sketch_count_add() {
         let mut sketch = DDSketch::default();
@@ -547,6 +590,7 @@ mod test {
         assert_within!(sketch.count(), 108.0, f64::EPSILON);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
     #[test]
     fn test_sketch_pb_roundtrip() {
         let mut sketch = DDSketch::default();
@@ -560,6 +604,7 @@ mod test {
         assert_eq!(decoded.ordered_bins().len(), expected_bins);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
     #[test]
     fn test_skecth_encode() {
         let mut sketch = DDSketch::default();
@@ -572,6 +617,7 @@ mod test {
         assert!(!pb_sketch.is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure bin store logic")]
     #[test]
     fn test_low_collapsing_store() {
         let mut store = LowCollapsingDenseStore::new(5).unwrap();
@@ -595,6 +641,7 @@ mod test {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure bin store logic")]
     #[test]
     fn test_low_collapsing_store_low_bins_are_collapsed() {
         let mut store = LowCollapsingDenseStore::new(5).unwrap();
@@ -629,6 +676,7 @@ mod test {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure bin store logic")]
     #[test]
     fn test_low_collapsing_store_up_expansion() {
         let mut store = LowCollapsingDenseStore::new(3).unwrap();
@@ -641,6 +689,7 @@ mod test {
         )
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure bin store logic")]
     #[test]
     fn test_low_collapsing_store_down_expansion() {
         let mut store = LowCollapsingDenseStore::new(3).unwrap();

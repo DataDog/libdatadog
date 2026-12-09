@@ -95,6 +95,7 @@ impl BytesString {
     ///
     /// * `bytes` - A `tinybytes::Bytes` instance that will be converted into a `BytesString`.
     /// * `slice` - The string slice pointing into the given bytes that will form the `BytesString`.
+    #[inline]
     pub fn from_bytes_slice(bytes: &Bytes, slice: &str) -> Self {
         // SAFETY: This is safe as a str slice is definitely a valid UTF-8 slice.
         #[allow(clippy::expect_used)]
@@ -207,7 +208,9 @@ impl PartialEq<&str> for BytesString {
 
 impl Debug for BytesString {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.serialize_str(self.as_str())
+        // Formats like `Display` (no quotes), as before. Doesn't need serde's `Serializer` impl
+        // for `Formatter`, so it builds without the `serialization` feature.
+        std::fmt::Display::fmt(self.as_str(), f)
     }
 }
 
@@ -230,6 +233,7 @@ mod tests {
         assert_eq!(bytes_string.as_str(), "hello");
     }
 
+    #[cfg_attr(miri, ignore = "error path only; validation fails before any unsafe")]
     #[test]
     fn test_from_slice_invalid_utf8() {
         let invalid_utf8_slice = &[0, 159, 146, 150];
@@ -322,5 +326,12 @@ mod tests {
     fn test_copy_to_string() {
         let bytes_string = BytesString::from("hello");
         assert_eq!(bytes_string.copy_to_string(), "hello")
+    }
+
+    #[test]
+    fn test_debug_formats_like_display() {
+        let bytes_string = BytesString::from_static("hello");
+        assert_eq!(format!("{bytes_string:?}"), "hello");
+        assert_eq!(format!("{bytes_string:>7?}"), "  hello");
     }
 }

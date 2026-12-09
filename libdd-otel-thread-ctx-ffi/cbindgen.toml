@@ -4,6 +4,13 @@
 language = "C"
 cpp_compat = true
 tab_width = 2
+# `ThreadContextHandle` is deliberately defined with no fields (see src/lib.rs); cbindgen
+# would emit an empty `typedef struct ddog_ThreadContextHandle {}`, which is invalid C
+# (MSVC error C2016). Exclude it and declare it opaque in `after_includes` instead.
+after_includes = """
+struct ddog_ThreadContextHandle;
+typedef struct ddog_ThreadContextHandle ddog_ThreadContextHandle;
+"""
 header = """// Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 """
@@ -15,7 +22,7 @@ sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
 
 [parse]
 parse_deps = true
-include = ["libdd-common-ffi", "libdd-otel-thread-ctx"]
+include = ["libdd-types-ffi", "libdd-otel-thread-ctx"]
 
 [defines]
 "feature = sanity-check" = "DDOG_OTEL_THREAD_CTX_SANITY_CHECK"
@@ -23,6 +30,7 @@ include = ["libdd-common-ffi", "libdd-otel-thread-ctx"]
 [export]
 prefix = "ddog_"
 renaming_overrides_prefixing = true
+exclude = ["ThreadContextHandle"]
 
 [export.rename]
 "VoidResult" = "ddog_VoidResult"

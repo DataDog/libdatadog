@@ -19,7 +19,6 @@ use crate::otlp::exporter::{OTLP_MAX_RETRIES, send_otlp_http_with_observer};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::otlp::{GrpcExportError, OtlpGrpcTransport, send_otlp_traces_grpc};
 use libdd_capabilities::{HttpClientCapability, LogWriterCapability, MaybeSend, SleepCapability};
-use libdd_common::Endpoint;
 #[cfg(not(target_arch = "wasm32"))]
 use libdd_shared_runtime::BlockingRuntime;
 use libdd_shared_runtime::SharedRuntime;
@@ -210,7 +209,7 @@ impl<
             "/v1/traces",
             &config_to_use.headers,
             config_to_use.timeout,
-            self.endpoint.test_token.as_deref(),
+            self.endpoint.test_token(),
             config_to_use.protocol.content_type().ok_or_else(|| {
                 TraceExporterError::Internal(InternalErrorKind::InvalidWorkerState(
                     "OTLP gRPC protocol cannot be sent over the HTTP export path".to_string(),
@@ -242,7 +241,7 @@ impl<
         ));
         #[cfg(feature = "telemetry")]
         let payload_len = request.encoded_len() + 5;
-        let test_token = self.endpoint.test_token.as_deref();
+        let test_token = self.endpoint.test_token();
         let mut attempt: u32 = 1;
         let result = loop {
             match send_otlp_traces_grpc(
@@ -408,10 +407,8 @@ impl<
         // them into the pool (if any) instead of dropping them outright.
         **traces = std::mem::take(&mut out_payload.chunks);
 
-        let endpoint = Endpoint {
-            url: effective_format.add_path(&self.endpoint.url),
-            ..self.endpoint.clone()
-        };
+        let mut endpoint = self.endpoint.clone();
+        endpoint.set_url(effective_format.add_path(self.endpoint.url()));
 
         let result = self
             .send_traces_with_telemetry(&endpoint, mp_payload, headers, counts)
@@ -473,7 +470,8 @@ fn add_native_export_marker_v1<T: TraceData>(attributes: &mut VecMap<T::Text, At
 mod tests {
     use super::*;
     use crate::agent_info;
-    use crate::trace_exporter::tests::{CapturingCapabilities, build_test_exporter, captured_log};
+    use crate::test_utils::build_test_exporter;
+    use crate::trace_exporter::tests::{CapturingCapabilities, captured_log};
     use crate::trace_exporter::{INFO_ENDPOINT, TraceExporterBuilder, TraceExporterInputFormat};
     use httpmock::MockServer;
     use httpmock::prelude::*;
