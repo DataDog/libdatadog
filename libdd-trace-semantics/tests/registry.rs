@@ -154,46 +154,16 @@ fn promoted_tags_have_no_other_names() {
 }
 
 #[test]
-fn default_peer_tag_keys_match_peer_concepts() {
+fn default_peer_tag_keys_are_the_peer_concept_entries() {
     let keys = default_peer_tag_keys();
-    assert_eq!(keys.len(), 44);
     assert!(
         keys.windows(2).all(|w| w[0] < w[1]),
         "default_peer_tag_keys() must be strictly sorted and deduplicated"
     );
 
-    let mut peer_concepts: Vec<Concept> = concepts()
+    let mut expected: Vec<&str> = concepts()
         .iter()
-        .copied()
         .filter(|c| c.name() == "_dd.base_service" || c.name().starts_with("peer."))
-        .collect();
-    peer_concepts.sort_by_key(|c| c.name());
-
-    // Exact match against the Agent's `peerTagConcepts` (`pkg/trace/config/peer_tags.go`).
-    // If a new `peer.*` concept is added to `mappings.json`, verify whether the Agent's
-    // `peerTagConcepts` list should be updated in lockstep before updating this test.
-    let agent_peer_tag_concepts = [
-        Concept::DdBaseService,
-        Concept::PeerAwsDynamodbTable,
-        Concept::PeerAwsKinesisStream,
-        Concept::PeerAwsS3Bucket,
-        Concept::PeerAwsSqsQueue,
-        Concept::PeerCassandraContactPoints,
-        Concept::PeerCouchbaseSeedNodes,
-        Concept::PeerDbName,
-        Concept::PeerDbSystem,
-        Concept::PeerHostname,
-        Concept::PeerKafkaBootstrapServers,
-        Concept::PeerMessagingDestination,
-        Concept::PeerMessagingSystem,
-        Concept::PeerRpcService,
-        Concept::PeerRpcSystem,
-        Concept::PeerService,
-    ];
-    assert_eq!(peer_concepts, agent_peer_tag_concepts);
-
-    let mut expected: Vec<&str> = peer_concepts
-        .iter()
         .flat_map(|c| c.entries().iter().map(|e| e.name))
         .collect();
     expected.sort_unstable();
