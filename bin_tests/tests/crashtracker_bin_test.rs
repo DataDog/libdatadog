@@ -124,6 +124,71 @@ fn test_crash_tracking_bin_errno_preservation() {
     run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
 }
 
+/// Runs a signal filter test mode: the app crashes with a null deref, then the validator checks
+/// the report's signal and the status file written by the mode's chained handler.
+fn run_signal_filter_test(mode: TestMode, expect_null_deref: bool, expected_status: &'static str) {
+    use bin_tests::modes::unix::test_024_signal_filter_skip_and_chain::STATUS_FILENAME;
+
+    let config = CrashTestConfig::new(BuildProfile::Release, mode, CrashType::NullDeref);
+    let artifacts = StandardArtifacts::new(config.profile);
+    let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
+
+    let validator: ValidatorFn = Box::new(move |payload, fixtures| {
+        PayloadValidator::new(payload).validate_counters()?;
+        let sig_info = &payload["sig_info"];
+        if expect_null_deref {
+            assert_siginfo_message(sig_info, "null_deref");
+        } else {
+            assert_siginfo_message(sig_info, "raise_sigsegv");
+            // On macOS, a SIGSEGV raised by a thread gets the si_code and si_addr of that thread's
+            // last fault (here the null deref), so only check this on other platforms.
+            #[cfg(not(target_os = "macos"))]
+            assert!(
+                sig_info["si_code_human_readable"] != "SEGV_MAPERR"
+                    && sig_info["si_code_human_readable"] != "SEGV_ACCERR",
+                "expected the report for the raised signal, got {sig_info:?}"
+            );
+        }
+        let status_path = fixtures.output_dir.join(STATUS_FILENAME);
+        let content = fs::read_to_string(&status_path)
+            .context("reading signal filter status file; chained handler may not have run")?;
+        assert_eq!(content, expected_status);
+        Ok(())
+    });
+
+    run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_skip_and_chain() {
+    run_signal_filter_test(
+        TestMode::SignalFilterSkipAndChain,
+        true,
+        "FILTER_CALLS=2 CHAINED_CALLS=2",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_handled_return() {
+    run_signal_filter_test(
+        TestMode::SignalFilterHandledReturn,
+        true,
+        "FILTER_CALLS=2 CHAINED_CALLS=1",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_reentrant() {
+    run_signal_filter_test(
+        TestMode::SignalFilterReentrant,
+        false,
+        "FILTER_CALLS=1 IN_FILTER=1",
+    );
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_crash_tracking_bin_unhandled_exception() {
@@ -653,11 +718,26 @@ fn test_crash_tracking_thread_limit() {
             .as_array()
             .expect("error.threads should be a JSON array of thread objects");
 
+        let log_messages = payload["log_messages"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
+            })
+            .unwrap_or_default();
+
         assert!(
             thread_array.len() == THREAD_COUNT,
-            "expected {} thread entries ({THREAD_COUNT} workers), got {}",
+            "expected {} thread entries ({THREAD_COUNT} workers), got {}\n\
+             log_messages:\n  {log_messages}\n\
+             incomplete: {:?}\n\
+             counters: {:?}",
             THREAD_COUNT,
             thread_array.len(),
+            payload["incomplete"],
+            payload["counters"],
         );
 
         let crashed_threads: Vec<_> = thread_array
@@ -2451,15 +2531,15 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The receiver must exit within its timeout even when the collector never
-/// writes a single byte
+/// The receiver must exit through its read timeout even when the collector
+/// never writes a single byte and keeps its end of the socket open.
 #[test]
 #[cfg_attr(miri, ignore)]
 #[cfg(unix)]
 fn test_receiver_exits_on_timeout_without_collector_input() -> anyhow::Result<()> {
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     let receiver = artifacts::crashtracker_receiver(BuildProfile::Debug);
     let artifacts = fetch_built_artifacts(&[&receiver])?;
@@ -2472,21 +2552,30 @@ fn test_receiver_exits_on_timeout_without_collector_input() -> anyhow::Result<()
         .spawn()
         .context("spawning receiver")?;
 
-    // Don't write anything,just hold the socket open.
-    let start = Instant::now();
-    let status = wait_or_kill(&mut child, Duration::from_secs(5));
-    let elapsed = start.elapsed();
+    // Don't write anything, just hold the socket open. The deadline is only a
+    // safety net so a regression fails instead of hanging the suite
+    let status = wait_or_kill(&mut child, Duration::from_secs(60));
 
     // Keep the collector end alive until after the receiver exits so it
     // can't see EOF from the socket closing.
     drop(collector_socket);
 
-    // The receiver may exit with a non-zero code (no data to upload), but
-    // the important thing is that it exits at all within the timeout rather
-    // than hanging forever on the blocking stdin worker.
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr)?;
+    }
+
+    // The receiver must exit on its own: being killed at the safety-net
+    // deadline (a signal, no exit code) means it hung on the blocking read.
     assert!(
-        elapsed < Duration::from_secs(3),
-        "receiver should exit within ~500ms timeout, took {elapsed:?} (status: {status:?})"
+        status.code().is_some(),
+        "receiver did not exit on its own (status: {status:?}), stderr:\n{stderr}"
+    );
+    // ...and it must have exited because the read timeout fired, not because
+    // of EOF or an IO error on stdin.
+    assert!(
+        stderr.contains("Timeout: Err(Elapsed(()))"),
+        "receiver should exit through its read timeout (status: {status:?}), stderr:\n{stderr}"
     );
     Ok(())
 }
