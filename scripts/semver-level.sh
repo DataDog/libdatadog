@@ -662,11 +662,11 @@ compute_semver_results() {
         local step_start=$SECONDS cur_tree cur_pub base_pub
         cur_tree=$(extract_tree_at_rev "$current") || exit 1
         log_progress "Running cargo-public-api diff"
-        # .json suffix is load-bearing: cargo-public-api only accepts
+        # .json file names are load-bearing: cargo-public-api only accepts
         # positional file args whose name ends in .json, and bails otherwise.
-        cur_pub=$(mktemp --suffix .json)
+        cur_pub="$EXTRACT_ROOT/cur-public.json"
         semver_rustdoc_generate "$crate" public "$cur_tree" "$cur_pub" || exit 1
-        base_pub=$(mktemp --suffix .json)
+        base_pub="$EXTRACT_ROOT/base-public.json"
         semver_rustdoc_baseline "$crate" "$baseline" "$(extract_tree_at_rev "$baseline")" public "$base_pub" || exit 1
         PUBLIC_API_OUTPUT=$(cargo public-api --color=never diff "$base_pub" "$cur_pub" 2>&1)
         EXIT_CODE=$?
