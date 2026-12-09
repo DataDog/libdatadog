@@ -21,6 +21,7 @@ sgconfig.yml                         @DataDog/apm-common-components-core @DataDo
 .gitlab/benchmarks.yml               @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 .gitlab/fuzz.yml                     @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers @DataDog/chaos-engineering
 .gitlab/impacted-crates.yml          @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
+.gitlab/benchmarks/                  @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 benchmark/                           @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 bin_tests/                           @DataDog/libdatadog-profiling @DataDog/libdatadog-crashtracking-reviewers
 build-common/                        @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
@@ -49,7 +50,7 @@ libdd-ai-usage                       @DataDog/agent-console @DataDog/trajectory
 libdd-ai-usage-ffi                   @DataDog/agent-console @DataDog/trajectory
 libdd-alloc/                         @DataDog/libdatadog-profiling
 libdd-capabilities*/                 @DataDog/apm-common-components-core
-libdd-common*/                       @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
+libdd-types*/                       @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 libdd-regex/                          @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 libdd-env/                            @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 libdd-host-identity/                  @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
@@ -73,8 +74,8 @@ libdd-shared-runtime*/               @DataDog/apm-common-components-core
 libdd-telemetry*/                    @DataDog/apm-common-components-core
 libdd-tinybytes                      @DataDog/apm-common-components-core
 libdd-trace-model                    @DataDog/apm-common-components-core
-libdd-trace-normalization            @DataDog/apm-common-components-core
-libdd-trace-obfuscation              @DataDog/apm-common-components-core
+libdd-trace-normalization            @DataDog/agent-apm @DataDog/apm-common-components-core
+libdd-trace-obfuscation              @DataDog/agent-apm @DataDog/apm-common-components-core
 libdd-trace-protobuf                 @DataDog/serverless @DataDog/apm-common-components-core-reviewers
 libdd-trace-semantics/               @DataDog/agent-apm @DataDog/apm-common-components-core
 libdd-trace-stats                    @DataDog/apm-common-components-core
@@ -109,6 +110,7 @@ scripts/release-version-major-bumps.sh  @DataDog/apm-common-components-core
 scripts/run-ast-grep.sh              @DataDog/apm-common-components-core
 scripts/_add_ffi_panic_allows.py     @DataDog/apm-common-components-core
 scripts/semver-level.sh              @DataDog/apm-common-components-core
+scripts/semver-rustdoc.sh            @DataDog/apm-common-components-core
 scripts/split_lcov.sh                @DataDog/apm-common-components-core
 scripts/test_sidecar_ffi.sh          @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 scripts/update_license_3rdparty.sh   @DataDog/apm-common-components-core
@@ -121,7 +123,7 @@ tests/wasm/                          @DataDog/libdatadog-profiling @DataDog/serv
 tests/windows_package/               @DataDog/apm-common-components-core
 tools/                               @DataDog/apm-common-components-core
 /windows/                            @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
-fuzz/                                @DataDog/chaos-engineering
+fuzz/                                @DataDog/chaos-engineering @DataDog/apm-common-components-core-reviewers
 
 # Nix
 *.nix                                @DataDog/nix-guild @DataDog/apm-common-components-core
@@ -204,9 +206,8 @@ libdd-ffe/Cargo.toml                         @DataDog/feature-flagging-and-exper
 /Cargo.toml                                  @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
 bin_tests/Cargo.toml                         @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
 builder/Cargo.toml                           @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
-libdd-common-ffi/Cargo.toml                  @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
-libdd-common/CHANGELOG.md                    @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
-libdd-common/Cargo.toml                      @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
+libdd-types-ffi/Cargo.toml                  @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
+libdd-types/Cargo.toml                       @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
 libdd-regex/Cargo.toml                        @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
 libdd-env/Cargo.toml                          @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
 libdd-host-identity/Cargo.toml                @DataDog/apm-common-components-core @DataDog/libdatadog-release @DataDog/libdatadog-guild-reviewers
@@ -244,6 +245,7 @@ libdd-alloc/CHANGELOG.md                     @DataDog/libdatadog-profiling @Data
 libdd-alloc/Cargo.toml                       @DataDog/libdatadog-profiling @DataDog/libdatadog-release
 libdd-profiling-ffi/Cargo.toml               @DataDog/libdatadog-profiling @DataDog/libdatadog-release
 libdd-profiling-ffi/src/lib.rs               @DataDog/libdatadog-profiling @DataDog/libdatadog-release
+libdd-profiling-ffi-ng/Cargo.toml            @DataDog/libdatadog-profiling @DataDog/libdatadog-release
 libdd-profiling-heap-allocator/CHANGELOG.md  @DataDog/libdatadog-profiling @DataDog/libdatadog-release
 libdd-profiling-heap-allocator/Cargo.toml    @DataDog/libdatadog-profiling @DataDog/libdatadog-release
 libdd-profiling-heap-gotter-ffi/Cargo.toml   @DataDog/libdatadog-profiling @DataDog/libdatadog-release
@@ -255,6 +257,7 @@ libdd-profiling-protobuf/CHANGELOG.md        @DataDog/libdatadog-profiling @Data
 libdd-profiling-protobuf/Cargo.toml          @DataDog/libdatadog-profiling @DataDog/libdatadog-release
 libdd-profiling/CHANGELOG.md                 @DataDog/libdatadog-profiling @DataDog/libdatadog-release
 libdd-profiling/Cargo.toml                   @DataDog/libdatadog-profiling @DataDog/libdatadog-release
+libdd-profiling-ng/Cargo.toml                @DataDog/libdatadog-profiling @DataDog/libdatadog-release
 
 libdd-crashtracker-ffi/Cargo.toml            @DataDog/libdatadog-profiling @DataDog/libdatadog-release @DataDog/libdatadog-crashtracking-reviewers
 libdd-crashtracker/CHANGELOG.md              @DataDog/libdatadog-profiling @DataDog/libdatadog-release @DataDog/libdatadog-crashtracking-reviewers

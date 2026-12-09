@@ -28,6 +28,7 @@ pub(crate) struct TestSpan {
     pub(crate) start: i64,
     pub(crate) duration: i64,
     pub(crate) env: Option<String>,
+    pub(crate) component: Option<String>,
     pub(crate) attrs: HashMap<String, Value>,
     pub(crate) links: Vec<TestLink>,
 }
@@ -80,6 +81,7 @@ impl PartialEq for TestSpan {
             && self.start == other.start
             && self.duration == other.duration
             && self.env == other.env
+            && self.component == other.component
             && attrs_eq(&self.attrs, &other.attrs)
             && self.links == other.links
     }
@@ -208,7 +210,7 @@ impl Span for TestSpan {
         None
     }
     fn component(&self) -> Option<&str> {
-        None
+        self.component.as_deref()
     }
     fn span_events(&self) -> impl Iterator<Item = &TestLink> {
         std::iter::empty()
@@ -246,7 +248,9 @@ impl SpanMut for TestSpan {
         self.env = Some(value);
     }
     fn set_version(&mut self, _: String) {}
-    fn set_component(&mut self, _: String) {}
+    fn set_component(&mut self, value: String) {
+        self.component = (!value.is_empty()).then_some(value);
+    }
     fn span_events_mut(&mut self) -> impl Iterator<Item = &mut TestLink> {
         std::iter::empty()
     }
@@ -307,6 +311,7 @@ pub(crate) fn normalized_span() -> TestSpan {
         start: 1_448_466_874_000_000_000,
         duration: 10_000_000,
         env: Some("prod".to_owned()),
+        component: Some("django".to_owned()),
         attrs: HashMap::from([
             ("peer.service".to_owned(), string("postgres")),
             ("_dd.base_service".to_owned(), string("django-app")),

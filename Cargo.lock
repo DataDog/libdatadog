@@ -461,10 +461,10 @@ dependencies = [
  "current_platform",
  "errno",
  "libc",
- "libdd-common",
  "libdd-crashtracker",
  "libdd-otel-thread-ctx",
  "libdd-regex",
+ "libdd-types",
  "nix 0.29.0",
  "once_cell",
  "os_info",
@@ -720,7 +720,7 @@ dependencies = [
 
 [[package]]
 name = "build_common"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "cbindgen",
  "serde_json",
@@ -729,7 +729,7 @@ dependencies = [
 
 [[package]]
 name = "builder"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "anyhow",
  "build_common",
@@ -750,9 +750,9 @@ checksum = "1628fb46dfa0b37568d12e5edd512553eccf6a22a78e8bde00bb4aed84d5bdbf"
 
 [[package]]
 name = "byteorder"
-version = "1.5.0"
+version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
+checksum = "34fb07aac3b9f547c7af8dc897dfe73c10847b6c71130c364bdd7891d979c816"
 
 [[package]]
 name = "bytes"
@@ -1367,7 +1367,7 @@ checksum = "d7a1e2f27636f116493b8b860f5546edb47c8d8f8ea73e1d2a20be88e28d1fea"
 
 [[package]]
 name = "datadog-profiling-replayer"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1396,8 +1396,6 @@ dependencies = [
  "libc",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
- "libdd-common-ffi",
  "libdd-crashtracker",
  "libdd-crashtracker-ffi",
  "libdd-data-pipeline",
@@ -1416,6 +1414,8 @@ dependencies = [
  "libdd-trace-normalization",
  "libdd-trace-stats",
  "libdd-trace-utils",
+ "libdd-types",
+ "libdd-types-ffi",
  "manual_future",
  "memory-stats",
  "nix 0.29.0",
@@ -1453,8 +1453,6 @@ dependencies = [
  "http 1.1.0",
  "httpmock",
  "libc",
- "libdd-common",
- "libdd-common-ffi",
  "libdd-crashtracker",
  "libdd-crashtracker-ffi",
  "libdd-dogstatsd-client",
@@ -1465,6 +1463,8 @@ dependencies = [
  "libdd-telemetry-ffi",
  "libdd-tinybytes",
  "libdd-trace-utils",
+ "libdd-types",
+ "libdd-types-ffi",
  "rmp-serde",
  "serde_json",
  "tempfile",
@@ -2765,9 +2765,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.189"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libc_alloc"
@@ -2777,7 +2777,7 @@ checksum = "7581282928bc99698341d1de7590964c28db747c164eaac9409432a3eaed098a"
 
 [[package]]
 name = "libdd-agent-client"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -2845,42 +2845,11 @@ dependencies = [
  "http 1.1.0",
  "http-body-util",
  "libdd-capabilities",
- "libdd-common",
  "libdd-networking",
  "libdd-process-utils",
+ "libdd-types",
  "tempfile",
  "tokio",
-]
-
-[[package]]
-name = "libdd-common"
-version = "10.0.0"
-dependencies = [
- "anyhow",
- "arc-swap",
- "const_format",
- "hex",
- "http 1.1.0",
- "proptest",
- "serde",
- "static_assertions",
-]
-
-[[package]]
-name = "libdd-common-ffi"
-version = "51.0.0"
-dependencies = [
- "anyhow",
- "assert_no_alloc",
- "bolero",
- "build_common",
- "chrono",
- "crossbeam-queue",
- "function_name",
- "hyper",
- "libdd-common",
- "libdd-regex",
- "serde",
 ]
 
 [[package]]
@@ -2900,7 +2869,6 @@ dependencies = [
  "libc",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-env",
  "libdd-gotter",
  "libdd-host-identity",
@@ -2911,6 +2879,7 @@ dependencies = [
  "libdd-telemetry",
  "libdd-trace-model",
  "libdd-trace-utils",
+ "libdd-types",
  "nix 0.29.0",
  "num-derive",
  "num-traits",
@@ -2932,16 +2901,16 @@ dependencies = [
 
 [[package]]
 name = "libdd-crashtracker-ffi"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "anyhow",
  "build_common",
  "function_name",
  "libc",
- "libdd-common",
- "libdd-common-ffi",
  "libdd-crashtracker",
  "libdd-regex",
+ "libdd-types",
+ "libdd-types-ffi",
  "serde_json",
  "symbolic-common",
  "symbolic-demangle",
@@ -2970,7 +2939,6 @@ dependencies = [
  "hyper-util",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-data-pipeline-core",
  "libdd-ddsketch",
  "libdd-dogstatsd-client",
@@ -2985,6 +2953,7 @@ dependencies = [
  "libdd-trace-protobuf",
  "libdd-trace-stats",
  "libdd-trace-utils",
+ "libdd-types",
  "prost",
  "rand 0.8.8",
  "regex",
@@ -3013,7 +2982,6 @@ dependencies = [
  "futures",
  "http 1.1.0",
  "libdd-capabilities",
- "libdd-common",
  "libdd-host-identity",
  "libdd-regex",
  "libdd-tinybytes",
@@ -3021,6 +2989,7 @@ dependencies = [
  "libdd-trace-semantics",
  "libdd-trace-stats",
  "libdd-trace-utils",
+ "libdd-types",
  "serde_json",
  "thiserror 2.0.17",
  "zstd",
@@ -3028,19 +2997,20 @@ dependencies = [
 
 [[package]]
 name = "libdd-data-pipeline-ffi"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "build_common",
  "httpmock",
  "libdd-capabilities-impl",
- "libdd-common",
- "libdd-common-ffi",
  "libdd-data-pipeline",
  "libdd-regex",
  "libdd-shared-runtime",
+ "libdd-telemetry",
  "libdd-tinybytes",
  "libdd-trace-obfuscation",
  "libdd-trace-utils",
+ "libdd-types",
+ "libdd-types-ffi",
  "rmp",
  "rmp-serde",
  "serde_json",
@@ -3062,12 +3032,12 @@ dependencies = [
 
 [[package]]
 name = "libdd-ddsketch-ffi"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "build_common",
- "libdd-common-ffi",
  "libdd-ddsketch",
  "libdd-regex",
+ "libdd-types-ffi",
 ]
 
 [[package]]
@@ -3078,10 +3048,10 @@ dependencies = [
  "async-trait",
  "cadence",
  "http 1.1.0",
- "libdd-common",
  "libdd-networking",
  "libdd-process-utils",
  "libdd-shared-runtime",
+ "libdd-types",
  "serde",
  "tokio",
  "tracing",
@@ -3103,6 +3073,7 @@ dependencies = [
  "faststr",
  "flate2",
  "futures-util",
+ "hashbrown 0.17.1",
  "http 1.1.0",
  "http-body-util",
  "httpdate",
@@ -3110,13 +3081,13 @@ dependencies = [
  "hyper",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-host-identity",
  "libdd-networking",
  "libdd-regex",
  "libdd-remote-config",
  "libdd-trace-normalization",
  "libdd-trace-protobuf",
+ "libdd-types",
  "log",
  "lru",
  "md5",
@@ -3142,13 +3113,13 @@ dependencies = [
  "anyhow",
  "build_common",
  "function_name",
- "libdd-common-ffi",
  "libdd-ffe",
+ "libdd-types-ffi",
 ]
 
 [[package]]
 name = "libdd-ffe-test-suite"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -3190,8 +3161,8 @@ dependencies = [
  "httpmock",
  "hyper",
  "hyper-util",
- "libdd-common",
  "libdd-networking",
+ "libdd-types",
  "rcgen",
  "reqwest",
  "rustls",
@@ -3204,13 +3175,13 @@ dependencies = [
 
 [[package]]
 name = "libdd-http-client-ffi"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "build_common",
  "httpmock",
- "libdd-common-ffi",
  "libdd-http-client",
  "libdd-shared-runtime",
+ "libdd-types-ffi",
  "tempfile",
  "tokio-util",
  "tracing",
@@ -3228,12 +3199,12 @@ dependencies = [
  "glibc_version",
  "io-lifetimes",
  "libc",
- "libdd-common",
  "libdd-ddsketch",
  "libdd-ipc-macros",
  "libdd-tinybytes",
  "libdd-trace-protobuf",
  "libdd-trace-stats",
+ "libdd-types",
  "memfd",
  "nix 0.29.0",
  "page_size",
@@ -3284,9 +3255,9 @@ dependencies = [
  "constcat",
  "function_name",
  "libc_alloc",
- "libdd-common-ffi",
  "libdd-library-config",
  "libdd-regex",
+ "libdd-types-ffi",
 ]
 
 [[package]]
@@ -3311,12 +3282,12 @@ dependencies = [
  "http 1.1.0",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-data-pipeline",
  "libdd-host-identity",
  "libdd-networking",
  "libdd-regex",
  "libdd-remote-config",
+ "libdd-types",
  "percent-encoding",
  "serde",
  "serde_json",
@@ -3333,10 +3304,10 @@ name = "libdd-live-debugger-ffi"
 version = "0.0.1"
 dependencies = [
  "build_common",
- "libdd-common",
- "libdd-common-ffi",
  "libdd-live-debugger",
  "libdd-regex",
+ "libdd-types",
+ "libdd-types-ffi",
  "log",
  "percent-encoding",
  "serde_json",
@@ -3357,12 +3328,12 @@ dependencies = [
 
 [[package]]
 name = "libdd-log-ffi"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "build_common",
- "libdd-common-ffi",
  "libdd-log",
  "libdd-regex",
+ "libdd-types-ffi",
 ]
 
 [[package]]
@@ -3381,8 +3352,8 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
- "libdd-common",
  "libdd-process-utils",
+ "libdd-types",
  "libdd-weak-waker",
  "pin-project",
  "rand 0.8.8",
@@ -3416,8 +3387,8 @@ name = "libdd-otel-thread-ctx-ffi"
 version = "1.0.0"
 dependencies = [
  "build_common",
- "libdd-common-ffi",
  "libdd-otel-thread-ctx",
+ "libdd-types-ffi",
 ]
 
 [[package]]
@@ -3450,11 +3421,11 @@ dependencies = [
  "http 1.1.0",
  "indexmap 2.12.1",
  "libdd-alloc",
- "libdd-common",
  "libdd-host-identity",
  "libdd-networking",
  "libdd-process-utils",
  "libdd-profiling-protobuf",
+ "libdd-types",
  "opentelemetry-proto",
  "parking_lot",
  "proptest",
@@ -3486,8 +3457,6 @@ dependencies = [
  "function_name",
  "hyper",
  "libc",
- "libdd-common",
- "libdd-common-ffi",
  "libdd-crashtracker-ffi",
  "libdd-data-pipeline-ffi",
  "libdd-ddsketch-ffi",
@@ -3501,10 +3470,19 @@ dependencies = [
  "libdd-regex",
  "libdd-shared-runtime-ffi",
  "libdd-telemetry-ffi",
+ "libdd-types",
+ "libdd-types-ffi",
  "serde_json",
  "symbolizer-ffi",
  "thiserror 2.0.17",
  "tokio-util",
+]
+
+[[package]]
+name = "libdd-profiling-ffi-ng"
+version = "1.0.0"
+dependencies = [
+ "libdd-profiling-ng",
 ]
 
 [[package]]
@@ -3528,15 +3506,15 @@ dependencies = [
 
 [[package]]
 name = "libdd-profiling-heap-gotter-ffi"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "anyhow",
  "build_common",
  "function_name",
  "libc",
- "libdd-common-ffi",
  "libdd-profiling-heap-gotter",
  "libdd-profiling-heap-sampler",
+ "libdd-types-ffi",
 ]
 
 [[package]]
@@ -3548,6 +3526,10 @@ dependencies = [
  "cc",
  "elf",
 ]
+
+[[package]]
+name = "libdd-profiling-ng"
+version = "1.0.0"
 
 [[package]]
 name = "libdd-profiling-protobuf"
@@ -3585,13 +3567,13 @@ dependencies = [
  "libc",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-host-identity",
  "libdd-networking",
  "libdd-regex",
  "libdd-remote-config",
  "libdd-trace-protobuf",
  "libdd-tuf",
+ "libdd-types",
  "manual_future",
  "prost",
  "rand 0.8.8",
@@ -3613,8 +3595,8 @@ name = "libdd-sampling"
 version = "10.0.0"
 dependencies = [
  "criterion",
- "libdd-common",
  "libdd-trace-utils",
+ "libdd-types",
  "lru",
  "serde",
  "serde_json",
@@ -3630,8 +3612,8 @@ dependencies = [
  "futures-util",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-regex",
+ "libdd-types",
  "libdd-weak-waker",
  "tokio",
  "tracing",
@@ -3640,7 +3622,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-shared-runtime-ffi"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "async-trait",
  "build_common",
@@ -3667,12 +3649,12 @@ dependencies = [
  "libc",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-ddsketch",
  "libdd-env",
  "libdd-host-identity",
  "libdd-networking",
  "libdd-shared-runtime",
+ "libdd-types",
  "reqwless",
  "serde",
  "serde-json-core",
@@ -3693,15 +3675,15 @@ dependencies = [
 
 [[package]]
 name = "libdd-telemetry-ffi"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "build_common",
  "function_name",
  "libdd-capabilities-impl",
- "libdd-common",
- "libdd-common-ffi",
  "libdd-regex",
  "libdd-telemetry",
+ "libdd-types",
+ "libdd-types-ffi",
  "paste",
  "serde_json",
  "tempfile",
@@ -3805,7 +3787,6 @@ dependencies = [
  "httpmock",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-ddsketch",
  "libdd-dogstatsd-client",
  "libdd-shared-runtime",
@@ -3816,6 +3797,7 @@ dependencies = [
  "libdd-trace-protobuf",
  "libdd-trace-semantics",
  "libdd-trace-utils",
+ "libdd-types",
  "rand 0.8.8",
  "rmp-serde",
  "serde",
@@ -3838,6 +3820,7 @@ dependencies = [
  "criterion",
  "crossbeam-channel",
  "flate2",
+ "foldhash 0.2.0",
  "futures",
  "getrandom 0.2.15",
  "hashbrown 0.17.1",
@@ -3851,7 +3834,6 @@ dependencies = [
  "itoa 1.0.11",
  "libdd-capabilities",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-host-identity",
  "libdd-networking",
  "libdd-regex",
@@ -3860,6 +3842,7 @@ dependencies = [
  "libdd-trace-normalization",
  "libdd-trace-protobuf",
  "libdd-trace-utils",
+ "libdd-types",
  "prost",
  "rand 0.8.8",
  "rmp",
@@ -3889,11 +3872,11 @@ dependencies = [
  "http 1.1.0",
  "httpmock",
  "libdd-capabilities-impl",
- "libdd-common",
  "libdd-host-identity",
  "libdd-networking",
  "libdd-remote-config",
  "libdd-trace-utils",
+ "libdd-types",
  "serde_json",
  "tempfile",
  "tokio",
@@ -3924,6 +3907,37 @@ dependencies = [
  "thiserror 1.0.68",
  "untrusted 0.7.1",
  "url",
+]
+
+[[package]]
+name = "libdd-types"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "arc-swap",
+ "const_format",
+ "hex",
+ "http 1.1.0",
+ "proptest",
+ "serde",
+ "static_assertions",
+]
+
+[[package]]
+name = "libdd-types-ffi"
+version = "52.0.0"
+dependencies = [
+ "anyhow",
+ "assert_no_alloc",
+ "bolero",
+ "build_common",
+ "chrono",
+ "crossbeam-queue",
+ "function_name",
+ "hyper",
+ "libdd-regex",
+ "libdd-types",
+ "serde",
 ]
 
 [[package]]
@@ -4167,14 +4181,13 @@ dependencies = [
 
 [[package]]
 name = "mio"
-version = "1.0.2"
+version = "1.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80e04d1dcff3aae0704555fe5fee3bcfaf3d1fdf8a7e521d5b9d2b42acb52cec"
+checksum = "20521a903f02b0a573cd6840e9d0a5a0cc043d361fe924092cd70f8556cc9c4a"
 dependencies = [
- "hermit-abi 0.3.9",
  "libc",
  "wasi 0.11.0+wasi-snapshot-preview1",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6114,7 +6127,7 @@ dependencies = [
 
 [[package]]
 name = "symbolizer-ffi"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "blazesym-c",
  "build_common",
@@ -6570,7 +6583,7 @@ dependencies = [
 
 [[package]]
 name = "tools"
-version = "51.0.0"
+version = "52.0.0"
 dependencies = [
  "anyhow",
  "bytes",
