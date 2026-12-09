@@ -45,13 +45,14 @@ use crate::span::trace_utils::{
 };
 use crate::span::v1::{AttributeValue, Span, SpanEvent, SpanKind, SpanLink};
 use crate::span::vec_map::{DedupedVecMap, VecMap};
-use crate::v1_downgrade_attrs::{dedup_first_wins, flatten_attr_into};
+use crate::stack_alloc::ScratchBump;
+use crate::v1_downgrade_attrs::{FlattenedAttrs, V1DowngradeScratch, dedup_first_wins_in};
+use allocator_api2::vec::Vec as AllocVec;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use libdd_types::ResultInfallibleExt;
 use rmp::encode::{
-    ByteBuf, RmpWrite, ValueWriteError, write_array_len, write_bin, write_bool, write_f64,
-    write_i64, write_map_len, write_sint, write_str, write_str_len, write_u8, write_u64,
+    RmpWrite, ValueWriteError, write_array_len, write_bin, write_bool, write_f64, write_i64,
+    write_map_len, write_sint, write_str, write_str_len, write_u8, write_u64,
 };
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::borrow::{Borrow, Cow};
@@ -148,36 +149,79 @@ fn write_msgpack_map<'a, W: RmpWrite, T: TraceData + 'a>(
     })
 }
 
-/// Encodes the composite `value` of `meta_struct` key `key` as msgpack. Meta subtree members
-/// (see [`META_SUBTREES`]) are split off first and flattened into the `meta` / `metrics`
-/// leaves. Returns `None` when the split leaves nothing; a map that was empty to begin with is
-/// still encoded.
-fn encode_meta_struct_value<'a, T: TraceData>(
+/// Slab-backed `std::io::Write` sink (blanket-implementing `rmp::encode::RmpWrite`) backed by a
+/// [`ScratchBump`].
+struct ScratchByteBuf<'s>(AllocVec<u8, &'s ScratchBump>);
+
+impl std::io::Write for ScratchByteBuf<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.0.extend_from_slice(buf);
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Either a borrowed raw `Bytes` attribute or a composite attribute encoded as msgpack into the
+/// payload-scoped [`ScratchBump`].
+enum MetaStructBytes<'a, 's> {
+    Borrowed(&'a [u8]),
+    Encoded(AllocVec<u8, &'s ScratchBump>),
+}
+
+impl MetaStructBytes<'_, '_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Encoded(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Encodes the composite `value` of `meta_struct` key `key` as msgpack into `attrs.bump`. Meta
+/// subtree members (see [`META_SUBTREES`]) are split off first and flattened into `attrs`
+/// (setting `attrs.had_nested = true`). Returns `None` when the split leaves nothing; a map that
+/// was empty to begin with is still encoded.
+fn encode_meta_struct_value<'a, 's, T: TraceData>(
     key: &str,
     value: &'a AttributeValue<T>,
-    key_buf: &mut String,
-    meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
-    metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
-    had_nested: &mut bool,
-) -> Option<Vec<u8>> {
-    let mut buf = ByteBuf::new();
-    match value {
+    attrs: &mut FlattenedAttrs<'a, 's>,
+) -> Option<AllocVec<u8, &'s ScratchBump>>
+where
+    'a: 's,
+{
+    let bump = attrs.bump;
+    let mut buf = ScratchByteBuf(AllocVec::with_capacity_in(64, bump));
+    // `ScratchByteBuf` implements `std::io::Write` infallibly (all writes append to `AllocVec` and
+    // return `Ok`), matching `CountLength` in `msgpack_encoder/mod.rs`.
+    let _ = match value {
         // Only keys with a meta subtree below them (i.e. `appsec`) can have members to split.
         AttributeValue::KeyValueList(map)
             if META_SUBTREES.iter().any(|sub| is_in_or_below(sub, key)) =>
         {
             let map = map.defensive_dedup();
-            let mut rest = Vec::with_capacity(map.len());
+            let mut rest = AllocVec::with_capacity_in(map.len(), bump);
             for (member, v) in map.iter() {
                 if is_meta_subtree_member(key, member.borrow()) {
-                    *had_nested = true;
+                    attrs.had_nested = true;
 
-                    key_buf.clear();
-                    key_buf.push_str(key);
-                    key_buf.push('.');
-                    key_buf.push_str(member.borrow());
+                    attrs.key_buf.clear();
+                    attrs.key_buf.push_str(key);
+                    attrs.key_buf.push('.');
+                    attrs.key_buf.push_str(member.borrow());
 
-                    flatten_attr_into(key_buf, v, meta_out, metrics_out, &mut |k, bytes, meta| {
+                    attrs.flatten_attr(v, &mut |k, bytes, meta| {
                         meta.push((k, Cow::Owned(BASE64_STANDARD.encode(bytes))));
                     });
                 } else {
@@ -191,10 +235,8 @@ fn encode_meta_struct_value<'a, T: TraceData>(
             write_msgpack_map(&mut buf, rest.into_iter())
         }
         _ => write_msgpack_value(&mut buf, value),
-    }
-    .map_err(super::super::flatten_value_write_infallible)
-    .unwrap_infallible();
-    Some(buf.into_vec())
+    };
+    Some(buf.0)
 }
 
 /// Chunk-level context propagated into the spans of a chunk when downgrading to v0.4. Built once
@@ -286,6 +328,16 @@ struct BucketCounts {
     meta_struct: u32,
 }
 
+/// Role of a span within its [`TraceChunk`](crate::span::v1::TraceChunk).
+#[derive(Clone, Copy)]
+pub(super) struct SpanRole {
+    /// True for the chunk's root span, which carries trace-level tags and
+    /// `ROOT_SPAN_PAYLOAD_ATTR_KEYS`.
+    pub is_root: bool,
+    /// True for the chunk's first span (index 0), which carries `FIRST_SPAN_PAYLOAD_ATTR_KEYS`.
+    pub is_first: bool,
+}
+
 /// Encodes a [`v1::Span`](crate::span::v1::Span) into the v0.4 msgpack wire format
 /// (downgrade: v1 input → v0.4 output). Chunk-level context (`trace_id`, `origin`, `priority`,
 /// `sampling_mechanism`, chunk attributes) is injected into the span's `meta` / `metrics` /
@@ -307,20 +359,22 @@ struct BucketCounts {
 ///
 /// This function will return any error emitted by the writer.
 ///
-/// `is_root` marks the chunk's root span. Trace-level context (`_dd.p.tid`, `_dd.origin`,
+/// `role.is_root` marks the chunk's root span. Trace-level context (`_dd.p.tid`, `_dd.origin`,
 /// `_dd.p.dm`, `_sampling_priority_v1`, `_dd.hostname`) is emitted only for it — in v0.4 those tags
 /// live on the root, never on child spans. Generic chunk/payload attributes still propagate
 /// to every span (v0.4 has no chunk concept, so they collapse onto each span), except
-/// `FIRST_SPAN_PAYLOAD_ATTR_KEYS`, which only `is_first` (the chunk's first span) gets, and
-/// `ROOT_SPAN_PAYLOAD_ATTR_KEYS`, which only `is_root` gets.
+/// `FIRST_SPAN_PAYLOAD_ATTR_KEYS`, which only `role.is_first` (the chunk's first span) gets, and
+/// `ROOT_SPAN_PAYLOAD_ATTR_KEYS`, which only `role.is_root` gets.
 pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
     writer: &mut W,
     span: &Span<T>,
     chunk: &ChunkContext<'_, T>,
-    is_root: bool,
-    is_first: bool,
+    role: SpanRole,
     opts: V1DowngradeOptions,
+    scratch: &mut V1DowngradeScratch,
 ) -> Result<(), ValueWriteError<W::Error>> {
+    let SpanRole { is_root, is_first } = role;
+    scratch.reset();
     let span_attrs_dd = span.attributes.defensive_dedup();
     let hostname: &str = if is_root {
         chunk.payload_hostname.borrow()
@@ -390,72 +444,61 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
         }));
 
     // Flatten every attribute into `meta` (string-valued) / `metrics` (numeric) leaf entries.
-    // `List` and `KeyValue` have no v0.4 wire representation as a single value, so they are
-    // exploded into dotted keys (`key.0`, `key.a.b`) the same way intake/the UI expect nested V1
-    // attributes — see the mapping table in the module docs. `Bytes` keeps going to
-    // `meta_struct` since it has no flattened form, and so do composites under a meta_struct
-    // root (see `META_STRUCT_ROOTS`), msgpack-encoded, as the backend reads them from there.
-    let mut meta_leaves: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
-    let mut metrics_leaves: Vec<(Cow<'_, str>, f64)> = Vec::new();
-    let mut meta_struct: Vec<(&str, Cow<'_, [u8]>)> = Vec::new();
-    let mut key_buf = String::new();
-    let mut had_nested = false;
+    // Top-level scalars borrow straight from the source span into the payload-scoped `ScratchBump`
+    // (zero per-span heap allocations in the common case). `List` and `KeyValue` have no v0.4 wire
+    // representation as a single value, so they are exploded into dotted keys (`key.0`, `key.a.b`)
+    // allocated inside the same `ScratchBump`. `Bytes` keeps going to `meta_struct`, and so do
+    // composites under a meta_struct root (see `META_STRUCT_ROOTS`), msgpack-encoded into `bump`.
+    let total_attrs =
+        span_attrs_dd.len() + chunk.chunk_attrs_dd.len() + chunk.payload_attrs_dd.len();
+    let mut attrs = FlattenedAttrs::new(scratch, total_attrs);
+    let mut meta_struct: AllocVec<(&str, MetaStructBytes<'_, '_>), _> =
+        AllocVec::new_in(attrs.bump);
 
     for (k, v) in merged_attrs {
         let key: &str = k.borrow();
         match v {
             AttributeValue::String(s) => {
-                meta_leaves.push((Cow::Borrowed(key), Cow::Borrowed(s.borrow())));
+                attrs
+                    .meta
+                    .push((Cow::Borrowed(key), Cow::Borrowed(s.borrow())));
             }
             AttributeValue::Bool(b) => {
-                meta_leaves.push((
+                attrs.meta.push((
                     Cow::Borrowed(key),
                     Cow::Borrowed(if *b { "true" } else { "false" }),
                 ));
             }
             AttributeValue::Int(i) => {
-                metrics_leaves.push((Cow::Borrowed(key), *i as f64));
+                attrs.metrics.push((Cow::Borrowed(key), *i as f64));
             }
             AttributeValue::Float(f) => {
-                metrics_leaves.push((Cow::Borrowed(key), *f));
+                attrs.metrics.push((Cow::Borrowed(key), *f));
             }
-            AttributeValue::Bytes(b) => meta_struct.push((key, Cow::Borrowed(b.borrow()))),
+            AttributeValue::Bytes(b) => {
+                meta_struct.push((key, MetaStructBytes::Borrowed(b.borrow())));
+            }
             AttributeValue::Array(_) | AttributeValue::KeyValueList(_)
                 if is_meta_struct_key(key) =>
             {
-                if let Some(encoded) = encode_meta_struct_value(
-                    key,
-                    v,
-                    &mut key_buf,
-                    &mut meta_leaves,
-                    &mut metrics_leaves,
-                    &mut had_nested,
-                ) {
-                    meta_struct.push((key, Cow::Owned(encoded)));
+                if let Some(encoded) = encode_meta_struct_value(key, v, &mut attrs) {
+                    meta_struct.push((key, MetaStructBytes::Encoded(encoded)));
                 }
             }
             AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
-                had_nested = true;
-                key_buf.clear();
-                key_buf.push_str(key);
-                flatten_attr_into(
-                    &mut key_buf,
-                    v,
-                    &mut meta_leaves,
-                    &mut metrics_leaves,
-                    &mut |k, bytes, meta| {
-                        meta.push((k, Cow::Owned(BASE64_STANDARD.encode(bytes))));
-                    },
-                );
+                attrs.had_nested = true;
+                attrs.key_buf.clear();
+                attrs.key_buf.push_str(key);
+                attrs.flatten_attr(v, &mut |k, bytes, meta| {
+                    meta.push((k, Cow::Owned(BASE64_STANDARD.encode(bytes))));
+                });
             }
         }
     }
     // Two distinct attributes can only collide on a dotted key if at least one composite was
     // flattened (otherwise `merged_attrs` already guarantees unique keys).
-    if had_nested {
-        dedup_first_wins(&mut meta_leaves);
-        dedup_first_wins(&mut metrics_leaves);
-    }
+    attrs.dedup_if_needed();
+    let (meta_leaves, metrics_leaves) = attrs.into_leaves();
 
     // First pass: count bucket sizes so each msgpack map header carries the exact length.
     let mut counts = BucketCounts::default();
@@ -602,15 +645,20 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
 
         for (k, b) in &meta_struct {
             write_str(writer, k)?;
-            write_bin(writer, b)?;
+            write_bin(writer, b.as_slice())?;
         }
     }
+
+    // Release borrows of `scratch.bump` so `encode_span_events` can rewind and reuse the same slab.
+    drop(meta_leaves);
+    drop(metrics_leaves);
+    drop(meta_struct);
 
     if !span.span_links.is_empty() {
         encode_span_links(writer, &span.span_links)?;
     }
     if native_events {
-        encode_span_events(writer, &span.span_events)?;
+        encode_span_events(writer, &span.span_events, scratch)?;
     }
 
     Ok(())
@@ -675,12 +723,16 @@ fn encode_span_links<W: RmpWrite, T: TraceData>(
 fn encode_span_events<W: RmpWrite, T: TraceData>(
     writer: &mut W,
     span_events: &[SpanEvent<T>],
+    scratch: &mut V1DowngradeScratch,
 ) -> Result<(), ValueWriteError<W::Error>> {
     write_const_msgpack_str!(writer, "span_events")?;
     write_array_len(writer, span_events.len() as u32)?;
 
     for event in span_events {
-        let attrs = event_attrs(event);
+        scratch.reset();
+        let V1DowngradeScratch { bump, key_buf } = scratch;
+
+        let attrs = event_attrs(event, &*bump, key_buf);
         write_map_len(writer, 2 + (!attrs.is_empty()) as u32)?;
 
         write_const_msgpack_str!(writer, "time_unix_nano")?;
@@ -705,39 +757,50 @@ fn encode_span_events<W: RmpWrite, T: TraceData>(
 /// The event's attributes as native v0.4 event attributes: scalars and arrays of scalars as they
 /// are; v0.4 has no nested values, so `KeyValueList` members and the elements of other arrays go
 /// under dotted keys (`k.a`, `k.0`), first key wins on a collision.
-fn event_attrs<T: TraceData>(event: &SpanEvent<T>) -> Vec<(Cow<'_, str>, &AttributeValue<T>)> {
-    let mut attrs = Vec::new();
-    let mut key = String::new();
+fn event_attrs<'a, 's, T: TraceData>(
+    event: &'a SpanEvent<T>,
+    bump: &'s ScratchBump,
+    key: &mut String,
+) -> AllocVec<(Cow<'s, str>, &'a AttributeValue<T>), &'s ScratchBump>
+where
+    'a: 's,
+{
+    let attrs_dd = event.attributes.defensive_dedup();
+    let mut attrs = AllocVec::with_capacity_in(attrs_dd.len(), bump);
     let mut flattened = false;
-    for (k, v) in event.attributes.defensive_dedup().iter() {
+
+    for (k, v) in attrs_dd.iter() {
         if is_native_event_attr(v) {
             attrs.push((Cow::Borrowed(k.borrow()), v));
         } else {
             key.clear();
             key.push_str(k.borrow());
-            flatten_event_attr(&mut key, v, &mut attrs);
+            flatten_event_attr(key, v, bump, &mut attrs);
             flattened = true;
         }
     }
     if flattened {
-        dedup_first_wins(&mut attrs);
+        dedup_first_wins_in(&mut attrs, bump);
     }
     attrs
 }
 
 /// Pushes `v` under `key`, or its members / elements under dotted keys if it is nested.
-fn flatten_event_attr<'a, T: TraceData>(
+fn flatten_event_attr<'a, 's, T: TraceData>(
     key: &mut String,
     v: &'a AttributeValue<T>,
-    out: &mut Vec<(Cow<'a, str>, &'a AttributeValue<T>)>,
-) {
+    bump: &'s ScratchBump,
+    out: &mut AllocVec<(Cow<'s, str>, &'a AttributeValue<T>), &'s ScratchBump>,
+) where
+    'a: 's,
+{
     let base_len = key.len();
     match v {
         AttributeValue::KeyValueList(map) => {
             for (k, v) in map.defensive_dedup().iter() {
                 key.push('.');
                 key.push_str(k.borrow());
-                flatten_event_attr(key, v, out);
+                flatten_event_attr(key, v, bump, out);
                 key.truncate(base_len);
             }
         }
@@ -746,11 +809,11 @@ fn flatten_event_attr<'a, T: TraceData>(
             for (i, item) in items.iter().enumerate() {
                 key.push('.');
                 key.push_str(itoa_buf.format(i));
-                flatten_event_attr(key, item, out);
+                flatten_event_attr(key, item, bump, out);
                 key.truncate(base_len);
             }
         }
-        _ => out.push((Cow::Owned(key.clone()), v)),
+        _ => out.push((bump.alloc_cow_str(key.as_str()), v)),
     }
 }
 
