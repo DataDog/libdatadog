@@ -380,6 +380,7 @@ impl<
             &mut header_tags,
             &self.client_side_stats.status,
             self.client_computed_top_level,
+            self.strict_sampling_drop,
             &self.trace_filterer.load(),
             #[cfg(feature = "telemetry")]
             self.telemetry.load_full().as_deref(),
@@ -410,7 +411,11 @@ impl<
             // if client-side-stats is enabled, we have already dropped chunks after performing stat
             // computations otherwise drop here
             if !client_side_stats {
-                libdd_trace_utils::span::trace_utils::drop_chunks(&mut traces);
+                if self.strict_sampling_drop {
+                    libdd_trace_utils::span::trace_utils::drop_chunks_strict(&mut traces);
+                } else {
+                    libdd_trace_utils::span::trace_utils::drop_chunks(&mut traces);
+                }
             }
             if traces.is_empty() {
                 return Ok(AgentResponse::Unchanged);

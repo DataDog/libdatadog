@@ -115,6 +115,7 @@ pub struct TraceExporterBuilder<R: SharedRuntime> {
     otlp_metrics_endpoint: Option<String>,
     otlp_metrics_headers: Vec<(String, String)>,
     otel_trace_semantics_enabled: bool,
+    strict_sampling_drop: bool,
     mutable_metadata: Option<MutableMetadataHandle>,
     /// When true, traces are written as newline-delimited JSON to stdout (the
     /// Datadog Forwarder "log exporter" path) instead of being sent to an agent.
@@ -190,6 +191,7 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             otlp_metrics_endpoint: None,
             otlp_metrics_headers: Vec::new(),
             otel_trace_semantics_enabled: false,
+            strict_sampling_drop: false,
             mutable_metadata: None,
             agentless_endpoint: None,
             agentless_api_key: None,
@@ -619,6 +621,19 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
     /// OTLP trace metrics are unaffected and always include available Datadog attributes.
     pub fn enable_otel_trace_semantics(&mut self) -> &mut Self {
         self.otel_trace_semantics_enabled = true;
+        self
+    }
+
+    /// Drops every trace chunk whose sampling priority is `<= 0` (priority-less chunks are
+    /// kept), including chunks with an error span or single-span-sampled spans that are normally
+    /// kept for the Datadog agent to sample. Chunks are dropped after client-side stats and OTLP
+    /// trace metrics are computed, so those still count the dropped spans.
+    ///
+    /// Intended for exports with no downstream agent to apply the sampling decision (OTLP),
+    /// where unsampled spans must not be exported. Applies to the stats path (any destination)
+    /// and to the OTLP path without stats. Off by default.
+    pub fn enable_strict_sampling_drop(&mut self) -> &mut Self {
+        self.strict_sampling_drop = true;
         self
     }
 
@@ -1150,6 +1165,7 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             v1_unavailable_logged: std::sync::Once::new(),
             serializer: TraceSerializer::new(),
             client_computed_top_level: self.client_computed_top_level,
+            strict_sampling_drop: self.strict_sampling_drop,
             shared_runtime,
             dogstatsd,
             common_stats_tags: vec![libdatadog_version],

@@ -614,3 +614,58 @@ async fn test_otlp_stats_keeps_default_peer_tags_after_agent_info() {
     let point = single_data_point(&body);
     assert_eq!(peer_tags_attribute(point), vec!["db.system:postgres"]);
 }
+
+/// Send one P0 chunk holding an error span, with OTLP trace metrics on, and report whether an
+/// OTLP trace request was made along with the span count of the resulting metric data point.
+async fn run_p0_error_case(strict: bool) -> (bool, u64) {
+    let mock = MockHttpCapabilities::new();
+    mock.queue_response_for_path("/v1/traces", 200, "{}");
+    mock.queue_response_for_path("/v1/metrics", 200, "");
+
+    let mock_clone = mock.clone();
+    task::spawn_blocking(move || {
+        mock_clone.register_on_current_thread();
+
+        let mut builder = TraceExporterBuilder::<ForkSafeRuntime>::new();
+        builder
+            .set_otlp_endpoint(TRACES_ENDPOINT)
+            .set_otlp_metrics_endpoint(METRICS_ENDPOINT)
+            .enable_stats(STATS_BUCKET)
+            .set_language("rust")
+            .set_tracer_version("0.0.0-test")
+            .set_service("test-svc");
+        if strict {
+            builder.enable_strict_sampling_drop();
+        }
+        let exporter = builder
+            .build::<MockHttpCapabilities>()
+            .expect("build failed");
+        exporter
+            .send_trace_chunks(
+                PooledChunks::unpooled(vec![vec![make_root_span(1, Some(0.0), 1)]]),
+                None,
+            )
+            .expect("send_trace_chunks failed");
+        exporter.shutdown(None).expect("shutdown failed");
+    })
+    .await
+    .expect("spawn_blocking panicked");
+
+    let reqs = mock.captured_requests();
+    let traces_sent = reqs.iter().any(|r| r.uri.path() == "/v1/traces");
+    let body = expect_metrics_request(&reqs);
+    let count = single_data_point(&body)["count"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .expect("count must be a numeric string");
+    (traces_sent, count)
+}
+
+/// By default a P0 chunk with an error is still exported (agent semantics); with strict
+/// sampling drop it is not, yet the trace metrics still count its span.
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn test_otlp_strict_sampling_drop_keeps_stats_complete() {
+    assert_eq!(run_p0_error_case(false).await, (true, 1));
+    assert_eq!(run_p0_error_case(true).await, (false, 1));
+}
