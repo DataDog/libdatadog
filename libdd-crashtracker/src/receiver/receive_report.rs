@@ -1,7 +1,6 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(target_os = "linux")]
 use crate::StacktraceCollection;
 #[cfg(target_os = "linux")]
 use crate::ptrace_collector::{crash_site_registers, parse_hex_address};
@@ -17,6 +16,7 @@ use crate::{
 
 use anyhow::Context;
 use libdd_telemetry::data::LogLevel;
+use libdd_types::Endpoint;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
@@ -485,11 +485,13 @@ pub(crate) async fn receive_report_from_stream(
                 // Spawn crash ping sending in a separate task
                 let crash_ping = builder.build_crash_ping()?;
 
+                let endpoint = config_clone
+                    .endpoint()
+                    .clone()
+                    .unwrap_or_else(|| Endpoint::from_slice("http://localhost:8126"));
+
                 tokio::task::spawn(async move {
-                    if let Err(e) = crash_ping
-                        .upload_to_endpoint_async(config_clone.endpoint())
-                        .await
-                    {
+                    if let Err(e) = crash_ping.upload_to_endpoint_async(&endpoint).await {
                         eprintln!("Failed to send crash ping: {e}");
                     }
                 });

@@ -292,8 +292,11 @@ pub fn exception_event_callback(
         .context("Failed to add metadata")?;
     let crash_info = builder.build().context("Failed to build crash info")?;
 
+    let endpoint = error_context
+        .endpoint
+        .unwrap_or_else(|| Endpoint::from_slice("http://localhost:8126"));
     crash_info
-        .upload_to_endpoint(&error_context.endpoint)
+        .upload_to_endpoint(&endpoint)
         .context("Failed to upload crash info")?;
 
     Ok(true)

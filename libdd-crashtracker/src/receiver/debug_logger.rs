@@ -4,6 +4,7 @@
 use crate::CrashtrackerConfiguration;
 use crate::crash_info::{Metadata, TelemetryCrashUploader, UnknownValue};
 use libdd_telemetry::data::LogLevel;
+use libdd_types::Endpoint;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -69,7 +70,10 @@ impl DebugLogger {
             metadata: metadata.is_some(),
         };
         let owned_metadata = metadata.cloned().unwrap_or_else(Metadata::unknown_value);
-        let endpoint = config.and_then(|config| config.endpoint().clone());
+        let endpoint = config
+            .and_then(|config| config.endpoint().clone())
+            .unwrap_or(Endpoint::from_slice("http://localhost:8126"));
+
         // A failure here leaves the logger disabled rather than aborting the
         // report: debug logs are strictly best-effort.
         let uploader = TelemetryCrashUploader::new(&owned_metadata, &endpoint)

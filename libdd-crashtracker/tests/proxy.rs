@@ -66,10 +66,7 @@ async fn direct_crash_requests_use_https_proxy() -> anyhow::Result<()> {
     // The same endpoint is used by both the telemetry and the errors intake uploaders.
     let endpoint =
         Endpoint::from_slice("https://telemetry.example.invalid").with_api_key("test-api-key");
-    builder
-        .build()?
-        .async_upload_to_endpoint(&Some(endpoint))
-        .await?;
+    builder.build()?.async_upload_to_endpoint(&endpoint).await?;
 
     let targets = [targets.try_recv()?, targets.try_recv()?];
 
