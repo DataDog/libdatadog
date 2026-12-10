@@ -1709,9 +1709,12 @@ mod api_tests {
         // set the system clock, so set the start time the profile read from
         // it to the epoch instead.
         profile.set_wall_clock_start_for_test(SystemTime::UNIX_EPOCH);
+        let open_for = Duration::from_millis(10);
+        std::thread::sleep(open_for);
 
         let encoded = profile.serialize_into_compressed_pprof(None, None)?;
         let span = encoded.end.duration_since(encoded.start)?;
+        assert!(span >= open_for, "span is {span:?}");
         assert!(span < Duration::from_secs(60), "span is {span:?}");
         // Allow for jitter between the monotonic and the wall clock.
         assert!(encoded.start + Duration::from_secs(1) >= before);
@@ -1720,6 +1723,19 @@ mod api_tests {
         let start_nanos = encoded.start.duration_since(SystemTime::UNIX_EPOCH)?;
         assert_eq!(pprof.time_nanos, i64::try_from(start_nanos.as_nanos())?);
         assert_eq!(pprof.duration_nanos, i64::try_from(span.as_nanos())?);
+        Ok(())
+    }
+
+    #[test]
+    fn provided_end_time_is_kept() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let mut profile = Profile::new(&sample_types, None);
+        profile.set_wall_clock_start_for_test(SystemTime::UNIX_EPOCH);
+        let end = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+
+        let encoded = profile.serialize_into_compressed_pprof(Some(end), None)?;
+        assert_eq!(encoded.start, SystemTime::UNIX_EPOCH);
+        assert_eq!(encoded.end, end);
         Ok(())
     }
 
