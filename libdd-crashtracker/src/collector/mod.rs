@@ -10,6 +10,7 @@ mod collector_manager;
 mod counters;
 mod crash_handler;
 mod emitters;
+pub(crate) mod fmt_serializer;
 mod process_handle;
 mod receiver_manager;
 mod saguard;
