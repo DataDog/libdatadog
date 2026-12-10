@@ -261,8 +261,6 @@ pub struct TraceExporter<
     dogstatsd: Option<DogStatsDClient>,
     common_stats_tags: Vec<Tag>,
     client_computed_top_level: bool,
-    /// Drop every chunk with priority <= 0, after stats are computed.
-    strict_sampling_drop: bool,
     client_side_stats: StatsComputationConfig,
     previous_info_state: ArcSwapOption<String>,
     info_response_observer: ResponseObserver,

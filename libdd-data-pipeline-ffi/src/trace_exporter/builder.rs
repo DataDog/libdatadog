@@ -1011,23 +1011,6 @@ pub unsafe extern "C" fn ddog_trace_exporter_builder_enable_otel_trace_semantics
     )
 }
 
-/// Drops every trace chunk with sampling priority <= 0 (including error and single-span
-/// chunks) after client-side stats and OTLP trace metrics are computed. Off by default.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_trace_exporter_builder_enable_strict_sampling_drop(
-    builder: Option<&mut TraceExporterBuilder<ForkSafeRuntime>>,
-) -> Option<Box<ExporterError>> {
-    catch_panic!(
-        if let Option::Some(handle) = builder {
-            handle.enable_strict_sampling_drop();
-            None
-        } else {
-            gen_error!(ErrorCode::InvalidArgument)
-        },
-        gen_error!(ErrorCode::Panic)
-    )
-}
-
 /// Sets the OTLP metrics intake endpoint used to export OTLP metrics. No effect unless an
 /// OTLP endpoint is also configured via `ddog_trace_exporter_builder_set_otlp_endpoint`.
 #[unsafe(no_mangle)]

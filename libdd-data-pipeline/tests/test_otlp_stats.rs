@@ -617,7 +617,7 @@ async fn test_otlp_stats_keeps_default_peer_tags_after_agent_info() {
 
 /// Send one P0 chunk holding an error span, with OTLP trace metrics on, and report whether an
 /// OTLP trace request was made along with the span count of the resulting metric data point.
-async fn run_p0_error_case(strict: bool) -> (bool, u64) {
+async fn run_p0_error_case() -> (bool, u64) {
     let mock = MockHttpCapabilities::new();
     mock.queue_response_for_path("/v1/traces", 200, "{}");
     mock.queue_response_for_path("/v1/metrics", 200, "");
@@ -634,9 +634,6 @@ async fn run_p0_error_case(strict: bool) -> (bool, u64) {
             .set_language("rust")
             .set_tracer_version("0.0.0-test")
             .set_service("test-svc");
-        if strict {
-            builder.enable_strict_sampling_drop();
-        }
         let exporter = builder
             .build::<MockHttpCapabilities>()
             .expect("build failed");
@@ -661,11 +658,10 @@ async fn run_p0_error_case(strict: bool) -> (bool, u64) {
     (traces_sent, count)
 }
 
-/// By default a P0 chunk with an error is still exported (agent semantics); with strict
-/// sampling drop it is not, yet the trace metrics still count its span.
+/// In OTLP mode a P0 chunk with an error is not exported (there is no agent to sample it),
+/// yet the trace metrics still count its span.
 #[cfg_attr(miri, ignore)]
 #[tokio::test]
 async fn test_otlp_strict_sampling_drop_keeps_stats_complete() {
-    assert_eq!(run_p0_error_case(false).await, (true, 1));
-    assert_eq!(run_p0_error_case(true).await, (false, 1));
+    assert_eq!(run_p0_error_case().await, (false, 1));
 }

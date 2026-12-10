@@ -380,7 +380,7 @@ impl<
             &mut header_tags,
             &self.client_side_stats.status,
             self.client_computed_top_level,
-            self.strict_sampling_drop,
+            self.otlp.is_some(),
             &self.trace_filterer.load(),
             #[cfg(feature = "telemetry")]
             self.telemetry.load_full().as_deref(),
@@ -411,7 +411,7 @@ impl<
             // if client-side-stats is enabled, we have already dropped chunks after performing stat
             // computations otherwise drop here
             if !client_side_stats {
-                if self.strict_sampling_drop {
+                if self.otlp.is_some() {
                     libdd_trace_utils::span::trace_utils::drop_chunks_strict(&mut traces);
                 } else {
                     libdd_trace_utils::span::trace_utils::drop_chunks(&mut traces);

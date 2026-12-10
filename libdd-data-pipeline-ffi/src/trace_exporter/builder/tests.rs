@@ -199,10 +199,6 @@ fn builder_flag_and_format_setters() {
             ddog_trace_exporter_builder_enable_otel_trace_semantics(Some(&mut config)),
             None
         );
-        assert_eq!(
-            ddog_trace_exporter_builder_enable_strict_sampling_drop(Some(&mut config)),
-            None
-        );
         let mut expected = TraceExporterBuilder::default();
         expected
             .set_restart_after_fork(false)
@@ -210,8 +206,7 @@ fn builder_flag_and_format_setters() {
             .enable_v1_protocol()
             .set_client_computed_top_level()
             .enable_agent_rates_payload_version()
-            .enable_otel_trace_semantics()
-            .enable_strict_sampling_drop();
+            .enable_otel_trace_semantics();
         assert_eq!(format!("{config:?}"), format!("{expected:?}"));
 
         // Null builder is rejected.
@@ -247,7 +242,6 @@ fn builder_flag_and_format_setters() {
             ddog_trace_exporter_builder_set_client_computed_top_level as UnitSetter,
             ddog_trace_exporter_builder_enable_agent_rates_payload_version as UnitSetter,
             ddog_trace_exporter_builder_enable_otel_trace_semantics as UnitSetter,
-            ddog_trace_exporter_builder_enable_strict_sampling_drop as UnitSetter,
         ] {
             assert_eq!(f(None).unwrap().code, ErrorCode::InvalidArgument);
         }
