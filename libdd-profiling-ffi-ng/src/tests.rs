@@ -1,0 +1,848 @@
+// Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+//! The C API, called as C would: through the exported functions, with raw
+//! pointers, for every kind of string table.
+
+use crate::function_table::*;
+use crate::location_table::*;
+use crate::mapping_table::*;
+use crate::stack_table::*;
+use crate::status::ddog_prof_Status as Status;
+use crate::string_table::*;
+use crate::types::*;
+#[cfg(unix)]
+use alloc::ffi::CString;
+use alloc::vec;
+use alloc::vec::Vec;
+use core::ptr::{null, null_mut};
+
+#[derive(Clone, Copy, Debug)]
+enum Kind {
+    #[cfg(unix)]
+    Forkable,
+    Threaded,
+    Local,
+}
+
+#[cfg(unix)]
+const KINDS: [Kind; 3] = [Kind::Forkable, Kind::Threaded, Kind::Local];
+#[cfg(not(unix))]
+const KINDS: [Kind; 2] = [Kind::Threaded, Kind::Local];
+
+fn is_local(kind: Kind) -> bool {
+    matches!(kind, Kind::Local)
+}
+
+/// A pointer that may cross threads: the tests uphold each kind's contract.
+struct Send_<T>(*const T);
+// SAFETY: the tests only share handles of kinds that are thread safe.
+unsafe impl<T> Send for Send_<T> {}
+
+#[cfg(unix)]
+fn lock_dir() -> CString {
+    CString::new(std::env::temp_dir().into_os_string().as_encoded_bytes()).unwrap()
+}
+
+fn make(kind: Kind) -> *mut ddog_prof_StringTable {
+    let mut out = null_mut();
+    // SAFETY: `out` is writable, and any directory is NUL-terminated.
+    let status = unsafe {
+        match kind {
+            #[cfg(unix)]
+            Kind::Forkable => {
+                let dir = lock_dir();
+                ddog_prof_StringTable_new_forkable(2, 1 << 20, dir.as_ptr(), &raw mut out)
+            }
+            Kind::Threaded => ddog_prof_StringTable_new_threaded(2, 1 << 20, &raw mut out),
+            Kind::Local => ddog_prof_StringTable_new_local(&raw mut out),
+        }
+    };
+    assert_eq!(status, Status::Ok, "{kind:?}");
+    out
+}
+
+fn make_functions(kind: Kind) -> *mut ddog_prof_FunctionTable {
+    let mut out = null_mut();
+    // SAFETY: `out` is writable (and the directory is NUL-terminated).
+    let status = unsafe {
+        match kind {
+            #[cfg(unix)]
+            Kind::Forkable => {
+                let dir = lock_dir();
+                ddog_prof_FunctionTable_new_forkable(2, dir.as_ptr(), &raw mut out)
+            }
+            Kind::Threaded => ddog_prof_FunctionTable_new_threaded(2, &raw mut out),
+            Kind::Local => ddog_prof_FunctionTable_new_local(&raw mut out),
+        }
+    };
+    assert_eq!(status, Status::Ok, "{kind:?}");
+    out
+}
+
+fn make_mappings(kind: Kind) -> *mut ddog_prof_MappingTable {
+    let mut out = null_mut();
+    // SAFETY: `out` is writable (and the directory is NUL-terminated).
+    let status = unsafe {
+        match kind {
+            #[cfg(unix)]
+            Kind::Forkable => {
+                let dir = lock_dir();
+                ddog_prof_MappingTable_new_forkable(2, dir.as_ptr(), &raw mut out)
+            }
+            Kind::Threaded => ddog_prof_MappingTable_new_threaded(2, &raw mut out),
+            Kind::Local => ddog_prof_MappingTable_new_local(&raw mut out),
+        }
+    };
+    assert_eq!(status, Status::Ok, "{kind:?}");
+    out
+}
+
+fn make_locations(kind: Kind) -> *mut ddog_prof_LocationTable {
+    let mut out = null_mut();
+    // SAFETY: `out` is writable (and the directory is NUL-terminated).
+    let status = unsafe {
+        match kind {
+            #[cfg(unix)]
+            Kind::Forkable => {
+                let dir = lock_dir();
+                ddog_prof_LocationTable_new_forkable(2, dir.as_ptr(), &raw mut out)
+            }
+            Kind::Threaded => ddog_prof_LocationTable_new_threaded(2, &raw mut out),
+            Kind::Local => ddog_prof_LocationTable_new_local(&raw mut out),
+        }
+    };
+    assert_eq!(status, Status::Ok, "{kind:?}");
+    out
+}
+
+fn make_stacks(kind: Kind) -> *mut ddog_prof_StackTable {
+    let mut out = null_mut();
+    // SAFETY: `out` is writable (and the directory is NUL-terminated).
+    let status = unsafe {
+        match kind {
+            #[cfg(unix)]
+            Kind::Forkable => {
+                let dir = lock_dir();
+                ddog_prof_StackTable_new_forkable(2, 1 << 20, dir.as_ptr(), &raw mut out)
+            }
+            Kind::Threaded => ddog_prof_StackTable_new_threaded(2, 1 << 20, &raw mut out),
+            Kind::Local => ddog_prof_StackTable_new_local(&raw mut out),
+        }
+    };
+    assert_eq!(status, Status::Ok, "{kind:?}");
+    out
+}
+
+/// Interns a location, returning the status and what `*out` holds after.
+fn try_intern_location(
+    locations: *const ddog_prof_LocationTable,
+    functions: *const ddog_prof_FunctionTable,
+    mappings: *const ddog_prof_MappingTable,
+    mapping: ddog_prof_MappingIndex,
+    address: u64,
+    line: ddog_prof_Line,
+) -> (Status, ddog_prof_LocationIndex) {
+    let location = ddog_prof_Location {
+        mapping,
+        address,
+        function: line.function,
+        line: line.line,
+        column: 0,
+    };
+    let mut index = ddog_prof_LocationIndex(u32::MAX);
+    // SAFETY: live handles, a valid location, and a writable out-parameter.
+    let status = unsafe {
+        ddog_prof_LocationTable_intern(
+            locations,
+            functions,
+            mappings,
+            &raw const location,
+            &raw mut index,
+        )
+    };
+    (status, index)
+}
+
+fn intern_location(
+    locations: *const ddog_prof_LocationTable,
+    functions: *const ddog_prof_FunctionTable,
+    mappings: *const ddog_prof_MappingTable,
+    mapping: ddog_prof_MappingIndex,
+    address: u64,
+    line: ddog_prof_Line,
+) -> ddog_prof_LocationIndex {
+    let (status, index) =
+        try_intern_location(locations, functions, mappings, mapping, address, line);
+    assert_eq!(status, Status::Ok);
+    index
+}
+
+fn try_intern_stack(
+    stacks: *const ddog_prof_StackTable,
+    locations: *const ddog_prof_LocationTable,
+    indices: &[ddog_prof_LocationIndex],
+) -> Result<ddog_prof_StackIndex, Status> {
+    let mut index = ddog_prof_StackIndex(u32::MAX);
+    // SAFETY: live handles, a valid slice, and a writable out-parameter.
+    let status = unsafe {
+        ddog_prof_StackTable_intern(
+            stacks,
+            locations,
+            indices.as_ptr(),
+            indices.len(),
+            &raw mut index,
+        )
+    };
+    if status == Status::Ok {
+        Ok(index)
+    } else {
+        Err(status)
+    }
+}
+
+fn intern_stack(
+    stacks: *const ddog_prof_StackTable,
+    locations: *const ddog_prof_LocationTable,
+    indices: &[ddog_prof_LocationIndex],
+) -> ddog_prof_StackIndex {
+    try_intern_stack(stacks, locations, indices).unwrap()
+}
+
+fn intern(table: *const ddog_prof_StringTable, s: &str) -> ddog_prof_StringIndex {
+    let mut index = ddog_prof_StringIndex(u32::MAX);
+    loop {
+        // SAFETY: a live handle and a valid string; `index` is writable.
+        match unsafe { ddog_prof_StringTable_intern(table, s.as_ptr(), s.len(), &raw mut index) } {
+            // Busy is a retryable status, not an error.
+            Status::Busy => std::thread::yield_now(),
+            status => {
+                assert_eq!(status, Status::Ok);
+                return index;
+            }
+        }
+    }
+}
+
+fn resolve(
+    table: *const ddog_prof_StringTable,
+    index: ddog_prof_StringIndex,
+) -> Option<&'static str> {
+    let (mut ptr, mut len) = (null(), 0);
+    // SAFETY: a live handle; the out-parameters are writable.
+    let status = unsafe { ddog_prof_StringTable_resolve(table, index, &raw mut ptr, &raw mut len) };
+    if status != Status::Ok {
+        assert_eq!(status, Status::NotFound);
+        return None;
+    }
+    // SAFETY: the bytes are valid UTF-8 and outlive the table's handles in these tests.
+    Some(unsafe { core::str::from_utf8(core::slice::from_raw_parts(ptr, len)).unwrap() })
+}
+
+#[test]
+fn every_kind_of_table_behaves_the_same() {
+    for kind in KINDS {
+        let table = make(kind);
+        let mut index = ddog_prof_StringIndex(0);
+
+        // Argument checking changes nothing and cannot crash.
+        // SAFETY: each call passes deliberately bad pointers, which the API rejects.
+        unsafe {
+            let bad = Status::InvalidInput;
+            assert_eq!(
+                ddog_prof_StringTable_intern(null(), b"x".as_ptr(), 1, &raw mut index),
+                bad
+            );
+            assert_eq!(
+                ddog_prof_StringTable_intern(table, null(), 3, &raw mut index),
+                bad
+            );
+            assert_eq!(
+                ddog_prof_StringTable_intern(table, [0xff, 0xfe].as_ptr(), 2, &raw mut index),
+                bad
+            );
+            assert_eq!(
+                ddog_prof_StringTable_intern(table, b"x".as_ptr(), 1, null_mut()),
+                bad
+            );
+            let mut none = core::ptr::dangling_mut::<ddog_prof_StringTable>();
+            assert_eq!(ddog_prof_StringTable_clone(null(), &raw mut none), bad);
+            assert!(none.is_null());
+            ddog_prof_StringTable_drop(null_mut());
+        }
+
+        // Index 0 is the empty string, interning dedups, and resolve round-trips.
+        assert_eq!(intern(table, ""), ddog_prof_StringIndex(0));
+        let wall = intern(table, "wall-time");
+        assert_ne!(wall, intern(table, "nanoseconds"));
+        assert_eq!(wall, intern(table, "wall-time"));
+        let held = resolve(table, wall).unwrap();
+        assert_eq!(held, "wall-time");
+        assert_eq!(resolve(table, ddog_prof_StringIndex(123_456)), None);
+        // A resolved string stays valid while the table grows.
+        for i in 0..2000 {
+            intern(table, &std::format!("grow-{i}"));
+        }
+        assert_eq!(held, "wall-time");
+
+        // Shared kinds clone, and threads agree through their own handles; a
+        // local table has no refcount, so cloning fails.
+        let mut clone = core::ptr::dangling_mut::<ddog_prof_StringTable>();
+        // SAFETY: a live handle; `clone` is writable.
+        let status = unsafe { ddog_prof_StringTable_clone(table, &raw mut clone) };
+        if is_local(kind) {
+            assert_eq!(status, Status::Unsupported);
+            assert!(clone.is_null());
+        } else {
+            assert_eq!(status, Status::Ok);
+            assert_eq!(intern(clone, "wall-time"), wall);
+            let results: Vec<Vec<u32>> = std::thread::scope(|scope| {
+                #[allow(
+                    clippy::needless_collect,
+                    reason = "every thread must start before any is joined"
+                )]
+                let jobs: Vec<_> = (0..2)
+                    .map(|_| {
+                        let mut handle = null_mut();
+                        // SAFETY: a live handle; `handle` is writable.
+                        assert_eq!(
+                            unsafe { ddog_prof_StringTable_clone(table, &raw mut handle) },
+                            Status::Ok
+                        );
+                        let handle = Send_(handle.cast_const());
+                        scope.spawn(move || {
+                            let handle = handle;
+                            let indices = (0..64)
+                                .map(|i| intern(handle.0, &std::format!("shared-{i}")).0)
+                                .collect();
+                            // SAFETY: the clone was made for this thread and is dropped once.
+                            unsafe { ddog_prof_StringTable_drop(handle.0.cast_mut()) };
+                            indices
+                        })
+                    })
+                    .collect();
+                jobs.into_iter().map(|j| j.join().unwrap()).collect()
+            });
+            assert_eq!(results[0], results[1]);
+            // SAFETY: `clone` is a live handle, dropped once.
+            unsafe { ddog_prof_StringTable_drop(clone) };
+        }
+        // SAFETY: `table` is a live handle, dropped once.
+        unsafe { ddog_prof_StringTable_drop(table) };
+    }
+}
+
+#[test]
+fn constructors_check_their_arguments() {
+    let mut table = core::ptr::dangling_mut::<ddog_prof_StringTable>();
+    // SAFETY: the pointers are valid or deliberately null.
+    unsafe {
+        let bad = Status::InvalidInput;
+        assert_eq!(
+            ddog_prof_StringTable_new_threaded(2, 1 << 20, null_mut()),
+            bad
+        );
+        assert_eq!(
+            ddog_prof_StringTable_new_threaded(0, 1 << 20, &raw mut table),
+            bad
+        );
+        assert!(table.is_null());
+        assert_eq!(
+            ddog_prof_StringTable_new_threaded(2, 0, &raw mut table),
+            bad
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            ddog_prof_StringTable_new_forkable(2, 1 << 20, null(), &raw mut table),
+            bad
+        );
+    }
+}
+
+/// A lock directory the process cannot write to is `PermissionDenied`. (Root
+/// can write anywhere, so the check is skipped.)
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn an_unwritable_lock_directory_is_permission_denied() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // SAFETY: geteuid has no arguments and cannot fail.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    let dir = std::env::temp_dir().join(std::format!("ddprof-ffi-readonly-{}", std::process::id()));
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    let path = CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+    let mut table = null_mut();
+    // SAFETY: `path` is NUL-terminated and `table` is writable.
+    let status =
+        unsafe { ddog_prof_StringTable_new_forkable(2, 1 << 20, path.as_ptr(), &raw mut table) };
+    assert_eq!(status, Status::PermissionDenied);
+    assert!(table.is_null());
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir(&dir).unwrap();
+}
+
+/// A forked child gets a view of a forkable table and a copy of a threaded one.
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn fork_shares_a_forkable_table_and_copies_a_threaded_one() {
+    for kind in [Kind::Forkable, Kind::Threaded] {
+        let table = make(kind);
+        intern(table, "before-fork");
+        let forkable = matches!(kind, Kind::Forkable);
+        // SAFETY: a live handle; prepared once and finished in the parent and the child.
+        unsafe {
+            if forkable {
+                assert_eq!(ddog_prof_StringTable_prepare_fork(table), Status::Ok);
+            }
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if forkable {
+                if pid == 0 {
+                    ddog_prof_StringTable_after_fork_child(table);
+                } else {
+                    assert_eq!(ddog_prof_StringTable_after_fork_parent(table), Status::Ok);
+                }
+            }
+            if pid == 0 {
+                // The child only interns and exits; it does not allocate.
+                let (mut a, mut b) = (ddog_prof_StringIndex(0), ddog_prof_StringIndex(0));
+                let ok = ddog_prof_StringTable_intern(table, b"child-a".as_ptr(), 7, &raw mut a)
+                    == Status::Ok
+                    && ddog_prof_StringTable_intern(table, b"child-b".as_ptr(), 7, &raw mut b)
+                        == Status::Ok
+                    && b.0 < 250;
+                libc::_exit(if ok {
+                    i32::try_from(b.0).unwrap_or(255)
+                } else {
+                    255
+                });
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &raw mut status, 0), pid);
+            assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) != 255);
+            let child_b = u32::try_from(libc::WEXITSTATUS(status)).unwrap();
+            let parent_x = intern(table, "parent-x").0;
+            if forkable {
+                assert_eq!(parent_x, child_b + 1, "the child's inserts are visible");
+                assert_eq!(
+                    intern(table, "child-b").0,
+                    child_b,
+                    "and dedup across processes"
+                );
+            } else {
+                assert_eq!(parent_x, child_b - 1, "the child worked on a copy");
+            }
+            ddog_prof_StringTable_drop(table);
+        }
+    }
+}
+
+fn resolve_stack(
+    stacks: *const ddog_prof_StackTable,
+    index: ddog_prof_StackIndex,
+) -> Option<Vec<u32>> {
+    let (mut ptr, mut len) = (null(), 0);
+    // SAFETY: a live handle; the out-parameters are writable.
+    let status = unsafe { ddog_prof_StackTable_resolve(stacks, index, &raw mut ptr, &raw mut len) };
+    if status != Status::Ok {
+        assert_eq!(status, Status::NotFound);
+        return None;
+    }
+    // SAFETY: `len` indices at `ptr`, valid until the table is dropped.
+    let locations = unsafe { core::slice::from_raw_parts(ptr, len) };
+    Some(locations.iter().map(|l| l.0).collect())
+}
+
+#[allow(clippy::too_many_lines, reason = "one scenario per table, in order")]
+#[test]
+fn stack_location_and_mapping_tables_behave_the_same_in_every_kind() {
+    let none = ddog_prof_MappingIndex(0);
+    for kind in KINDS {
+        // Mappings: index 0 is the empty mapping.
+        let mappings = make_mappings(kind);
+        let mut index = ddog_prof_MappingIndex(u32::MAX);
+        let mut mapping = ddog_prof_Mapping {
+            memory_start: 0,
+            memory_limit: 0,
+            file_offset: 0,
+            filename: ddog_prof_StringIndex(0),
+            build_id: ddog_prof_StringIndex(0),
+        };
+        // SAFETY: live handles, valid structs, writable out-parameters.
+        unsafe {
+            assert_eq!(
+                ddog_prof_MappingTable_intern(mappings, &raw const mapping, &raw mut index),
+                Status::Ok
+            );
+            assert_eq!(index, none, "{kind:?}: the empty mapping is index 0");
+            mapping.memory_start = 0x1000;
+            mapping.memory_limit = 0x2000;
+            assert_eq!(
+                ddog_prof_MappingTable_intern(mappings, &raw const mapping, &raw mut index),
+                Status::Ok
+            );
+            assert_eq!(index, ddog_prof_MappingIndex(1));
+            let mut again = ddog_prof_MappingIndex(u32::MAX);
+            assert_eq!(
+                ddog_prof_MappingTable_intern(mappings, &raw const mapping, &raw mut again),
+                Status::Ok
+            );
+            assert_eq!(again, index);
+            assert_eq!(
+                ddog_prof_MappingTable_intern(null(), &raw const mapping, &raw mut again),
+                Status::InvalidInput
+            );
+            assert_eq!(again, none, "a failed intern leaves index 0");
+        }
+
+        // Locations: index 0 is the empty location; every field is part of the identity.
+        let functions = make_functions(kind);
+        let function = ddog_prof_Function {
+            name: ddog_prof_StringIndex(1),
+            system_name: ddog_prof_StringIndex(0),
+            filename: ddog_prof_StringIndex(0),
+        };
+        let mut f1 = ddog_prof_FunctionIndex(0);
+        // SAFETY: live handles, a valid struct, a writable out-parameter.
+        unsafe {
+            assert_eq!(
+                ddog_prof_FunctionTable_intern(functions, &raw const function, &raw mut f1),
+                Status::Ok
+            );
+        }
+        assert_eq!(f1, ddog_prof_FunctionIndex(1));
+        let locations = make_locations(kind);
+        let intern_location = |mapping, address, line| {
+            intern_location(locations, functions, mappings, mapping, address, line)
+        };
+        let line = |function, line| ddog_prof_Line {
+            function: ddog_prof_FunctionIndex(function),
+            line,
+        };
+        assert_eq!(
+            intern_location(none, 0, line(0, 0)),
+            ddog_prof_LocationIndex(0),
+            "{kind:?}"
+        );
+        let a = intern_location(ddog_prof_MappingIndex(1), 0xabc, line(1, 10));
+        assert_eq!(a, ddog_prof_LocationIndex(1));
+        assert_eq!(
+            intern_location(ddog_prof_MappingIndex(1), 0xabc, line(1, 10)),
+            a
+        );
+        let b = intern_location(ddog_prof_MappingIndex(1), 0xabc, line(1, 11));
+        assert_ne!(a, b, "another line is a different location");
+        // A function or mapping the tables never handed out is not found, and
+        // nothing is interned.
+        for (mapping, function) in [(2, 1), (1, 2), (u32::MAX, 0), (0, u32::MAX)] {
+            assert_eq!(
+                try_intern_location(
+                    locations,
+                    functions,
+                    mappings,
+                    ddog_prof_MappingIndex(mapping),
+                    0xabc,
+                    line(function, 10),
+                ),
+                (Status::NotFound, ddog_prof_LocationIndex(0)),
+                "{kind:?}: mapping {mapping}, function {function}: not found, and index 0"
+            );
+        }
+        // SAFETY: a null location or table pointer is rejected.
+        unsafe {
+            let mut out = ddog_prof_LocationIndex(7);
+            assert_eq!(
+                ddog_prof_LocationTable_intern(
+                    locations,
+                    functions,
+                    mappings,
+                    null(),
+                    &raw mut out
+                ),
+                Status::InvalidInput
+            );
+            assert_eq!(out, ddog_prof_LocationIndex(0));
+            let location = ddog_prof_Location {
+                mapping: none,
+                function: ddog_prof_FunctionIndex(0),
+                address: 0,
+                line: 0,
+                column: 0,
+            };
+            assert_eq!(
+                ddog_prof_LocationTable_intern(
+                    locations,
+                    null(),
+                    mappings,
+                    &raw const location,
+                    &raw mut out
+                ),
+                Status::InvalidInput
+            );
+            assert_eq!(
+                ddog_prof_LocationTable_intern(
+                    locations,
+                    functions,
+                    null(),
+                    &raw const location,
+                    &raw mut out
+                ),
+                Status::InvalidInput
+            );
+            ddog_prof_FunctionTable_drop(functions);
+            ddog_prof_MappingTable_drop(mappings);
+        }
+
+        // Stacks: ordered lists, with the empty stack at index 0.
+        let stacks = make_stacks(kind);
+        let l = |i| ddog_prof_LocationIndex(i);
+        assert_eq!(
+            intern_stack(stacks, locations, &[]),
+            ddog_prof_StackIndex(0),
+            "{kind:?}"
+        );
+        let ab = intern_stack(stacks, locations, &[l(1), l(2)]);
+        let ba = intern_stack(stacks, locations, &[l(2), l(1)]);
+        assert_eq!((ab, ba), (ddog_prof_StackIndex(1), ddog_prof_StackIndex(2)));
+        assert_eq!(intern_stack(stacks, locations, &[l(1), l(2)]), ab);
+        assert_eq!(resolve_stack(stacks, ab), Some(vec![1, 2]));
+        assert_eq!(resolve_stack(stacks, ddog_prof_StackIndex(0)), Some(vec![]));
+        assert_eq!(resolve_stack(stacks, ddog_prof_StackIndex(9)), None);
+        // A deep stack, such as a recursive program's.
+        let deep: Vec<_> = (0..3000).map(|i| l(i % 3)).collect();
+        let deep_index = intern_stack(stacks, locations, &deep);
+        assert_eq!(
+            resolve_stack(stacks, deep_index).map(|v| v.len()),
+            Some(3000)
+        );
+        // An index the location table never handed out is rejected, and
+        // nothing is interned.
+        assert_eq!(
+            try_intern_stack(stacks, locations, &[l(1), l(9)]),
+            Err(Status::NotFound)
+        );
+        assert_eq!(
+            try_intern_stack(stacks, locations, &[l(u32::MAX)]),
+            Err(Status::NotFound)
+        );
+        assert_eq!(resolve_stack(stacks, ddog_prof_StackIndex(4)), None);
+
+        // Cloning works for the shared kinds and not for the local one.
+        let mut clone = core::ptr::dangling_mut::<ddog_prof_StackTable>();
+        // SAFETY: a live handle; `clone` is writable.
+        let status = unsafe { ddog_prof_StackTable_clone(stacks, &raw mut clone) };
+        if is_local(kind) {
+            assert_eq!(status, Status::Unsupported);
+            assert!(clone.is_null());
+        } else {
+            assert_eq!(status, Status::Ok);
+            assert_eq!(
+                intern_stack(clone, locations, &[l(1), l(2)]),
+                ab,
+                "a clone is the same table"
+            );
+            // SAFETY: a live clone, dropped once.
+            unsafe { ddog_prof_StackTable_drop(clone) };
+        }
+        // SAFETY: live handles, dropped once; a null stack handle is rejected.
+        unsafe {
+            let mut out = ddog_prof_StackIndex(0);
+            assert_eq!(
+                ddog_prof_StackTable_intern(null(), locations, null(), 0, &raw mut out),
+                Status::InvalidInput
+            );
+            ddog_prof_StackTable_drop(stacks);
+            ddog_prof_LocationTable_drop(locations);
+        }
+    }
+}
+
+/// A stack reaches the table from whatever a runtime holds, and equal stacks
+/// get the same index however they arrived.
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario, in order, through every entry point"
+)]
+#[test]
+fn stacks_come_in_through_every_entry_point_and_agree() {
+    for kind in KINDS {
+        let functions = make_functions(kind);
+        let locations = make_locations(kind);
+        let stacks = make_stacks(kind);
+        let mut f1 = ddog_prof_FunctionIndex(0);
+        let mut f2 = ddog_prof_FunctionIndex(0);
+        let function = ddog_prof_Function {
+            name: ddog_prof_StringIndex(1),
+            system_name: ddog_prof_StringIndex(0),
+            filename: ddog_prof_StringIndex(2),
+        };
+        // SAFETY: live handles and writable out-parameters.
+        unsafe {
+            assert_eq!(
+                ddog_prof_FunctionTable_intern(functions, &raw const function, &raw mut f1),
+                Status::Ok
+            );
+            let other = ddog_prof_Function {
+                name: ddog_prof_StringIndex(3),
+                ..function
+            };
+            assert_eq!(
+                ddog_prof_FunctionTable_intern(functions, &raw const other, &raw mut f2),
+                Status::Ok
+            );
+        }
+        let pairs = [
+            ddog_prof_Line {
+                function: f1,
+                line: 10,
+            },
+            ddog_prof_Line {
+                function: f2,
+                line: 20,
+            },
+        ];
+
+        // From (function, line) pairs, as PHP has them.
+        let mut via_pairs = ddog_prof_StackIndex(u32::MAX);
+        // SAFETY: live handles, a valid array, and a writable out-parameter.
+        assert_eq!(
+            unsafe {
+                ddog_prof_StackTable_intern_function_lines(
+                    stacks,
+                    locations,
+                    functions,
+                    pairs.as_ptr(),
+                    pairs.len(),
+                    &raw mut via_pairs,
+                )
+            },
+            Status::Ok
+        );
+
+        // A function the table never handed out is not found, and interns
+        // nothing: not even the locations of the pairs before it.
+        let unknown = [
+            ddog_prof_Line {
+                function: f1,
+                line: 99,
+            },
+            ddog_prof_Line {
+                function: ddog_prof_FunctionIndex(3),
+                line: 1,
+            },
+        ];
+        let mut rejected = ddog_prof_StackIndex(u32::MAX);
+        // SAFETY: live handles, a valid array, and a writable out-parameter.
+        assert_eq!(
+            unsafe {
+                ddog_prof_StackTable_intern_function_lines(
+                    stacks,
+                    locations,
+                    functions,
+                    unknown.as_ptr(),
+                    unknown.len(),
+                    &raw mut rejected,
+                )
+            },
+            Status::NotFound
+        );
+        assert_eq!(rejected, ddog_prof_StackIndex(0));
+
+        // From location indices, as dial9 has them: the one-line locations the
+        // helper made are the same locations, so they give the same stack.
+        let none = ddog_prof_MappingIndex(0);
+        let mappings = make_mappings(kind);
+        let l1 = intern_location(locations, functions, mappings, none, 0, pairs[0]);
+        let l2 = intern_location(locations, functions, mappings, none, 0, pairs[1]);
+        assert_eq!(
+            intern_stack(stacks, locations, &[l1, l2]),
+            via_pairs,
+            "{kind:?}"
+        );
+
+        // A cached index, as Ruby keeps: nothing to call, and it resolves.
+        assert_eq!(resolve_stack(stacks, via_pairs), Some(vec![l1.0, l2.0]));
+
+        // The helper checks its arguments.
+        let mut out = ddog_prof_StackIndex(0);
+        // SAFETY: the bad pointers are what is being tested.
+        unsafe {
+            let bad = Status::InvalidInput;
+            assert_eq!(
+                ddog_prof_StackTable_intern_function_lines(
+                    stacks,
+                    locations,
+                    functions,
+                    null(),
+                    2,
+                    &raw mut out
+                ),
+                bad
+            );
+            assert_eq!(
+                ddog_prof_StackTable_intern_function_lines(
+                    null(),
+                    locations,
+                    functions,
+                    pairs.as_ptr(),
+                    2,
+                    &raw mut out
+                ),
+                bad
+            );
+            assert_eq!(
+                ddog_prof_StackTable_intern_function_lines(
+                    stacks,
+                    null(),
+                    functions,
+                    pairs.as_ptr(),
+                    2,
+                    &raw mut out
+                ),
+                bad
+            );
+            assert_eq!(
+                ddog_prof_StackTable_intern_function_lines(
+                    stacks,
+                    locations,
+                    null(),
+                    pairs.as_ptr(),
+                    2,
+                    &raw mut out
+                ),
+                bad
+            );
+            ddog_prof_StackTable_drop(stacks);
+            ddog_prof_LocationTable_drop(locations);
+            ddog_prof_MappingTable_drop(mappings);
+            ddog_prof_FunctionTable_drop(functions);
+        }
+    }
+}
+
+/// The C fork hooks take a threaded table's thread lock: interning a new
+/// string is `Busy` between `prepare_fork` and `after_fork_parent`. (They
+/// once did nothing for this kind, which let a child inherit a held lock.)
+#[cfg(unix)]
+#[test]
+fn fork_hooks_lock_a_threaded_table() {
+    let table = make(Kind::Threaded);
+    // SAFETY: a live handle and valid arguments.
+    unsafe {
+        assert_eq!(ddog_prof_StringTable_prepare_fork(table), Status::Ok);
+        let mut index = ddog_prof_StringIndex(u32::MAX);
+        assert_eq!(
+            ddog_prof_StringTable_intern(table, b"new".as_ptr(), 3, &raw mut index),
+            Status::Busy
+        );
+        assert_eq!(ddog_prof_StringTable_after_fork_parent(table), Status::Ok);
+        assert_eq!(
+            ddog_prof_StringTable_intern(table, b"new".as_ptr(), 3, &raw mut index),
+            Status::Ok
+        );
+        ddog_prof_StringTable_drop(table);
+    }
+}
