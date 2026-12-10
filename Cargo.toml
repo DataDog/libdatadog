@@ -191,7 +191,6 @@ equivalent = { version = "1.0", default-features = false }
 errno = { version = "0.3", default-features = false }
 fastrand = { version = "2", default-features = false }
 faststr = { version = "0.2.23", default-features = false }
-equivalent = { version = "1.0", default-features = false }
 # allow(workspace-deps-features): flate2 without a backend feature is unusable
 # (no compression backend at all). `rust_backend` (pure Rust, no C dependency)
 # is the baseline we want everywhere.
