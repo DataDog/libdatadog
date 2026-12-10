@@ -262,27 +262,6 @@ fn test_profile_operations() {
 }
 
 #[test]
-fn test_serialize_span_ignores_wall_clock_set_after_start() {
-    let mut profile = create_test_profile();
-    // Simulate a wall clock that read the Unix epoch when the profile
-    // started and was synced before serializing.
-    profile
-        .inner
-        .set_wall_clock_start_for_test(std::time::SystemTime::UNIX_EPOCH);
-
-    let encoded = profile.serialize().unwrap();
-    let span = encoded
-        .inner
-        .end
-        .duration_since(encoded.inner.start)
-        .unwrap();
-    assert!(
-        span < std::time::Duration::from_secs(60),
-        "span is {span:?}"
-    );
-}
-
-#[test]
 fn test_profile_timestamped_sample_operations() {
     let mut profile = create_test_profile();
     let sample = create_test_sample();

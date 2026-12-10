@@ -960,9 +960,8 @@ pub unsafe extern "C" fn ddog_prof_EncodedProfile_bytes<'a>(
 /// # Arguments
 /// * `profile` - a reference to the profile being serialized.
 /// * `start_time` - optional start time for the serialized profile. If None/null is passed, the
-///   time the profile was created or last reset is used. If `end_time` is also null, that time is
-///   computed as the current time minus the monotonic time elapsed since then, so a wall clock
-///   change in between doesn't change the duration.
+///   time the profile was created or last reset is used, computed as the current time minus the
+///   monotonic time elapsed since then, so a wall clock change in between doesn't affect it.
 /// * `end_time` - optional end time of the profile. If None/null is passed, the current time will
 ///   be used.
 ///
