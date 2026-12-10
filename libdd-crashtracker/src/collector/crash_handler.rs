@@ -8,6 +8,7 @@ use super::emitters::CrashKindData;
 use super::receiver_manager::Receiver;
 use super::saguard::{SaGuard, SuppressionMode};
 use super::signal_handler_manager::chain_signal_handler;
+use super::signal_safe::{errno_raw, set_errno_raw};
 use crate::StackTrace;
 use crate::crash_info::Metadata;
 use crate::runtime_callback::{
@@ -17,10 +18,11 @@ use crate::shared::configuration::CrashtrackerConfiguration;
 use core::ptr;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize};
-use errno::{errno, set_errno};
 use libc::{c_void, pid_t, siginfo_t, ucontext_t};
 use libdd_process_utils::timeout::TimeoutManager;
+#[cfg(feature = "std")]
 use std::panic;
+#[cfg(feature = "std")]
 use std::panic::PanicHookInfo;
 
 // Note that this file makes use the following async-signal safe functions in a signal handler.
@@ -46,7 +48,9 @@ static METADATA: AtomicPtr<(Metadata, String)> = AtomicPtr::new(ptr::null_mut())
 static CONFIG: AtomicPtr<(CrashtrackerConfiguration, String)> = AtomicPtr::new(ptr::null_mut());
 static PANIC_MESSAGE: AtomicPtr<String> = AtomicPtr::new(ptr::null_mut());
 
+#[cfg(feature = "std")]
 type PanicHook = Box<dyn Fn(&PanicHookInfo<'_>) + Send + Sync>;
+#[cfg(feature = "std")]
 static PREVIOUS_PANIC_HOOK: AtomicPtr<PanicHook> = AtomicPtr::new(ptr::null_mut());
 
 /// Expected PID of the socket-based receiver (sidecar), set during trusted
@@ -111,6 +115,7 @@ pub fn update_metadata(metadata: Metadata) -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "std")]
 /// Format a panic message with optional location information.
 fn format_message(
     category: &str,
@@ -132,6 +137,9 @@ fn format_message(
 /// Register the panic hook.
 ///
 /// This function is used to register the panic hook and store the previous hook.
+/// Only available with the `std` feature. In `no_std` builds, this is a no-op
+/// and panic messages will not be attached to crash reports.
+///
 /// PRECONDITIONS:
 ///     None
 /// SAFETY:
@@ -139,6 +147,7 @@ fn format_message(
 ///     No other crash-handler functions should be called concurrently.
 /// ATOMICITY:
 ///     This function uses a swap on an atomic pointer.
+#[cfg(feature = "std")]
 pub fn register_panic_hook() -> anyhow::Result<()> {
     // register only once, if it is already registered, do nothing
     if !PREVIOUS_PANIC_HOOK.load(SeqCst).is_null() {
@@ -173,14 +182,15 @@ pub fn register_panic_hook() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// No-op panic hook registration for `no_std` builds.
+/// Panic messages will not be attached to crash reports.
+#[cfg(not(feature = "std"))]
+pub fn register_panic_hook() -> Result<(), CrashHandlerError> {
+    Ok(())
+}
+
 /// Call the previous panic hook.
-///
-/// This function is used to call the previous panic hook.
-/// PRECONDITIONS:
-///     None
-/// SAFETY:
-///     Crash-tracking functions are not guaranteed to be reentrant.
-///     No other crash-handler functions should be called concurrently.
+#[cfg(feature = "std")]
 fn call_previous_panic_hook(panic_info: &PanicHookInfo<'_>) {
     let old_hook_ptr = PREVIOUS_PANIC_HOOK.load(SeqCst);
     if !old_hook_ptr.is_null() {
@@ -223,7 +233,7 @@ pub(crate) extern "C" fn handle_posix_sigaction(
     ucontext: *mut c_void,
 ) {
     // Save errno
-    let errno = errno();
+    let saved_errno = errno_raw();
 
     // Run the signal filter first, before any one-shot state is touched, so that a recovered
     // signal leaves the crashtracker armed.
@@ -232,14 +242,14 @@ pub(crate) extern "C" fn handle_posix_sigaction(
     {
         match run_signal_filter(callback, signum, sig_info, ucontext) {
             SignalFilterAction::SkipAndChain => {
-                set_errno(errno);
+                set_errno_raw(saved_errno);
                 // SAFETY: `signum`, `sig_info` and `ucontext` are the values this handler received
                 // from the kernel, as the previous handler expects.
                 unsafe { chain_signal_handler(signum, sig_info, ucontext) };
                 return;
             }
             SignalFilterAction::HandledReturnImmediately => {
-                set_errno(errno);
+                set_errno_raw(saved_errno);
                 return;
             }
             SignalFilterAction::ReportCrash => {}
@@ -251,7 +261,7 @@ pub(crate) extern "C" fn handle_posix_sigaction(
     let _ = handle_posix_signal_impl(sig_info, ucontext as *mut ucontext_t);
 
     // Restore errno
-    set_errno(errno);
+    set_errno_raw(saved_errno);
     // SAFETY: No preconditions.
 
     unsafe { chain_signal_handler(signum, sig_info, ucontext) };

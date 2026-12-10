@@ -234,6 +234,18 @@ pub(crate) fn errno_raw() -> i32 {
     }
 }
 
+/// Set the raw errno value. Async-signal-safe.
+pub(crate) fn set_errno_raw(val: i32) {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        *libc::__errno_location() = val;
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        *libc::__error() = val;
+    }
+}
+
 // ---------------------------------------------------------------------------
 // waitpid wrapper
 // ---------------------------------------------------------------------------

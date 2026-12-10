@@ -46,7 +46,6 @@ cxx = ["dep:cxx", "dep:cxx-build"]
 # Should be kept in sync with the libdatadog symbolizer crate (also using blazesym)
 # Symbolization needs DWARF info, name demangling, and compressed debug sections.
 blazesym = { workspace = true, default-features = true }
-page_size.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libdd-gotter = { version = "1.1.0", path = "../libdd-gotter" }
@@ -57,7 +56,6 @@ libdd-otel-thread-ctx = { version = "2.0.0", path = "../libdd-otel-thread-ctx", 
 anyhow.workspace = true
 chrono = { workspace = true, features = ["std", "clock", "serde"] }
 cxx = { workspace = true, default-features = true, optional = true }
-errno = { workspace = true, default-features = true }
 libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities" }
 libdd-capabilities-impl = { version = "9.0.0", path = "../libdd-capabilities-impl" }
 libdd-types = { version = "0.1.0", path = "../libdd-types" }
@@ -77,7 +75,6 @@ num-traits.workspace = true
 # so os_info's own `serde` default feature is unnecessary.
 os_info.workspace = true
 portable-atomic = { workspace = true, default-features = true, features = ["serde"] }
-rand = { workspace = true, default-features = true }
 schemars = { workspace = true, default-features = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true, features = ["std"] }

@@ -16,16 +16,16 @@ type RawFd = i32;
 pub enum ReceiverError {
     #[error("No receiver path provided")]
     NoReceiverPath,
-    #[error("Failed to connect to receiver: {0}")]
-    ConnectionError(std::io::Error),
+    #[error("Failed to connect to receiver (errno: {0})")]
+    ConnectionError(i32),
     #[error("Failed to create Unix domain socket pair (errno: {0})")]
     SocketPairError(i32),
     #[error("Failed to create receiver process (fork error code: {0})")]
     ForkFailed(i32),
     #[error("No receiver config available")]
     NoConfig,
-    #[error("Failed to open file: {0}")]
-    FileOpenError(std::io::Error),
+    #[error("Failed to open file (errno: {0})")]
+    FileOpenError(i32),
     #[error("Failed to prepare execve: {0}")]
     PreparedExecveError(#[from] libdd_process_utils::unix_utils::PreparedExecveError),
 }
@@ -51,7 +51,7 @@ impl Receiver {
         let uds_fd = connector(unix_socket_path);
         if uds_fd < 0 {
             return Err(ReceiverError::ConnectionError(
-                std::io::Error::last_os_error(),
+                super::signal_safe::errno_raw(),
             ));
         }
         Ok(Self {
@@ -64,9 +64,9 @@ impl Receiver {
         prepared_exec: &PreparedExecve,
     ) -> Result<Self, ReceiverError> {
         let stderr = open_file_or_quiet(config.stderr_filename.as_deref())
-            .map_err(ReceiverError::FileOpenError)?;
+            .map_err(|e| ReceiverError::FileOpenError(e.raw_os_error().unwrap_or(-1)))?;
         let stdout = open_file_or_quiet(config.stdout_filename.as_deref())
-            .map_err(ReceiverError::FileOpenError)?;
+            .map_err(|e| ReceiverError::FileOpenError(e.raw_os_error().unwrap_or(-1)))?;
 
         // Create anonymous Unix domain socket pair for communication
         let (uds_parent, uds_child) = unix_socketpair().map_err(ReceiverError::SocketPairError)?;

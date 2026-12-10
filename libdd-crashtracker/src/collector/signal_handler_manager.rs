@@ -155,7 +155,7 @@ unsafe fn create_alt_stack() -> anyhow::Result<()> {
         // because the default SIGSTKSZ is 8KB, which we're starting to run into. This new size is
         // arbitrary, but at least it's large enough for our purposes, and yet a small enough part
         // of the process RSS that it shouldn't be a problem.
-        let page_size = page_size::get();
+        let page_size = libc::sysconf(libc::_SC_PAGESIZE) as usize;
         let sigalstack_base_size = core::cmp::max(SIGSTKSZ, 16 * page_size);
         let stackp = mmap(
             ptr::null_mut(),

@@ -13,7 +13,30 @@ use core::num::NonZeroU128;
 use core::ptr::null_mut;
 use core::sync::atomic::Ordering::SeqCst;
 use portable_atomic::AtomicUsize;
-use rand::Rng;
+
+/// Simple pseudo-random index generator. Uses a thread-local xorshift32 state
+/// seeded from the thread's stack address (which provides decent entropy
+/// without requiring `std` or OS calls). Good enough for randomized probing
+/// https://en.wikipedia.org/wiki/Xorshift
+fn random_index(len: usize) -> usize {
+    use core::cell::Cell;
+    thread_local! {
+        static STATE: Cell<u32> = const { Cell::new(0) };
+    }
+    STATE.with(|cell| {
+        let mut s = cell.get();
+        if s == 0 {
+            // Seed from the stack address — cheap, unique per thread
+            s = (&s as *const _ as u32) | 1;
+        }
+        // xorshift32
+        s ^= s << 13;
+        s ^= s >> 17;
+        s ^= s << 5;
+        cell.set(s);
+        (s as usize) % len
+    })
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum AtomicSetError {
@@ -141,7 +164,7 @@ where
         // Long scans become exponentially unlikely, giving amortized constant time insertion.
         // Try 10 random locations, this should succeed 0.999 of the time.
         for _ in 0..10 {
-            let idx: usize = rand::thread_rng().gen_range(0..self.set.len());
+            let idx: usize = random_index(self.set.len());
             if let Some(v) = self.set[idx].try_insert(value) {
                 value = v;
             } else {
@@ -152,7 +175,7 @@ where
         // In the case where it doesn't succeed, do a linear probe to guarantee it lands somewhere.
         // Since we enforce that the array is only half full, this is guarantee to succeed.
         // We leave this to second to avoid the chains that can build up with linear probing.
-        let shift: usize = rand::thread_rng().gen_range(0..self.set.len());
+        let shift: usize = random_index(self.set.len());
         for i in 0..self.set.len() {
             let idx = (i + shift) % self.set.len();
 
@@ -172,7 +195,7 @@ where
     ///     Updates to values and `len()` are not transactional, but are eventually consistent in
     ///     that `len` will be correctly updated once this operations complete.
     ///     Until then, the invariant that `len`` >= actual number of elements in the array is
-    ///     maintained.    
+    ///     maintained.
     /// Performance: Constant time
     pub fn is_empty(&self) -> bool {
         self.len() == 0
@@ -185,7 +208,7 @@ where
     ///     Updates to values and `len()` are not transactional, but are eventually consistent in
     ///     that `len` will be correctly updated once this operations complete.
     ///     Until then, the invariant that `len`` >= actual number of elements in the array is
-    ///     maintained.    
+    ///     maintained.
     /// Performance: Constant time
     pub fn len(&self) -> usize {
         self.used.load(SeqCst)
@@ -534,5 +557,95 @@ mod tests {
     ) {
         insert(s, expected, v).unwrap();
         compare(s, expected);
+    }
+
+    // -----------------------------------------------------------------------
+    // random_index tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_random_index_in_bounds() {
+        // Every result must be < len
+        for len in [1, 2, 8, 100, 2048] {
+            for _ in 0..1000 {
+                let idx = random_index(len);
+                assert!(idx < len, "random_index({len}) returned {idx}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_random_index_not_constant() {
+        // Over many calls, we should see more than one distinct value.
+        // With len=1024 and 100 samples, a constant generator would produce
+        // exactly 1 unique value.
+        let mut seen = alloc::collections::BTreeSet::new();
+        for _ in 0..100 {
+            seen.insert(random_index(1024));
+        }
+        assert!(
+            seen.len() > 10,
+            "expected variety, got only {} distinct values: {seen:?}",
+            seen.len()
+        );
+    }
+
+    #[test]
+    fn test_random_index_covers_range() {
+        // With enough samples into a small range, every bucket should be hit.
+        let len = 8;
+        let mut hit = [false; 8];
+        for _ in 0..10000 {
+            hit[random_index(len)] = true;
+        }
+        for (i, &was_hit) in hit.iter().enumerate() {
+            assert!(was_hit, "index {i} was never generated in 10000 tries");
+        }
+    }
+
+    #[test]
+    fn test_random_index_distribution_not_heavily_skewed() {
+        // With 80000 samples into 8 buckets, expected ~10000 each.
+        // Allow generous tolerance (2x) to avoid flaky tests — we just want
+        // to catch catastrophic skew (e.g. always returning 0).
+        let len = 8;
+        let mut counts = [0u32; 8];
+        let n = 80_000;
+        for _ in 0..n {
+            counts[random_index(len)] += 1;
+        }
+        let expected = n / len as u32;
+        for (i, &count) in counts.iter().enumerate() {
+            assert!(
+                count > expected / 2 && count < expected * 2,
+                "bucket {i} has {count} hits (expected ~{expected}), distribution is broken"
+            );
+        }
+    }
+
+    #[test]
+    fn test_random_index_len_one() {
+        // Edge case: len=1 should always return 0
+        for _ in 0..100 {
+            assert_eq!(random_index(1), 0);
+        }
+    }
+
+    #[test]
+    fn test_random_index_successive_calls_differ() {
+        // Two consecutive calls should usually produce different values
+        // (with len=1024, collision probability is ~1/1024 per pair)
+        let mut same_count = 0;
+        for _ in 0..100 {
+            let a = random_index(1024);
+            let b = random_index(1024);
+            if a == b {
+                same_count += 1;
+            }
+        }
+        assert!(
+            same_count < 20,
+            "too many consecutive collisions ({same_count}/100), generator may be stuck"
+        );
     }
 }
