@@ -17,6 +17,7 @@ use crate::merged_default_peer_tags;
 
 /// Configuration for agentless trace stats.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct AgentlessStatsConfig {
     /// Full URL for the agentless stats intake.
     pub endpoint_url: String,
