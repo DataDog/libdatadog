@@ -11,11 +11,16 @@
 //!   `_new_forkable` (fork and thread safe, Unix only), `_new_threaded` (thread safe only) and
 //!   `_new_local` (one owner, no thread safety). Every other function works on any kind. A shared
 //!   table is cloned (`_clone`) and dropped explicitly; a local table cannot be cloned.
-//! - **A stack is one index.** A runtime gets a `ddog_prof_StackIndex` from whatever it holds:
-//!   `ddog_prof_StackTable_intern` takes a list of location indices;
-//!   `ddog_prof_StackTable_intern_function_lines` takes `(function, line)` pairs; and a runtime
-//!   that kept an index from earlier passes it again. Equal stacks get the same index however they
-//!   arrived.
+//! - **A sample carries a stack index, and nothing else about its stack.** A runtime gets a
+//!   `ddog_prof_StackIndex` from whatever it holds: `ddog_prof_StackTable_intern` takes a list of
+//!   location indices; `ddog_prof_StackTable_intern_function_lines` takes `(function, line)` pairs;
+//!   and a runtime that kept an index from earlier passes it again. Equal stacks get the same index
+//!   however they arrived.
+//! - **Profiles** (`ddog_prof_Profile`) are exclusive: every function that changes one takes
+//!   `*mut`, which means no other call on that profile at the same time. Callers with parallel
+//!   access lock around it. A profile can be moved between threads.
+//! - **`ddog_prof_Profile_new` takes ownership** of the five table handles it is given. To keep
+//!   using a shared table, clone it first and pass the clone.
 //! - **Out-parameters on failure.** A function that fails leaves each out-parameter holding its
 //!   empty value: a null handle, index 0, or a null pointer with length 0. It is written first,
 //!   before any other check, so this holds for every failure but an unusable out-pointer itself.
@@ -44,8 +49,10 @@ extern crate std;
 #[macro_use]
 mod args;
 pub mod function_table;
+pub mod link;
 pub mod location_table;
 pub mod mapping_table;
+pub mod profile;
 pub mod stack_table;
 pub mod status;
 pub mod string_table;

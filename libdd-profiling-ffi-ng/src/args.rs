@@ -60,6 +60,15 @@ pub unsafe fn handle<'a, T>(ptr: *const T) -> Option<&'a T> {
     }
 }
 
+pub unsafe fn handle_mut<'a, T>(ptr: *mut T) -> Option<&'a mut T> {
+    if ptr.is_null() || !ptr.is_aligned() {
+        None
+    } else {
+        // SAFETY: as `handle`, and the caller promises exclusive access.
+        Some(unsafe { &mut *ptr })
+    }
+}
+
 /// Writes `value` to an out-parameter; false if the pointer is unusable.
 pub unsafe fn write_out<T>(out: *mut T, value: T) -> bool {
     if out.is_null() || !out.is_aligned() {
