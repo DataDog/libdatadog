@@ -543,7 +543,7 @@ fn flatten_attr_into_v1<'a, T: TraceData>(
     v: &'a v1::AttributeValue<T>,
     meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
     metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
-    bytes_out: &mut Vec<(Cow<'a, str>, T::Bytes)>,
+    bytes_out: &mut Vec<(Cow<'a, str>, &'a [u8])>,
 ) {
     match v {
         v1::AttributeValue::String(s) => {
@@ -555,7 +555,7 @@ fn flatten_attr_into_v1<'a, T: TraceData>(
         )),
         v1::AttributeValue::Int(i) => metrics_out.push((Cow::Owned(key.clone()), *i as f64)),
         v1::AttributeValue::Float(f) => metrics_out.push((Cow::Owned(key.clone()), *f)),
-        v1::AttributeValue::Bytes(b) => bytes_out.push((Cow::Owned(key.clone()), b.clone())),
+        v1::AttributeValue::Bytes(b) => bytes_out.push((Cow::Owned(key.clone()), b.borrow())),
         v1::AttributeValue::Array(items) => {
             let base_len = key.len();
             for (i, item) in items.iter().enumerate() {
@@ -581,10 +581,10 @@ fn flatten_attr_into_v1<'a, T: TraceData>(
 /// entries. Keys/values borrow from the source span/chunk attributes wherever possible (the
 /// common top-level scalar case); only entries produced by flattening a nested `List`/`KeyValue`
 /// need an owned, freshly built dotted key.
-struct CollectedAttrsV1<'a, T: TraceData> {
+struct CollectedAttrsV1<'a> {
     meta: Vec<(Cow<'a, str>, Cow<'a, str>)>,
     metrics: Vec<(Cow<'a, str>, f64)>,
-    meta_struct: Vec<(Cow<'a, str>, T::Bytes)>,
+    meta_struct: Vec<(Cow<'a, str>, &'a [u8])>,
 }
 
 /// Merges a span's attributes with its chunk's (span overrides chunk on key collision),
@@ -593,7 +593,7 @@ struct CollectedAttrsV1<'a, T: TraceData> {
 fn collect_attrs_v1<'a, T: TraceData>(
     span: &'a v1::Span<T>,
     chunk: &'a v1::TraceChunk<T>,
-) -> CollectedAttrsV1<'a, T> {
+) -> CollectedAttrsV1<'a> {
     let span_attrs_dd = span.attributes.defensive_dedup();
     let chunk_attrs_dd = chunk.attributes.defensive_dedup();
     let merged_attrs = span_attrs_dd
@@ -606,7 +606,7 @@ fn collect_attrs_v1<'a, T: TraceData>(
 
     let mut meta_leaves: Vec<(Cow<'a, str>, Cow<'a, str>)> = Vec::new();
     let mut metrics_leaves: Vec<(Cow<'a, str>, f64)> = Vec::new();
-    let mut bytes_leaves: Vec<(Cow<'a, str>, T::Bytes)> = Vec::new();
+    let mut bytes_leaves: Vec<(Cow<'a, str>, &'a [u8])> = Vec::new();
     let mut key_buf = String::new();
     for (k, v) in merged_attrs {
         match v {
@@ -624,7 +624,7 @@ fn collect_attrs_v1<'a, T: TraceData>(
             }
             v1::AttributeValue::Float(f) => metrics_leaves.push((Cow::Borrowed(k.borrow()), *f)),
             v1::AttributeValue::Bytes(b) => {
-                bytes_leaves.push((Cow::Borrowed(k.borrow()), b.clone()))
+                bytes_leaves.push((Cow::Borrowed(k.borrow()), b.borrow()))
             }
             // Nested case: the leaf key has to be built (`key.0`, `key.a.b`, ...), so it can no
             // longer borrow the original attribute name alone.
@@ -891,11 +891,9 @@ fn encode_span_v1<'a, T: TraceData, S: Serializer>(
     if !bytes_attrs.is_empty() {
         map.serialize_entry(
             "meta_struct",
-            &ser_fn!(<T: TraceData> |ser, span: &'a v1::Span<T>, bytes_attrs: &'a Vec<(Cow<'a, str>, T::Bytes)>| {
-                let _ = span;
+            &ser_fn!(|ser, bytes_attrs: &'a Vec<(Cow<'a, str>, &'a [u8])>| {
                 let mut ms = ser.serialize_map(None)?;
-                for (k, v) in bytes_attrs.iter() {
-                    let raw: &[u8] = v.borrow();
+                for (k, raw) in bytes_attrs.iter() {
                     ms.serialize_entry(k, &MsgpackAsJson(raw))?;
                 }
                 ms.end()
@@ -1052,12 +1050,8 @@ fn encode_event_attr_value_v1<T: TraceData, S: Serializer>(
 ) -> Result<S::Ok, S::Error> {
     match v {
         v1::AttributeValue::Array(items) => {
-            let scalars: Vec<_> = items
-                .iter()
-                .filter(|e| is_scalar_array_elem_v1(e))
-                .collect();
-            let mut seq = ser.serialize_seq(Some(scalars.len()))?;
-            for elem in scalars {
+            let mut seq = ser.serialize_seq(None)?;
+            for elem in items.iter().filter(|e| is_scalar_array_elem_v1(e)) {
                 seq.serialize_element(
                     &ser_fn!(<T: TraceData> |ser, elem: &'a v1::AttributeValue<T>| {
                         encode_event_scalar_v1(ser, elem)
