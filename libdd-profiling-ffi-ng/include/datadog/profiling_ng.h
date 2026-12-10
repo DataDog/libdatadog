@@ -17,6 +17,18 @@
 #include <stdbool.h>
 
 /**
+ * `ddog_prof_Label::kind`: the value is the UTF-8 string `string`, `string_len`
+ * bytes long. The profile keeps its own copy until the next reset.
+ */
+#define DDOG_PROF_LABEL_STR 0
+
+/**
+ * `ddog_prof_Label::kind`: `num` is a number with unit string index `unit`
+ * (0 for none).
+ */
+#define DDOG_PROF_LABEL_NUM 1
+
+/**
  * `Ok` is 0, and all other values are errors. More codes will be added, so
  * treat any nonzero value you do not know as an error.
  *
@@ -91,6 +103,11 @@ typedef struct ddog_prof_LocationTable ddog_prof_LocationTable;
 typedef struct ddog_prof_MappingTable ddog_prof_MappingTable;
 
 /**
+ * Opaque: a profile. Changes need exclusive access (`*mut`).
+ */
+typedef struct ddog_prof_Profile ddog_prof_Profile;
+
+/**
  * Opaque: a table of stacks of any kind.
  */
 typedef struct ddog_prof_StackTable ddog_prof_StackTable;
@@ -127,6 +144,22 @@ typedef struct {
  * An index into a function table. Index 0 is the empty function.
  */
 typedef uint32_t ddog_prof_FunctionIndex;
+
+/**
+ * Represents an OpenTelemetry link to the span a sample was taken in.
+ *
+ * All zeros means no span (e.g. it's empty).
+ */
+typedef struct {
+  /**
+   * The trace ID in big-enddian format.
+   */
+  uint8_t trace_id[16];
+  /**
+   * The span ID in big-enddian format.
+   */
+  uint8_t span_id[8];
+} ddog_prof_Link;
 
 /**
  * An index into a mapping table. Index 0 is the empty mapping.
@@ -195,6 +228,20 @@ typedef struct {
 } ddog_prof_Mapping;
 
 /**
+ * One of a profile's value columns, such as `cpu-time` in `nanoseconds`.
+ */
+typedef struct {
+  /**
+   * The column's name.
+   */
+  ddog_prof_StringIndex name;
+  /**
+   * The column's unit.
+   */
+  ddog_prof_StringIndex unit;
+} ddog_prof_SampleType;
+
+/**
  * An index into a stack table: a list of locations, leaf first. Index 0 is the
  * empty stack.
  */
@@ -214,6 +261,90 @@ typedef struct {
    */
   uint32_t line;
 } ddog_prof_Line;
+
+/**
+ * A value for one sample type, by its position in the profile's types.
+ */
+typedef struct {
+  /**
+   * The position of the sample type, among those the profile was created with.
+   */
+  uint32_t sample_type;
+  /**
+   * The value measured.
+   */
+  int64_t value;
+} ddog_prof_SampleValue;
+
+/**
+ * A label. `kind` is one of the `DDOG_PROF_LABEL_*` constants; the fields a
+ * kind does not use are ignored.
+ */
+typedef struct {
+  /**
+   * The label's key.
+   */
+  ddog_prof_StringIndex key;
+  /**
+   * Which of the `DDOG_PROF_LABEL_*` constants this label is.
+   */
+  uint32_t kind;
+  /**
+   * The string, for a string label: UTF-8, not NUL-terminated. May be null
+   * when `string_len` is 0.
+   */
+  const uint8_t *string;
+  /**
+   * How many bytes `string` points to.
+   */
+  size_t string_len;
+  /**
+   * The number, for a numeric label.
+   */
+  int64_t num;
+  /**
+   * The number's unit, for a numeric label; index 0 for none.
+   */
+  ddog_prof_StringIndex unit;
+} ddog_prof_Label;
+
+/**
+ * A sample to add: its stack (as an index), values, labels and link.
+ */
+typedef struct {
+  /**
+   * The stack, leaf first: an index into the profile's stack table.
+   */
+  ddog_prof_StackIndex stack;
+  /**
+   * The values measured, each sample type at most once.
+   */
+  const ddog_prof_SampleValue *values;
+  /**
+   * How many values `values` points to.
+   */
+  size_t values_len;
+  /**
+   * The labels, in order: order is part of a sample's identity.
+   */
+  const ddog_prof_Label *labels;
+  /**
+   * How many labels `labels` points to.
+   */
+  size_t labels_len;
+  /**
+   * The span the sample was taken in; all zeros for none.
+   */
+  ddog_prof_Link link;
+  /**
+   * 0 means none.
+   */
+  uint64_t local_root_span_id;
+  /**
+   * Unix nanoseconds; 0 for none.
+   */
+  int64_t timestamp_ns;
+} ddog_prof_Sample;
 
 #ifdef __cplusplus
 extern "C" {
@@ -342,6 +473,16 @@ ddog_prof_Status ddog_prof_FunctionTable_after_fork_child(const ddog_prof_Functi
  * and a `*mut` handle is used by no other call at the same time.
  */
 void ddog_prof_FunctionTable_drop(ddog_prof_FunctionTable *table);
+
+/**
+ * Create a link from u64 parts.
+ *
+ * The 128-bit trace id is passed as its high and low 64 bits. A tracer with
+ * 64-bit trace ids passes 0 for `trace_id_high`.
+ */
+ddog_prof_Link ddog_prof_Link_from_parts(uint64_t trace_id_high,
+                                         uint64_t trace_id_low,
+                                         uint64_t span_id);
 
 /**
  * Creates a location table that is safe from several threads **and** across
@@ -594,6 +735,218 @@ ddog_prof_Status ddog_prof_MappingTable_after_fork_child(const ddog_prof_Mapping
  * and a `*mut` handle is used by no other call at the same time.
  */
 void ddog_prof_MappingTable_drop(ddog_prof_MappingTable *table);
+
+/**
+ * Creates a profile that **takes ownership** of the five table handles.
+ *
+ * Each of `*strings`, `*functions`, `*mappings`, `*locations` and `*stacks` is
+ * set to NULL once the profile has it, whether or not the profile is then
+ * created, and the tables are destroyed with the profile. To keep using a
+ * shared table, `clone` it first and pass the clone. A local table cannot be
+ * cloned, so after this call it is reached only through the profile (for
+ * example `ddog_prof_Profile_intern_string`).
+ *
+ * Bad arguments are rejected before anything is consumed.
+ * `*out` is set to null on failure.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_new(ddog_prof_StringTable **strings,
+                                       ddog_prof_FunctionTable **functions,
+                                       ddog_prof_MappingTable **mappings,
+                                       ddog_prof_LocationTable **locations,
+                                       ddog_prof_StackTable **stacks,
+                                       const ddog_prof_SampleType *sample_types,
+                                       size_t sample_types_len,
+                                       int64_t start_ns,
+                                       ddog_prof_Profile **out);
+
+/**
+ * Interns a string into the profile's string table.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_intern_string(ddog_prof_Profile *profile,
+                                                 const uint8_t *ptr,
+                                                 size_t len,
+                                                 ddog_prof_StringIndex *out);
+
+/**
+ * Interns a stack, a list of indices into the profile's location table leaf
+ * first, into the profile's stack table.
+ *
+ * Fails with `NotFound`, and interns nothing, if an index is not one the
+ * location table handed out.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_intern_stack(ddog_prof_Profile *profile,
+                                                const ddog_prof_LocationIndex *indices,
+                                                size_t len,
+                                                ddog_prof_StackIndex *out);
+
+/**
+ * Interns a location into the profile's location table.
+ *
+ * Fails with `NotFound`, and interns nothing, if its function or mapping is
+ * not one the profile's tables handed out.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_intern_location(ddog_prof_Profile *profile,
+                                                   const ddog_prof_Location *location,
+                                                   ddog_prof_LocationIndex *out);
+
+/**
+ * Interns a stack given as `(function, line)` pairs, leaf first, into the
+ * profile's tables.
+ *
+ * Each pair becomes a location with no mapping and no address, and the stack
+ * of those is interned. Equal stacks get the same index however they were
+ * passed. Fails with `NotFound`, and interns nothing, if a function is not
+ * one the profile's function table handed out.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_intern_function_lines(ddog_prof_Profile *profile,
+                                                         const ddog_prof_Line *pairs,
+                                                         size_t len,
+                                                         ddog_prof_StackIndex *out);
+
+/**
+ * Takes the thread locks of the profile's tables before `fork`.
+ *
+ * Preparing a table again, directly or through another profile, before the
+ * `after_fork` calls does nothing, so overlapping preparations cannot
+ * deadlock. Prepare from the thread that forks.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_prepare_fork(ddog_prof_Profile *profile);
+
+/**
+ * Releases what `Profile_prepare_fork` took, in the parent.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_after_fork_parent(ddog_prof_Profile *profile);
+
+/**
+ * Releases what `Profile_prepare_fork` took, in the child.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_after_fork_child(ddog_prof_Profile *profile);
+
+/**
+ * Adds a sample. Exclusive access to the profile, like every `*mut` function.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_add_sample(ddog_prof_Profile *profile,
+                                              const ddog_prof_Sample *sample);
+
+/**
+ * Records the trace endpoint (the root span's resource, UTF-8) of a local
+ * root span, for the samples that carry its id. The profile keeps its own
+ * copy until the next reset.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_set_endpoint(ddog_prof_Profile *profile,
+                                                uint64_t local_root_span_id,
+                                                const uint8_t *ptr,
+                                                size_t len);
+
+/**
+ * Adds `count` hits of a trace endpoint (UTF-8), reported with the profile.
+ * The profile keeps its own copy until the next reset.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_add_endpoint_count(ddog_prof_Profile *profile,
+                                                      const uint8_t *ptr,
+                                                      size_t len,
+                                                      int64_t count);
+
+/**
+ * Drops the samples, keeping the sample types and table handles, and starts
+ * a new period.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_reset(ddog_prof_Profile *profile, int64_t start_ns);
+
+/**
+ * How many samples the profile holds: one per successful `add_sample` since
+ * it was created or reset.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_sample_count(const ddog_prof_Profile *profile, size_t *out);
+
+/**
+ * Destroys the profile and its table handles. Null is ignored.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been dropped;
+ * and a `*mut` handle is used by no other call at the same time.
+ */
+void ddog_prof_Profile_drop(ddog_prof_Profile *profile);
 
 /**
  * Creates a stack table that is safe from several threads **and** across

@@ -7,6 +7,7 @@
 use crate::function_table::*;
 use crate::location_table::*;
 use crate::mapping_table::*;
+use crate::profile::*;
 use crate::stack_table::*;
 use crate::status::ddog_prof_Status as Status;
 use crate::string_table::*;
@@ -16,6 +17,7 @@ use alloc::ffi::CString;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::ptr::{null, null_mut};
+use libdd_profiling_ng::link::Link;
 
 #[derive(Clone, Copy, Debug)]
 enum Kind {
@@ -819,6 +821,458 @@ fn stacks_come_in_through_every_entry_point_and_agree() {
             ddog_prof_LocationTable_drop(locations);
             ddog_prof_MappingTable_drop(mappings);
             ddog_prof_FunctionTable_drop(functions);
+        }
+    }
+}
+
+/// The five handles a profile is built from.
+#[derive(Clone, Copy)]
+struct Handles {
+    strings: *mut ddog_prof_StringTable,
+    functions: *mut ddog_prof_FunctionTable,
+    mappings: *mut ddog_prof_MappingTable,
+    locations: *mut ddog_prof_LocationTable,
+    stacks: *mut ddog_prof_StackTable,
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "one scenario, in order, like the C test it ports"
+)]
+#[test]
+fn a_profile_owns_its_five_tables_of_any_kind() {
+    for kind in KINDS {
+        let mut h = Handles {
+            strings: make(kind),
+            functions: make_functions(kind),
+            mappings: make_mappings(kind),
+            locations: make_locations(kind),
+            stacks: make_stacks(kind),
+        };
+        let wall = intern(h.strings, "wall-time");
+        let nanos = intern(h.strings, "nanoseconds");
+        let thread_key = intern(h.strings, "thread name");
+        let main = intern(h.strings, "main");
+
+        // A stack through the tables: functions, a mapping, locations, a stack.
+        let mut f1 = ddog_prof_FunctionIndex(0);
+        let function = ddog_prof_Function {
+            name: main,
+            system_name: ddog_prof_StringIndex(0),
+            filename: ddog_prof_StringIndex(0),
+        };
+        let mut python = ddog_prof_MappingIndex(0);
+        let mapping = ddog_prof_Mapping {
+            memory_start: 0x1000,
+            memory_limit: 0x9000,
+            file_offset: 0,
+            filename: intern(h.strings, "python"),
+            build_id: ddog_prof_StringIndex(0),
+        };
+        // SAFETY: live handles, valid structs, writable out-parameters.
+        unsafe {
+            assert_eq!(
+                ddog_prof_FunctionTable_intern(h.functions, &raw const function, &raw mut f1),
+                Status::Ok
+            );
+            assert_eq!(
+                ddog_prof_MappingTable_intern(h.mappings, &raw const mapping, &raw mut python),
+                Status::Ok
+            );
+        }
+        let line = ddog_prof_Line {
+            function: f1,
+            line: 10,
+        };
+        let leaf = intern_location(h.locations, h.functions, h.mappings, python, 0x1234, line);
+        let root = intern_location(h.locations, h.functions, h.mappings, python, 0x1100, line);
+        let stack = intern_stack(h.stacks, h.locations, &[leaf, root]);
+
+        // Bad arguments are rejected without consuming any handle.
+        let types = [ddog_prof_SampleType {
+            name: wall,
+            unit: nanos,
+        }];
+        let mut profile = core::ptr::dangling_mut::<ddog_prof_Profile>();
+        let mut null_handle = null_mut();
+        // SAFETY: the pointers are live handles, or deliberately bad.
+        unsafe {
+            let bad = Status::InvalidInput;
+            assert_eq!(
+                ddog_prof_Profile_new(
+                    &raw mut h.strings,
+                    &raw mut h.functions,
+                    &raw mut h.mappings,
+                    &raw mut h.locations,
+                    &raw mut h.stacks,
+                    types.as_ptr(),
+                    0,
+                    1000,
+                    &raw mut profile
+                ),
+                bad
+            );
+            assert!(profile.is_null());
+            assert!(!h.strings.is_null() && !h.functions.is_null() && !h.mappings.is_null());
+            assert!(!h.locations.is_null() && !h.stacks.is_null());
+            assert_eq!(
+                ddog_prof_Profile_new(
+                    &raw mut null_handle,
+                    &raw mut h.functions,
+                    &raw mut h.mappings,
+                    &raw mut h.locations,
+                    &raw mut h.stacks,
+                    types.as_ptr(),
+                    1,
+                    1000,
+                    &raw mut profile
+                ),
+                bad
+            );
+            assert!(!h.functions.is_null());
+        }
+
+        // A shared table is cloned first, so the host keeps its handle (a
+        // long-lived stack table, for Ruby); a local table cannot be.
+        let mut given = h;
+        let (kept_strings, kept_stacks) = if is_local(kind) {
+            (null_mut(), null_mut())
+        } else {
+            // SAFETY: live handles; the clones are writable.
+            unsafe {
+                assert_eq!(
+                    ddog_prof_StringTable_clone(h.strings, &raw mut given.strings),
+                    Status::Ok
+                );
+                assert_eq!(
+                    ddog_prof_StackTable_clone(h.stacks, &raw mut given.stacks),
+                    Status::Ok
+                );
+            }
+            (h.strings, h.stacks)
+        };
+        // SAFETY: live handles; the new profile takes ownership of all five.
+        assert_eq!(
+            unsafe {
+                ddog_prof_Profile_new(
+                    &raw mut given.strings,
+                    &raw mut given.functions,
+                    &raw mut given.mappings,
+                    &raw mut given.locations,
+                    &raw mut given.stacks,
+                    types.as_ptr(),
+                    1,
+                    1000,
+                    &raw mut profile,
+                )
+            },
+            Status::Ok
+        );
+        assert!(given.strings.is_null() && given.functions.is_null() && given.mappings.is_null());
+        assert!(
+            given.locations.is_null() && given.stacks.is_null(),
+            "consumed"
+        );
+
+        // The profile's tables are the same tables, with what was interned before.
+        let mut index = ddog_prof_StringIndex(u32::MAX);
+        let mut same_stack = ddog_prof_StackIndex(u32::MAX);
+        // SAFETY: a live profile; the arrays are valid; out-parameters are writable.
+        unsafe {
+            assert_eq!(
+                ddog_prof_Profile_intern_string(profile, b"wall-time".as_ptr(), 9, &raw mut index),
+                Status::Ok
+            );
+            assert_eq!(index, wall);
+            let locations = [leaf, root];
+            assert_eq!(
+                ddog_prof_Profile_intern_stack(profile, locations.as_ptr(), 2, &raw mut same_stack),
+                Status::Ok
+            );
+            let unknown = [leaf, ddog_prof_LocationIndex(99)];
+            let mut rejected = ddog_prof_StackIndex(u32::MAX);
+            assert_eq!(
+                ddog_prof_Profile_intern_stack(profile, unknown.as_ptr(), 2, &raw mut rejected),
+                Status::NotFound
+            );
+
+            // Locations and function-line stacks through the profile land in
+            // the same tables as through the handles.
+            let at = |mapping, address| ddog_prof_Location {
+                mapping,
+                function: line.function,
+                address,
+                line: line.line,
+                column: 0,
+            };
+            let mut location = ddog_prof_LocationIndex(u32::MAX);
+            assert_eq!(
+                ddog_prof_Profile_intern_location(profile, &at(python, 0x1234), &raw mut location),
+                Status::Ok
+            );
+            assert_eq!(location, leaf);
+            let mut via_pairs = ddog_prof_StackIndex(u32::MAX);
+            assert_eq!(
+                ddog_prof_Profile_intern_function_lines(
+                    profile,
+                    &raw const line,
+                    1,
+                    &raw mut via_pairs
+                ),
+                Status::Ok
+            );
+            let mut bare = ddog_prof_LocationIndex(u32::MAX);
+            assert_eq!(
+                ddog_prof_Profile_intern_location(
+                    profile,
+                    &at(ddog_prof_MappingIndex(0), 0),
+                    &raw mut bare
+                ),
+                Status::Ok
+            );
+            let mut via_locations = ddog_prof_StackIndex(u32::MAX);
+            assert_eq!(
+                ddog_prof_Profile_intern_stack(profile, &raw const bare, 1, &raw mut via_locations),
+                Status::Ok
+            );
+            assert_eq!(via_pairs, via_locations, "{kind:?}");
+            assert_eq!(
+                ddog_prof_Profile_intern_location(profile, null(), &raw mut bare),
+                Status::InvalidInput
+            );
+            let unknown = ddog_prof_Location {
+                function: ddog_prof_FunctionIndex(99),
+                ..at(python, 0)
+            };
+            assert_eq!(
+                ddog_prof_Profile_intern_location(profile, &raw const unknown, &raw mut bare),
+                Status::NotFound
+            );
+            assert_eq!(bare, ddog_prof_LocationIndex(0));
+        }
+        assert_eq!(
+            same_stack, stack,
+            "the profile reaches the same stack table"
+        );
+        if !kept_stacks.is_null() {
+            assert_eq!(
+                resolve_stack(kept_stacks, stack),
+                Some(vec![leaf.0, root.0])
+            );
+            assert_eq!(intern(kept_strings, "wall-time"), wall);
+        }
+
+        let no_unit = ddog_prof_StringIndex(0);
+        let string_label = |s: &'static [u8]| ddog_prof_Label {
+            key: thread_key,
+            kind: DDOG_PROF_LABEL_STR,
+            string: s.as_ptr(),
+            string_len: s.len(),
+            num: 0,
+            unit: no_unit,
+        };
+        let labels = [
+            string_label(b"main"),
+            string_label(b"task-1234"),
+            ddog_prof_Label {
+                key: thread_key,
+                kind: DDOG_PROF_LABEL_NUM,
+                string: null(),
+                string_len: 0,
+                num: 99,
+                unit: no_unit,
+            },
+        ];
+        let values = [ddog_prof_SampleValue {
+            sample_type: 0,
+            value: 3,
+        }];
+        let sample = ddog_prof_Sample {
+            stack,
+            values: values.as_ptr(),
+            values_len: 1,
+            labels: labels.as_ptr(),
+            labels_len: 3,
+            link: Link::from_parts(1, 2, 3),
+            local_root_span_id: 42,
+            timestamp_ns: 0,
+        };
+        let count = |profile| {
+            let mut count = 99;
+            // SAFETY: a live profile; `count` is writable.
+            assert_eq!(
+                unsafe { ddog_prof_Profile_sample_count(profile, &raw mut count) },
+                Status::Ok
+            );
+            count
+        };
+        // SAFETY: a live profile and a sample whose pointers are valid for the call.
+        unsafe {
+            assert_eq!(
+                ddog_prof_Profile_add_sample(profile, &raw const sample),
+                Status::Ok
+            );
+            assert_eq!(
+                ddog_prof_Profile_add_sample(profile, &raw const sample),
+                Status::Ok
+            );
+        }
+        assert_eq!(count(profile), 2, "equal samples are not merged");
+        // The empty stack is a stack too.
+        let empty = ddog_prof_Sample {
+            stack: ddog_prof_StackIndex(0),
+            ..sample
+        };
+        // SAFETY: a live profile and a valid sample.
+        assert_eq!(
+            unsafe { ddog_prof_Profile_add_sample(profile, &raw const empty) },
+            Status::Ok
+        );
+        assert_eq!(count(profile), 3);
+
+        // Bad samples are rejected and change nothing.
+        let wrong = [ddog_prof_SampleValue {
+            sample_type: 5,
+            value: 1,
+        }];
+        let unknown = [ddog_prof_Label {
+            kind: 77,
+            ..labels[2]
+        }];
+        let not_utf8 = [string_label(b"\xff\xfe")];
+        let null_string = [ddog_prof_Label {
+            string: null(),
+            ..labels[1]
+        }];
+        // A bad label after good ones fails the whole sample.
+        let late_bad = [labels[0], labels[1], unknown[0]];
+        let bad_samples = [
+            (
+                ddog_prof_Sample {
+                    values: wrong.as_ptr(),
+                    ..sample
+                },
+                Status::InvalidInput,
+            ),
+            (
+                ddog_prof_Sample {
+                    labels: unknown.as_ptr(),
+                    labels_len: 1,
+                    ..sample
+                },
+                Status::InvalidInput,
+            ),
+            (
+                ddog_prof_Sample {
+                    labels: not_utf8.as_ptr(),
+                    labels_len: 1,
+                    ..sample
+                },
+                Status::InvalidInput,
+            ),
+            (
+                ddog_prof_Sample {
+                    labels: null_string.as_ptr(),
+                    labels_len: 1,
+                    ..sample
+                },
+                Status::InvalidInput,
+            ),
+            (
+                ddog_prof_Sample {
+                    labels: late_bad.as_ptr(),
+                    labels_len: late_bad.len(),
+                    ..sample
+                },
+                Status::InvalidInput,
+            ),
+            (
+                ddog_prof_Sample {
+                    stack: ddog_prof_StackIndex(99),
+                    ..sample
+                },
+                Status::NotFound,
+            ),
+        ];
+        for (bad, want) in &bad_samples {
+            // SAFETY: a live profile; the bad values are what is being tested.
+            assert_eq!(unsafe { ddog_prof_Profile_add_sample(profile, bad) }, *want);
+        }
+        // SAFETY: a null profile is rejected.
+        assert_eq!(
+            unsafe { ddog_prof_Profile_add_sample(null_mut(), &raw const sample) },
+            Status::InvalidInput
+        );
+        assert_eq!(count(profile), 3);
+
+        // The profile moves to another thread, and its tables with it.
+        let moved = Send_(profile.cast_const());
+        let timed = ddog_prof_Sample {
+            timestamp_ns: 5000,
+            ..sample
+        };
+        let timed = Send_(&raw const timed);
+        std::thread::scope(|scope| {
+            scope
+                .spawn(move || {
+                    let (moved, timed) = (moved, timed);
+                    // SAFETY: this thread has the profile to itself, and `timed` outlives the
+                    // scope.
+                    assert_eq!(
+                        unsafe { ddog_prof_Profile_add_sample(moved.0.cast_mut(), timed.0) },
+                        Status::Ok
+                    );
+                })
+                .join()
+                .unwrap();
+        });
+        assert_eq!(count(profile), 4, "a timestamped sample is a row too");
+
+        // There is no cap on labels: a sample may carry as many as it needs.
+        let many_labels = [labels[0]; 100];
+        let many = ddog_prof_Sample {
+            labels: many_labels.as_ptr(),
+            labels_len: many_labels.len(),
+            ..sample
+        };
+        // SAFETY: a live profile and a valid sample.
+        assert_eq!(
+            unsafe { ddog_prof_Profile_add_sample(profile, &raw const many) },
+            Status::Ok
+        );
+        assert_eq!(count(profile), 5);
+
+        // Dropping the host's handles leaves the profile working: it has its own.
+        // SAFETY: a live profile; the kept handles are null or live, dropped once.
+        unsafe {
+            ddog_prof_StringTable_drop(kept_strings);
+            ddog_prof_StackTable_drop(kept_stacks);
+            assert_eq!(
+                ddog_prof_Profile_add_sample(profile, &raw const sample),
+                Status::Ok
+            );
+            assert_eq!(
+                ddog_prof_Profile_set_endpoint(profile, 42, b"GET /users".as_ptr(), 10),
+                Status::Ok
+            );
+            assert_eq!(
+                ddog_prof_Profile_add_endpoint_count(profile, b"GET /users".as_ptr(), 10, 5),
+                Status::Ok
+            );
+            assert_eq!(ddog_prof_Profile_reset(profile, 2000), Status::Ok);
+        }
+        assert_eq!(count(profile), 0);
+        // The tables survive a reset: the same stack index is still good.
+        // SAFETY: a live profile and a valid sample.
+        unsafe {
+            assert_eq!(
+                ddog_prof_Profile_add_sample(profile, &raw const sample),
+                Status::Ok
+            );
+            assert_eq!(ddog_prof_Profile_prepare_fork(profile), Status::Ok);
+            assert_eq!(ddog_prof_Profile_after_fork_parent(profile), Status::Ok);
+            ddog_prof_Profile_drop(profile);
+            ddog_prof_Profile_drop(null_mut());
         }
     }
 }

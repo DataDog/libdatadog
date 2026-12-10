@@ -23,6 +23,10 @@ style = "type"
 [export]
 prefix = ""
 
+# Core types the C API uses directly get the C API's prefix.
+[export.rename]
+"Link" = "ddog_prof_Link"
+
 [enum]
 rename_variants = "ScreamingSnakeCase"
 prefix_with_name = true
