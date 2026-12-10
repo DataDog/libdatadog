@@ -173,7 +173,7 @@ constcat = { version = "0.4.1", default-features = false }
 # and `plotters`/`rayon` are required for report plots. All benches want them,
 # and criterion is a dev-dependency anyway, which doesn't impact release binary
 # size.
-criterion = { version = "0.5.1", default-features = true }
+criterion = { version = "0.8.2", default-features = true }
 crossbeam-channel = { version = "0.5.15", default-features = false }
 crossbeam-queue = { version = "0.3.11", default-features = false }
 crossbeam-utils = { version = "0.8.21", default-features = false }
