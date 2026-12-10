@@ -3,7 +3,7 @@
 
 use crate::fetch::{
     ConfigApplyState, ConfigClientState, ConfigFetcher, ConfigFetcherState, ConfigInvariants,
-    ConfigProductCapabilities, FileStorage, random_uuid_string,
+    ConfigProductCapabilities, FileHasher, FileStorage, hash_file, random_uuid_string,
 };
 use crate::file_change_tracker::{Change, ChangeTracker, FilePath, UpdatedFiles};
 use crate::{RemoteConfigCapabilities, RemoteConfigPath, RemoteConfigProduct, Target};
@@ -40,12 +40,24 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> SingleFetcher<S,
         options: ConfigOptions,
         http_client: C,
     ) -> anyhow::Result<Self> {
+        Self::new_with_file_hasher(sink, target, runtime_id, options, http_client, hash_file).await
+    }
+
+    async fn new_with_file_hasher(
+        sink: S,
+        target: Target,
+        runtime_id: String,
+        options: ConfigOptions,
+        http_client: C,
+        file_hasher: FileHasher,
+    ) -> anyhow::Result<Self> {
         Ok(SingleFetcher {
             fetcher: ConfigFetcher::new(
                 sink,
-                Arc::new(ConfigFetcherState::with_client(
+                Arc::new(ConfigFetcherState::with_file_hasher(
                     options.invariants,
                     http_client,
+                    file_hasher,
                 )),
             )
             .await?,
@@ -114,7 +126,11 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> SingleFetcher<S,
         if let Some(endpoint) = endpoint {
             invariants.endpoint = endpoint;
         }
-        let mut state = ConfigFetcherState::with_client(invariants, previous.http_client.clone());
+        let mut state = ConfigFetcherState::with_file_hasher(
+            invariants,
+            previous.http_client.clone(),
+            previous.file_hasher,
+        );
         state.expire_unused_files = previous.expire_unused_files;
         state.target_files_by_path = Mutex::new(std::mem::take(
             &mut *previous.target_files_by_path.lock_or_panic(),
@@ -208,9 +224,30 @@ where
         options: ConfigOptions,
         http_client: C,
     ) -> anyhow::Result<Self> {
+        Self::new_with_file_hasher(sink, target, runtime_id, options, http_client, hash_file).await
+    }
+
+    /// Creates a fetcher that hashes files received from an agent with the supplied host function.
+    /// A hashing error rejects the affected file and is reported on the next poll.
+    pub async fn new_with_file_hasher(
+        sink: S,
+        target: Target,
+        runtime_id: String,
+        options: ConfigOptions,
+        http_client: C,
+        file_hasher: FileHasher,
+    ) -> anyhow::Result<Self> {
         Ok(SingleChangesFetcher {
             changes: ChangeTracker::default(),
-            fetcher: SingleFetcher::new(sink, target, runtime_id, options, http_client).await?,
+            fetcher: SingleFetcher::new_with_file_hasher(
+                sink,
+                target,
+                runtime_id,
+                options,
+                http_client,
+                file_hasher,
+            )
+            .await?,
         })
     }
 
@@ -290,9 +327,60 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::FileHashAlgorithm;
     use crate::fetch::test_server::RemoteConfigServer;
     use crate::file_storage::SimpleFileStorage;
     use libdd_capabilities_impl::NativeCapabilities;
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn uses_the_supplied_file_hasher_after_rebinding() {
+        fn reject_hash(_: FileHashAlgorithm, _: &[u8]) -> Result<String, String> {
+            Err("host hash rejected".to_owned())
+        }
+
+        let server = RemoteConfigServer::spawn();
+        let new_server = RemoteConfigServer::spawn();
+        let target = Target::new(
+            "service".to_string(),
+            "env".to_string(),
+            "1.2.3".to_string(),
+            Vec::new(),
+            Vec::new(),
+        );
+        new_server.files.lock().unwrap().insert(
+            RemoteConfigPath::parse("employee/APM_TRACING/rebind/config").unwrap(),
+            (vec![Arc::new(target.clone())], 1, "v1".to_string()),
+        );
+        let mut fetcher = SingleChangesFetcher::new_with_file_hasher(
+            SimpleFileStorage::default(),
+            target.clone(),
+            "runtime-id".to_string(),
+            server.dummy_options(),
+            NativeCapabilities::new_periodic(),
+            reject_hash,
+        )
+        .await
+        .unwrap();
+        fetcher.fetcher = fetcher
+            .fetcher
+            .rebind(target, Some(new_server.dummy_options().invariants.endpoint))
+            .await
+            .unwrap();
+
+        assert!(fetcher.fetch_changes::<Vec<u8>>().await.unwrap().is_empty());
+        fetcher.fetch_changes::<Vec<u8>>().await.unwrap();
+        let request = new_server.last_request.lock().unwrap();
+        let client = request.as_ref().unwrap().client.as_ref().unwrap();
+        assert!(
+            client
+                .state
+                .as_ref()
+                .unwrap()
+                .error
+                .contains("host hash rejected")
+        );
+    }
 
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
