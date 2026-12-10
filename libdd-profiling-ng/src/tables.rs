@@ -9,12 +9,20 @@
 //! same index, and index 0 is always the record's zero value (`""` for strings):
 //! the empty state, matching OTLP's index-0 convention. Nothing is ever removed.
 //!
-//! # The table type
+//! # Kinds of table
 //!
-//! A [`ThreadTable`] is safe from any number of threads of one process, on
-//! every platform. It reports every failure, creating or using a table, as
-//! one [`Error`], and implements the [`Intern`] and [`Resolve`] traits a
-//! profile reads its tables through.
+//! Two types share the [`Intern`] and [`Resolve`] traits, and report every
+//! failure, creating or using a table, as the same [`Error`]. What differs is
+//! what each guarantees:
+//!
+//! | Type | Threads | `fork` | Locks | Where |
+//! |---|---|---|---|---|
+//! | [`MapSharedTable`] | any number | children forked later share it | thread and process | Unix |
+//! | [`ThreadTable`] | any number | a child gets a copy | thread | everywhere |
+//!
+//! [`MapSharedTable`] and [`ThreadTable`] are built from the same pieces,
+//! described below. They differ in whether the reservation is a shared
+//! mapping (`MAP_SHARED`) and whether there is a process lock.
 //!
 //! The record type chooses how its values are stored, through its
 //! [`Storage`]:
@@ -29,14 +37,18 @@
 //!
 //! # Memory
 //!
-//! A [`ThreadTable`] owns one virtual-memory reservation. It is not an
+//! A [`MapSharedTable`] or [`ThreadTable`] owns one virtual-memory
+//! reservation. It is not an
 //! [`Allocator`](crate::collections::alloc::Allocator) user: it relies on
-//! reserving address space without backing it, and on committing parts of it
-//! later.
+//! reserving address space without backing it, on committing parts of it
+//! later, and, for a [`MapSharedTable`] on Unix, on the mapping being shared
+//! with forked children.
 //!
-//! It is a handle to a small private page holding the process-local state: a
-//! count of this process's handles, the thread lock and the commit marks. The
-//! last handle dropped in a process unmaps that process's view and page.
+//! Either type is a handle to a small private page holding the
+//! process-local state: a count of this process's handles, the thread lock,
+//! the process lock's descriptor (a [`MapSharedTable`] only) and the commit
+//! marks. The last handle dropped in a process unmaps that process's view and
+//! page; other processes are unaffected.
 //!
 //! ```text
 //! [ header page ][ region 0 ][ region 1 ] … [ region R-1 ][ slot table ][ arena ]
@@ -66,37 +78,48 @@
 //!
 //! # Concurrency
 //!
-//! Every method of a [`ThreadTable`] takes `&self`, and the table is `Sync`.
+//! Every method of a [`MapSharedTable`] or [`ThreadTable`] takes `&self`, and
+//! the table is `Sync`.
 //!
-//! - [`ThreadTable::resolve`] is lock-free. It acquire-loads the published count and reads the slot
-//!   (and arena record) of a smaller index. That memory is written before the count is released,
-//!   and never again.
-//! - [`ThreadTable::intern`] first searches the sealed regions without a lock. Sealed regions never
-//!   change. It then takes the writer lock and searches or inserts in the current region.
+//! - [`MapSharedTable::resolve`] is lock-free. It acquire-loads the published count and reads the
+//!   slot (and arena record) of a smaller index. That memory is written before the count is
+//!   released, and never again.
+//! - [`MapSharedTable::intern`] (and [`ThreadTable::intern`]) first searches the sealed regions
+//!   without a lock. Sealed regions never change. It then takes the writer locks and searches or
+//!   inserts in the current region.
 //!
 //!   An insert writes the arena record and the slot, then
 //!   release-stores the count; that store is the commit point. Only then are
 //!   the hash bucket and the arena cursor written, and the region sealed if
 //!   it is now full.
-//! - Writers take the table's **thread lock**, a bounded spin, without waiting: it being held gives
-//!   [`Error::Busy`].
+//! - Writers take their locks without waiting: the table's **thread lock** (a bounded spin) and,
+//!   for a [`MapSharedTable`] only, then the **process lock**, an `fcntl` record lock on a private
+//!   unlinked file in the caller's directory. Either being held gives [`Error::Busy`]. A
+//!   [`ThreadTable`] takes only the thread lock, so a hit that needs the writer lock costs far
+//!   less.
 //!
-//! # Fork and recovery
+//! # Processes and recovery
 //!
-//! A [`ThreadTable`]'s mapping is private, so a forked child gets a copy, not
-//! a view of the parent's table, with every index interned before the fork.
-//! Its thread lock must be taken around `fork` (see below), or a child can
-//! inherit it held by a thread that does not exist there.
+//! A [`MapSharedTable`] is shared between processes: children forked after
+//! it is created see every later insert, and indices agree across the whole
+//! process tree. A [`ThreadTable`] never is. Its mapping is private, so a
+//! forked child gets a copy, not a view of the parent's table, with every
+//! index interned before the fork. Either kind needs its thread lock taken
+//! around `fork` (see below), or a child can inherit it held by a thread that
+//! does not exist there.
 //!
 //! A writer marks the header dirty before changing anything and clears the
-//! mark when done. If a writer is interrupted mid-insert (a thread unwound),
-//! the next writer finds the mark set. It rebuilds the current region's hash
-//! table from the published indices, restores the arena cursor from the last
-//! published record, and seals the region if it is full. Published indices
-//! are never rolled back, and readers keep working throughout.
+//! mark when done. If a writer is interrupted mid-insert, the next writer
+//! finds the mark set: for a [`MapSharedTable`] because a process died (the
+//! kernel drops its process lock), and for either type because a thread
+//! unwound. The next writer rebuilds the current region's hash table from the
+//! published indices, restores the arena cursor from the last published
+//! record, and seals the region if it is full. Published indices are never
+//! rolled back, and readers keep working throughout.
 //!
 //! The library registers no fork handlers. Hold [`ThreadTable::prepare_fork`]
-//! across `fork` and finish it in both processes.
+//! (or [`MapSharedTable::prepare_fork`]) across `fork` and finish it in both
+//! processes.
 
 use crate::collections::hash_table::{Bucket, Entry, HashTable, HashTableRef};
 use crate::collections::regions;
@@ -259,6 +282,8 @@ macro_rules! table_methods {
     };
 }
 
+#[cfg(unix)]
+mod map_shared;
 mod os;
 mod process_lock;
 #[cfg(test)]
@@ -266,12 +291,19 @@ mod record_tests;
 mod records;
 mod spin_lock;
 mod storage;
+#[cfg(test)]
+mod tests;
 mod thread;
 #[cfg(test)]
 mod thread_tests;
 mod traits;
 
 pub use crate::collections::regions::{BLOCK_BYTES, INDEX_BITS, MAX_INDICES};
+#[cfg(unix)]
+pub use map_shared::{
+    MapSharedFunctionTable, MapSharedLocationTable, MapSharedMappingTable, MapSharedStackTable,
+    MapSharedStringTable, MapSharedTable,
+};
 pub use records::{Function, Location, Mapping};
 pub use storage::{Arena, Inline, Plain, Slices, Storage};
 pub use thread::{
