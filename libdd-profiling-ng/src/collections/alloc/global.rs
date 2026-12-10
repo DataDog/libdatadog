@@ -66,9 +66,11 @@ impl Global {
         match old_layout.size() {
             0 => Self::alloc_impl(new_layout, zeroed),
 
-            // SAFETY: `new_size` is nonzero because it is at least `old_size`.
-            // The caller upholds the remaining conditions. `realloc` keeps the
-            // first `old_size` bytes, and with `zeroed` the rest are zeroed.
+            // SAFETY: `grow`'s contract makes `new_size` at least `old_size`
+            // (checked in debug builds above), so it is nonzero and
+            // `new_size - old_size` does not underflow. The caller upholds the
+            // remaining conditions. `realloc` keeps the first `old_size` bytes,
+            // and with `zeroed` the rest are zeroed.
             old_size if old_layout.align() == new_layout.align() => unsafe {
                 let new_size = new_layout.size();
                 let raw = realloc(ptr.as_ptr(), old_layout, new_size);
@@ -181,9 +183,15 @@ unsafe impl Allocator for Global {
 mod tests {
     use super::*;
 
-    fn bytes(block: NonNull<[u8]>) -> &'static mut [u8] {
-        // SAFETY: test blocks are live for the duration of each check.
-        unsafe { core::slice::from_raw_parts_mut(block.cast::<u8>().as_ptr(), block.len()) }
+    /// The bytes of a block.
+    ///
+    /// # Safety
+    ///
+    /// The block is live while the slice is, and all of its bytes are
+    /// initialized.
+    unsafe fn read_bytes(block: &NonNull<[u8]>) -> &[u8] {
+        // SAFETY: the caller ensures the block is live and initialized.
+        unsafe { core::slice::from_raw_parts(block.cast::<u8>().as_ptr(), block.len()) }
     }
 
     #[test]
@@ -201,7 +209,8 @@ mod tests {
         let layout = Layout::from_size_align(4096, 16).unwrap();
         let block = Global.allocate_zeroed(layout).unwrap();
         assert!(block.cast::<u8>().as_ptr().addr().is_multiple_of(16));
-        assert!(bytes(block).iter().all(|&b| b == 0));
+        // SAFETY: the block is live, and zeroed, so initialized.
+        assert!(unsafe { read_bytes(&block) }.iter().all(|&b| b == 0));
         // SAFETY: it was just allocated with this layout.
         unsafe { Global.deallocate(block.cast(), layout) };
     }
@@ -212,23 +221,29 @@ mod tests {
             let small = Layout::from_size_align(24, old_align).unwrap();
             let big = Layout::from_size_align(200, new_align).unwrap();
             let block = Global.allocate(small).unwrap();
-            bytes(block)
-                .iter_mut()
-                .zip(1_u8..)
-                .for_each(|(b, n)| *b = n);
+            // The block is uninitialized, so it is written through the raw
+            // pointer rather than a slice.
+            for (i, n) in (1_u8..).take(small.size()).enumerate() {
+                // SAFETY: `i` is within the block, which is live.
+                unsafe { block.cast::<u8>().add(i).write(n) };
+            }
 
             // SAFETY: each step passes the block from the previous step with
             // the layout it was allocated with.
             let block = unsafe { Global.grow_zeroed(block.cast(), small, big) }.unwrap();
             assert!(block.cast::<u8>().as_ptr().addr().is_multiple_of(new_align));
-            let grown = bytes(block);
+            // SAFETY: the first 24 bytes were written, and grow_zeroed zeroed
+            // the rest.
+            let grown = unsafe { read_bytes(&block) };
             assert!(grown[..24].iter().zip(1_u8..).all(|(&b, n)| b == n));
             assert!(grown[24..].iter().all(|&b| b == 0));
 
             let back = Layout::from_size_align(16, old_align).unwrap();
             // SAFETY: as above.
             let block = unsafe { Global.shrink(block.cast(), big, back) }.unwrap();
-            assert!(bytes(block)[..16].iter().zip(1_u8..).all(|(&b, n)| b == n));
+            // SAFETY: shrinking kept the first 16 of the bytes written above.
+            let kept = unsafe { read_bytes(&block) };
+            assert!(kept.iter().zip(1_u8..).all(|(&b, n)| b == n));
 
             let none = Layout::from_size_align(0, old_align).unwrap();
             // SAFETY: as above.
@@ -246,7 +261,8 @@ mod tests {
         let block = Global.allocate(none).unwrap();
         // SAFETY: the block was allocated with `none`.
         let block = unsafe { Global.grow_zeroed(block.cast(), none, some) }.unwrap();
-        assert!(bytes(block).iter().all(|&b| b == 0));
+        // SAFETY: the block is live and was zeroed.
+        assert!(unsafe { read_bytes(&block) }.iter().all(|&b| b == 0));
         // SAFETY: it was grown to `some`.
         unsafe { Global.deallocate(block.cast(), some) };
     }

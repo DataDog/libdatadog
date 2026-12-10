@@ -226,6 +226,7 @@ impl<T, A: Allocator> TryVec<T, A> {
     ///
     /// `len <= capacity()`, and the elements up to `len` are initialized.
     pub const unsafe fn set_len(&mut self, len: usize) {
+        debug_assert!(len <= self.cap);
         self.len = len;
     }
 
@@ -276,10 +277,18 @@ impl<T: Clone, A: Allocator> TryVec<T, A> {
     /// [`AllocError`] if growing fails; nothing changes.
     pub fn try_extend_from_slice(&mut self, items: &[T]) -> Result<(), AllocError> {
         self.try_reserve(items.len())?;
-        for item in items {
-            // Cannot fail: room was reserved above.
-            let _ = self.push_within_capacity(item.clone());
+        // SAFETY: room for `items.len()` elements past `len` was reserved
+        // above, so the destination is inside the allocation.
+        let end = unsafe { self.ptr.add(self.len) };
+        for (i, item) in items.iter().enumerate() {
+            // SAFETY: `i < items.len()`, inside the reserved room; each slot is
+            // written once.
+            unsafe { end.add(i).write(item.clone()) };
         }
+        // The length is set once, after the loop, so that a `Copy` element
+        // compiles to one memcpy. A panicking `clone` leaks the clones made
+        // before it, which is safe.
+        self.len += items.len();
         Ok(())
     }
 
