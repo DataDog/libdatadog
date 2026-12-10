@@ -3469,6 +3469,7 @@ dependencies = [
  "libdd-regex",
  "libdd-shared-runtime-ffi",
  "libdd-telemetry-ffi",
+ "libdd-trace-semantics-ffi",
  "libdd-types",
  "libdd-types-ffi",
  "serde_json",
@@ -3770,6 +3771,15 @@ dependencies = [
  "quote",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "libdd-trace-semantics-ffi"
+version = "52.0.0"
+dependencies = [
+ "build_common",
+ "libdd-trace-semantics",
+ "libdd-types-ffi",
 ]
 
 [[package]]

@@ -1,0 +1,30 @@
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "libdd-trace-semantics-ffi"
+edition.workspace = true
+version.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+crate-type = ["lib", "staticlib", "cdylib"]
+bench = false
+
+[lints]
+workspace = true
+
+[features]
+default = ["cbindgen", "catch_panic"]
+# Must also be listed in the `catch_panic` feature of `libdd-profiling-ffi`.
+catch_panic = []
+cbindgen = ["build_common/cbindgen", "libdd-types-ffi/cbindgen"]
+
+[build-dependencies]
+build_common = { path = "../build-common" }
+
+[dependencies]
+libdd-trace-semantics = { path = "../libdd-trace-semantics" }
+libdd-types-ffi = { path = "../libdd-types-ffi", default-features = false, features = ["std"] }

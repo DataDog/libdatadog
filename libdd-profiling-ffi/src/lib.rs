@@ -68,3 +68,7 @@ pub use libdd_otel_thread_ctx_ffi::*;
 #[cfg(feature = "http-client-ffi")]
 #[allow(unused_imports)]
 pub use libdd_http_client_ffi::*;
+
+// re-export trace-semantics ffi
+#[cfg(feature = "trace-semantics-ffi")]
+pub use libdd_trace_semantics_ffi::*;

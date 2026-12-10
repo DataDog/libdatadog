@@ -40,8 +40,9 @@ catch_panic = [
   "libdd-http-client-ffi?/catch_panic",
   "libdd-library-config-ffi?/catch_panic",
   "libdd-shared-runtime-ffi?/catch_panic",
+  "libdd-trace-semantics-ffi?/catch_panic",
 ]
-cbindgen = ["build_common/cbindgen", "libdd-types-ffi/cbindgen", "libdd-shared-runtime-ffi?/cbindgen", "libdd-otel-thread-ctx-ffi?/cbindgen", "libdd-http-client-ffi?/cbindgen"]
+cbindgen = ["build_common/cbindgen", "libdd-types-ffi/cbindgen", "libdd-shared-runtime-ffi?/cbindgen", "libdd-otel-thread-ctx-ffi?/cbindgen", "libdd-http-client-ffi?/cbindgen", "libdd-trace-semantics-ffi?/cbindgen"]
 ddtelemetry-ffi = ["dep:libdd-telemetry-ffi"]
 datadog-log-ffi = ["dep:libdd-log-ffi"]
 symbolizer = ["symbolizer-ffi"]
@@ -67,6 +68,7 @@ shared-runtime = ["dep:libdd-shared-runtime-ffi"]
 otel-thread-ctx-ffi = ["dep:libdd-otel-thread-ctx-ffi"]
 regex-lite = ["libdd-regex/regex-lite"]
 http-client-ffi = ["dep:libdd-http-client-ffi", "shared-runtime"]
+trace-semantics-ffi = ["dep:libdd-trace-semantics-ffi"]
 
 [build-dependencies]
 build_common = { path = "../build-common", features = ["winresource"] }
@@ -96,6 +98,7 @@ libdd-ffe-ffi = { path = "../libdd-ffe-ffi", default-features = false, optional 
 libdd-shared-runtime-ffi = { path = "../libdd-shared-runtime-ffi", default-features = false, optional = true }
 libdd-otel-thread-ctx-ffi = { path = "../libdd-otel-thread-ctx-ffi", default-features = false, optional = true }
 libdd-http-client-ffi = { path = "../libdd-http-client-ffi", default-features = false, features = ["hyper-backend", "https"], optional = true }
+libdd-trace-semantics-ffi = { path = "../libdd-trace-semantics-ffi", default-features = false, optional = true }
 
 [package.metadata.cargo-machete]
 ignored = ["libdd-regex"]
