@@ -1056,6 +1056,11 @@ pub unsafe extern "C" fn ddog_trace_exporter_builder_set_tracer_tags(
 /// `true`). When disabled, those stats have no peer tags, including the ones from
 /// `ddog_trace_exporter_builder_set_peer_tags` and the Agent's `/info`. Stats computed by the
 /// Agent itself are not affected.
+///
+/// # Safety
+///
+/// `builder` must be null or a valid, properly aligned pointer to a `TraceExporterBuilder`
+/// created by `ddog_trace_exporter_builder_new`, not freed, and not accessed concurrently.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ddog_trace_exporter_builder_set_peer_tags_aggregation(
     builder: Option<&mut TraceExporterBuilder<ForkSafeRuntime>>,
