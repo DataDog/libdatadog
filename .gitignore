@@ -34,3 +34,6 @@ examples/cxx/exporter_manager.exe
 examples/cxx/profiling
 examples/cxx/profiling.exe
 profile.pprof
+
+# The no-panic harness has its own workspace; it depends only on libc.
+libdd-profiling-ffi-ng/no-panic/Cargo.lock
