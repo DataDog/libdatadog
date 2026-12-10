@@ -21,6 +21,9 @@ default = []
 # the profile, which stores samples in allocated memory. The intern tables and
 # the collections that live in caller-provided memory don't need it.
 alloc = []
+# The pprof encoder, for the Datadog intake, and the HTTP request that
+# carries it.
+pprof = ["alloc"]
 # Compressors for request bodies.
 gzip = ["alloc", "dep:compcol"]
 zstd = ["alloc", "dep:zstd-sys"]
@@ -41,6 +44,8 @@ libc = { workspace = true }
 [dev-dependencies]
 # Independent decoders for the round-trip tests.
 flate2 = { workspace = true }
+prost = { workspace = true, features = ["derive", "std"] }
+serde_json = { workspace = true, features = ["std"] }
 zstd = { workspace = true }
 
 [lints]

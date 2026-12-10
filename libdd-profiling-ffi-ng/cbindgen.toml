@@ -4,6 +4,9 @@
 # Generates include/datadog/profiling_ng.h. From the workspace root:
 #   cbindgen --config libdd-profiling-ffi-ng/cbindgen.toml --crate libdd-profiling-ffi-ng \
 #     --output libdd-profiling-ffi-ng/include/datadog/profiling_ng.h
+#
+# The header declares every function, whichever features are built in;
+# DEP_DATADOG_PROFILING_FFI_NG_<FEATURE> says which are.
 
 language = "C"
 header = """

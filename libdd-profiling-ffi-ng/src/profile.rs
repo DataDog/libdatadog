@@ -36,6 +36,16 @@ pub struct ddog_prof_Profile {
     profile: Profile<Strings, Functions, Mappings, Locations, Stacks>,
 }
 
+impl ddog_prof_Profile {
+    /// The profile, for the encoders.
+    #[cfg(feature = "pprof")]
+    pub(crate) const fn profile(
+        &self,
+    ) -> &Profile<Strings, Functions, Mappings, Locations, Stacks> {
+        &self.profile
+    }
+}
+
 // A profile must be movable to the thread that serializes and uploads it.
 // A table handle only needs to move: whether it can be shared depends on its
 // kind, and is the caller's contract.

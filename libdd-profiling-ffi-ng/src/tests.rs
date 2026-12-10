@@ -1277,6 +1277,292 @@ fn a_profile_owns_its_five_tables_of_any_kind() {
     }
 }
 
+/// A profile through the C API, with one sample in a span, for the request
+/// builders.
+#[cfg(feature = "pprof")]
+fn profile_with_a_sample() -> *mut ddog_prof_Profile {
+    let mut h = Handles {
+        strings: make(Kind::Threaded),
+        functions: make_functions(Kind::Threaded),
+        mappings: make_mappings(Kind::Threaded),
+        locations: make_locations(Kind::Threaded),
+        stacks: make_stacks(Kind::Threaded),
+    };
+    let types = [ddog_prof_SampleType {
+        name: intern(h.strings, "cpu-time"),
+        unit: intern(h.strings, "nanoseconds"),
+    }];
+    let function = ddog_prof_Function {
+        name: intern(h.strings, "main"),
+        system_name: ddog_prof_StringIndex(0),
+        filename: intern(h.strings, "app.rb"),
+    };
+    let mut f = ddog_prof_FunctionIndex(0);
+    let mut profile = null_mut();
+    // SAFETY: live handles, valid structs and writable out-parameters.
+    unsafe {
+        assert_eq!(
+            ddog_prof_FunctionTable_intern(h.functions, &raw const function, &raw mut f),
+            Status::Ok
+        );
+        let line = ddog_prof_Line {
+            function: f,
+            line: 7,
+        };
+        let mut stack = ddog_prof_StackIndex(0);
+        assert_eq!(
+            ddog_prof_StackTable_intern_function_lines(
+                h.stacks,
+                h.locations,
+                h.functions,
+                &raw const line,
+                1,
+                &raw mut stack
+            ),
+            Status::Ok
+        );
+        assert_eq!(
+            ddog_prof_Profile_new(
+                &raw mut h.strings,
+                &raw mut h.functions,
+                &raw mut h.mappings,
+                &raw mut h.locations,
+                &raw mut h.stacks,
+                types.as_ptr(),
+                types.len(),
+                1_000,
+                &raw mut profile,
+            ),
+            Status::Ok
+        );
+        let value = ddog_prof_SampleValue {
+            sample_type: 0,
+            value: 42,
+        };
+        let sample = ddog_prof_Sample {
+            stack,
+            values: &raw const value,
+            values_len: 1,
+            labels: null(),
+            labels_len: 0,
+            link: Link::from_parts(0, 1, 2),
+            local_root_span_id: 3,
+            timestamp_ns: 0,
+        };
+        assert_eq!(
+            ddog_prof_Profile_add_sample(profile, &raw const sample),
+            Status::Ok
+        );
+    }
+    profile
+}
+
+#[cfg(feature = "pprof")]
+fn text(s: crate::request::ddog_prof_Str) -> &'static str {
+    // SAFETY: the request outlives each use in these tests.
+    core::str::from_utf8(unsafe { core::slice::from_raw_parts(s.ptr, s.len) }).unwrap()
+}
+
+#[cfg(feature = "pprof")]
+fn s(text: &'static str) -> crate::request::ddog_prof_Str {
+    crate::request::ddog_prof_Str {
+        ptr: text.as_ptr(),
+        len: text.len(),
+    }
+}
+
+#[cfg(feature = "pprof")]
+fn empty_resource() -> crate::request::ddog_prof_Resource {
+    let e = s("");
+    crate::request::ddog_prof_Resource {
+        service: s("svc"),
+        env: e,
+        version: e,
+        host_name: e,
+        runtime_id: e,
+        language: e,
+        runtime_name: e,
+        runtime_version: e,
+        profiler_version: e,
+        container_id: e,
+        process_id: 0,
+        tags: null(),
+        tags_len: 0,
+    }
+}
+
+/// The request's headers, method, path and body, read through the C API.
+#[cfg(feature = "pprof")]
+fn read_request(
+    request: *const crate::request::ddog_prof_Request,
+) -> (
+    Vec<(&'static str, &'static str)>,
+    &'static str,
+    &'static str,
+    &'static [u8],
+) {
+    use crate::request::*;
+    let mut count = 0;
+    let mut method = s("x");
+    let mut path = s("x");
+    let mut body = ddog_prof_Bytes {
+        ptr: null(),
+        len: 0,
+    };
+    let mut headers = Vec::new();
+    // SAFETY: a live request and writable out-parameters.
+    unsafe {
+        assert_eq!(
+            ddog_prof_Request_header_count(request, &raw mut count),
+            Status::Ok
+        );
+        for i in 0..count {
+            let (mut name, mut value) = (s(""), s(""));
+            assert_eq!(
+                ddog_prof_Request_header(request, i, &raw mut name, &raw mut value),
+                Status::Ok
+            );
+            headers.push((text(name), text(value)));
+        }
+        let (mut name, mut value) = (s("x"), s("x"));
+        assert_eq!(
+            ddog_prof_Request_header(request, count, &raw mut name, &raw mut value),
+            Status::NotFound
+        );
+        assert_eq!(
+            (name.len, value.len),
+            (0, 0),
+            "a failure leaves empty strings"
+        );
+        assert_eq!(
+            ddog_prof_Request_method(request, &raw mut method),
+            Status::Ok
+        );
+        assert_eq!(ddog_prof_Request_path(request, &raw mut path), Status::Ok);
+        assert_eq!(ddog_prof_Request_body(request, &raw mut body), Status::Ok);
+        (
+            headers,
+            text(method),
+            text(path),
+            core::slice::from_raw_parts(body.ptr, body.len),
+        )
+    }
+}
+
+#[cfg(feature = "pprof")]
+#[test]
+fn a_profile_becomes_a_datadog_request() {
+    use crate::request::*;
+    let profile = profile_with_a_sample();
+    let resource = empty_resource();
+    let e = s("");
+    let options = ddog_prof_DatadogOptions {
+        library_name: s("lib"),
+        library_version: s("1.0"),
+        family: s("ruby"),
+        internal_json: e,
+        info_json: e,
+        process_tags: e,
+        attachments: null(),
+        attachments_len: 0,
+        period: null(),
+    };
+    let none = ddog_prof_EncodeOptions {
+        max_bytes: 0,
+        compression: DDOG_PROF_COMPRESSION_NONE,
+    };
+    let mut request = null_mut();
+    // SAFETY: live handles and valid arguments.
+    unsafe {
+        assert_eq!(
+            ddog_prof_Profile_datadog_request(
+                profile,
+                2_000,
+                &raw const resource,
+                &raw const options,
+                &raw const none,
+                &raw mut request
+            ),
+            Status::Ok
+        );
+    }
+    let (headers, method, path, body) = read_request(request);
+    assert_eq!((method, path), ("POST", "/profiling/v1/input"));
+    assert!(headers.contains(&("DD-EVP-ORIGIN", "lib")));
+    assert!(
+        headers
+            .iter()
+            .any(|&(n, v)| n == "Content-Type" && v.starts_with("multipart/form-data; boundary="))
+    );
+    assert!(body.windows(13).any(|w| w == b"profile.pprof"));
+    // SAFETY: a live request, dropped once; then null is ignored.
+    unsafe {
+        ddog_prof_Request_drop(request);
+        ddog_prof_Request_drop(null_mut());
+    }
+
+    // Bad arguments fail, leaving `*out` null.
+    let unknown = ddog_prof_EncodeOptions {
+        max_bytes: 0,
+        compression: 99,
+    };
+    let tiny = ddog_prof_EncodeOptions {
+        max_bytes: 8,
+        compression: DDOG_PROF_COMPRESSION_NONE,
+    };
+    let bad_text = [0xff_u8];
+    let bad_resource = ddog_prof_Resource {
+        env: ddog_prof_Str {
+            ptr: bad_text.as_ptr(),
+            len: 1,
+        },
+        ..resource
+    };
+    for (resource, encode, want) in [
+        (
+            &raw const resource,
+            &raw const unknown,
+            Status::InvalidInput,
+        ),
+        (&raw const resource, &raw const tiny, Status::Full),
+        (&raw const bad_resource, null(), Status::InvalidInput),
+        (null(), null(), Status::InvalidInput),
+    ] {
+        let mut out = core::ptr::dangling_mut();
+        // SAFETY: the bad arguments are what is being tested.
+        let status = unsafe {
+            ddog_prof_Profile_datadog_request(
+                profile,
+                2_000,
+                resource,
+                &raw const options,
+                encode,
+                &raw mut out,
+            )
+        };
+        assert_eq!(status, want);
+        assert!(out.is_null());
+    }
+
+    // pprof alone, for a file: no method, path or headers.
+    let mut file = null_mut();
+    // SAFETY: a live profile and valid arguments.
+    unsafe {
+        assert_eq!(
+            ddog_prof_Profile_encode_pprof(profile, 2_000, null(), &raw const none, &raw mut file),
+            Status::Ok
+        );
+    }
+    let (headers, method, path, body) = read_request(file);
+    assert!(headers.is_empty() && method.is_empty() && path.is_empty());
+    assert_ne!(body.len(), 0);
+    // SAFETY: live handles, dropped once.
+    unsafe {
+        ddog_prof_Request_drop(file);
+        ddog_prof_Profile_drop(profile);
+    }
+}
+
 /// The C fork hooks take a threaded table's thread lock: interning a new
 /// string is `Busy` between `prepare_fork` and `after_fork_parent`. (They
 /// once did nothing for this kind, which let a child inherit a held lock.)

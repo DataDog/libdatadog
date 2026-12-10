@@ -6,8 +6,9 @@
 # handler that calls an undefined symbol, so it links only if no panic path
 # survives, then builds the canary, which must fail to link. Also checks that
 # the library imports nothing but the C library functions listed below.
-# Weak undefined symbols (ITM_*, gmon) are allowed: they resolve to null when
-# nothing defines them.
+# Weak undefined symbols (ITM_*, gmon, zstd's ZSTD_trace_* hooks) are allowed:
+# they resolve to null when nothing defines them. zstd's C code also brings the
+# stack protector's symbols, and memset_pattern16 on macOS.
 # Usage: check.sh [toolchain], such as 1.91.1 (the MSRV); default: rustup's.
 set -uo pipefail
 cd "$(dirname "$0")"
@@ -26,7 +27,7 @@ if "${cargo[@]}" build -q --release --features no-panic-check >"$log" 2>&1; then
   lib=$CARGO_TARGET_DIR/release/liblibdd_profiling_ffi_ng_no_panic.$ext
   symbols=$("${nm_u[@]}" "$lib" 2>/dev/null)
   imports=$(awk '{print $NF}' <<<"$symbols" | sed 's/@.*//; s/^_//' | sort -u)
-  unexpected=$(grep -vxE 'bzero|memset|memcpy|memmove|memcmp|bcmp|dyld_stub_binder|_*ITM_(de)?registerTMCloneTable|_*cxa_finalize|_*gmon_start__|malloc|calloc|realloc|free|posix_memalign|strlen|mmap|munmap|madvise|sysconf|getpagesize|open|open64|unlink|fcntl|fcntl64|close|getpid|__error|_*errno_location|getauxval' <<<"$imports" || true)
+  unexpected=$(grep -vxE 'bzero|memset|memcpy|memmove|memcmp|bcmp|dyld_stub_binder|_*ITM_(de)?registerTMCloneTable|_*cxa_finalize|_*gmon_start__|malloc|calloc|realloc|free|posix_memalign|strlen|mmap|munmap|madvise|sysconf|getpagesize|open|open64|unlink|fcntl|fcntl64|close|getpid|__error|_*errno_location|getauxval|_*stack_chk_fail|_*stack_chk_guard|memset_pattern16|ZSTD_trace_compress_begin|ZSTD_trace_compress_end' <<<"$imports" || true)
   echo "OK   [$label release]: links, no panic path; imports: $(tr '\n' ' ' <<<"$imports")"
   if [[ -n "$unexpected" ]]; then echo "FAIL: unexpected imports: $(tr '\n' ' ' <<<"$unexpected")"; status=1; fi
 else
