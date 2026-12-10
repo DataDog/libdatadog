@@ -274,8 +274,8 @@ impl Profile {
         let result = (|| -> anyhow::Result<Box<EncodedProfile>> {
             // Reset the profile and get the old one to serialize.
             let old_profile = self.inner.reset_and_return_previous()?;
-            let end_time = Some(std::time::SystemTime::now());
-            let encoded = old_profile.serialize_into_compressed_pprof(end_time, None)?;
+            // No end time, so the span is measured on the monotonic clock.
+            let encoded = old_profile.serialize_into_compressed_pprof(None, None)?;
             Ok(Box::new(EncodedProfile { inner: encoded }))
         })();
         EncodedProfileResult::from_result(Operation::SerializeProfile, result)

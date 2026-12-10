@@ -772,6 +772,14 @@ impl Profile {
         Ok(())
     }
 
+    /// Overwrites the start time the profile read from the system clock,
+    /// keeping its monotonic start, to simulate a wall clock that was set
+    /// after the profile started.
+    #[cfg(test)]
+    pub(crate) fn set_wall_clock_start_for_test(&mut self, start_time: SystemTime) {
+        self.start_time = start_time;
+    }
+
     /// Returns the start and end times to serialize. If both come from the
     /// system clock, the start is the end minus the monotonic time elapsed
     /// since the profile started, so a wall clock change in between can't
@@ -1700,7 +1708,7 @@ mod api_tests {
         // NTP syncs the clock, then the profile is serialized. A test can't
         // set the system clock, so set the start time the profile read from
         // it to the epoch instead.
-        profile.start_time = SystemTime::UNIX_EPOCH;
+        profile.set_wall_clock_start_for_test(SystemTime::UNIX_EPOCH);
 
         let encoded = profile.serialize_into_compressed_pprof(None, None)?;
         let span = encoded.end.duration_since(encoded.start)?;
