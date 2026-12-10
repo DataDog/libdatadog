@@ -12,7 +12,7 @@ use crate::collections::alloc::{AllocError, Allocator};
 use core::alloc::Layout;
 use core::borrow::Borrow;
 use core::hash::{Hash, Hasher};
-use core::mem::ManuallyDrop;
+use core::mem::{ManuallyDrop, MaybeUninit};
 use core::ops::{Deref, DerefMut};
 use core::ptr::{self, NonNull};
 use core::{fmt, slice};
@@ -230,6 +230,21 @@ impl<T, A: Allocator> TryVec<T, A> {
         self.len = len;
     }
 
+    /// The spare capacity, uninitialized, and the length to update after
+    /// writing a prefix of it. The two are disjoint borrows.
+    const fn spare_capacity_and_len(&mut self) -> (&mut [MaybeUninit<T>], &mut usize) {
+        // SAFETY: `len <= cap`, so the `cap - len` slots from `ptr + len` are
+        // inside the allocation, and `MaybeUninit` needs no initialization.
+        // Nothing else borrows them while the slice is alive.
+        let spare = unsafe {
+            slice::from_raw_parts_mut(
+                self.ptr.as_ptr().add(self.len).cast::<MaybeUninit<T>>(),
+                self.cap - self.len,
+            )
+        };
+        (spare, &mut self.len)
+    }
+
     /// Removes and returns the last element.
     pub fn pop(&mut self) -> Option<T> {
         let last = self.len.checked_sub(1)?;
@@ -277,18 +292,17 @@ impl<T: Clone, A: Allocator> TryVec<T, A> {
     /// [`AllocError`] if growing fails; nothing changes.
     pub fn try_extend_from_slice(&mut self, items: &[T]) -> Result<(), AllocError> {
         self.try_reserve(items.len())?;
-        // SAFETY: room for `items.len()` elements past `len` was reserved
-        // above, so the destination is inside the allocation.
-        let end = unsafe { self.ptr.add(self.len) };
-        for (i, item) in items.iter().enumerate() {
-            // SAFETY: `i < items.len()`, inside the reserved room; each slot is
-            // written once.
-            unsafe { end.add(i).write(item.clone()) };
+        let (spare, len) = self.spare_capacity_and_len();
+        let mut guard = SetLenOnDrop { local: *len, len };
+        // Zipping two slices runs min(spare.len(), items.len()) times with no
+        // check inside the loop, and the length lives in a local until the
+        // guard writes it back once. Together these let a `Copy` element
+        // compile to one memcpy. If a `clone` panics, the guard still records
+        // the elements written before it, so the vector drops them.
+        for (dst, src) in spare.iter_mut().zip(items) {
+            dst.write(src.clone());
+            guard.local += 1;
         }
-        // The length is set once, after the loop, so that a `Copy` element
-        // compiles to one memcpy. A panicking `clone` leaks the clones made
-        // before it, which is safe.
-        self.len += items.len();
         Ok(())
     }
 
@@ -390,6 +404,19 @@ impl<'v, T, A: Allocator> IntoIterator for &'v TryVec<T, A> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.as_slice().iter()
+    }
+}
+
+/// Writes a length back when dropped: after a loop finishes, or when a
+/// `clone` in it panics, so the elements written so far belong to the vector.
+struct SetLenOnDrop<'a> {
+    len: &'a mut usize,
+    local: usize,
+}
+
+impl Drop for SetLenOnDrop<'_> {
+    fn drop(&mut self) {
+        *self.len = self.local;
     }
 }
 

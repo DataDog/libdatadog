@@ -117,3 +117,43 @@ fn zeroed_vectors_come_from_allocate_zeroed() {
 fn zeroed_overflow_is_an_error() {
     assert!(TryVec::<u64, Global>::try_zeroed_in(usize::MAX, Global).is_err());
 }
+
+#[test]
+fn a_panicking_clone_leaves_the_written_elements_owned() {
+    extern crate std;
+    use core::sync::atomic::{AtomicUsize, Ordering};
+
+    // Live `Bomb`s; cloning number 3 panics.
+    static LIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Bomb(u32);
+    impl Bomb {
+        fn new(n: u32) -> Self {
+            LIVE.fetch_add(1, Ordering::Relaxed);
+            Self(n)
+        }
+    }
+    impl Clone for Bomb {
+        fn clone(&self) -> Self {
+            assert!(self.0 != 3, "clone 3 panics");
+            Self::new(self.0)
+        }
+    }
+    impl Drop for Bomb {
+        fn drop(&mut self) {
+            LIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    let items = [Bomb::new(1), Bomb::new(2), Bomb::new(3), Bomb::new(4)];
+    let mut vec = TryVec::new_in(Global);
+    let result = std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| {
+        let _ = vec.try_extend_from_slice(&items);
+    }));
+    assert!(result.is_err());
+    // The two clones made before the panic belong to the vector...
+    assert_eq!(vec.len(), 2);
+    assert_eq!(LIVE.load(Ordering::Relaxed), 6);
+    // ...so dropping it drops them, and nothing leaks.
+    drop(vec);
+    assert_eq!(LIVE.load(Ordering::Relaxed), 4);
+}
