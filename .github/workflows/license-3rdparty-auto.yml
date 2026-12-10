@@ -1,0 +1,131 @@
+name: LICENSE-3rdparty Auto
+
+# Regenerates LICENSE-3rdparty.csv on Dependabot pull requests, which bump Cargo.lock but
+# cannot run scripts/update_license_3rdparty.sh themselves.
+#
+# Same two-job split as rustfmt-auto.yml, so pull-request-controlled code never runs with
+# elevated permissions:
+# 1. `generate` checks out the pull request, runs dd-rust-license-tool and uploads a patch.
+# 2. `commit` only applies the patch and pushes it, using nothing but git from the image.
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+
+permissions: {}
+
+concurrency:
+  group: license-3rdparty-auto-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  generate:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+    outputs:
+      changed: ${{ steps.patch.outputs.changed }}
+    steps:
+      - name: Checkout pull request sources
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        with:
+          # Pin to the head SHA rather than the branch: the commit job pushes on top of
+          # this exact revision.
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      # Restore only, never save: this job runs pull-request-controlled sources in the base
+      # branch's cache scope, so it must not be able to write caches that main would read.
+      # Keep version in sync with: scripts/update_license_3rdparty.sh (TOOL_VERSION),
+      # scripts/Dockerfile.license (ARG TOOL_VERSION) and .github/workflows/lint.yml.
+      - name: Restore dd-rust-license-tool cache
+        uses: actions/cache/restore@d4323d4df104b026a6aa633fdb11d772146be0bf # 4.2.2
+        with:
+          path: |
+            ~/.cargo/registry/
+            ~/.cargo/git/db/
+            ~/.cargo/bin/dd-rust-license-tool
+            ~/.cargo/.crates.toml
+            ~/.cargo/.crates2.json
+          key: dd-rust-license-tool-1.0.6-v2
+      - name: Install dd-rust-license-tool
+        run: cargo install --list | grep -qF "dd-rust-license-tool v1.0.6" || cargo install dd-rust-license-tool --version "1.0.6" --locked
+      - name: Regenerate LICENSE-3rdparty.csv
+        run: |
+          set -euo pipefail
+          dd-rust-license-tool dump > "$RUNNER_TEMP/LICENSE-3rdparty.csv"
+          mv "$RUNNER_TEMP/LICENSE-3rdparty.csv" LICENSE-3rdparty.csv
+      - name: Collect license patch
+        id: patch
+        run: |
+          set -euo pipefail
+          # Restrict the patch to the license file. It is applied by a privileged job, so it
+          # must not be able to carry edits to workflows, CI config or submodules.
+          git diff --output=license.patch -- LICENSE-3rdparty.csv
+          if [[ -s license.patch ]]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "LICENSE-3rdparty.csv is up to date." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload license patch
+        if: steps.patch.outputs.changed == 'true'
+        uses: actions/upload-artifact@4cec3d8aa04e39d1a68397de0c4cd6fb9dce8ec1 # 4.6.1
+        with:
+          name: license-3rdparty-patch
+          path: license.patch
+          retention-days: 1
+
+  commit:
+    needs: generate
+    if: needs.generate.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout the pull request revision
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Download license patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # 4.3.0
+        with:
+          name: license-3rdparty-patch
+          path: ${{ runner.temp }}/license-3rdparty-patch
+      - name: Apply license patch
+        run: |
+          set -euo pipefail
+          git apply -- "$RUNNER_TEMP/license-3rdparty-patch/license.patch"
+          # The patch was produced from pull-request-controlled sources: confirm it only
+          # modified LICENSE-3rdparty.csv before committing it with a privileged token.
+          unexpected=$(git status --porcelain -z | tr '\0' '\n' | grep -v -e '^$' -e '^ M LICENSE-3rdparty\.csv$' || true)
+          if [[ -n "$unexpected" ]]; then
+            echo "::error::license patch touched unexpected paths:"
+            echo "$unexpected"
+            exit 1
+          fi
+      - name: Get GitHub App token
+        uses: DataDog/dd-octo-sts-action@acaa02eee7e3bb0839e4272dacb37b8f3b58ba80 # v1.0.3
+        id: octo-sts
+        with:
+          scope: DataDog/libdatadog
+          policy: self.write.license-3rdparty
+      - name: Commit and push
+        env:
+          GH_TOKEN: ${{ steps.octo-sts.outputs.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              commit --all --message 'chore(deps): update LICENSE-3rdparty.csv'
+          if ! git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+                 "HEAD:refs/heads/${HEAD_REF}" \
+                 --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}"; then
+            echo "::error::could not push the license commit; ${HEAD_REF} has moved past ${HEAD_SHA}. Push to the pull request again to retry."
+            exit 1
+          fi
