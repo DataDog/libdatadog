@@ -63,10 +63,6 @@ unsafe fn touch(start: core::ptr::NonNull<u8>, len: usize, page: usize) {
 }
 
 #[cfg(unix)]
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
-    allow(dead_code, reason = "only Linux's populate fallback reads it")
-)]
 pub fn errno() -> libc::c_int {
     // SAFETY: libc returns a valid pointer to this thread's errno.
     unsafe {
