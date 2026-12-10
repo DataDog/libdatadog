@@ -50,11 +50,10 @@ pub struct Profile {
     sample_type_overrides: HashMap<api::SampleType, OwnedValueType>,
     stack_traces: FxIndexSet<StackTrace>,
     start_time: SystemTime,
-    /// When the profile took `start_time` from the system clock itself, the
-    /// monotonic time it did so. Serializing then measures the profile's span
-    /// on the monotonic clock, so a wall clock that is set or stepped while
-    /// the profile is open (for example at boot, before NTP syncs) doesn't
-    /// stretch or shrink it. None when the caller provided the start time.
+    /// Monotonic time at which `start_time` was read from the wall clock, or
+    /// None if the caller set `start_time`. Serializing uses it to compute the
+    /// start time, so a wall clock change while the profile is open (such as
+    /// an NTP sync after boot) doesn't change the profile's duration.
     start_instant: Option<Instant>,
     strings: StringTable,
     string_storage: Option<Arc<Mutex<ManagedStringStorage>>>,
@@ -531,11 +530,10 @@ impl Profile {
     /// Serialize the aggregated profile, adding the end time and duration.
     /// # Arguments
     /// * `end_time` - Optional end time of the profile. Passing None will use the current time.
-    /// * `duration` - Optional duration of the profile. Passing None will calculate the duration as
-    ///   the end time minus the start time. When neither the start nor the end time was provided,
-    ///   the start time is the end time minus the monotonic time since the profile started, so
-    ///   adjusting the system clock in between doesn't change the duration. Otherwise, an end time
-    ///   before the start time (an adjusted clock, or a programmer mistake) gives a zero duration.
+    /// * `duration` - Optional duration of the profile. Passing None uses the end time minus the
+    ///   start time, or zero if the end time is earlier. If the caller provided neither time, the
+    ///   start time is the end time minus the monotonic time elapsed since the profile started, so
+    ///   wall clock changes don't affect the duration.
     pub fn serialize_into_compressed_pprof(
         self,
         end_time: Option<SystemTime>,
@@ -772,18 +770,19 @@ impl Profile {
         Ok(())
     }
 
-    /// Overwrites the start time the profile read from the system clock,
-    /// keeping its monotonic start, to simulate a wall clock that was set
-    /// after the profile started.
+    /// Sets the wall-clock start time without clearing the monotonic start,
+    /// as if the wall clock read `start_time` when the profile started.
     #[cfg(test)]
     pub(crate) fn set_wall_clock_start_for_test(&mut self, start_time: SystemTime) {
         self.start_time = start_time;
     }
 
-    /// Returns the start and end times to serialize. If both come from the
-    /// system clock, the start is the end minus the monotonic time elapsed
-    /// since the profile started, so a wall clock change in between can't
-    /// make the span wrong. A start or end the caller provided is kept as is.
+    /// Returns the start and end times to serialize.
+    ///
+    /// If the profile read its start time from the wall clock and the caller
+    /// passes no end time, the start is the current time minus the monotonic
+    /// time elapsed since the profile started. Otherwise, the stored start
+    /// time and the given (or current) end time are used.
     fn start_and_end(&self, end_time: Option<SystemTime>) -> (SystemTime, SystemTime) {
         match (end_time, self.start_instant) {
             (Some(end), _) => (self.start_time, end),
@@ -1704,10 +1703,8 @@ mod api_tests {
         let sample_types = [api::SampleType::WallTime];
         let before = SystemTime::now();
         let mut profile = Profile::new(&sample_types, None);
-        // A host boots with its clock at the Unix epoch, the profile starts,
-        // NTP syncs the clock, then the profile is serialized. A test can't
-        // set the system clock, so set the start time the profile read from
-        // it to the epoch instead.
+        // Simulate a host that boots with its wall clock at the Unix epoch,
+        // starts the profile, and syncs NTP before serializing.
         profile.set_wall_clock_start_for_test(SystemTime::UNIX_EPOCH);
         let open_for = Duration::from_millis(10);
         std::thread::sleep(open_for);
@@ -1716,7 +1713,7 @@ mod api_tests {
         let span = encoded.end.duration_since(encoded.start)?;
         assert!(span >= open_for, "span is {span:?}");
         assert!(span < Duration::from_secs(60), "span is {span:?}");
-        // Allow for jitter between the monotonic and the wall clock.
+        // Allow 1s of slack between the two clocks.
         assert!(encoded.start + Duration::from_secs(1) >= before);
 
         let pprof = crate::pprof::test_utils::deserialize_compressed_pprof(&encoded.buffer)?;

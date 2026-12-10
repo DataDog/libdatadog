@@ -264,8 +264,8 @@ fn test_profile_operations() {
 #[test]
 fn test_serialize_span_ignores_wall_clock_set_after_start() {
     let mut profile = create_test_profile();
-    // The wall clock read the Unix epoch when the profile started and was
-    // synced before serializing.
+    // Simulate a wall clock that read the Unix epoch when the profile
+    // started and was synced before serializing.
     profile
         .inner
         .set_wall_clock_start_for_test(std::time::SystemTime::UNIX_EPOCH);
