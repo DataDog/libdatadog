@@ -13,7 +13,9 @@ extern crate alloc as rust_alloc;
 extern crate std;
 
 pub mod collections;
+pub mod error;
 pub mod link;
+pub mod tables;
 
 // Indices and counts are stored as `u32`; widening one to `usize` must never
 // truncate.
