@@ -8,11 +8,12 @@ use std::time::Instant;
 
 use super::crash_writer::FdWriter;
 use super::emitters::{CrashKindData, emit_crashreport};
+use super::signal_safe::{SaFlags, SigHandler, SigSet, set_sigaction};
 use crate::shared::configuration::CrashtrackerConfiguration;
 use libdd_process_utils::unix_utils::alt_fork;
-use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet};
-use std::os::unix::io::RawFd;
 use thiserror::Error;
+
+type RawFd = i32;
 
 pub(crate) struct Collector {
     pub handle: ProcessHandle,
@@ -149,9 +150,11 @@ pub(crate) fn run_collector_child(
 
     // Disable SIGPIPE
     let _ = unsafe {
-        signal::sigaction(
-            signal::SIGPIPE,
-            &SigAction::new(SigHandler::SigIgn, SaFlags::empty(), SigSet::empty()),
+        set_sigaction(
+            libc::SIGPIPE,
+            SigHandler::SigIgn,
+            SaFlags::empty(),
+            &SigSet::empty(),
         )
     };
 

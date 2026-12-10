@@ -16,6 +16,7 @@ mod process_handle;
 mod receiver_manager;
 mod saguard;
 mod signal_handler_manager;
+mod signal_safe;
 mod spans;
 
 pub use additional_tags::{clear_additional_tags, insert_additional_tag, remove_additional_tag};

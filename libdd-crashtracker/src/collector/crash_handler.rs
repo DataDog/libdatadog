@@ -354,14 +354,8 @@ fn handle_posix_signal_impl(
     // SIGCHLD is block-only because SIG_IGN changes child reaping semantics (waitpid/ECHILD),
     // which can interfere with receiver/collector process cleanup.
     let _sa_guard = SaGuard::new_with_modes(&[
-        (
-            nix::sys::signal::Signal::SIGCHLD,
-            SuppressionMode::BlockOnly,
-        ),
-        (
-            nix::sys::signal::Signal::SIGPIPE,
-            SuppressionMode::IgnoreAndBlock,
-        ),
+        (libc::SIGCHLD, SuppressionMode::BlockOnly),
+        (libc::SIGPIPE, SuppressionMode::IgnoreAndBlock),
     ]);
 
     // Take config and metadata out of global storage.

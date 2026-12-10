@@ -1,6 +1,9 @@
 // Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
-use nix::sys::signal::{self, SaFlags, SigAction, SigHandler};
+use super::signal_safe::{
+    SaFlags, SavedSigAction, SigHandler, SigSet, restore_sigaction, set_sigaction,
+    sigprocmask_block, sigprocmask_setmask,
+};
 
 // Provides a lexically-scoped guard for signal suppression.
 //
@@ -15,8 +18,8 @@ use nix::sys::signal::{self, SaFlags, SigAction, SigHandler};
 // In practice, SIGPIPE is usually IgnoreAndBlock, while SIGCHLD should usually be BlockOnly
 // because SIG_IGN for SIGCHLD can change child-reaping semantics (waitpid/ECHILD behavior).
 pub struct SaGuard<const N: usize> {
-    old_sigactions: [(signal::Signal, Option<signal::SigAction>); N],
-    old_sigmask: signal::SigSet,
+    old_sigactions: [(libc::c_int, Option<SavedSigAction>); N],
+    old_sigmask: SigSet,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -28,42 +31,34 @@ pub enum SuppressionMode {
 }
 
 impl<const N: usize> SaGuard<N> {
-    pub fn new_with_modes(
-        signals: &[(signal::Signal, SuppressionMode); N],
-    ) -> anyhow::Result<Self> {
+    pub fn new_with_modes(signals: &[(libc::c_int, SuppressionMode); N]) -> Result<Self, i32> {
         // Create an empty signal set for suppressing signals
-        let mut suppressed_signals = signal::SigSet::empty();
-        for (signal, _) in signals {
-            suppressed_signals.add(*signal);
+        let mut suppressed_signals = SigSet::empty();
+        for &(signum, _) in signals {
+            suppressed_signals.add(signum);
         }
 
-        // Save the current signal mask and block all signals except the suppressed ones
-        let mut old_sigmask = signal::SigSet::empty();
-        signal::sigprocmask(
-            signal::SigmaskHow::SIG_BLOCK,
-            Some(&suppressed_signals),
-            Some(&mut old_sigmask),
-        )?;
+        // Save the current signal mask and block the specified signals
+        let mut old_sigmask = SigSet::empty();
+        sigprocmask_block(&suppressed_signals, &mut old_sigmask)?;
 
         // Initialize array for saving old signal actions
-        let mut old_sigactions = [(signal::Signal::SIGINT, None); N];
+        let mut old_sigactions = [(0i32, None); N];
 
         // Set SIG_IGN for configured signals and save old handlers when disposition changes
-        for (i, &(signal, mode)) in signals.iter().enumerate() {
+        for (i, &(signum, mode)) in signals.iter().enumerate() {
             let old_sigaction = match mode {
                 SuppressionMode::IgnoreAndBlock => Some(unsafe {
-                    signal::sigaction(
-                        signal,
-                        &SigAction::new(
-                            SigHandler::SigIgn,
-                            SaFlags::empty(),
-                            signal::SigSet::empty(),
-                        ),
+                    set_sigaction(
+                        signum,
+                        SigHandler::SigIgn,
+                        SaFlags::empty(),
+                        &SigSet::empty(),
                     )?
                 }),
                 SuppressionMode::BlockOnly => None,
             };
-            old_sigactions[i] = (signal, old_sigaction);
+            old_sigactions[i] = (signum, old_sigaction);
         }
 
         Ok(Self {
@@ -77,20 +72,16 @@ impl<const N: usize> Drop for SaGuard<N> {
     fn drop(&mut self) {
         // Restore the original signal actions first, before unblocking signals.
         // This prevents a window where deferred signals could fire with the wrong handler.
-        for &(signal, old_sigaction) in &self.old_sigactions {
-            if let Some(old_sigaction) = old_sigaction {
+        for &(signum, old_sigaction) in &self.old_sigactions {
+            if let Some(ref saved) = old_sigaction {
                 unsafe {
-                    let _ = signal::sigaction(signal, &old_sigaction);
+                    let _ = restore_sigaction(signum, saved);
                 }
             }
         }
 
         // Now restore the original signal mask, which will deliver any deferred signals
-        let _ = signal::sigprocmask(
-            signal::SigmaskHow::SIG_SETMASK,
-            Some(&self.old_sigmask),
-            None,
-        );
+        let _ = sigprocmask_setmask(&self.old_sigmask);
     }
 }
 
@@ -98,23 +89,21 @@ impl<const N: usize> Drop for SaGuard<N> {
 mod single_threaded_tests {
     use super::*;
     use core::sync::atomic::{AtomicBool, Ordering};
-    use nix::sys::signal::{self, Signal};
-    use nix::unistd::Pid;
 
     #[test]
     #[cfg_attr(miri, ignore)]
     fn signal_is_ignored_while_guard_is_active() {
         let _guard =
-            SaGuard::<1>::new_with_modes(&[(Signal::SIGURG, SuppressionMode::IgnoreAndBlock)])
+            SaGuard::<1>::new_with_modes(&[(libc::SIGURG, SuppressionMode::IgnoreAndBlock)])
                 .unwrap();
 
         // Send SIGURG to the process. The default action is to ignore, so if
         // the guard fails, the test will fail gracefully instead of killing the process
-        signal::kill(Pid::this(), Signal::SIGURG).unwrap();
+        unsafe { libc::raise(libc::SIGURG) };
     }
 
     /// After the guard is dropped, the original handler should be restored.
-    /// Install a custom handler, create a guard,drop the guard, then send the
+    /// Install a custom handler, create a guard, drop the guard, then send the
     /// signal and verify the custom handler fires
     #[test]
     #[cfg_attr(miri, ignore)]
@@ -126,21 +115,23 @@ mod single_threaded_tests {
         }
 
         // Install a custom handler
-        let custom_action = SigAction::new(
-            SigHandler::Handler(custom_handler),
-            SaFlags::empty(),
-            signal::SigSet::empty(),
-        );
-        let prev = unsafe { signal::sigaction(Signal::SIGWINCH, &custom_action).unwrap() };
+        let mask = SigSet::empty();
+        let prev = unsafe {
+            set_sigaction(
+                libc::SIGWINCH,
+                SigHandler::Handler(custom_handler),
+                SaFlags::empty(),
+                &mask,
+            )
+            .unwrap()
+        };
 
         // Create then drop the guard (dropped when out of scope)
         {
-            let _guard = SaGuard::<1>::new_with_modes(&[(
-                Signal::SIGWINCH,
-                SuppressionMode::IgnoreAndBlock,
-            )])
-            .unwrap();
-            signal::kill(Pid::this(), Signal::SIGWINCH).unwrap();
+            let _guard =
+                SaGuard::<1>::new_with_modes(&[(libc::SIGWINCH, SuppressionMode::IgnoreAndBlock)])
+                    .unwrap();
+            unsafe { libc::raise(libc::SIGWINCH) };
             assert!(
                 !HANDLER_CALLED.load(Ordering::SeqCst),
                 "custom handler should not fire while guard is active"
@@ -149,7 +140,7 @@ mod single_threaded_tests {
         // Guard is dropped; custom handler should be restored
         HANDLER_CALLED.store(false, Ordering::SeqCst);
         unsafe {
-            libc::raise(Signal::SIGWINCH as libc::c_int);
+            libc::raise(libc::SIGWINCH);
         }
         assert!(
             HANDLER_CALLED.load(Ordering::SeqCst),
@@ -158,7 +149,7 @@ mod single_threaded_tests {
 
         // Restore original handler
         unsafe {
-            signal::sigaction(Signal::SIGWINCH, &prev).unwrap();
+            restore_sigaction(libc::SIGWINCH, &prev).unwrap();
         }
     }
 
@@ -166,47 +157,50 @@ mod single_threaded_tests {
     #[cfg_attr(miri, ignore)]
     fn multiple_signals_ignored() {
         let _guard = SaGuard::<2>::new_with_modes(&[
-            (Signal::SIGURG, SuppressionMode::IgnoreAndBlock),
-            (Signal::SIGWINCH, SuppressionMode::IgnoreAndBlock),
+            (libc::SIGURG, SuppressionMode::IgnoreAndBlock),
+            (libc::SIGWINCH, SuppressionMode::IgnoreAndBlock),
         ])
         .unwrap();
 
         // Both signals should be safely ignored
-        signal::kill(Pid::this(), Signal::SIGURG).unwrap();
-        signal::kill(Pid::this(), Signal::SIGWINCH).unwrap();
+        unsafe {
+            libc::raise(libc::SIGURG);
+            libc::raise(libc::SIGWINCH);
+        }
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn block_only_defers_signal_delivery() -> anyhow::Result<()> {
+    fn block_only_defers_signal_delivery() {
         static SIGURG_COUNT: AtomicBool = AtomicBool::new(false);
 
         extern "C" fn sigurg_handler(_: libc::c_int) {
             SIGURG_COUNT.store(true, Ordering::SeqCst);
         }
 
-        let sig = Signal::SIGURG;
+        let mask = SigSet::empty();
 
         // Install a known handler and save the previous one so we can restore it
         let old_action = unsafe {
-            signal::sigaction(
-                sig,
-                &SigAction::new(
-                    SigHandler::Handler(sigurg_handler),
-                    SaFlags::empty(),
-                    signal::SigSet::empty(),
-                ),
-            )?
+            set_sigaction(
+                libc::SIGURG,
+                SigHandler::Handler(sigurg_handler),
+                SaFlags::empty(),
+                &mask,
+            )
+            .unwrap()
         };
 
         // Reset handler state
         SIGURG_COUNT.store(false, Ordering::SeqCst);
 
         {
-            let _guard = SaGuard::<1>::new_with_modes(&[(sig, SuppressionMode::BlockOnly)])?;
+            let _guard =
+                SaGuard::<1>::new_with_modes(&[(libc::SIGURG, SuppressionMode::BlockOnly)])
+                    .unwrap();
 
             // Send SIGURG to ourselves while it is blocked
-            signal::raise(sig)?;
+            unsafe { libc::raise(libc::SIGURG) };
 
             // Because the signal is blocked, the handler should not have run yet
             assert!(
@@ -221,9 +215,7 @@ mod single_threaded_tests {
         );
         // Restore the prev disposition
         unsafe {
-            signal::sigaction(sig, &old_action)?;
+            restore_sigaction(libc::SIGURG, &old_action).unwrap();
         }
-
-        Ok(())
     }
 }

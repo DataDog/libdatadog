@@ -4,13 +4,13 @@
 use super::process_handle::ProcessHandle;
 use libdd_process_utils::timeout::TimeoutManager;
 
+use super::signal_safe::{SaFlags, SigHandler, SigSet, set_sigaction, unix_socketpair};
 use crate::shared::configuration::CrashtrackerReceiverConfig;
 use core::ptr;
 use core::sync::atomic::{AtomicPtr, Ordering::SeqCst};
 use libdd_process_utils::unix_utils::{PreparedExecve, alt_fork, open_file_or_quiet, terminate};
-use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet};
-use nix::sys::socket;
-use std::os::unix::io::{IntoRawFd, RawFd};
+
+type RawFd = i32;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReceiverError {
@@ -18,8 +18,8 @@ pub enum ReceiverError {
     NoReceiverPath,
     #[error("Failed to connect to receiver: {0}")]
     ConnectionError(std::io::Error),
-    #[error("Failed to create Unix domain socket pair: {0}")]
-    SocketPairError(nix::Error),
+    #[error("Failed to create Unix domain socket pair (errno: {0})")]
+    SocketPairError(i32),
     #[error("Failed to create receiver process (fork error code: {0})")]
     ForkFailed(i32),
     #[error("No receiver config available")]
@@ -69,14 +69,7 @@ impl Receiver {
             .map_err(ReceiverError::FileOpenError)?;
 
         // Create anonymous Unix domain socket pair for communication
-        let (uds_parent, uds_child) = socket::socketpair(
-            socket::AddressFamily::Unix,
-            socket::SockType::Stream,
-            None,
-            socket::SockFlag::empty(),
-        )
-        .map_err(ReceiverError::SocketPairError)?;
-        let (uds_parent, uds_child) = (uds_parent.into_raw_fd(), uds_child.into_raw_fd());
+        let (uds_parent, uds_child) = unix_socketpair().map_err(ReceiverError::SocketPairError)?;
 
         // See libdd_process_utils::unix_utils for platform-specific comments on alt_fork()
         match alt_fork() {
@@ -175,10 +168,14 @@ fn run_receiver_child(
 
     // Before we actually execve, let's make sure that the signal handler in the receiver is set to
     // a default disposition.
-    let sig_action = SigAction::new(SigHandler::SigDfl, SaFlags::empty(), SigSet::empty());
     unsafe {
         // If this fails there isn't much we can do, so just try anyway.
-        let _ = signal::sigaction(signal::SIGCHLD, &sig_action);
+        let _ = set_sigaction(
+            libc::SIGCHLD,
+            SigHandler::SigDfl,
+            SaFlags::empty(),
+            &SigSet::empty(),
+        );
     }
 
     // We've already prepared the arguments and environment variable

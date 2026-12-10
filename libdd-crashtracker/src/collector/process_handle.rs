@@ -2,10 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use libdd_process_utils::timeout::TimeoutManager;
-use libdd_process_utils::unix_utils::{reap_child_non_blocking, wait_for_pollhup};
-use nix::errno::Errno;
-use nix::unistd::Pid;
-use std::os::unix::io::RawFd;
+use libdd_process_utils::unix_utils::wait_for_pollhup;
+
+type RawFd = i32;
 
 pub(crate) struct ProcessHandle {
     pub uds_fd: RawFd,
@@ -26,7 +25,7 @@ impl ProcessHandle {
             // slices worth of headroom to help guarantee that we don't leak a zombie process.
             let kill_result = unsafe { libc::kill(pid, libc::SIGKILL) };
             if kill_result != 0 {
-                let errno = Errno::last_raw();
+                let errno = super::signal_safe::errno_raw();
                 if errno == libc::ESRCH {
                     // Child has already exited, which is fine; no action needed
                 } else {
@@ -44,10 +43,7 @@ impl ProcessHandle {
                 }
             }
 
-            // `self` is actually a handle to a child process and `self.pid` is the child process's
-            // pid.
-            let child_pid = Pid::from_raw(pid);
-            let result = reap_child_non_blocking(child_pid, timeout_manager);
+            let result = super::signal_safe::reap_child_non_blocking(pid, timeout_manager);
             // Ok(true):  child was successfully reaped
             // Ok(false): child was already reaped (ECHILD) -> no zombie risk
             //            This can happen because we defer SIGCHLD during crash handling
