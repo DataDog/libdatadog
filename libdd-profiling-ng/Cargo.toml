@@ -22,6 +22,9 @@ default = []
 alloc = []
 
 [dependencies]
+# HashMap's key-lookup trait, the same one hashbrown and indexmap use.
+equivalent = { workspace = true }
+foldhash = { workspace = true }
 
 [lints]
 workspace = true
