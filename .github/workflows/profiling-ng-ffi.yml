@@ -1,0 +1,63 @@
+name: Profiling ng FFI
+# Proves libdd-profiling-ffi-ng has no panic path left after optimization (the
+# `allow(ffi-panic-boundary)` comments in that crate rely on this check), and
+# runs its C test under AddressSanitizer and UndefinedBehaviorSanitizer.
+on:
+  pull_request:
+    paths:
+      - "libdd-profiling-ng/**"
+      - "libdd-profiling-ffi-ng/**"
+      - "Cargo.lock"
+      - ".github/workflows/profiling-ng-ffi.yml"
+  push:
+    branches:
+      - main
+      - mq-working-branch-*
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  no-panic:
+    name: "no panic path #${{ matrix.platform }} ${{ matrix.toolchain }}"
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [ubuntu-latest, macos-latest]
+        toolchain: [msrv, stable]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+      - name: Read the toolchain version
+        id: toolchain
+        run: |
+          if [ "${{ matrix.toolchain }}" = msrv ]; then
+            version=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)
+          else
+            version=$(sed -n 's/^stable = "\(.*\)"/\1/p' ci-toolchain.toml)
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - name: Set up Rust
+        run: |
+          rustup set profile minimal
+          rustup toolchain install ${{ steps.toolchain.outputs.version }}
+      - name: Install binutils (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get install -y binutils
+      - name: No panic path survives optimization, and the canary is caught
+        run: ./libdd-profiling-ffi-ng/no-panic/check.sh ${{ steps.toolchain.outputs.version }}
+      - name: The C test under ASan and UBSan
+        run: ./libdd-profiling-ffi-ng/no-panic/c-test.sh ${{ steps.toolchain.outputs.version }}
+
+  header:
+    name: The C header matches the sources
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+      - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # 2.90.17
+        with:
+          tool: cbindgen@0.29.0
+      - name: Regenerate the header
+        run: |
+          cbindgen --config libdd-profiling-ffi-ng/cbindgen.toml --crate libdd-profiling-ffi-ng \
+            --output libdd-profiling-ffi-ng/include/datadog/profiling_ng.h
+          git diff --exit-code -- libdd-profiling-ffi-ng/include

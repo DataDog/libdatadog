@@ -11,12 +11,18 @@ rust-version.workspace = true
 license.workspace = true
 # Not ready for release.
 publish = false
+# Dependents find the C header through DEP_DATADOG_PROFILING_FFI_NG_INCLUDE.
+links = "datadog_profiling_ffi_ng"
+build = "build.rs"
 
 [lib]
 bench = false
 
 [dependencies]
-libdd-profiling-ng = { path = "../libdd-profiling-ng" }
+libdd-profiling-ng = { path = "../libdd-profiling-ng", features = ["alloc"] }
+
+[dev-dependencies]
+libc = { workspace = true }
 
 [lints]
 workspace = true

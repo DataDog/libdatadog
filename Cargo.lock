@@ -3482,6 +3482,7 @@ dependencies = [
 name = "libdd-profiling-ffi-ng"
 version = "1.0.0"
 dependencies = [
+ "libc",
  "libdd-profiling-ng",
 ]
 
