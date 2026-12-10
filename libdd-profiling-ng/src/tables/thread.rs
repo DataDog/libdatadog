@@ -17,13 +17,15 @@ use core::ptr::NonNull;
 ///
 /// The mapping is private and there is no process lock or lock file, so it
 /// is available on every platform. A writer that unwinds mid-insert is still
-/// recovered from. A forked child gets a copy, not a view of the parent's
-/// table; take the thread lock around `fork` with [`Self::prepare_fork`] so
-/// no writer is mid-insert.
+/// recovered from.
 ///
 /// Handles are counted per process: [`Self::try_clone`] makes another, the
 /// last one dropped unmaps this process's view, and [`Self::into_raw`] and
 /// [`Self::from_raw`] carry one through FFI.
+#[cfg_attr(
+    unix,
+    doc = "\nA forked child gets a copy, not a view of the parent's table; take the thread lock around `fork` with [`Self::prepare_fork`] so no writer is mid-insert."
+)]
 #[repr(transparent)]
 pub struct ThreadTable<R: Record + ?Sized>(Handle<R>);
 
