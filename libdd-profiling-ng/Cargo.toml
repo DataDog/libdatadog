@@ -17,8 +17,9 @@ bench = false
 
 [features]
 default = []
-# `collections::alloc::Global`, the allocator backed by the `alloc` crate. The
-# collections themselves take any allocator.
+# `collections::alloc::Global`, the allocator backed by the `alloc` crate, and
+# the profile, which stores samples in allocated memory. The intern tables and
+# the collections that live in caller-provided memory don't need it.
 alloc = []
 
 [dependencies]
