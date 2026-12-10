@@ -8,10 +8,11 @@
 //!
 //! It is its own test binary because it replaces the global allocator.
 
-#![cfg(feature = "pprof")]
+#![cfg(all(feature = "pprof", feature = "otel"))]
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::cell::Cell;
+use libdd_profiling_ng::encode::otlp::{OtlpSampleType, ProfileSpec, Scope};
 use libdd_profiling_ng::encode::{EncodeOptions, Period, Resource};
 use libdd_profiling_ng::error::Error;
 use libdd_profiling_ng::link::Link;
@@ -200,6 +201,32 @@ fn cycle() -> Result<(), Error> {
             END,
             &resource,
             &options,
+            EncodeOptions::default(),
+            compression,
+        )?);
+        let specs = [
+            ProfileSpec {
+                source: SampleTypeIndex::from_index(0),
+                sample_type: OtlpSampleType::CpuTime,
+                period,
+            },
+            ProfileSpec {
+                source: SampleTypeIndex::from_index(1),
+                sample_type: OtlpSampleType::AllocSize,
+                period: None,
+            },
+        ];
+        let scope = Scope {
+            name: "profiler",
+            version: "1",
+            attributes: &[],
+        };
+        drop(request::otlp(
+            &profile,
+            END,
+            &resource,
+            &scope,
+            &specs,
             EncodeOptions::default(),
             compression,
         )?);

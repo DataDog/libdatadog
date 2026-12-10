@@ -686,7 +686,7 @@ where
 
     /// The profile as the encoders read it: its tables behind trait objects,
     /// and its log.
-    #[cfg(feature = "pprof")]
+    #[cfg(any(feature = "pprof", feature = "otel"))]
     pub(crate) fn view(&self) -> View<'_> {
         View {
             strings: &self.strings,
@@ -772,15 +772,21 @@ impl Log {
     }
 
     /// The label at `index` in the profile's label table, resolved.
-    #[cfg(feature = "pprof")]
+    #[cfg(any(feature = "pprof", feature = "otel"))]
     pub(crate) fn label(&self, index: u32) -> Option<Label<'_>> {
         let label = self.labels.get_index(usize::try_from(index).ok()?)?;
         Some(resolve_label(label, &self.own_strings))
     }
 
+    /// How many distinct labels the profile holds.
+    #[cfg(feature = "otel")]
+    pub(crate) const fn label_count(&self) -> usize {
+        self.labels.len()
+    }
+
     /// Every sample, in the order it was added, with its labels as indices
     /// into the profile's label table (see [`Self::label`]).
-    #[cfg(feature = "pprof")]
+    #[cfg(any(feature = "pprof", feature = "otel"))]
     pub(crate) fn rows(&self) -> impl ExactSizeIterator<Item = RawRow<'_>> + Clone + '_ {
         let width = self.sample_types.len();
         self.rows.iter().map(move |row| {
@@ -804,7 +810,7 @@ impl Log {
 
 /// A sample as the encoders read it: [`SampleRow`] with its labels left as
 /// indices, so equal label lists compare as slices.
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct RawRow<'p> {
     pub key: SampleKey,
@@ -814,7 +820,7 @@ pub(crate) struct RawRow<'p> {
 }
 
 /// A profile as the encoders read it. See [`Profile::view`].
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 #[derive(Clone, Copy)]
 pub(crate) struct View<'p> {
     pub strings: &'p dyn Resolve<str>,
@@ -825,7 +831,7 @@ pub(crate) struct View<'p> {
     pub log: &'p Log,
 }
 
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 impl<'p> View<'p> {
     /// A string of the profile's string table; empty if unknown.
     pub fn string(&self, index: StringIndex) -> &'p str {

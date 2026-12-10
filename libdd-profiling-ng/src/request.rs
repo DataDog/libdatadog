@@ -1,24 +1,35 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! HTTP requests ready to send: the Datadog intake (pprof).
+//! HTTP requests ready to send: Datadog intake (pprof) or OTLP/HTTP.
 //!
 //! Nothing here does any networking: the caller's HTTP client sends the
 //! [`Request`] to its own base URL and adds its own credentials and entity
 //! headers (API key, container id, ...).
 //!
-//! [`Compression::Auto`] means zstd when built in, else gzip when built in,
-//! else none: `profile.pprof` and each attachment are compressed (the intake
-//! detects compression from each part's bytes; the multipart body and
-//! `event.json` are not).
+//! [`Compression::Auto`] picks per format. For the Datadog intake it means
+//! zstd when built in, else gzip when built in, else none: `profile.pprof` and
+//! each attachment are compressed (the intake detects compression from each
+//! part's bytes; the multipart body and `event.json` are not). For OTLP it
+//! means none, with `Content-Encoding` set for an explicit gzip or zstd.
 
 use crate::collections::alloc::Global;
 use crate::collections::vec::TryVec;
 pub use crate::compress::Compression;
-use crate::encode::{EncodeOptions, Resource, oom, pprof};
+#[cfg(feature = "otel")]
+use crate::encode::Resource as OtlpResource;
+#[cfg(feature = "otel")]
+use crate::encode::otlp::{self, Scope};
+#[cfg(any(feature = "pprof", feature = "otel"))]
+use crate::encode::{EncodeOptions, oom};
+#[cfg(feature = "pprof")]
+use crate::encode::{Resource, pprof};
 use crate::error::Error;
+#[cfg(any(feature = "pprof", feature = "otel"))]
 use crate::profile::Profile;
+#[cfg(any(feature = "pprof", feature = "otel"))]
 use crate::tables::{Function, Location, LocationIndex, Mapping, Resolve};
+#[cfg(feature = "pprof")]
 use core::hash::BuildHasher;
 
 /// One request header.
@@ -31,7 +42,7 @@ pub struct Header {
 }
 
 /// An HTTP request to send. `path` is relative to the destination's base
-/// URL (the agent or the intake).
+/// URL (the agent, the intake, or the collector).
 #[derive(Debug)]
 pub struct Request {
     /// The HTTP method, such as `POST`.
@@ -44,6 +55,7 @@ pub struct Request {
     pub body: TryVec<u8, Global>,
 }
 
+#[cfg(feature = "pprof")]
 /// Extra inputs of a Datadog intake request. Empty strings are omitted.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct DatadogOptions<'a> {
@@ -65,9 +77,14 @@ pub struct DatadogOptions<'a> {
     pub period: Option<crate::encode::Period<'a>>,
 }
 
+#[cfg(feature = "pprof")]
 /// The Datadog intake path, relative to the agent or intake base URL.
 pub const DATADOG_PATH: &str = "/profiling/v1/input";
+#[cfg(feature = "otel")]
+/// The OTLP/HTTP profiles path, relative to the collector's base URL.
+pub const OTLP_PATH: &str = "/v1development/profiles";
 
+#[cfg(feature = "pprof")]
 /// A Datadog intake request: a multipart form with `event.json` and
 /// `profile.pprof`.
 ///
@@ -177,6 +194,50 @@ where
     })
 }
 
+#[cfg(feature = "otel")]
+/// An OTLP/HTTP profiles request, with a protobuf body compressed as
+/// `compression` says.
+///
+/// # Errors
+///
+/// As for [`otlp::encode`], and for [`crate::compress::compress`].
+pub fn otlp<S, F, M, L, K>(
+    profile: &Profile<S, F, M, L, K>,
+    end_ns: i64,
+    resource: &OtlpResource<'_>,
+    scope: &Scope<'_>,
+    specs: &[otlp::ProfileSpec<'_>],
+    encode: EncodeOptions,
+    compression: Compression,
+) -> Result<Request, Error>
+where
+    S: Resolve<str>,
+    F: Resolve<Function>,
+    M: Resolve<Mapping>,
+    L: Resolve<Location>,
+    K: Resolve<[LocationIndex]>,
+{
+    let compression = compression.for_otlp();
+    let body = otlp::encode(profile, end_ns, resource, scope, specs, encode)?;
+    let body = crate::compress::compress(body, compression)?;
+    let mut headers = TryVec::new_in(Global);
+    add_header(
+        &mut headers,
+        "Content-Type",
+        Out::from("application/x-protobuf")?,
+    )?;
+    if let Some(encoding) = compression.content_encoding() {
+        add_header(&mut headers, "Content-Encoding", Out::from(encoding)?)?;
+    }
+    Ok(Request {
+        method: "POST",
+        path: OTLP_PATH,
+        headers,
+        body,
+    })
+}
+
+#[cfg(any(feature = "pprof", feature = "otel"))]
 fn add_header(
     headers: &mut TryVec<Header, Global>,
     name: &'static str,
@@ -185,6 +246,7 @@ fn add_header(
     headers.try_push(Header { name, value }).map_err(oom)
 }
 
+#[cfg(feature = "pprof")]
 struct Part<'a> {
     name: &'a str,
     filename: &'a str,
@@ -192,6 +254,7 @@ struct Part<'a> {
     bytes: &'a [u8],
 }
 
+#[cfg(feature = "pprof")]
 /// A multipart boundary that occurs in no part: 40 hex digits derived from
 /// the parts' contents, re-derived in the (vanishingly rare) case of a clash.
 fn boundary(parts: &[Part<'_>]) -> [u8; 40] {
@@ -216,12 +279,14 @@ fn boundary(parts: &[Part<'_>]) -> [u8; 40] {
     }
 }
 
+#[cfg(feature = "pprof")]
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack
         .windows(needle.len())
         .any(|window| window == needle)
 }
 
+#[cfg(feature = "pprof")]
 /// The `event.json` attachment.
 fn event_json<S, F, M, L, K>(
     profile: &Profile<S, F, M, L, K>,
@@ -287,6 +352,7 @@ where
     Ok(out.0)
 }
 
+#[cfg(feature = "pprof")]
 /// The members of a JSON object, without its braces: `{"a":1}` gives
 /// `"a":1`. Anything that is not an object gives nothing.
 fn object_members(object: &str) -> &str {
@@ -297,6 +363,7 @@ fn object_members(object: &str) -> &str {
         .map_or("", str::trim)
 }
 
+#[cfg(feature = "pprof")]
 /// The resource as Datadog's comma-separated `key:value` tags.
 fn tags_profiler(resource: &Resource<'_>) -> Result<TryVec<u8, Global>, Error> {
     let mut out = Out::new();
@@ -313,7 +380,7 @@ fn tags_profiler(resource: &Resource<'_>) -> Result<TryVec<u8, Global>, Error> {
         out.str(":")?;
         out.str(value)
     };
-    for (key, value) in resource.fields() {
+    for (key, _, value) in resource.fields() {
         tag(&mut out, key, value)?;
     }
     if resource.process_id != 0 {
@@ -331,6 +398,7 @@ fn tags_profiler(resource: &Resource<'_>) -> Result<TryVec<u8, Global>, Error> {
     Ok(out.0)
 }
 
+#[cfg(feature = "pprof")]
 /// The decimal digits of `value`, in `buf`.
 fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
     let mut start = buf.len();
@@ -349,8 +417,10 @@ fn decimal(mut value: u64, buf: &mut [u8; 20]) -> &[u8] {
 }
 
 /// A fallible byte buffer for building text.
+#[cfg(any(feature = "pprof", feature = "otel"))]
 struct Out(TryVec<u8, Global>);
 
+#[cfg(any(feature = "pprof", feature = "otel"))]
 impl Out {
     const fn new() -> Self {
         Self(TryVec::new_in(Global))
@@ -370,6 +440,7 @@ impl Out {
         self.bytes(s.as_bytes())
     }
 
+    #[cfg(feature = "pprof")]
     fn i64(&mut self, value: i64) -> Result<(), Error> {
         if value < 0 {
             self.str("-")?;
@@ -378,10 +449,12 @@ impl Out {
         self.bytes(decimal(value.unsigned_abs(), &mut digits))
     }
 
+    #[cfg(feature = "pprof")]
     fn json_string(&mut self, s: &str) -> Result<(), Error> {
         self.json_string_bytes(s.as_bytes())
     }
 
+    #[cfg(feature = "pprof")]
     /// A JSON string of UTF-8 `bytes`, escaped.
     fn json_string_bytes(&mut self, bytes: &[u8]) -> Result<(), Error> {
         self.str("\"")?;
@@ -411,6 +484,7 @@ impl Out {
         self.str("\"")
     }
 
+    #[cfg(feature = "pprof")]
     /// `ns` (Unix nanoseconds) as `YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`.
     fn rfc3339(&mut self, ns: i64) -> Result<(), Error> {
         let secs = ns.div_euclid(1_000_000_000);
@@ -430,6 +504,7 @@ impl Out {
     }
 }
 
+#[cfg(feature = "pprof")]
 /// Writes `value` as `width` zero-padded decimal digits at `at`.
 fn put(text: &mut [u8], at: usize, mut value: u64, width: usize) {
     for i in (0..width).rev() {
@@ -441,6 +516,7 @@ fn put(text: &mut [u8], at: usize, mut value: u64, width: usize) {
     }
 }
 
+#[cfg(feature = "pprof")]
 /// The proleptic Gregorian date of a day count from 1970-01-01, after
 /// Howard Hinnant's `civil_from_days`.
 fn civil_from_days(days: i64) -> (i64, u32, u32) {
@@ -457,11 +533,13 @@ fn civil_from_days(days: i64) -> (i64, u32, u32) {
     (year, day_or_month(month), day_or_month(day))
 }
 
+#[cfg(feature = "pprof")]
 fn day_or_month(value: i64) -> u32 {
     u32::try_from(value).unwrap_or(0)
 }
 
 #[cfg(test)]
+#[cfg(feature = "pprof")]
 mod tests {
     use super::*;
 

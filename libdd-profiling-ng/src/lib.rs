@@ -15,13 +15,13 @@ extern crate std;
 pub mod collections;
 #[cfg(any(test, feature = "alloc"))]
 pub mod compress;
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 pub mod encode;
 pub mod error;
 pub mod link;
 #[cfg(any(test, feature = "alloc"))]
 pub mod profile;
-#[cfg(feature = "pprof")]
+#[cfg(any(feature = "pprof", feature = "otel"))]
 pub mod request;
 pub mod tables;
 

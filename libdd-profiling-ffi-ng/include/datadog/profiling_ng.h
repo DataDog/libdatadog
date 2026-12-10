@@ -17,8 +17,9 @@
 #include <stdbool.h>
 
 /**
- * `ddog_prof_EncodeOptions::compression`: zstd when built in, else gzip when
- * built in, else none.
+ * `ddog_prof_EncodeOptions::compression`: the format chooses. For the
+ * Datadog intake, zstd when built in, else gzip when built in, else none;
+ * for OTLP, none.
  */
 #define DDOG_PROF_COMPRESSION_AUTO 0
 
@@ -38,6 +39,31 @@
 #define DDOG_PROF_COMPRESSION_ZSTD 3
 
 /**
+ * `ddog_prof_OtlpProfile::sample_type`: `cpu-time`, in nanoseconds.
+ */
+#define DDOG_PROF_OTLP_CPU_TIME 0
+
+/**
+ * `ddog_prof_OtlpProfile::sample_type`: `alloc-size`, in bytes.
+ */
+#define DDOG_PROF_OTLP_ALLOC_SIZE 1
+
+/**
+ * `ddog_prof_OtlpProfile::sample_type`: `alloc-samples`, a count.
+ */
+#define DDOG_PROF_OTLP_ALLOC_SAMPLES 2
+
+/**
+ * `ddog_prof_OtlpProfile::sample_type`: `heap-live-size`, in bytes.
+ */
+#define DDOG_PROF_OTLP_HEAP_LIVE_SIZE 3
+
+/**
+ * `ddog_prof_OtlpProfile::sample_type`: `heap-live-samples`, a count.
+ */
+#define DDOG_PROF_OTLP_HEAP_LIVE_SAMPLES 4
+
+/**
  * `ddog_prof_Label::kind`: the value is the UTF-8 string `string`, `string_len`
  * bytes long. The profile keeps its own copy until the next reset.
  */
@@ -50,7 +76,7 @@
 #define DDOG_PROF_LABEL_NUM 1
 
 /**
- * 20 MiB.
+ * 20 MiB: the OTLP default.
  */
 #define EncodeOptions_DEFAULT_MAX_BYTES (20 << 20)
 
@@ -458,6 +484,10 @@ typedef struct {
    */
   ddog_prof_Str runtime_version;
   /**
+   * OTLP only: `process.runtime.description`.
+   */
+  ddog_prof_Str runtime_description;
+  /**
    * The profiler's version.
    */
   ddog_prof_Str profiler_version;
@@ -465,6 +495,10 @@ typedef struct {
    * The container the process runs in, if known.
    */
   ddog_prof_Str container_id;
+  /**
+   * OTLP only: `datadog.container.cgroup_inode`; 0 for none.
+   */
+  uint64_t cgroup_inode;
   /**
    * The process id; 0 for none.
    */
@@ -568,6 +602,48 @@ typedef struct {
    */
   uint32_t compression;
 } ddog_prof_EncodeOptions;
+
+/**
+ * The OTLP instrumentation scope: the profiler.
+ */
+typedef struct {
+  /**
+   * The instrumentation scope's name: the profiler's.
+   */
+  ddog_prof_Str name;
+  /**
+   * Its version.
+   */
+  ddog_prof_Str version;
+  /**
+   * Further scope attributes.
+   */
+  const ddog_prof_Tag *attributes;
+  /**
+   * How many attributes `attributes` points to.
+   */
+  size_t attributes_len;
+} ddog_prof_Scope;
+
+/**
+ * One OTLP profile to write: the profile's sample type at `source`, as
+ * the sanctioned `sample_type` (a `DDOG_PROF_OTLP_*` constant), with an
+ * optional period (null for none).
+ */
+typedef struct {
+  /**
+   * The position of the profile's sample type to send.
+   */
+  uint32_t source;
+  /**
+   * What it is sent as: a `DDOG_PROF_OTLP_*` constant.
+   */
+  uint32_t sample_type;
+  /**
+   * The sampling period; null for none.
+   */
+  const ddog_prof_Period *period;
+} ddog_prof_OtlpProfile;
 
 #ifdef __cplusplus
 extern "C" {
@@ -1281,6 +1357,29 @@ ddog_prof_Status ddog_prof_Profile_datadog_request(const ddog_prof_Profile *prof
 ddog_prof_Status ddog_prof_Profile_encode_pprof(const ddog_prof_Profile *profile,
                                                 int64_t end_ns,
                                                 const ddog_prof_Period *period_ptr,
+                                                const ddog_prof_EncodeOptions *encode,
+                                                ddog_prof_Request **out);
+
+/**
+ * Encodes the profile, which ends at `end_ns` (Unix nanoseconds), as an
+ * OTLP/HTTP profiles request.
+ *
+ * The request has one OTLP profile per entry of `profiles`, and nothing
+ * else. It is compressed as `encode` says, with `Content-Encoding` set.
+ * `*out` is set to null on failure.
+ *
+ * # Safety
+ *
+ * Every pointer argument is null or valid for its type and length, as the
+ * parameters say; each handle came from this library and has not been
+ * dropped; and a `*mut` handle is used by no other call at the same time.
+ */
+ddog_prof_Status ddog_prof_Profile_otlp_request(const ddog_prof_Profile *profile,
+                                                int64_t end_ns,
+                                                const ddog_prof_Resource *resource_ptr,
+                                                const ddog_prof_Scope *scope,
+                                                const ddog_prof_OtlpProfile *profiles,
+                                                size_t profiles_len,
                                                 const ddog_prof_EncodeOptions *encode,
                                                 ddog_prof_Request **out);
 
