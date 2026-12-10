@@ -7,13 +7,13 @@
 //! handler can emit that information into the crash-report.
 //! If this is useful for other cases, we can consider moving it to libdd-types.
 
+use super::crash_writer::CrashWriter;
 use core::fmt::Debug;
 use core::num::NonZeroU128;
 use core::ptr::null_mut;
 use core::sync::atomic::Ordering::SeqCst;
 use portable_atomic::AtomicUsize;
 use rand::Rng;
-use std::io::Write;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AtomicSetError {
@@ -25,8 +25,8 @@ pub enum AtomicSetError {
     NoElementAtIndex(usize),
     #[error("Zero is not allowed as a value")]
     ZeroNotAllowed,
-    #[error("IO error: {0}")]
-    IoError(#[from] std::io::Error),
+    #[error("Write formatting error")]
+    FmtError(#[from] core::fmt::Error),
 }
 
 pub(crate) type AtomicSpanSet<const LEN: usize> = AtomicMultiset<AtomicSpan, LEN>;
@@ -42,7 +42,7 @@ pub trait Atomic {
     /// Returns whether there was anything to emit.
     fn consume_and_emit(
         &self,
-        w: &mut impl Write,
+        w: &mut impl CrashWriter,
         leak: bool,
         first: bool,
     ) -> Result<bool, AtomicSetError>;
@@ -204,7 +204,11 @@ where
     ///     not make into the emitted output.
     /// Performance: This does a linear scan over the entire array, and then emits any found items.
     /// It is therefore O(set.capacity()) + O(set.len()).
-    pub fn consume_and_emit(&self, w: &mut impl Write, leak: bool) -> Result<(), AtomicSetError> {
+    pub fn consume_and_emit(
+        &self,
+        w: &mut impl CrashWriter,
+        leak: bool,
+    ) -> Result<(), AtomicSetError> {
         write!(w, "[")?;
 
         if self.used.load(SeqCst) > 0 {
@@ -269,7 +273,7 @@ impl Atomic for AtomicString {
     /// Returns whether there was anything to emit.
     fn consume_and_emit(
         &self,
-        w: &mut impl Write,
+        w: &mut impl CrashWriter,
         leak: bool,
         first: bool,
     ) -> Result<bool, AtomicSetError> {
@@ -342,7 +346,7 @@ impl Atomic for AtomicSpan {
     /// Returns whether there was anything to emit.
     fn consume_and_emit(
         &self,
-        w: &mut impl Write,
+        w: &mut impl CrashWriter,
         _leak: bool,
         first: bool,
     ) -> Result<bool, AtomicSetError> {
@@ -459,12 +463,11 @@ mod tests {
         let s: AtomicSpanSet<8> = AtomicSpanSet::new();
         s.insert(nz(42)).unwrap();
         s.insert(nz(21)).unwrap();
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         s.consume_and_emit(&mut buf, false).unwrap();
-        let actual = String::from_utf8(buf).unwrap();
         assert!(
-            actual == "[{\"id\": \"42\"}, {\"id\": \"21\"}]\n"
-                || actual == "[{\"id\": \"21\"}, {\"id\": \"42\"}]\n"
+            buf == "[{\"id\": \"42\"}, {\"id\": \"21\"}]\n"
+                || buf == "[{\"id\": \"21\"}, {\"id\": \"42\"}]\n"
         );
     }
 
@@ -477,12 +480,11 @@ mod tests {
         let s: AtomicStringMultiset<8> = AtomicStringMultiset::new();
         s.insert(bs("hello")).unwrap();
         s.insert(bs("world")).unwrap();
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         s.consume_and_emit(&mut buf, false).unwrap();
-        let actual = String::from_utf8(buf).unwrap();
         assert!(
-            actual == "[\"hello\", \"world\"]\n" || actual == "[\"world\", \"hello\"]\n",
-            "actual was {actual}"
+            buf == "[\"hello\", \"world\"]\n" || buf == "[\"world\", \"hello\"]\n",
+            "actual was {buf}"
         );
     }
 

@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::atomic_set::{AtomicSetError, AtomicSpanSet};
+use super::crash_writer::CrashWriter;
 use core::num::NonZeroU128;
-use std::io::Write;
 
 static ACTIVE_SPANS: AtomicSpanSet<2048> = AtomicSpanSet::new();
 static ACTIVE_TRACES: AtomicSpanSet<2048> = AtomicSpanSet::new();
@@ -13,7 +13,7 @@ pub fn clear_spans() -> Result<(), AtomicSetError> {
 }
 
 #[allow(dead_code)]
-pub fn emit_spans(w: &mut impl Write) -> Result<(), AtomicSetError> {
+pub fn emit_spans(w: &mut impl CrashWriter) -> Result<(), AtomicSetError> {
     use crate::shared::constants::*;
     writeln!(w, "{DD_CRASHTRACK_BEGIN_SPAN_IDS}")?;
     ACTIVE_SPANS.consume_and_emit(w, true)?;
@@ -36,7 +36,7 @@ pub fn clear_traces() -> Result<(), AtomicSetError> {
 }
 
 #[allow(dead_code)]
-pub fn emit_traces(w: &mut impl Write) -> Result<(), AtomicSetError> {
+pub fn emit_traces(w: &mut impl CrashWriter) -> Result<(), AtomicSetError> {
     use crate::shared::constants::*;
     writeln!(w, "{DD_CRASHTRACK_BEGIN_TRACE_IDS}")?;
     ACTIVE_TRACES.consume_and_emit(w, true)?;

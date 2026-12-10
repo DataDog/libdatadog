@@ -1,11 +1,9 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use super::crash_writer::CrashWriter;
 use core::sync::atomic::{AtomicI64, Ordering};
 use thiserror::Error;
-
-#[cfg(unix)]
-use std::io::Write;
 
 /// This enum represents operations a the tracked library might be engaged in.
 /// Currently only implemented for profiling.
@@ -95,7 +93,7 @@ pub fn end_op(op: OpTypes) -> Result<(), CounterError> {
 ///     This function is careful to only write to the handle, without doing any
 ///     unnecessary mutexes or memory allocation.
 #[cfg(unix)]
-pub fn emit_counters(w: &mut impl Write) -> Result<(), CounterError> {
+pub fn emit_counters(w: &mut impl CrashWriter) -> Result<(), CounterError> {
     use crate::shared::constants::*;
 
     writeln!(w, "{DD_CRASHTRACK_BEGIN_COUNTERS}")?;
@@ -133,6 +131,6 @@ pub enum CounterError {
     CounterOverflow(OpTypes),
     #[error("Attempted to end operation {0:?} but it was never started or already ended")]
     OperationNotStarted(OpTypes),
-    #[error("Failed to write to output: {0}")]
-    WriteError(#[from] std::io::Error),
+    #[error("Write formatting error")]
+    FmtError(#[from] core::fmt::Error),
 }

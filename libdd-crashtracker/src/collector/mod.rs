@@ -9,6 +9,7 @@ mod atomic_set;
 mod collector_manager;
 mod counters;
 mod crash_handler;
+pub(crate) mod crash_writer;
 mod emitters;
 pub(crate) mod fmt_serializer;
 mod process_handle;
@@ -17,10 +18,7 @@ mod saguard;
 mod signal_handler_manager;
 mod spans;
 
-pub use additional_tags::{
-    clear_additional_tags, consume_and_emit_additional_tags, insert_additional_tag,
-    remove_additional_tag,
-};
+pub use additional_tags::{clear_additional_tags, insert_additional_tag, remove_additional_tag};
 pub use api::*;
 pub use counters::{OpTypes, begin_op, end_op, reset_counters};
 pub use crash_handler::{

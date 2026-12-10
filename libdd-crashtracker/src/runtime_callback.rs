@@ -303,27 +303,31 @@ pub(crate) fn get_signal_filter_callback() -> Option<SignalFilterCallback> {
 /// - The registered callback function is signal-safe
 /// - The writer parameter remains valid for the duration of the call
 #[cfg(all(unix, feature = "collector"))]
-pub(crate) unsafe fn invoke_runtime_callback_with_writer<W: std::io::Write>(
+pub(crate) unsafe fn invoke_runtime_callback_with_writer<
+    W: crate::collector::crash_writer::CrashWriter,
+>(
     writer: &mut W,
-) -> Result<(), std::io::Error> {
+) -> Result<(), core::fmt::Error> {
+    use crate::collector::crash_writer::CrashWriter;
+
     unsafe {
-        static mut CURRENT_WRITER: Option<&'static mut dyn std::io::Write> = None;
+        static mut CURRENT_WRITER: Option<&'static mut dyn CrashWriter> = None;
 
         let callback_ptr = RUNTIME_CALLBACK.load(Ordering::SeqCst);
         if callback_ptr.is_null() {
-            return Err(std::io::Error::other("No runtime callback registered"));
+            return Err(core::fmt::Error);
         }
         let callback_data = &*callback_ptr;
 
         CURRENT_WRITER = Some(core::mem::transmute::<
-            &mut dyn std::io::Write,
-            &'static mut dyn std::io::Write,
+            &mut dyn CrashWriter,
+            &'static mut dyn CrashWriter,
         >(writer));
 
         unsafe extern "C" fn emit_frame_collector(frame: &RuntimeStackFrame) {
             unsafe {
                 if let Some(ref mut writer) = CURRENT_WRITER {
-                    let _ = emit_frame_as_json(writer, frame);
+                    let _ = emit_frame_as_json(*writer, frame);
                     let _ = writer.flush();
                 }
             }
@@ -339,8 +343,8 @@ pub(crate) unsafe fn invoke_runtime_callback_with_writer<W: std::io::Write>(
                     // SAFETY: the runtime guarantees a valid, null-terminated C string.
                     let cstr = core::ffi::CStr::from_ptr(stacktrace_string);
                     let bytes = cstr.to_bytes();
-                    let _ = writer.write_all(bytes);
-                    let _ = writeln!(writer);
+                    let _ = writer.write_bytes(bytes);
+                    let _ = writeln!(*writer);
                     let _ = writer.flush();
                 }
             }
@@ -365,9 +369,9 @@ pub(crate) unsafe fn invoke_runtime_callback_with_writer<W: std::io::Write>(
 /// null or point to valid, null-terminated C strings.
 #[cfg(all(unix, feature = "collector"))]
 unsafe fn emit_frame_as_json(
-    writer: &mut dyn std::io::Write,
+    writer: &mut dyn crate::collector::crash_writer::CrashWriter,
     frame: &RuntimeStackFrame,
-) -> std::io::Result<()> {
+) -> core::fmt::Result {
     // `function`, `type_name`, `file` fields can have invalid utf8 characters
     // Converting them to str might error, and we can't use from_utf8_lossy because
     // it's not signal safe. So we just write the raw bytes and convert on the
@@ -491,50 +495,39 @@ mod tests {
         let result = register_runtime_frame_callback(test_emit_frame_callback);
         assert!(result.is_ok(), "Failed to register callback: {:?}", result);
 
-        let mut buffer = Vec::new();
+        let mut buffer = String::new();
         let invocation_result = unsafe { invoke_runtime_callback_with_writer(&mut buffer) };
         assert!(
             invocation_result.is_ok(),
             "Failed to invoke callback with writer"
         );
 
-        let json_output = String::from_utf8(buffer).expect("Invalid UTF-8 in output");
-
         // Should contain the frame data as JSON with string fields as UTF-8 byte arrays
-        assert!(
-            json_output.contains("\"function\""),
-            "Missing function field"
-        );
+        assert!(buffer.contains("\"function\""), "Missing function field");
 
         let function_bytes = format!("{:?}", "test_function".as_bytes());
         assert!(
-            json_output.contains(&function_bytes),
+            buffer.contains(&function_bytes),
             "Missing function name as byte array"
         );
 
-        assert!(
-            json_output.contains("\"type_name\""),
-            "Missing type_name field"
-        );
+        assert!(buffer.contains("\"type_name\""), "Missing type_name field");
 
         let type_name_bytes = format!("{:?}", "TestModule.TestClass".as_bytes());
         assert!(
-            json_output.contains(&type_name_bytes),
+            buffer.contains(&type_name_bytes),
             "Missing type_name as byte array"
         );
 
-        assert!(json_output.contains("\"file\""), "Missing file field");
+        assert!(buffer.contains("\"file\""), "Missing file field");
 
         let file_bytes = format!("{:?}", "test.rb".as_bytes());
         assert!(
-            json_output.contains(&file_bytes),
+            buffer.contains(&file_bytes),
             "Missing file name as byte array"
         );
-        assert!(json_output.contains("\"line\": 42"), "Missing line number");
-        assert!(
-            json_output.contains("\"column\": 10"),
-            "Missing column number"
-        );
+        assert!(buffer.contains("\"line\": 42"), "Missing line number");
+        assert!(buffer.contains("\"column\": 10"), "Missing column number");
     }
 
     #[test]
@@ -548,17 +541,16 @@ mod tests {
             register_runtime_stacktrace_string_callback(test_emit_stacktrace_string_callback);
         assert!(result.is_ok(), "Failed to register callback: {:?}", result);
 
-        let mut buffer = Vec::new();
+        let mut buffer = String::new();
         let invocation_result = unsafe { invoke_runtime_callback_with_writer(&mut buffer) };
         assert!(
             invocation_result.is_ok(),
             "Failed to invoke callback with writer"
         );
 
-        let json_output = String::from_utf8(buffer).expect("Invalid UTF-8 in output");
         // Should contain the stacktrace string
         assert!(
-            json_output.contains("test_stacktrace_string"),
+            buffer.contains("test_stacktrace_string"),
             "Missing stacktrace string"
         );
     }
@@ -569,19 +561,14 @@ mod tests {
         let _guard = TEST_MUTEX.lock().unwrap();
         ensure_callback_cleared();
 
-        // Test that invoking callback returns 0 frames
-        let mut buffer = Vec::new();
+        // Test that invoking callback returns error when no callback registered
+        let mut buffer = String::new();
         let invocation_result = unsafe { invoke_runtime_callback_with_writer(&mut buffer) };
 
-        #[allow(clippy::std_instead_of_core)]
-        // Clippy tries to make us import from core::io which is nightly only
-        {
-            assert_eq!(
-                invocation_result.unwrap_err().kind(),
-                std::io::ErrorKind::Other,
-                "Expected Other error when no callback registered"
-            );
-        }
+        assert!(
+            invocation_result.is_err(),
+            "Expected error when no callback registered"
+        );
 
         assert!(
             buffer.is_empty(),
@@ -600,49 +587,38 @@ mod tests {
         assert!(result.is_ok(), "Failed to register callback: {:?}", result);
 
         // Test writing directly to a buffer
-        let mut buffer = Vec::new();
+        let mut buffer = String::new();
         let invocation_result = unsafe { invoke_runtime_callback_with_writer(&mut buffer) };
         assert!(
             invocation_result.is_ok(),
             "Failed to invoke callback with writer"
         );
 
-        // Convert buffer to string and check JSON format with string fields as UTF-8 byte arrays
-        let json_output = String::from_utf8(buffer).expect("Invalid UTF-8 in output");
-
-        assert!(
-            json_output.contains("\"function\""),
-            "Missing function field"
-        );
+        // Check JSON format with string fields as UTF-8 byte arrays
+        assert!(buffer.contains("\"function\""), "Missing function field");
 
         let function_bytes = format!("{:?}", "test_function".as_bytes());
         assert!(
-            json_output.contains(&function_bytes),
+            buffer.contains(&function_bytes),
             "Missing function name as byte array"
         );
 
-        assert!(
-            json_output.contains("\"type_name\""),
-            "Missing type_name field"
-        );
+        assert!(buffer.contains("\"type_name\""), "Missing type_name field");
 
         let type_name_bytes = format!("{:?}", "TestModule.TestClass".as_bytes());
         assert!(
-            json_output.contains(&type_name_bytes),
+            buffer.contains(&type_name_bytes),
             "Missing type name as byte array"
         );
 
-        assert!(json_output.contains("\"file\""), "Missing file field");
+        assert!(buffer.contains("\"file\""), "Missing file field");
 
         let file_bytes = format!("{:?}", "test.rb".as_bytes());
         assert!(
-            json_output.contains(&file_bytes),
+            buffer.contains(&file_bytes),
             "Missing file name as byte array"
         );
-        assert!(json_output.contains("\"line\": 42"), "Missing line number");
-        assert!(
-            json_output.contains("\"column\": 10"),
-            "Missing column number"
-        );
+        assert!(buffer.contains("\"line\": 42"), "Missing line number");
+        assert!(buffer.contains("\"column\": 10"), "Missing column number");
     }
 }

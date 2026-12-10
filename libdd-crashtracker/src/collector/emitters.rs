@@ -1,6 +1,7 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use super::crash_writer::CrashWriter;
 use crate::collector::additional_tags::consume_and_emit_additional_tags;
 use crate::collector::counters::emit_counters;
 use crate::collector::spans::{emit_spans, emit_traces};
@@ -16,17 +17,13 @@ use crate::{
     translate_si_code,
 };
 use libc::{siginfo_t, ucontext_t};
-use std::{
-    fs::File,
-    io::{Read, Write},
-    time::Instant,
-};
+use std::time::Instant;
 use thiserror::Error;
 
 #[derive(Debug, Error)]
 pub enum EmitterError {
-    #[error("Failed to write to output: {0}")]
-    WriteError(#[from] std::io::Error),
+    #[error("Write formatting error")]
+    FmtError(#[from] core::fmt::Error),
     #[error("Failed to open file: {0}")]
     FileOpenError(std::io::Error),
     #[error("Null pointer provided for ucontext")]
@@ -38,7 +35,7 @@ pub enum EmitterError {
     #[error("Atomic set error: {0}")]
     AtomicSetError(#[from] crate::collector::atomic_set::AtomicSetError),
     #[error("Serialization error: {0}")]
-    SerializationError(#[from] serde_json::Error),
+    SerializationError(#[from] super::fmt_serializer::FmtSerError),
     #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
     #[error(transparent)]
     Ptrace(#[from] crate::ptrace_collector::PtraceError),
@@ -70,7 +67,7 @@ impl CrashKindData {
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_crashreport(
-    pipe: &mut (impl Write + Send),
+    pipe: &mut (impl CrashWriter + Send),
     config: &CrashtrackerConfiguration,
     config_str: &str,
     metadata_string: &str,
@@ -188,7 +185,7 @@ pub(crate) fn emit_crashreport(
 ///     This function is not atomic. A crash during its execution may lead to
 ///     unexpected crash-handling behaviour.
 unsafe fn emit_backtrace_by_frames(
-    w: &mut impl Write,
+    w: &mut impl CrashWriter,
     resolve_frames: StacktraceCollection,
     ucontext: *const ucontext_t,
 ) -> Result<(), EmitterError> {
@@ -248,7 +245,7 @@ unsafe fn emit_backtrace_by_frames(
 ///   - `function`                               — for `EnabledWithInprocessSymbols`
 #[cfg(target_os = "linux")]
 unsafe fn emit_backtrace_via_libunwind(
-    w: &mut impl Write,
+    w: &mut impl CrashWriter,
     resolve_frames: StacktraceCollection,
     ucontext: *const ucontext_t,
 ) -> Result<(), EmitterError> {
@@ -355,7 +352,7 @@ unsafe fn emit_backtrace_via_libunwind(
 /// reads dyld's internal data structures (no allocation, no Mach IPC).
 #[cfg(target_os = "macos")]
 unsafe fn emit_macos_backtrace_from_ucontext(
-    w: &mut impl Write,
+    w: &mut impl CrashWriter,
     ucontext: *const ucontext_t,
 ) -> Result<(), EmitterError> {
     if ucontext.is_null() {
@@ -420,7 +417,7 @@ unsafe fn emit_macos_backtrace_from_ucontext(
 
 /// Emit a single stack frame, enriched with `dladdr` symbol information.
 #[cfg(target_os = "macos")]
-unsafe fn emit_frame_with_dladdr(w: &mut impl Write, ip: usize) -> Result<(), EmitterError> {
+unsafe fn emit_frame_with_dladdr(w: &mut impl CrashWriter, ip: usize) -> Result<(), EmitterError> {
     // SAFETY: Dl_info is a repr(C) struct of pointers and integers;
     // all-zeros (null pointers, zero integers) is a valid representation.
     let mut info: libc::Dl_info = unsafe { core::mem::zeroed() };
@@ -455,9 +452,12 @@ unsafe fn emit_frame_with_dladdr(w: &mut impl Write, ip: usize) -> Result<(), Em
 }
 
 /// Write a complete stack from the collector child, outside the crashing process's handler.
-fn emit_whole_stacktrace(w: &mut impl Write, stacktrace: &StackTrace) -> Result<(), EmitterError> {
+fn emit_whole_stacktrace(
+    w: &mut impl CrashWriter,
+    stacktrace: &StackTrace,
+) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_WHOLE_STACKTRACE}")?;
-    serde_json::to_writer(&mut *w, stacktrace)?;
+    super::crash_writer::write_json(w, stacktrace)?;
     writeln!(w)?;
     writeln!(w, "{DD_CRASHTRACK_END_WHOLE_STACKTRACE}")?;
     w.flush()?;
@@ -469,7 +469,7 @@ fn emit_whole_stacktrace(w: &mut impl Write, stacktrace: &StackTrace) -> Result<
 /// This runs only in the collector child. A scoped thread provides an ordinary stack:
 /// DWARF parsing can overflow the alternate signal stack inherited from the parent.
 #[cfg(target_os = "linux")]
-fn emit_threads<W: Write + Send>(
+fn emit_threads<W: CrashWriter + Send>(
     w: &mut W,
     config: &CrashtrackerConfiguration,
     ppid: i32,
@@ -595,16 +595,16 @@ fn emit_threads<W: Write + Send>(
 
 /// Complete sections allow primary-stack updates between threads.
 #[cfg(target_os = "linux")]
-fn emit_thread(w: &mut impl Write, thread: &ThreadData) -> Result<(), EmitterError> {
+fn emit_thread(w: &mut impl CrashWriter, thread: &ThreadData) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_THREADS}")?;
-    serde_json::to_writer(&mut *w, thread)?;
+    super::crash_writer::write_json(w, thread)?;
     writeln!(w)?;
     writeln!(w, "{DD_CRASHTRACK_END_THREADS}")?;
     w.flush()?;
     Ok(())
 }
 
-fn emit_config(w: &mut impl Write, config_str: &str) -> Result<(), EmitterError> {
+fn emit_config(w: &mut impl CrashWriter, config_str: &str) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_CONFIG}")?;
     writeln!(w, "{config_str}")?;
     writeln!(w, "{DD_CRASHTRACK_END_CONFIG}")?;
@@ -612,16 +612,16 @@ fn emit_config(w: &mut impl Write, config_str: &str) -> Result<(), EmitterError>
     Ok(())
 }
 
-fn emit_kind<W: std::io::Write>(w: &mut W, kind: &ErrorKind) -> Result<(), EmitterError> {
+fn emit_kind(w: &mut impl CrashWriter, kind: &ErrorKind) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_KIND}")?;
-    let _ = serde_json::to_writer(&mut *w, kind);
+    let _ = super::crash_writer::write_json(w, kind);
     writeln!(w)?;
     writeln!(w, "{DD_CRASHTRACK_END_KIND}")?;
     w.flush()?;
     Ok(())
 }
 
-fn emit_metadata(w: &mut impl Write, metadata_str: &str) -> Result<(), EmitterError> {
+fn emit_metadata(w: &mut impl CrashWriter, metadata_str: &str) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_METADATA}")?;
     writeln!(w, "{metadata_str}")?;
     writeln!(w, "{DD_CRASHTRACK_END_METADATA}")?;
@@ -646,34 +646,42 @@ fn emit_metadata(w: &mut impl Write, metadata_str: &str) -> Result<(), EmitterEr
 /// 2. Prefixes with a space if the content starts with `DD_CRASHTRACK_` to prevent the receiver
 ///    from matching it as a sentinel
 /// 3. Terminates with a newline
-fn write_sanitized_message_line(w: &mut impl Write, message: &str) -> Result<(), EmitterError> {
+fn write_sanitized_message_line(
+    w: &mut impl CrashWriter,
+    message: &str,
+) -> Result<(), EmitterError> {
     if message.starts_with("DD_CRASHTRACK_") {
-        w.write_all(b" ")?;
+        w.write_str(" ")?;
     }
     let bytes = message.as_bytes();
     let mut start = 0;
     for (i, &byte) in bytes.iter().enumerate() {
-        let escape: Option<&[u8]> = match byte {
-            b'\n' => Some(b"\\n"),
-            b'\r' => Some(b"\\r"),
+        let escape: Option<&str> = match byte {
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
             _ => None,
         };
         if let Some(replacement) = escape {
             if start < i {
-                w.write_all(&bytes[start..i])?;
+                // SAFETY: `message` is a &str (valid UTF-8) and we're slicing
+                // at ASCII byte boundaries (only \n and \r trigger a split), so
+                // the sub-slice is valid UTF-8.
+                let chunk = unsafe { core::str::from_utf8_unchecked(&bytes[start..i]) };
+                w.write_str(chunk)?;
             }
-            w.write_all(replacement)?;
+            w.write_str(replacement)?;
             start = i + 1;
         }
     }
     if start < bytes.len() {
-        w.write_all(&bytes[start..])?;
+        let chunk = unsafe { core::str::from_utf8_unchecked(&bytes[start..]) };
+        w.write_str(chunk)?;
     }
-    w.write_all(b"\n")?;
+    w.write_str("\n")?;
     Ok(())
 }
 
-fn emit_message(w: &mut impl Write, message: Option<&str>) -> Result<(), EmitterError> {
+fn emit_message(w: &mut impl CrashWriter, message: Option<&str>) -> Result<(), EmitterError> {
     if let Some(msg) = message
         && !msg.trim().is_empty()
     {
@@ -685,7 +693,7 @@ fn emit_message(w: &mut impl Write, message: Option<&str>) -> Result<(), Emitter
     Ok(())
 }
 
-fn emit_procinfo(w: &mut impl Write, pid: i32, tid: libc::pid_t) -> Result<(), EmitterError> {
+fn emit_procinfo(w: &mut impl CrashWriter, pid: i32, tid: libc::pid_t) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_PROCINFO}")?;
     writeln!(w, "{{\"pid\": {pid}, \"tid\": {tid} }}")?;
     writeln!(w, "{DD_CRASHTRACK_END_PROCINFO}")?;
@@ -696,7 +704,7 @@ fn emit_procinfo(w: &mut impl Write, pid: i32, tid: libc::pid_t) -> Result<(), E
 #[cfg(target_os = "linux")]
 /// Assumes that the memory layout of the current process (child) is identical to
 /// the layout of the target process (parent), which should always be true.
-fn emit_proc_self_maps(w: &mut impl Write) -> Result<(), EmitterError> {
+fn emit_proc_self_maps(w: &mut impl CrashWriter) -> Result<(), EmitterError> {
     emit_text_file(w, "/proc/self/maps")?;
     Ok(())
 }
@@ -706,7 +714,7 @@ type SavedRegisters = [(&'static str, u64); if cfg!(target_arch = "x86_64") { 17
 
 #[cfg(target_os = "linux")]
 fn emit_ucontext(
-    w: &mut impl Write,
+    w: &mut impl CrashWriter,
     ucontext: *const ucontext_t,
 ) -> Result<SavedRegisters, EmitterError> {
     if ucontext.is_null() {
@@ -797,7 +805,7 @@ fn emit_ucontext(
 ///     This function attempts to be signal safe by only invoking user-registered
 ///     callbacks and writing to the provided stream. The runtime callback itself
 ///     must be signal safe.
-fn emit_runtime_stack(w: &mut impl Write) -> Result<(), EmitterError> {
+fn emit_runtime_stack(w: &mut impl CrashWriter) -> Result<(), EmitterError> {
     // SAFETY: Reads from a global atomic pointer set during crashtracker
     // initialization. The crash handler's non-reentrant execution model
     // guarantees no concurrent modification.
@@ -814,7 +822,7 @@ fn emit_runtime_stack(w: &mut impl Write) -> Result<(), EmitterError> {
     }
 }
 
-fn emit_runtime_stack_by_frames(w: &mut impl Write) -> Result<(), EmitterError> {
+fn emit_runtime_stack_by_frames(w: &mut impl CrashWriter) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_RUNTIME_STACK_FRAME}")?;
     // SAFETY: The runtime callback was registered during initialization and
     // must be signal-safe per its API contract. The crash handler's
@@ -825,7 +833,7 @@ fn emit_runtime_stack_by_frames(w: &mut impl Write) -> Result<(), EmitterError> 
     Ok(())
 }
 
-fn emit_runtime_stack_by_stacktrace_string(w: &mut impl Write) -> Result<(), EmitterError> {
+fn emit_runtime_stack_by_stacktrace_string(w: &mut impl CrashWriter) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_RUNTIME_STACK_STRING}")?;
     // SAFETY: Same contract as emit_runtime_stack_by_frames — the callback
     // was registered at init time and the crash handler runs non-reentrantly.
@@ -836,7 +844,10 @@ fn emit_runtime_stack_by_stacktrace_string(w: &mut impl Write) -> Result<(), Emi
 }
 
 #[cfg(target_os = "macos")]
-fn emit_ucontext(w: &mut impl Write, ucontext: *const ucontext_t) -> Result<(), EmitterError> {
+fn emit_ucontext(
+    w: &mut impl CrashWriter,
+    ucontext: *const ucontext_t,
+) -> Result<(), EmitterError> {
     if ucontext.is_null() {
         return Err(EmitterError::NullUcontext);
     }
@@ -905,7 +916,7 @@ fn emit_ucontext(w: &mut impl Write, ucontext: *const ucontext_t) -> Result<(), 
     Ok(())
 }
 
-fn emit_siginfo(w: &mut impl Write, sig_info: *const siginfo_t) -> Result<(), EmitterError> {
+fn emit_siginfo(w: &mut impl CrashWriter, sig_info: *const siginfo_t) -> Result<(), EmitterError> {
     if sig_info.is_null() {
         return Err(EmitterError::NullSiginfo);
     }
@@ -972,10 +983,10 @@ fn emit_siginfo(w: &mut impl Write, sig_info: *const siginfo_t) -> Result<(), Em
 ///     This function is careful to only write to the handle, without doing any
 ///     unnecessary mutexes or memory allocation.
 #[allow(dead_code)]
-fn emit_text_file(w: &mut impl Write, path: &str) -> Result<(), EmitterError> {
+fn emit_text_file(w: &mut impl CrashWriter, path: &str) -> Result<(), EmitterError> {
     // open is signal safe
     // https://man7.org/linux/man-pages/man7/signal-safety.7.html
-    let mut file = File::open(path).map_err(EmitterError::FileOpenError)?;
+    let mut file = std::fs::File::open(path).map_err(EmitterError::FileOpenError)?;
 
     // Reading the file into a fixed buffer is signal safe.
     // Doing anything more complicated may involve allocation which is not.
@@ -986,8 +997,9 @@ fn emit_text_file(w: &mut impl Write, path: &str) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_FILE} {path}")?;
 
     loop {
-        let read_count = file.read(&mut buffer)?;
-        w.write_all(&buffer[..read_count])?;
+        let read_count =
+            std::io::Read::read(&mut file, &mut buffer).map_err(EmitterError::FileOpenError)?;
+        w.write_bytes(&buffer[..read_count])?;
         if read_count == 0 {
             break;
         }
@@ -1006,13 +1018,13 @@ fn emit_text_file(w: &mut impl Write, path: &str) -> Result<(), EmitterError> {
 /// `dl_iterate_phdr` after fork, which would deadlock if another thread held
 /// the loader lock at crash time.
 #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
-fn emit_otel_tls_resolution(w: &mut impl Write) -> Result<(), EmitterError> {
+fn emit_otel_tls_resolution(w: &mut impl CrashWriter) -> Result<(), EmitterError> {
     let Some(resolution) = crate::otel_tls_reader::cached_otel_tls_resolution() else {
         return Ok(());
     };
 
     writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_TLS_RESOLUTION}")?;
-    serde_json::to_writer(&mut *w, resolution)?;
+    super::crash_writer::write_json(w, resolution)?;
     writeln!(w)?;
     writeln!(w, "{DD_CRASHTRACK_END_OTEL_TLS_RESOLUTION}")?;
     w.flush()?;
@@ -1035,7 +1047,7 @@ fn emit_otel_tls_resolution(w: &mut impl Write) -> Result<(), EmitterError> {
 ///   results.
 #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
 fn emit_otel_thread_contexts(
-    w: &mut impl Write,
+    w: &mut impl CrashWriter,
     ppid: i32,
     crashing_tid: libc::pid_t,
     max_threads: usize,
@@ -1224,7 +1236,6 @@ mod tests {
     use crate::StackFrame;
 
     use super::*;
-    use alloc::str;
 
     #[cfg_attr(miri, ignore = "safe serde stacktrace serialization; no unsafe")]
     #[test]
@@ -1246,22 +1257,21 @@ mod tests {
 
         stacktrace.set_complete().unwrap();
 
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         emit_whole_stacktrace(&mut buf, &stacktrace).expect("to work ;-)");
-        let out = str::from_utf8(&buf).expect("to be valid UTF8");
 
-        assert!(out.contains("\"ip\":\"0x4d2\""));
-        assert!(out.contains("\"function\":\"test_function1\""));
-        assert!(out.contains("\"file\":\"test_file1\""));
-        assert!(out.contains("\"ip\":\"0x162e\""));
-        assert!(out.contains("\"function\":\"test_function2\""));
-        assert!(out.contains("\"file\":\"test_file2\""));
+        assert!(buf.contains("\"ip\":\"0x4d2\""));
+        assert!(buf.contains("\"function\":\"test_function1\""));
+        assert!(buf.contains("\"file\":\"test_file1\""));
+        assert!(buf.contains("\"ip\":\"0x162e\""));
+        assert!(buf.contains("\"function\":\"test_function2\""));
+        assert!(buf.contains("\"file\":\"test_file2\""));
     }
 
     #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_none() {
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         emit_message(&mut buf, None).expect("to work ;-)");
         assert!(buf.is_empty());
     }
@@ -1270,18 +1280,17 @@ mod tests {
     #[test]
     fn test_emit_message() {
         let message = "test message";
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         emit_message(&mut buf, Some(message)).expect("to work ;-)");
-        let out = str::from_utf8(&buf).expect("to be valid UTF8");
-        assert!(out.contains("BEGIN_MESSAGE"));
-        assert!(out.contains("END_MESSAGE"));
-        assert!(out.contains(message));
+        assert!(buf.contains("BEGIN_MESSAGE"));
+        assert!(buf.contains("END_MESSAGE"));
+        assert!(buf.contains(message));
     }
 
     #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_empty_string() {
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         emit_message(&mut buf, Some("")).expect("to work");
 
@@ -1293,7 +1302,7 @@ mod tests {
     #[test]
     fn test_emit_message_whitespace_only() {
         // Whitespace-only messages should not be emitted
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         emit_message(&mut buf, Some("   \n\t  ")).expect("to work");
 
@@ -1306,32 +1315,30 @@ mod tests {
     fn test_emit_message_with_leading_trailing_whitespace() {
         // Messages with content and whitespace should be emitted (with the whitespace)
         let message_with_whitespace = "  error message  ";
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         emit_message(&mut buf, Some(message_with_whitespace)).expect("to work");
-        let out = str::from_utf8(&buf).expect("to be valid UTF8");
 
         // Should emit markers and preserve whitespace in content
-        assert!(out.contains("BEGIN_MESSAGE"));
-        assert!(out.contains("END_MESSAGE"));
-        assert!(out.contains(message_with_whitespace));
+        assert!(buf.contains("BEGIN_MESSAGE"));
+        assert!(buf.contains("END_MESSAGE"));
+        assert!(buf.contains(message_with_whitespace));
     }
 
     #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_with_newlines() {
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         emit_message(&mut buf, Some("line1\nline2\nline3")).expect("to work");
-        let out = str::from_utf8(&buf).expect("to be valid UTF8");
 
-        assert!(out.contains("line1"));
-        assert!(out.contains("line2"));
-        assert!(out.contains("line3"));
+        assert!(buf.contains("line1"));
+        assert!(buf.contains("line2"));
+        assert!(buf.contains("line3"));
 
         // Newlines must be escaped on the wire so the message stays on one
         // protocol line and cannot inject sentinel-delimited sections.
-        let lines: Vec<&str> = out.lines().collect();
+        let lines: Vec<&str> = buf.lines().collect();
         assert_eq!(lines.len(), 3, "BEGIN_MESSAGE, content, END_MESSAGE");
         assert!(lines[1].contains("line1\\nline2\\nline3"));
     }
@@ -1340,12 +1347,11 @@ mod tests {
     #[test]
     fn test_emit_message_unicode() {
         let unicode_message = "Hello 世界 🦀 Rust!";
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         emit_message(&mut buf, Some(unicode_message)).expect("to work");
-        let out = str::from_utf8(&buf).expect("to be valid UTF8");
 
-        assert!(out.contains(unicode_message));
+        assert!(buf.contains(unicode_message));
     }
 
     #[test]
@@ -1354,15 +1360,14 @@ mod tests {
     fn test_emit_procinfo() {
         let pid = unsafe { libc::getpid() };
         let tid = unsafe { libc::syscall(libc::SYS_gettid) as libc::pid_t };
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         emit_procinfo(&mut buf, pid, tid).expect("procinfo to emit");
-        let proc_info_block = str::from_utf8(&buf).expect("to be valid UTF8");
-        assert!(proc_info_block.contains(DD_CRASHTRACK_BEGIN_PROCINFO));
-        assert!(proc_info_block.contains(DD_CRASHTRACK_END_PROCINFO));
+        assert!(buf.contains(DD_CRASHTRACK_BEGIN_PROCINFO));
+        assert!(buf.contains(DD_CRASHTRACK_END_PROCINFO));
 
-        assert!(proc_info_block.contains(&format!("\"pid\": {pid}")));
-        assert!(proc_info_block.contains(&format!("\"tid\": {tid}")));
+        assert!(buf.contains(&format!("\"pid\": {pid}")));
+        assert!(buf.contains(&format!("\"tid\": {tid}")));
     }
 
     #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
@@ -1378,12 +1383,11 @@ mod tests {
             DD_CRASHTRACK_END_CONFIG,
             DD_CRASHTRACK_DONE,
         );
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         emit_message(&mut buf, Some(&malicious)).expect("to work");
-        let out = str::from_utf8(&buf).expect("to be valid UTF8");
 
-        let lines: Vec<&str> = out.lines().collect();
+        let lines: Vec<&str> = buf.lines().collect();
         // Must be exactly 3 wire lines: BEGIN, content, END
         assert_eq!(
             lines.len(),
@@ -1408,12 +1412,11 @@ mod tests {
     #[test]
     fn test_emit_message_content_starting_with_sentinel_prefix() {
         let sentinel_message = format!("{} extra data", DD_CRASHTRACK_END_MESSAGE);
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         emit_message(&mut buf, Some(&sentinel_message)).expect("to work");
-        let out = str::from_utf8(&buf).expect("to be valid UTF8");
 
-        let lines: Vec<&str> = out.lines().collect();
+        let lines: Vec<&str> = buf.lines().collect();
         assert_eq!(lines.len(), 3);
         // The content line shouldn't start with the sentinel
         assert!(
@@ -1426,40 +1429,38 @@ mod tests {
     #[cfg_attr(miri, ignore = "safe byte scanning; no unsafe in path")]
     #[test]
     fn test_write_sanitized_message_line_basic() {
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         write_sanitized_message_line(&mut buf, "hello").unwrap();
-        assert_eq!(buf, b"hello\n");
+        assert_eq!(buf, "hello\n");
 
         buf.clear();
         write_sanitized_message_line(&mut buf, "line1\nline2").unwrap();
-        assert_eq!(buf, b"line1\\nline2\n");
+        assert_eq!(buf, "line1\\nline2\n");
 
         buf.clear();
         write_sanitized_message_line(&mut buf, "a\r\nb").unwrap();
-        assert_eq!(buf, b"a\\r\\nb\n");
+        assert_eq!(buf, "a\\r\\nb\n");
     }
 
     #[cfg_attr(miri, ignore = "safe byte scanning; no unsafe in path")]
     #[test]
     fn test_write_sanitized_message_line_sentinel_prefix() {
         let input = format!("{} injected", DD_CRASHTRACK_END_MESSAGE);
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         write_sanitized_message_line(&mut buf, &input).unwrap();
-        let out = str::from_utf8(&buf).unwrap();
-        assert!(!out.starts_with(DD_CRASHTRACK_END_MESSAGE));
-        assert!(out.starts_with(' '));
+        assert!(!buf.starts_with(DD_CRASHTRACK_END_MESSAGE));
+        assert!(buf.starts_with(' '));
     }
 
     #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_very_long() {
         let long_message = "x".repeat(100000); // 100KB
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         emit_message(&mut buf, Some(&long_message)).expect("to work");
-        let out = str::from_utf8(&buf).expect("to be valid UTF8");
 
-        assert!(out.contains(&long_message[..100])); // At least first 100 chars
+        assert!(buf.contains(&long_message[..100])); // At least first 100 chars
     }
 
     // We only test edge cases specific to this wrapper function here.
@@ -1467,7 +1468,7 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn test_emit_backtrace_via_libunwind_null_ucontext() {
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         unsafe {
             emit_backtrace_via_libunwind(
                 &mut buf,
@@ -1487,7 +1488,7 @@ mod tests {
         // Test that when unw_init_local2 fails (e.g., with invalid context),
         // the function returns Ok(()) gracefully without writing anything
         let context: libc::ucontext_t = unsafe { core::mem::zeroed() };
-        let mut buf = Vec::new();
+        let mut buf = String::new();
 
         unsafe {
             emit_backtrace_via_libunwind(&mut buf, StacktraceCollection::WithoutSymbols, &context)
@@ -1504,7 +1505,7 @@ mod tests {
 
     #[test]
     fn test_emit_ucontext_null_pointer() {
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         let result = emit_ucontext(&mut buf, core::ptr::null());
 
         assert!(result.is_err());
@@ -1535,10 +1536,10 @@ mod tests {
             context.uc_mcontext.regs[0] = 0xABCDEF00;
         }
 
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         let registers = emit_ucontext(&mut buf, &context).expect("emit_ucontext should succeed");
 
-        let output = str::from_utf8(&buf).expect("output should be valid UTF-8");
+        let output = &buf;
 
         // Check that proper markers are present
         assert!(output.contains(crate::shared::constants::DD_CRASHTRACK_BEGIN_UCONTEXT));
@@ -1633,11 +1634,11 @@ mod tests {
             }
         }
 
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         emit_ucontext(&mut buf, &context as *const __darwin_ucontext)
             .expect("emit_ucontext should succeed");
 
-        let output = str::from_utf8(&buf).expect("output should be valid UTF-8");
+        let output = &buf;
 
         // Check that proper markers are present
         assert!(output.contains(crate::shared::constants::DD_CRASHTRACK_BEGIN_UCONTEXT));
@@ -1688,10 +1689,10 @@ mod tests {
         let mut context: libc::ucontext_t = unsafe { core::mem::zeroed() };
         context.uc_mcontext = core::ptr::null_mut(); // Explicitly set to null
 
-        let mut buf = Vec::new();
+        let mut buf = String::new();
         emit_ucontext(&mut buf, &context).expect("emit_ucontext should succeed with null mcontext");
 
-        let output = str::from_utf8(&buf).expect("output should be valid UTF-8");
+        let output = &buf;
 
         // Check that proper markers are present
         assert!(output.contains(crate::shared::constants::DD_CRASHTRACK_BEGIN_UCONTEXT));

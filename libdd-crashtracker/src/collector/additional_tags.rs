@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::atomic_set::{AtomicSetError, AtomicStringMultiset};
-use std::io::Write;
+use super::crash_writer::CrashWriter;
 
 static ADDITIONAL_TAGS: AtomicStringMultiset<2048> = AtomicStringMultiset::new();
 
@@ -10,7 +10,9 @@ pub fn clear_additional_tags() -> Result<(), AtomicSetError> {
     ADDITIONAL_TAGS.clear()
 }
 
-pub fn consume_and_emit_additional_tags(w: &mut impl Write) -> Result<(), AtomicSetError> {
+pub(crate) fn consume_and_emit_additional_tags(
+    w: &mut impl CrashWriter,
+) -> Result<(), AtomicSetError> {
     use crate::shared::constants::*;
     writeln!(w, "{DD_CRASHTRACK_BEGIN_ADDITIONAL_TAGS}")?;
     ADDITIONAL_TAGS.consume_and_emit(w, true)?;

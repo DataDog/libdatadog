@@ -24,7 +24,10 @@ harness = false
 path = "benches/main.rs"
 
 [features]
-default = ["collector", "receiver", "collector_windows", "otel-thread-ctx"]
+default = ["std", "collector", "receiver", "collector_windows", "otel-thread-ctx"]
+# Enables std library support. When disabled (no_std + alloc), only crash-time
+# code is available; init-time helpers that need std are gated behind this flag.
+std = []
 # Enables the in-process collection of crash-info
 collector = []
 # Enables the use of this library to receiver crash-info from a suitable collector

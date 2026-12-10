@@ -6,12 +6,12 @@ use super::receiver_manager::Receiver;
 use libdd_process_utils::timeout::TimeoutManager;
 use std::time::Instant;
 
+use super::crash_writer::FdWriter;
 use super::emitters::{CrashKindData, emit_crashreport};
 use crate::shared::configuration::CrashtrackerConfiguration;
 use libdd_process_utils::unix_utils::alt_fork;
 use nix::sys::signal::{self, SaFlags, SigAction, SigHandler, SigSet};
 use std::os::unix::io::RawFd;
-use std::os::unix::{io::FromRawFd, net::UnixStream};
 use thiserror::Error;
 
 pub(crate) struct Collector {
@@ -171,10 +171,10 @@ pub(crate) fn run_collector_child(
     let _ = ptrace_gate;
 
     // Emit crashreport
-    let mut unix_stream = unsafe { UnixStream::from_raw_fd(uds_fd) };
+    let mut writer = FdWriter::new(uds_fd);
 
     let report = emit_crashreport(
-        &mut unix_stream,
+        &mut writer,
         config,
         config_str,
         metadata_str,
@@ -187,7 +187,7 @@ pub(crate) fn run_collector_child(
     );
     if let Err(_e) = report {
         // Give the receiver EOF so it can exit cleanly, then exit with failure.
-        let _ = unix_stream.shutdown(std::net::Shutdown::Write);
+        writer.shutdown_write();
         unsafe { libc::_exit(libc::EXIT_FAILURE) };
     }
 
