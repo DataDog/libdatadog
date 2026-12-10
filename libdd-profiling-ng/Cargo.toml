@@ -26,5 +26,9 @@ alloc = []
 equivalent = { workspace = true }
 foldhash = { workspace = true }
 
+[target.'cfg(unix)'.dependencies]
+# Memory mapping and the process lock file.
+libc = { workspace = true }
+
 [lints]
 workspace = true
