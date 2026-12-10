@@ -67,6 +67,18 @@ pub unsafe fn soft_populate(
 }
 
 #[cfg(unix)]
+pub fn errno() -> libc::c_int {
+    // SAFETY: libc returns a valid pointer to this thread's errno.
+    unsafe {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let errno = *libc::__errno_location();
+        #[cfg(target_vendor = "apple")]
+        let errno = *libc::__error();
+        errno
+    }
+}
+
+#[cfg(unix)]
 mod imp {
     use super::Error;
     use core::ptr::{self, NonNull};
