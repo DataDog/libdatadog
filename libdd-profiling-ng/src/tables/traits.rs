@@ -9,6 +9,8 @@
 //! an FFI, picks one concrete type, `&dyn Intern<str>` or
 //! `Box<dyn Intern<str>>`, and the table behind it is chosen at runtime.
 
+#[cfg(unix)]
+use super::MapSharedTable;
 use super::{Error, Index, Record, ThreadTable};
 
 /// Read access to interned values of `R`.
@@ -58,6 +60,28 @@ pub trait Intern<R: Record + ?Sized>: Resolve<R> {
             *slot = self.intern(key)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(unix)]
+impl<R: Record + ?Sized> Resolve<R> for MapSharedTable<R> {
+    fn resolve(&self, index: Index<R>) -> Option<R::Key<'_>> {
+        Self::resolve(self, index)
+    }
+
+    fn len(&self) -> usize {
+        Self::len(self)
+    }
+}
+
+#[cfg(unix)]
+impl<R: Record + ?Sized> Intern<R> for MapSharedTable<R> {
+    fn intern(&self, key: R::Key<'_>) -> Result<Index<R>, Error> {
+        Self::intern(self, key)
+    }
+
+    fn intern_slice(&self, keys: &[R::Key<'_>], out: &mut [Index<R>]) -> Result<(), Error> {
+        Self::intern_slice(self, keys, out)
     }
 }
 

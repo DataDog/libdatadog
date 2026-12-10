@@ -149,3 +149,19 @@ fn records_survive_recovery() {
     );
     assert_eq!(table.resolve(third), Some(&[LocationIndex::new(9)][..]));
 }
+
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn the_fork_safe_table_stores_the_same_records() {
+    let dir =
+        rust_alloc::ffi::CString::new(std::env::temp_dir().into_os_string().as_encoded_bytes())
+            .unwrap();
+    let stacks = MapSharedStackTable::new(config(1 << 16), &dir).unwrap();
+    let stack = [LocationIndex::new(4), LocationIndex::new(5)];
+    let index = stacks.intern(&stack).unwrap();
+    assert_eq!(stacks.resolve(index), Some(&stack[..]));
+    let locations = MapSharedLocationTable::new(config(0), &dir).unwrap();
+    let key = location(1, 7, 1, 2);
+    let location = locations.intern(key).unwrap();
+    assert_eq!(locations.resolve(location), Some(key));
+}
