@@ -13,6 +13,8 @@ extern crate alloc as rust_alloc;
 extern crate std;
 
 pub mod collections;
+#[cfg(any(test, feature = "alloc"))]
+pub mod compress;
 pub mod error;
 pub mod link;
 #[cfg(any(test, feature = "alloc"))]

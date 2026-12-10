@@ -21,15 +21,23 @@ default = []
 # the profile, which stores samples in allocated memory. The intern tables and
 # the collections that live in caller-provided memory don't need it.
 alloc = []
+# zstd compression of request bodies.
+zstd = ["alloc", "dep:zstd-sys"]
 
 [dependencies]
 # HashMap's key-lookup trait, the same one hashbrown and indexmap use.
 equivalent = { workspace = true }
 foldhash = { workspace = true }
+# `experimental` exposes ZSTD_customMem, so zstd allocates through our hooks.
+zstd-sys = { workspace = true, features = ["experimental"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
 # Memory mapping and the process lock file.
 libc = { workspace = true }
+
+[dev-dependencies]
+# An independent decoder for the round-trip tests.
+zstd = { workspace = true }
 
 [lints]
 workspace = true
