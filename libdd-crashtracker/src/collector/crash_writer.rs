@@ -112,6 +112,67 @@ pub(crate) fn write_json<W: CrashWriter + ?Sized>(
 }
 
 // ---------------------------------------------------------------------------
+// Async-signal-safe stderr helpers
+// ---------------------------------------------------------------------------
+
+/// Write a static string to stderr using only async-signal-safe syscalls.
+///
+/// Unlike `eprintln!`, this does not take any locks and does not allocate.
+/// Best-effort: errors are silently ignored since there is nothing useful to
+/// do if stderr itself is broken.
+pub(crate) fn stderr_write_str(msg: &str) {
+    let buf = msg.as_bytes();
+    // SAFETY: write(2) is async-signal-safe. STDERR_FILENO (2) is always valid
+    // as a file descriptor number (the kernel may have closed it, but the
+    // write will simply fail with EBADF — no UB).
+    unsafe {
+        libc::write(libc::STDERR_FILENO, buf.as_ptr().cast(), buf.len());
+    }
+}
+
+/// Write a static message and a decimal integer to stderr.
+///
+/// Used for error messages that include a signal number, pid, or errno.
+/// Formats the integer into a small stack buffer to avoid allocation.
+pub(crate) fn stderr_write_num(prefix: &str, num: i32, suffix: &str) {
+    stderr_write_str(prefix);
+    // Format the number into a stack buffer (i32 is at most 11 chars with sign)
+    let mut buf = [0u8; 12];
+    let s = int_to_str(num, &mut buf);
+    stderr_write_str(s);
+    stderr_write_str(suffix);
+}
+
+/// Format an `i32` as a decimal string into a stack buffer. Returns the
+/// formatted slice. No allocation, async-signal-safe.
+fn int_to_str(val: i32, buf: &mut [u8; 12]) -> &str {
+    let negative = val < 0;
+    // Work with the absolute value as u32 to avoid overflow on i32::MIN
+    let mut uval = if negative {
+        (val as i64).unsigned_abs() as u32
+    } else {
+        val as u32
+    };
+    let mut pos = buf.len();
+    if uval == 0 {
+        pos -= 1;
+        buf[pos] = b'0';
+    } else {
+        while uval > 0 {
+            pos -= 1;
+            buf[pos] = b'0' + (uval % 10) as u8;
+            uval /= 10;
+        }
+    }
+    if negative {
+        pos -= 1;
+        buf[pos] = b'-';
+    }
+    // SAFETY: buf[pos..] contains only ASCII digits and optionally a '-' prefix.
+    unsafe { core::str::from_utf8_unchecked(&buf[pos..]) }
+}
+
+// ---------------------------------------------------------------------------
 // Test support
 // ---------------------------------------------------------------------------
 
@@ -132,9 +193,120 @@ impl CrashWriter for alloc::string::String {
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    // -----------------------------------------------------------------------
+    // int_to_str
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn int_to_str_zero() {
+        let mut buf = [0u8; 12];
+        assert_eq!(int_to_str(0, &mut buf), "0");
+    }
+
+    #[test]
+    fn int_to_str_positive_single_digit() {
+        let mut buf = [0u8; 12];
+        assert_eq!(int_to_str(7, &mut buf), "7");
+    }
+
+    #[test]
+    fn int_to_str_positive_multi_digit() {
+        let mut buf = [0u8; 12];
+        assert_eq!(int_to_str(42, &mut buf), "42");
+        assert_eq!(int_to_str(12345, &mut buf), "12345");
+        assert_eq!(int_to_str(1000000, &mut buf), "1000000");
+    }
+
+    #[test]
+    fn int_to_str_negative_single_digit() {
+        let mut buf = [0u8; 12];
+        assert_eq!(int_to_str(-1, &mut buf), "-1");
+    }
+
+    #[test]
+    fn int_to_str_negative_multi_digit() {
+        let mut buf = [0u8; 12];
+        assert_eq!(int_to_str(-42, &mut buf), "-42");
+        assert_eq!(int_to_str(-99999, &mut buf), "-99999");
+    }
+
+    #[test]
+    fn int_to_str_i32_max() {
+        let mut buf = [0u8; 12];
+        assert_eq!(int_to_str(i32::MAX, &mut buf), "2147483647");
+    }
+
+    #[test]
+    fn int_to_str_i32_min() {
+        // i32::MIN = -2147483648, which overflows if you negate as i32.
+        // The function handles this via the i64 path.
+        let mut buf = [0u8; 12];
+        assert_eq!(int_to_str(i32::MIN, &mut buf), "-2147483648");
+    }
+
+    #[test]
+    fn int_to_str_boundary_values() {
+        let mut buf = [0u8; 12];
+        assert_eq!(int_to_str(1, &mut buf), "1");
+        assert_eq!(int_to_str(-1, &mut buf), "-1");
+        assert_eq!(int_to_str(10, &mut buf), "10");
+        assert_eq!(int_to_str(-10, &mut buf), "-10");
+        assert_eq!(int_to_str(100, &mut buf), "100");
+    }
+
+    #[test]
+    fn int_to_str_common_signal_numbers() {
+        // Signal numbers that appear in crash handler messages
+        let mut buf = [0u8; 12];
+        assert_eq!(int_to_str(6, &mut buf), "6"); // SIGABRT
+        assert_eq!(int_to_str(7, &mut buf), "7"); // SIGBUS
+        assert_eq!(int_to_str(11, &mut buf), "11"); // SIGSEGV
+    }
+
+    #[test]
+    fn int_to_str_result_is_valid_utf8() {
+        let mut buf = [0u8; 12];
+        for val in [0, 1, -1, 42, -42, i32::MAX, i32::MIN, 999, -999] {
+            let s = int_to_str(val, &mut buf);
+            // Verify it's valid UTF-8 (the unsafe from_utf8_unchecked is correct)
+            assert!(core::str::from_utf8(s.as_bytes()).is_ok(), "value {val}");
+            // Verify it matches the standard library's formatting
+            let expected = alloc::format!("{val}");
+            assert_eq!(s, expected.as_str(), "mismatch for value {val}");
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // stderr_write_num (integration-level: verifies the composition works)
+    // -----------------------------------------------------------------------
+    // We can't easily capture stderr output in unit tests, but we can verify
+    // that the function doesn't panic or corrupt memory for various inputs.
+
+    #[test]
+    fn stderr_write_num_does_not_panic() {
+        // These should all complete without panicking. The output goes to
+        // stderr which is fine in a test context.
+        stderr_write_num("signal=", 11, "\n");
+        stderr_write_num("pid=", 0, "\n");
+        stderr_write_num("errno=", -1, "\n");
+        stderr_write_num("", i32::MAX, "");
+        stderr_write_num("", i32::MIN, "");
+    }
+
+    #[test]
+    fn stderr_write_str_does_not_panic() {
+        stderr_write_str("");
+        stderr_write_str("hello");
+        stderr_write_str("line with newline\n");
+    }
+}
+
+#[cfg(test)]
+mod fd_writer_tests {
     use super::*;
     use core::fmt::Write;
 

@@ -94,11 +94,19 @@ pub(crate) unsafe fn chain_signal_handler(
     ucontext: *mut c_void,
 ) {
     if !INIT_FINISHED.load(SeqCst) {
-        eprintln!("Crashed during signal handler setup, cannot chain {signum}, aborting");
+        super::crash_writer::stderr_write_num(
+            "Crashed during signal handler setup, cannot chain ",
+            signum,
+            ", aborting\n",
+        );
         terminate()
     }
     if signum < 0 || signum >= MAX_SIGNALS as i32 {
-        eprintln!("Unexpected value for {signum}, cannot chain, aborting");
+        super::crash_writer::stderr_write_num(
+            "Unexpected value for ",
+            signum,
+            ", cannot chain, aborting\n",
+        );
         terminate()
     }
     // SAFETY: All accesses to `HANDLERS` are guarded by `INIT_STARTED` and `INIT_FINISHED`.
@@ -129,7 +137,11 @@ pub(crate) unsafe fn chain_signal_handler(
             SigHandler::SigAction(f) => f(signum, sig_info, ucontext),
         }
     } else {
-        eprintln!("Missing chain handler for {signum}, cannot chain, aborting");
+        super::crash_writer::stderr_write_num(
+            "Missing chain handler for ",
+            signum,
+            ", cannot chain, aborting\n",
+        );
         terminate()
     }
 }

@@ -24,8 +24,8 @@ use thiserror::Error;
 pub enum EmitterError {
     #[error("Write formatting error")]
     FmtError(#[from] core::fmt::Error),
-    #[error("Failed to open file: {0}")]
-    FileOpenError(std::io::Error),
+    #[error("Failed to open file")]
+    FileOpenFailed,
     #[error("Null pointer provided for ucontext")]
     NullUcontext,
     #[error("Null pointer provided for siginfo")]
@@ -705,7 +705,7 @@ fn emit_procinfo(w: &mut impl CrashWriter, pid: i32, tid: libc::pid_t) -> Result
 /// Assumes that the memory layout of the current process (child) is identical to
 /// the layout of the target process (parent), which should always be true.
 fn emit_proc_self_maps(w: &mut impl CrashWriter) -> Result<(), EmitterError> {
-    emit_text_file(w, "/proc/self/maps")?;
+    emit_text_file(w, c"/proc/self/maps", "/proc/self/maps")?;
     Ok(())
 }
 
@@ -983,10 +983,17 @@ fn emit_siginfo(w: &mut impl CrashWriter, sig_info: *const siginfo_t) -> Result<
 ///     This function is careful to only write to the handle, without doing any
 ///     unnecessary mutexes or memory allocation.
 #[allow(dead_code)]
-fn emit_text_file(w: &mut impl CrashWriter, path: &str) -> Result<(), EmitterError> {
-    // open is signal safe
+fn emit_text_file(
+    w: &mut impl CrashWriter,
+    path: &core::ffi::CStr,
+    path_display: &str,
+) -> Result<(), EmitterError> {
+    // SAFETY: open(2) is async-signal-safe.
     // https://man7.org/linux/man-pages/man7/signal-safety.7.html
-    let mut file = std::fs::File::open(path).map_err(EmitterError::FileOpenError)?;
+    let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDONLY) };
+    if fd < 0 {
+        return Err(EmitterError::FileOpenFailed);
+    }
 
     // Reading the file into a fixed buffer is signal safe.
     // Doing anything more complicated may involve allocation which is not.
@@ -994,17 +1001,25 @@ fn emit_text_file(w: &mut impl CrashWriter, path: &str) -> Result<(), EmitterErr
     const BUFFER_LEN: usize = 512;
     let mut buffer = [0u8; BUFFER_LEN];
 
-    writeln!(w, "{DD_CRASHTRACK_BEGIN_FILE} {path}")?;
+    writeln!(w, "{DD_CRASHTRACK_BEGIN_FILE} {path_display}")?;
 
     loop {
+        // SAFETY: read(2) is async-signal-safe. `buffer` is valid for
+        // `BUFFER_LEN` bytes.
         let read_count =
-            std::io::Read::read(&mut file, &mut buffer).map_err(EmitterError::FileOpenError)?;
-        w.write_bytes(&buffer[..read_count])?;
-        if read_count == 0 {
+            unsafe { libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), BUFFER_LEN) };
+        if read_count <= 0 {
             break;
         }
+        // /proc files are ASCII-compatible text; write as bytes since the
+        // content may not be strictly valid UTF-8 in edge cases.
+        w.write_bytes(&buffer[..read_count as usize])?;
     }
-    writeln!(w, "\n{DD_CRASHTRACK_END_FILE} \"{path}\"")?;
+
+    // SAFETY: close(2) is async-signal-safe.
+    unsafe { libc::close(fd) };
+
+    writeln!(w, "\n{DD_CRASHTRACK_END_FILE} \"{path_display}\"")?;
     w.flush()?;
     Ok(())
 }
@@ -1707,5 +1722,118 @@ mod tests {
 
         #[cfg(target_arch = "aarch64")]
         assert!(output.contains("\"arch\": \"aarch64\""));
+    }
+
+    // -----------------------------------------------------------------------
+    // emit_text_file tests
+    // -----------------------------------------------------------------------
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "libc::open/read/close not supported under miri")]
+    #[test]
+    fn test_emit_text_file_proc_self_maps() {
+        let mut buf = String::new();
+        emit_text_file(&mut buf, c"/proc/self/maps", "/proc/self/maps")
+            .expect("should read /proc/self/maps");
+
+        assert!(buf.contains(DD_CRASHTRACK_BEGIN_FILE));
+        assert!(buf.contains(DD_CRASHTRACK_END_FILE));
+        assert!(buf.contains("/proc/self/maps"));
+        // /proc/self/maps always contains the executable's own mapping
+        assert!(!buf.is_empty());
+        // Verify the structure: BEGIN line, content, END line
+        let begin_pos = buf.find(DD_CRASHTRACK_BEGIN_FILE).unwrap();
+        let end_pos = buf.find(DD_CRASHTRACK_END_FILE).unwrap();
+        assert!(begin_pos < end_pos);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "libc::open/read/close not supported under miri")]
+    #[test]
+    fn test_emit_text_file_nonexistent_returns_error() {
+        let mut buf = String::new();
+        let result = emit_text_file(
+            &mut buf,
+            c"/proc/nonexistent_file_12345",
+            "nonexistent_file",
+        );
+        assert!(result.is_err());
+        assert!(matches!(result.unwrap_err(), EmitterError::FileOpenFailed));
+        // Buffer should be empty since we failed before writing
+        assert!(buf.is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "libc::open/read/close not supported under miri")]
+    #[test]
+    fn test_emit_text_file_empty_file() {
+        // /proc/self/status is a valid proc file; use /dev/null as a truly empty file
+        let mut buf = String::new();
+        emit_text_file(&mut buf, c"/dev/null", "/dev/null").expect("should open /dev/null");
+
+        // Should still have the protocol framing even though file is empty
+        assert!(buf.contains(DD_CRASHTRACK_BEGIN_FILE));
+        assert!(buf.contains(DD_CRASHTRACK_END_FILE));
+        assert!(buf.contains("/dev/null"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "libc::open/read/close not supported under miri")]
+    #[test]
+    fn test_emit_text_file_path_display_in_output() {
+        // The path_display argument should appear in both BEGIN and END markers
+        let mut buf = String::new();
+        emit_text_file(&mut buf, c"/dev/null", "my/custom/display").expect("should work");
+
+        let lines: Vec<&str> = buf.lines().collect();
+        // First line should be BEGIN with the display path
+        assert!(
+            lines[0].contains("my/custom/display"),
+            "BEGIN line should contain display path, got: {}",
+            lines[0]
+        );
+        // Last non-empty line should be END with the display path
+        let last = lines.iter().rev().find(|l| !l.is_empty()).unwrap();
+        assert!(
+            last.contains("my/custom/display"),
+            "END line should contain display path, got: {last}",
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "libc::open/read/close not supported under miri")]
+    #[test]
+    fn test_emit_proc_self_maps_wrapper() {
+        let mut buf = String::new();
+        emit_proc_self_maps(&mut buf).expect("should read /proc/self/maps");
+
+        assert!(buf.contains(DD_CRASHTRACK_BEGIN_FILE));
+        assert!(buf.contains(DD_CRASHTRACK_END_FILE));
+        assert!(buf.contains("/proc/self/maps"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore = "libc::open/read/close not supported under miri")]
+    #[test]
+    fn test_emit_text_file_reads_real_content() {
+        // /proc/self/status contains known fields like "Name:" and "Pid:"
+        let mut buf = String::new();
+        emit_text_file(&mut buf, c"/proc/self/status", "/proc/self/status")
+            .expect("should read /proc/self/status");
+
+        // Strip the protocol framing and check actual file content
+        let begin_marker = format!("{DD_CRASHTRACK_BEGIN_FILE} /proc/self/status");
+        let content_start = buf.find(&begin_marker).unwrap() + begin_marker.len() + 1;
+        let content_end = buf.find(DD_CRASHTRACK_END_FILE).unwrap();
+        let content = &buf[content_start..content_end];
+
+        assert!(
+            content.contains("Name:"),
+            "should contain Name: field from /proc/self/status"
+        );
+        assert!(
+            content.contains("Pid:"),
+            "should contain Pid: field from /proc/self/status"
+        );
     }
 }

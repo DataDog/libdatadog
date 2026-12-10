@@ -30,7 +30,12 @@ impl ProcessHandle {
                 if errno == libc::ESRCH {
                     // Child has already exited, which is fine; no action needed
                 } else {
-                    eprintln!("Warning: kill({pid}, SIGKILL) failed with errno {errno}");
+                    super::crash_writer::stderr_write_num("Warning: kill(", pid, "");
+                    super::crash_writer::stderr_write_num(
+                        ", SIGKILL) failed with errno ",
+                        errno,
+                        "\n",
+                    );
                     debug_assert_eq!(
                         errno,
                         libc::ESRCH,
