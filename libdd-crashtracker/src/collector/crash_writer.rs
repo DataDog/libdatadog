@@ -176,12 +176,14 @@ fn int_to_str(val: i32, buf: &mut [u8; 12]) -> &str {
 // Test support
 // ---------------------------------------------------------------------------
 
-/// Allow `String` to be used as a `CrashWriter` in tests.
+/// Allow `String` to be used as a `CrashWriter`.
 ///
 /// `core::fmt::Write for String` is provided by the standard library, so
-/// `write!`/`writeln!` already work. We just add `write_bytes` (via UTF-8
+/// `write!`/`writeln!` already work. We add `write_bytes` (via UTF-8
 /// conversion, safe because all protocol output is text) and a no-op `flush`.
-#[cfg(test)]
+///
+/// Used at init time for pre-serializing config/metadata into strings, and in
+/// tests as a buffer for validating emitter output.
 impl CrashWriter for alloc::string::String {
     fn write_bytes(&mut self, buf: &[u8]) -> core::fmt::Result {
         let s = core::str::from_utf8(buf).map_err(|_| core::fmt::Error)?;

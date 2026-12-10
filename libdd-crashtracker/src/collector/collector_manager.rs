@@ -3,8 +3,8 @@
 
 use super::process_handle::ProcessHandle;
 use super::receiver_manager::Receiver;
+use super::signal_safe::MonotonicInstant;
 use libdd_process_utils::timeout::TimeoutManager;
-use std::time::Instant;
 
 use super::crash_writer::FdWriter;
 use super::emitters::{CrashKindData, emit_crashreport};
@@ -34,7 +34,7 @@ impl Collector {
         metadata_str: &str,
         message: Option<&str>,
         crash: CrashKindData,
-        threads_deadline: Instant,
+        threads_deadline: MonotonicInstant,
         collector_threads: bool,
     ) -> Result<Self, CollectorSpawnError> {
         // When we spawn the child, our pid becomes the ppid.
@@ -140,7 +140,7 @@ pub(crate) fn run_collector_child(
     ppid: libc::pid_t,
     crashing_tid: libc::pid_t,
     ptrace_gate: Option<(RawFd, RawFd)>,
-    threads_deadline: Instant,
+    threads_deadline: MonotonicInstant,
     collector_threads: bool,
 ) -> ! {
     // Close stdio

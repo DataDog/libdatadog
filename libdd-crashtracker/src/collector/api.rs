@@ -11,6 +11,26 @@ use crate::{
     update_metadata,
 };
 
+/// Error type for crashtracker initialization operations.
+///
+/// Covers all error cases from `init`, `on_fork`, and `reconfigure` without
+/// depending on `anyhow` (which requires `std`).
+#[derive(Debug, thiserror::Error)]
+pub enum InitError {
+    #[error("Serialization error: {0}")]
+    Serialization(#[from] super::fmt_serializer::FmtSerError),
+    #[error("Atomic set error: {0}")]
+    AtomicSet(#[from] super::atomic_set::AtomicSetError),
+    #[error("Counter error: {0}")]
+    Counter(#[from] super::counters::CounterError),
+    #[error("Receiver config error: {0}")]
+    Receiver(#[from] super::receiver_manager::ReceiverError),
+    #[error("Crash handler error: {0}")]
+    CrashHandler(#[from] super::crash_handler::CrashHandlerError),
+    #[error("Signal handler registration error: {0}")]
+    SignalRegistration(#[from] super::signal_handler_manager::SignalRegistrationError),
+}
+
 pub static DEFAULT_SYMBOLS: [libc::c_int; 4] =
     [libc::SIGBUS, libc::SIGABRT, libc::SIGSEGV, libc::SIGILL];
 
@@ -50,7 +70,7 @@ pub fn on_fork(
     config: CrashtrackerConfiguration,
     receiver_config: CrashtrackerReceiverConfig,
     metadata: Metadata,
-) -> anyhow::Result<()> {
+) -> Result<(), InitError> {
     clear_spans()?;
     clear_traces()?;
     reset_counters()?;
@@ -81,7 +101,7 @@ pub fn init(
     config: CrashtrackerConfiguration,
     receiver_config: CrashtrackerReceiverConfig,
     metadata: Metadata,
-) -> anyhow::Result<()> {
+) -> Result<(), InitError> {
     update_metadata(metadata)?;
     update_config(config.clone())?;
     Receiver::update_stored_config(receiver_config)?;
@@ -111,7 +131,7 @@ pub fn reconfigure(
     config: CrashtrackerConfiguration,
     receiver_config: CrashtrackerReceiverConfig,
     metadata: Metadata,
-) -> anyhow::Result<()> {
+) -> Result<(), InitError> {
     update_metadata(metadata)?;
     update_config(config.clone())?;
     Receiver::update_stored_config(receiver_config)?;

@@ -102,8 +102,9 @@ pub enum CrashHandlerError {
 ///     No other crash-handler functions should be called concurrently.
 /// ATOMICITY:
 ///     This function uses a swap on an atomic pointer.
-pub fn update_metadata(metadata: Metadata) -> anyhow::Result<()> {
-    let metadata_string = serde_json::to_string(&metadata)?;
+pub fn update_metadata(metadata: Metadata) -> Result<(), super::fmt_serializer::FmtSerError> {
+    let mut metadata_string = alloc::string::String::new();
+    super::crash_writer::write_json(&mut metadata_string, &metadata)?;
     let box_ptr = Box::into_raw(Box::new((metadata, metadata_string)));
     let old = METADATA.swap(box_ptr, SeqCst);
     if !old.is_null() {
@@ -148,7 +149,7 @@ fn format_message(
 /// ATOMICITY:
 ///     This function uses a swap on an atomic pointer.
 #[cfg(feature = "std")]
-pub fn register_panic_hook() -> anyhow::Result<()> {
+pub fn register_panic_hook() -> Result<(), CrashHandlerError> {
     // register only once, if it is already registered, do nothing
     if !PREVIOUS_PANIC_HOOK.load(SeqCst).is_null() {
         return Ok(());
@@ -214,8 +215,11 @@ fn call_previous_panic_hook(panic_info: &PanicHookInfo<'_>) {
 ///     No other crash-handler functions should be called concurrently.
 /// ATOMICITY:
 ///     This function uses a swap on an atomic pointer.
-pub fn update_config(config: CrashtrackerConfiguration) -> anyhow::Result<()> {
-    let config_string = serde_json::to_string(&config)?;
+pub fn update_config(
+    config: CrashtrackerConfiguration,
+) -> Result<(), super::fmt_serializer::FmtSerError> {
+    let mut config_string = alloc::string::String::new();
+    super::crash_writer::write_json(&mut config_string, &config)?;
     let box_ptr = Box::into_raw(Box::new((config, config_string)));
     let old = CONFIG.swap(box_ptr, SeqCst);
     if !old.is_null() {
@@ -456,7 +460,7 @@ fn collect_and_finish(
         metadata_str,
         message,
         crash,
-        std::time::Instant::now() + timeout_manager.remaining(),
+        super::signal_safe::MonotonicInstant::now() + timeout_manager.remaining(),
         collector_threads,
     )?;
     collector.finish(timeout_manager);

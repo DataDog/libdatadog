@@ -247,6 +247,65 @@ pub(crate) fn set_errno_raw(val: i32) {
 }
 
 // ---------------------------------------------------------------------------
+// MonotonicInstant (no_std replacement for std::time::Instant)
+// ---------------------------------------------------------------------------
+
+/// A monotonic timestamp backed by `clock_gettime(CLOCK_MONOTONIC)`.
+///
+/// Replaces `std::time::Instant` for deadline tracking in the collector.
+/// All operations are async-signal-safe.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct MonotonicInstant {
+    nanos: u64,
+}
+
+impl MonotonicInstant {
+    /// Capture the current monotonic time.
+    pub fn now() -> Self {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime is async-signal-safe.
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+        }
+        Self {
+            nanos: ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64,
+        }
+    }
+
+    /// Time elapsed since this instant.
+    #[allow(dead_code)]
+    pub fn elapsed(&self) -> core::time::Duration {
+        let now = Self::now();
+        let diff = now.nanos.saturating_sub(self.nanos);
+        core::time::Duration::from_nanos(diff)
+    }
+}
+
+impl MonotonicInstant {
+    /// Convert to `std::time::Instant` by computing the remaining duration
+    /// and adding it to `Instant::now()`. Used at the boundary where std-gated
+    /// code (ptrace_collector) still expects `std::time::Instant`.
+    #[cfg(feature = "std")]
+    pub fn to_std_instant(self) -> std::time::Instant {
+        let now = Self::now();
+        let remaining = core::time::Duration::from_nanos(self.nanos.saturating_sub(now.nanos));
+        std::time::Instant::now() + remaining
+    }
+}
+
+impl core::ops::Add<core::time::Duration> for MonotonicInstant {
+    type Output = Self;
+    fn add(self, rhs: core::time::Duration) -> Self {
+        Self {
+            nanos: self.nanos.saturating_add(rhs.as_nanos() as u64),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // waitpid wrapper
 // ---------------------------------------------------------------------------
 

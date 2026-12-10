@@ -302,7 +302,8 @@ fn init_crashtracker(dependency_paths: Option<*const *const libc::c_char>) -> an
             "SIDECAR".to_string(),
             tags,
         ),
-    )
+    )?;
+    Ok(())
 }
 
 #[unsafe(no_mangle)]

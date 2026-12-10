@@ -2,10 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::crash_writer::CrashWriter;
+use super::signal_safe::MonotonicInstant;
 use crate::collector::additional_tags::consume_and_emit_additional_tags;
 use crate::collector::counters::emit_counters;
 use crate::collector::spans::{emit_spans, emit_traces};
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "std"))]
 use crate::crash_info::{ThreadData, Ucontext};
 use crate::runtime_callback::{
     CallbackData, get_registered_callback, invoke_runtime_callback_with_writer,
@@ -17,8 +18,12 @@ use crate::{
     translate_si_code,
 };
 use libc::{siginfo_t, ucontext_t};
-use std::time::Instant;
 use thiserror::Error;
+
+#[cfg(target_arch = "x86_64")]
+const TARGET_ARCH: &str = "x86_64";
+#[cfg(target_arch = "aarch64")]
+const TARGET_ARCH: &str = "aarch64";
 
 #[derive(Debug, Error)]
 pub enum EmitterError {
@@ -75,7 +80,8 @@ pub(crate) fn emit_crashreport(
     crash: CrashKindData,
     ppid: i32,
     crashing_tid: libc::pid_t,
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] threads_deadline: Instant,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    threads_deadline: MonotonicInstant,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] collector_threads: bool,
 ) -> Result<(), EmitterError> {
     // Crash-ping
@@ -137,7 +143,9 @@ pub(crate) fn emit_crashreport(
     };
 
     // Send the basic report first so a failed unwind cannot lose it.
-    #[cfg(target_os = "linux")]
+    // Thread collection in the collector child requires std::thread::scope and
+    // blazesym. In no_std builds, thread collection is deferred to the receiver.
+    #[cfg(all(target_os = "linux", feature = "std"))]
     if collector_threads {
         let _ = emit_threads(
             pipe,
@@ -161,7 +169,7 @@ pub(crate) fn emit_crashreport(
     // The collector only does its own otel ptrace pass when it is already doing
     // thread collection (single-pass: TP is captured alongside the stack).
     // When collector_threads is false, the receiver will handle otel collection.
-    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+    #[cfg(all(target_os = "linux", feature = "std", feature = "otel-thread-ctx"))]
     if collector_threads && config.collect_otel_thread_contexts() {
         emit_otel_thread_contexts(
             pipe,
@@ -468,7 +476,7 @@ fn emit_whole_stacktrace(
 ///
 /// This runs only in the collector child. A scoped thread provides an ordinary stack:
 /// DWARF parsing can overflow the alternate signal stack inherited from the parent.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "std"))]
 fn emit_threads<W: CrashWriter + Send>(
     w: &mut W,
     config: &CrashtrackerConfiguration,
@@ -476,14 +484,14 @@ fn emit_threads<W: CrashWriter + Send>(
     crashing_tid: libc::pid_t,
     crashing_context: Option<&SavedRegisters>,
     supplied_main: Option<StackTrace>,
-    deadline: Instant,
+    deadline: MonotonicInstant,
 ) -> Result<(), EmitterError> {
     use crate::crash_info::{CachedElfResolvers, ErrorData};
     use crate::ptrace_collector::{
         crash_site_registers, parse_hex_address, stream_thread_contexts, thread_data_from_capture,
     };
 
-    if Instant::now() >= deadline {
+    if MonotonicInstant::now() >= deadline {
         return Ok(());
     }
 
@@ -491,7 +499,7 @@ fn emit_threads<W: CrashWriter + Send>(
         scope
             .spawn(|| -> Result<(bool, usize), EmitterError> {
                 let crashing_context = crashing_context.map(|registers| Ucontext {
-                    arch: std::env::consts::ARCH.to_string(),
+                    arch: TARGET_ARCH.to_string(),
                     registers: registers
                         .iter()
                         .map(|(name, value)| (name.to_string(), format!("0x{value:016x}")))
@@ -521,7 +529,7 @@ fn emit_threads<W: CrashWriter + Send>(
                 let mut emit = |tid, captured| -> Result<(), EmitterError> {
                     let mut thread =
                         thread_data_from_capture(ppid, crashing_tid, crash_site, tid, captured);
-                    if Instant::now() < deadline {
+                    if MonotonicInstant::now() < deadline {
                         enrich_stack(&mut thread.stack);
 
                         // Replace the primary stack only if trimming reached the faulting frame.
@@ -544,11 +552,12 @@ fn emit_threads<W: CrashWriter + Send>(
                     emit_thread(w, &thread)
                 };
                 let mut write_result = Ok(());
+                let std_deadline = deadline.to_std_instant();
                 let incomplete = stream_thread_contexts(
                     ppid,
                     crashing_tid,
                     config.max_threads(),
-                    deadline,
+                    std_deadline,
                     crashing_context
                         .as_ref()
                         .filter(|_| config.unwind_from_ucontext()),
@@ -594,7 +603,7 @@ fn emit_threads<W: CrashWriter + Send>(
 }
 
 /// Complete sections allow primary-stack updates between threads.
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", feature = "std"))]
 fn emit_thread(w: &mut impl CrashWriter, thread: &ThreadData) -> Result<(), EmitterError> {
     writeln!(w, "{DD_CRASHTRACK_BEGIN_THREADS}")?;
     super::crash_writer::write_json(w, thread)?;
@@ -773,11 +782,7 @@ fn emit_ucontext(
 
     // Keep the basic report allocation-free; thread collection builds its own owned context.
     writeln!(w, "{DD_CRASHTRACK_BEGIN_UCONTEXT}")?;
-    write!(
-        w,
-        "{{\"arch\": \"{}\", \"registers\": {{",
-        std::env::consts::ARCH
-    )?;
+    write!(w, "{{\"arch\": \"{}\", \"registers\": {{", TARGET_ARCH)?;
     for (i, (name, value)) in registers.iter().enumerate() {
         if i != 0 {
             write!(w, ", ")?;
@@ -1060,20 +1065,20 @@ fn emit_otel_tls_resolution(w: &mut impl CrashWriter) -> Result<(), EmitterError
 ///   context. If another implementation defines the `otel_thread_ctx_v1` TLS symbol in a different
 ///   shared object, this function will resolve libdatadog's unwritten copy and silently produce no
 ///   results.
-#[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+#[cfg(all(target_os = "linux", feature = "std", feature = "otel-thread-ctx"))]
 fn emit_otel_thread_contexts(
     w: &mut impl CrashWriter,
     ppid: i32,
     crashing_tid: libc::pid_t,
     max_threads: usize,
-    deadline: Instant,
+    deadline: MonotonicInstant,
 ) -> Result<(), EmitterError> {
     use crate::otel_tls_reader::ProcMemReader;
     use crate::ptrace_collector::{
         attach_thread, detach_thread, enumerate_threads, read_thread_pointer,
     };
 
-    if Instant::now() >= deadline {
+    if MonotonicInstant::now() >= deadline {
         return Ok(());
     }
 
@@ -1147,8 +1152,8 @@ fn emit_otel_thread_contexts(
 
     // attach, resolve TLS, read record, detach, emit.
     let mut try_emit_otel = |tid: libc::pid_t| -> Result<bool, EmitterError> {
-        let stop_deadline = (Instant::now() + stop_timeout).min(deadline);
-        match attach_thread(tid, stop_deadline) {
+        let stop_deadline = (MonotonicInstant::now() + stop_timeout).min(deadline);
+        match attach_thread(tid, stop_deadline.to_std_instant()) {
             Ok(()) => {}
             // Thread gone — skip it.
             Err(crate::ptrace_collector::PtraceError::Attach(..)) => return Ok(false),
@@ -1200,7 +1205,7 @@ fn emit_otel_thread_contexts(
         if tid == crashing_tid {
             continue;
         }
-        if Instant::now() >= deadline || processed >= max_threads {
+        if MonotonicInstant::now() >= deadline || processed >= max_threads {
             break;
         }
         if matches!(try_emit_otel(tid), Ok(true)) {

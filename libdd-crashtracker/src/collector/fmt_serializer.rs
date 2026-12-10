@@ -20,7 +20,7 @@ use serde::ser::{self, Serialize};
 /// can produce. Carries no additional context — in a signal handler there is
 /// nothing useful to do with a detailed error anyway.
 #[derive(Debug)]
-pub(crate) struct FmtSerError(fmt::Error);
+pub struct FmtSerError(fmt::Error);
 
 impl fmt::Display for FmtSerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

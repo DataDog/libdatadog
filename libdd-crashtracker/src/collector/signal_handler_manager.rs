@@ -13,6 +13,22 @@ use libc::{
 };
 use libdd_process_utils::unix_utils::terminate;
 
+#[derive(Debug, thiserror::Error)]
+pub enum SignalRegistrationError {
+    #[error("Attempted to double register crash handlers")]
+    AlreadyRegistered,
+    #[error("Invalid signal number: {0}")]
+    InvalidSignal(i32),
+    #[error("Failed to create alt stack: {0}")]
+    AltStackFailed(&'static str),
+    #[error("sigaction failed with errno {0}")]
+    SigactionFailed(i32),
+    #[error("Unrecognized signal number: {0}")]
+    UnrecognizedSignal(i32),
+    #[error("Errors registering signal handlers: {0}")]
+    RegistrationErrors(alloc::string::String),
+}
+
 // Linux seems to have the most, supporting up to 64 inclusive
 // https://man7.org/linux/man-pages/man7/signal.7.html
 const MAX_SIGNALS: usize = 65;
@@ -37,18 +53,22 @@ static INIT_FINISHED: AtomicBool = AtomicBool::new(false);
 ///     user.  This should only matter if something crashes concurrently with
 ///     this function executing.
 ///     We currently handle this case by explicitly aborting the process.
-pub fn register_crash_handlers(config: &CrashtrackerConfiguration) -> anyhow::Result<()> {
+pub fn register_crash_handlers(
+    config: &CrashtrackerConfiguration,
+) -> Result<(), SignalRegistrationError> {
     // Guarantee that the handlers is only mutated once.
-    anyhow::ensure!(
-        INIT_STARTED
-            .compare_exchange(false, true, SeqCst, SeqCst)
-            .is_ok(),
-        "Attempted to double register crash handlers"
-    );
+    if INIT_STARTED
+        .compare_exchange(false, true, SeqCst, SeqCst)
+        .is_err()
+    {
+        return Err(SignalRegistrationError::AlreadyRegistered);
+    }
 
     // Validate signal numbers will fit in the array.
     for signum in config.signals() {
-        anyhow::ensure!(*signum >= 0 && *signum < MAX_SIGNALS as i32);
+        if *signum < 0 || *signum >= MAX_SIGNALS as i32 {
+            return Err(SignalRegistrationError::InvalidSignal(*signum));
+        }
     }
 
     if config.create_alt_stack() {
@@ -56,7 +76,7 @@ pub fn register_crash_handlers(config: &CrashtrackerConfiguration) -> anyhow::Re
         unsafe { create_alt_stack()? };
     }
 
-    let mut errors = vec![];
+    let mut errors = alloc::vec::Vec::new();
 
     for signum in config.signals() {
         let index = *signum as usize;
@@ -70,14 +90,17 @@ pub fn register_crash_handlers(config: &CrashtrackerConfiguration) -> anyhow::Re
             // happens at the end of this function.
             // This means that only this instance of this function can access `HANDLERS`
             Ok(handler) => unsafe { HANDLERS[index] = Some(handler) },
-            Err(e) => errors.push(format!("Unable to register signal for {signum}: {e:?}")),
+            Err(e) => errors.push(alloc::format!(
+                "Unable to register signal for {signum}: {e:?}"
+            )),
         };
     }
     INIT_FINISHED.store(true, SeqCst);
-    anyhow::ensure!(
-        errors.is_empty(),
-        "Errors registering signal handlers {errors:?}"
-    );
+    if !errors.is_empty() {
+        return Err(SignalRegistrationError::RegistrationErrors(
+            errors.join(", "),
+        ));
+    }
     Ok(())
 }
 
@@ -149,7 +172,7 @@ pub(crate) unsafe fn chain_signal_handler(
 
 /// Allocates a signal altstack, and puts a guard page at the end.
 /// Inspired by <https://github.com/rust-lang/rust/pull/69969/files>
-unsafe fn create_alt_stack() -> anyhow::Result<()> {
+unsafe fn create_alt_stack() -> Result<(), SignalRegistrationError> {
     unsafe {
         // Ensure that the altstack size is the greater of 16 pages or SIGSTKSZ. This is necessary
         // because the default SIGSTKSZ is 8KB, which we're starting to run into. This new size is
@@ -165,15 +188,17 @@ unsafe fn create_alt_stack() -> anyhow::Result<()> {
             -1,
             0,
         );
-        anyhow::ensure!(
-            stackp != MAP_FAILED,
-            "failed to allocate an alternative stack"
-        );
+        if stackp == MAP_FAILED {
+            return Err(SignalRegistrationError::AltStackFailed(
+                "failed to allocate an alternative stack",
+            ));
+        }
         let guard_result = libc::mprotect(stackp, page_size, PROT_NONE);
-        anyhow::ensure!(
-            guard_result == 0,
-            "failed to set up alternative stack guard page"
-        );
+        if guard_result != 0 {
+            return Err(SignalRegistrationError::AltStackFailed(
+                "failed to set up alternative stack guard page",
+            ));
+        }
         let stackp = stackp.add(page_size);
 
         let stack = libc::stack_t {
@@ -182,7 +207,11 @@ unsafe fn create_alt_stack() -> anyhow::Result<()> {
             ss_size: sigalstack_base_size,
         };
         let rval = sigaltstack(&stack, ptr::null_mut());
-        anyhow::ensure!(rval == 0, "sigaltstack failed {rval}");
+        if rval != 0 {
+            return Err(SignalRegistrationError::AltStackFailed(
+                "sigaltstack failed",
+            ));
+        }
         Ok(())
     }
 }
@@ -190,9 +219,11 @@ unsafe fn create_alt_stack() -> anyhow::Result<()> {
 unsafe fn register_signal_handler(
     signum: i32,
     config: &CrashtrackerConfiguration,
-) -> anyhow::Result<(libc::c_int, SavedSigAction)> {
+) -> Result<(libc::c_int, SavedSigAction), SignalRegistrationError> {
     unsafe {
-        let _signal_type = signal_from_signum(signum)?;
+        // Validate the signal number is recognized
+        signal_from_signum(signum)
+            .map_err(|_| SignalRegistrationError::UnrecognizedSignal(signum))?;
 
         let extra_saflags = if config.use_alt_stack() {
             SaFlags::SA_ONSTACK
@@ -208,7 +239,7 @@ unsafe fn register_signal_handler(
             flags,
             &mask,
         )
-        .map_err(|errno| anyhow::anyhow!("sigaction failed with errno {errno}"))?;
+        .map_err(SignalRegistrationError::SigactionFailed)?;
 
         Ok((signum, old_handler))
     }
