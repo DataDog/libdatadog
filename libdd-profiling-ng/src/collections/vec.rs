@@ -96,30 +96,35 @@ impl<T, A: Allocator> TryVec<T, A> {
         })
     }
 
+    /// The number of elements.
     #[inline]
     #[must_use]
     pub const fn len(&self) -> usize {
         self.len
     }
 
+    /// Whether there are no elements.
     #[inline]
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// How many elements fit without growing the allocation.
     #[inline]
     #[must_use]
     pub const fn capacity(&self) -> usize {
         self.cap
     }
 
+    /// The allocator the vector allocates from.
     #[inline]
     #[must_use]
     pub const fn allocator(&self) -> &A {
         &self.alloc
     }
 
+    /// The elements, as a slice.
     #[inline]
     #[must_use]
     pub const fn as_slice(&self) -> &[T] {
@@ -128,6 +133,7 @@ impl<T, A: Allocator> TryVec<T, A> {
         unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 
+    /// The elements, as a mutable slice.
     #[inline]
     #[must_use]
     pub const fn as_mut_slice(&mut self) -> &mut [T] {
