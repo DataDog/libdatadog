@@ -29,7 +29,7 @@ use std::io;
 use std::ops::Deref;
 use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 pub struct Profile {
     /// Translates from the new Id2 APIs to the older internal APIs. Long-term,
@@ -50,6 +50,12 @@ pub struct Profile {
     sample_type_overrides: HashMap<api::SampleType, OwnedValueType>,
     stack_traces: FxIndexSet<StackTrace>,
     start_time: SystemTime,
+    /// When the profile took `start_time` from the system clock itself, the
+    /// monotonic time it did so. Serializing then measures the profile's span
+    /// on the monotonic clock, so a wall clock that is set or stepped while
+    /// the profile is open (for example at boot, before NTP syncs) doesn't
+    /// stretch or shrink it. None when the caller provided the start time.
+    start_instant: Option<Instant>,
     strings: StringTable,
     string_storage: Option<Arc<Mutex<ManagedStringStorage>>>,
     string_storage_cached_profile_id: Option<CachedProfileId>,
@@ -525,10 +531,11 @@ impl Profile {
     /// Serialize the aggregated profile, adding the end time and duration.
     /// # Arguments
     /// * `end_time` - Optional end time of the profile. Passing None will use the current time.
-    /// * `duration` - Optional duration of the profile. Passing None will try to calculate the
-    ///   duration based on the end time minus the start time, but under anomalous conditions this
-    ///   may fail as system clocks can be adjusted. The programmer may also accidentally pass an
-    ///   earlier time. The duration will be set to zero these cases.
+    /// * `duration` - Optional duration of the profile. Passing None will calculate the duration as
+    ///   the end time minus the start time. When neither the start nor the end time was provided,
+    ///   the start time is the end time minus the monotonic time since the profile started, so
+    ///   adjusting the system clock in between doesn't change the duration. Otherwise, an end time
+    ///   before the start time (an adjusted clock, or a programmer mistake) gives a zero duration.
     pub fn serialize_into_compressed_pprof(
         self,
         end_time: Option<SystemTime>,
@@ -587,8 +594,7 @@ impl Profile {
         end_time: Option<SystemTime>,
         duration: Option<Duration>,
     ) -> anyhow::Result<EncodedProfile> {
-        let end = end_time.unwrap_or_else(SystemTime::now);
-        let start = self.start_time;
+        let (start, end) = self.start_and_end(end_time);
         let endpoints_stats = std::mem::take(&mut self.endpoints.stats);
         let duration_nanos = duration
             .unwrap_or_else(|| {
@@ -738,8 +744,7 @@ impl Profile {
             Record::<_, 6, NO_OPT_ZERO>::from(item).encode(writer)?;
         }
 
-        let time_nanos = self
-            .start_time
+        let time_nanos = start
             .duration_since(SystemTime::UNIX_EPOCH)
             .map_or(0, |duration| {
                 duration.as_nanos().min(i64::MAX as u128) as i64
@@ -763,7 +768,26 @@ impl Profile {
 
     pub fn set_start_time(&mut self, start_time: SystemTime) -> anyhow::Result<()> {
         self.start_time = start_time;
+        self.start_instant = None;
         Ok(())
+    }
+
+    /// Returns the start and end times to serialize. If both come from the
+    /// system clock, the start is the end minus the monotonic time elapsed
+    /// since the profile started, so a wall clock change in between can't
+    /// make the span wrong. A start or end the caller provided is kept as is.
+    fn start_and_end(&self, end_time: Option<SystemTime>) -> (SystemTime, SystemTime) {
+        match (end_time, self.start_instant) {
+            (Some(end), _) => (self.start_time, end),
+            (None, Some(start_instant)) => {
+                let end = SystemTime::now();
+                let start = end
+                    .checked_sub(start_instant.elapsed())
+                    .unwrap_or(self.start_time);
+                (start, end)
+            }
+            (None, None) => (self.start_time, SystemTime::now()),
+        }
     }
 
     pub fn with_start_time(mut self, start_time: SystemTime) -> anyhow::Result<Self> {
@@ -1050,6 +1074,7 @@ impl Profile {
         profiles_dictionary_translator: Option<ProfilesDictionaryTranslator>,
     ) -> io::Result<Self> {
         let start_time = SystemTime::now();
+        let start_instant = Some(Instant::now());
         let mut profile = Self {
             profiles_dictionary_translator,
             active_samples: Default::default(),
@@ -1068,6 +1093,7 @@ impl Profile {
             sample_type_overrides,
             stack_traces: Default::default(),
             start_time,
+            start_instant,
             strings: Default::default(),
             string_storage,
             string_storage_cached_profile_id: None, /* Never reuse an id! See comments on
@@ -1663,6 +1689,42 @@ mod api_tests {
 
         assert_eq!(regular_sample.labels.len(), 2);
         assert_eq!(omit_sample.labels.len(), 1);
+    }
+
+    #[test]
+    fn clock_synced_after_profile_start_gives_real_span() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let before = SystemTime::now();
+        let mut profile = Profile::new(&sample_types, None);
+        // A host boots with its clock at the Unix epoch, the profile starts,
+        // NTP syncs the clock, then the profile is serialized. A test can't
+        // set the system clock, so set the start time the profile read from
+        // it to the epoch instead.
+        profile.start_time = SystemTime::UNIX_EPOCH;
+
+        let encoded = profile.serialize_into_compressed_pprof(None, None)?;
+        let span = encoded.end.duration_since(encoded.start)?;
+        assert!(span < Duration::from_secs(60), "span is {span:?}");
+        // Allow for jitter between the monotonic and the wall clock.
+        assert!(encoded.start + Duration::from_secs(1) >= before);
+
+        let pprof = crate::pprof::test_utils::deserialize_compressed_pprof(&encoded.buffer)?;
+        let start_nanos = encoded.start.duration_since(SystemTime::UNIX_EPOCH)?;
+        assert_eq!(pprof.time_nanos, i64::try_from(start_nanos.as_nanos())?);
+        assert_eq!(pprof.duration_nanos, i64::try_from(span.as_nanos())?);
+        Ok(())
+    }
+
+    #[test]
+    fn provided_start_time_is_kept() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+        let mut profile = Profile::new(&sample_types, None);
+        profile.set_start_time(start)?;
+
+        let encoded = profile.serialize_into_compressed_pprof(None, None)?;
+        assert_eq!(encoded.start, start);
+        Ok(())
     }
 
     #[test]
