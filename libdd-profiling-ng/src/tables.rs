@@ -94,9 +94,10 @@
 //! table from the published indices, restores the arena cursor from the last
 //! published record, and seals the region if it is full. Published indices
 //! are never rolled back, and readers keep working throughout.
-//!
-//! The library registers no fork handlers. Hold [`ThreadTable::prepare_fork`]
-//! across `fork` and finish it in both processes.
+#![cfg_attr(
+    unix,
+    doc = "\nThe library registers no fork handlers. Hold [`ThreadTable::prepare_fork`] across `fork` and finish it in both processes."
+)]
 
 use crate::collections::hash_table::{Bucket, Entry, HashTable, HashTableRef};
 use crate::collections::regions;
@@ -650,6 +651,7 @@ struct Local<R: Record + ?Sized> {
     /// Set while [`Handle::prepare_fork_unguarded`] holds the thread lock, so
     /// a second prepare does not wait for itself and a finish without a
     /// prepare does nothing. A forked child inherits it with the lock.
+    #[cfg(unix)]
     fork_prepared: AtomicBool,
     process_lock: ProcessLock,
     /// Reservation offsets up to which the slot table and the arena are
@@ -732,6 +734,7 @@ impl<R: Record + ?Sized> Local<R> {
                 extra: R::Storage::extra(arena),
             },
             broken: AtomicBool::new(false),
+            #[cfg(unix)]
             fork_prepared: AtomicBool::new(false),
             process_lock,
             slots_committed: AtomicUsize::new(slots_offset),
