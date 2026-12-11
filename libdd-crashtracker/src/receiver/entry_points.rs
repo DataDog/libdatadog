@@ -8,7 +8,6 @@ use crate::CrashtrackerConfiguration;
 use crate::StacktraceCollection;
 use crate::crash_info::CrashInfo;
 use anyhow::Context;
-use libdd_types::Endpoint;
 use std::time::Duration;
 use tokio::{
     io::{AsyncBufReadExt, BufReader},
@@ -319,7 +318,7 @@ async fn upload_report(
     let endpoint = config
         .endpoint()
         .clone()
-        .unwrap_or_else(|| Endpoint::from_slice("http://localhost:8126"));
+        .unwrap_or_else(crate::crash_info::default_agent_endpoint);
     let traces = spans_to_close::prepare_all(crash_info, &endpoint);
     let (upload, ()) = tokio::join!(
         crash_info.async_upload_to_endpoint(&endpoint),

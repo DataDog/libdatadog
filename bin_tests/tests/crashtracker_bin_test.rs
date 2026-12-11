@@ -2270,98 +2270,6 @@ fn assert_os_info_matches(os_info_val: &Value, context: &str) {
     );
 }
 
-#[test]
-#[cfg_attr(miri, ignore)]
-#[cfg(unix)]
-#[allow(clippy::zombie_processes)]
-fn crash_tracking_empty_endpoint() {
-    use std::os::unix::net::UnixListener;
-
-    let (crashtracker_bin, crashtracker_receiver) = setup_crashtracking_crates(BuildProfile::Debug);
-    let fixtures = setup_test_fixtures(&[&crashtracker_receiver, &crashtracker_bin]);
-
-    let socket_path = extend_path(fixtures.tmpdir.path(), "trace_agent.socket");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-
-    let mut child = process::Command::new(&fixtures.artifacts[&crashtracker_bin])
-        // empty url, endpoint will be set to none
-        .arg("")
-        .arg(fixtures.artifacts[&crashtracker_receiver].as_os_str())
-        .arg(&fixtures.output_dir)
-        .arg("donothing")
-        .arg("null_deref")
-        .env("DD_CRASHTRACKING_ERRORS_INTAKE_ENABLED", "true")
-        .env(
-            "DD_TRACE_AGENT_URL",
-            format!("unix://{}", socket_path.display()),
-        )
-        .spawn()
-        .unwrap();
-
-    // With parallel crash ping and crash report emission to both telemetry and errors intake, we
-    // might receive requests in any order
-    let (mut stream1, _) = listener.accept().unwrap();
-    let body1 = read_http_request_body(&mut stream1);
-
-    let _ = stream1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-
-    let (mut stream2, _) = listener.accept().unwrap();
-    let body2 = read_http_request_body(&mut stream2);
-
-    let _ = stream2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-
-    let (mut stream3, _) = listener.accept().unwrap();
-    let body3 = read_http_request_body(&mut stream3);
-
-    let _ = stream3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-
-    let (mut stream4, _) = listener.accept().unwrap();
-    let body4 = read_http_request_body(&mut stream4);
-
-    let _ = stream4.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-
-    let all_bodies = [body1, body2, body3, body4];
-
-    // Separate crash pings from crash reports
-    let mut crash_pings = Vec::new();
-    let mut crash_reports = Vec::new();
-
-    for (i, body) in all_bodies.iter().enumerate() {
-        if body.contains("is_crash_ping:true") {
-            crash_pings.push((i + 1, body));
-        } else if body.contains("is_crash:true") {
-            crash_reports.push((i + 1, body));
-        }
-    }
-
-    assert_eq!(
-        crash_pings.len(),
-        2,
-        "Expected 2 crash pings (telemetry + errors intake), got {}",
-        crash_pings.len()
-    );
-    assert_eq!(
-        crash_reports.len(),
-        2,
-        "Expected 2 crash reports (telemetry + errors intake), got {}",
-        crash_reports.len()
-    );
-
-    let telemetry_crash_ping = crash_pings
-        .iter()
-        .find(|(_, body)| body.contains("api_version") && body.contains("request_type"))
-        .expect("Should have telemetry crash ping");
-    assert_crash_ping_message(telemetry_crash_ping.1);
-
-    let telemetry_crash_report = crash_reports
-        .iter()
-        .find(|(_, body)| body.contains("api_version") && body.contains("request_type"))
-        .expect("Should have telemetry crash report");
-    assert_telemetry_message(telemetry_crash_report.1.as_bytes(), "null_deref");
-
-    let _ = child.wait();
-}
-
 /// Verifies graceful degradation: when the receiver's timeout fires before the collector
 /// sends all data, the receiver still uploads a partial crash report (incomplete=true)
 /// rather than silently discarding everything collected up to that point.
@@ -2376,7 +2284,9 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     let artifacts = fetch_built_artifacts(&[&receiver])?;
     let fixtures = bin_tests::test_runner::TestFixtures::new()?;
 
+    let socket_path = fixtures.output_dir.join("trace_agent.socket");
     let config = CrashtrackerConfiguration::builder()
+        .endpoint_url(&format!("unix://{}", socket_path.display()))
         .create_alt_stack(true)
         .demangle_names(false)
         .resolve_frames(StacktraceCollection::WithoutSymbols)
@@ -2405,7 +2315,6 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         si_signo_human_readable: SignalNames::SIGSEGV,
     };
 
-    let socket_path = fixtures.output_dir.join("trace_agent.socket");
     let listener = std::os::unix::net::UnixListener::bind(&socket_path)
         .context("binding mock agent socket")?;
     listener
@@ -2416,10 +2325,6 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         .stdin(process::Stdio::piped())
         .stdout(process::Stdio::null())
         .stderr(process::Stdio::null())
-        .env(
-            "DD_TRACE_AGENT_URL",
-            format!("unix://{}", socket_path.display()),
-        )
         .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", "500")
         .spawn()
         .context("spawning receiver")?;
@@ -2680,7 +2585,9 @@ fn test_receiver_emits_debug_logs_on_receiver_issue() -> anyhow::Result<()> {
 
     let missing_file = fixtures.output_dir.join("missing_additional_file.txt");
 
+    let socket_path = fixtures.output_dir.join("trace_agent.socket");
     let config = CrashtrackerConfiguration::builder()
+        .endpoint_url(&format!("unix://{}", socket_path.display()))
         .additional_files(vec![missing_file.display().to_string()])
         .create_alt_stack(true)
         .demangle_names(true)
@@ -2710,7 +2617,6 @@ fn test_receiver_emits_debug_logs_on_receiver_issue() -> anyhow::Result<()> {
         si_signo_human_readable: SignalNames::SIGSEGV,
     };
 
-    let socket_path = fixtures.output_dir.join("trace_agent.socket");
     let listener = std::os::unix::net::UnixListener::bind(&socket_path)
         .context("binding unix socket for agent interception")?;
     listener
@@ -2721,10 +2627,6 @@ fn test_receiver_emits_debug_logs_on_receiver_issue() -> anyhow::Result<()> {
         .stdin(process::Stdio::piped())
         .stdout(process::Stdio::null())
         .stderr(process::Stdio::null())
-        .env(
-            "DD_TRACE_AGENT_URL",
-            format!("unix://{}", socket_path.display()),
-        )
         .spawn()
         .context("spawning receiver process")?;
 

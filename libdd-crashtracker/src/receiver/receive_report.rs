@@ -16,7 +16,6 @@ use crate::{
 
 use anyhow::Context;
 use libdd_telemetry::data::LogLevel;
-use libdd_types::Endpoint;
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
 use tokio::io::AsyncBufReadExt;
@@ -488,7 +487,7 @@ pub(crate) async fn receive_report_from_stream(
                 let endpoint = config_clone
                     .endpoint()
                     .clone()
-                    .unwrap_or_else(|| Endpoint::from_slice("http://localhost:8126"));
+                    .unwrap_or_else(crate::crash_info::default_agent_endpoint);
 
                 tokio::task::spawn(async move {
                     if let Err(e) = crash_ping.upload_to_endpoint_async(&endpoint).await {

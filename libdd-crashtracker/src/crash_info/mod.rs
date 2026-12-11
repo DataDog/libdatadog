@@ -40,6 +40,19 @@ pub use telemetry::*;
 pub use ucontext::*;
 pub use unknown_value::*;
 
+/// Endpoint used when the crashtracker configuration does not provide one.
+///
+/// Environment variables are deliberately not consulted: callers should set the endpoint in the
+/// configuration. This picks the agent's default APM Unix socket if it exists, and otherwise
+/// `http://localhost:8126`.
+pub(crate) fn default_agent_endpoint() -> Endpoint {
+    if libdd_telemetry::config::Settings::detect_agent_uds_socket() {
+        Endpoint::from_slice("unix:///var/run/datadog/apm.socket")
+    } else {
+        Endpoint::from_slice("http://localhost:8126")
+    }
+}
+
 use anyhow::Context;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};

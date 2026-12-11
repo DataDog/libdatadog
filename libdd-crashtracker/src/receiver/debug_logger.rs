@@ -4,7 +4,6 @@
 use crate::CrashtrackerConfiguration;
 use crate::crash_info::{Metadata, TelemetryCrashUploader, UnknownValue};
 use libdd_telemetry::data::LogLevel;
-use libdd_types::Endpoint;
 use std::sync::Arc;
 
 #[derive(Debug)]
@@ -72,7 +71,7 @@ impl DebugLogger {
         let owned_metadata = metadata.cloned().unwrap_or_else(Metadata::unknown_value);
         let endpoint = config
             .and_then(|config| config.endpoint().clone())
-            .unwrap_or(Endpoint::from_slice("http://localhost:8126"));
+            .unwrap_or_else(crate::crash_info::default_agent_endpoint);
 
         // A failure here leaves the logger disabled rather than aborting the
         // report: debug logs are strictly best-effort.

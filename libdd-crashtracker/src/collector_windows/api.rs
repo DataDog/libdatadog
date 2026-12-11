@@ -294,7 +294,7 @@ pub fn exception_event_callback(
 
     let endpoint = error_context
         .endpoint
-        .unwrap_or_else(|| Endpoint::from_slice("http://localhost:8126"));
+        .unwrap_or_else(crate::crash_info::default_agent_endpoint);
     crash_info
         .upload_to_endpoint(&endpoint)
         .context("Failed to upload crash info")?;
