@@ -281,7 +281,7 @@ mod tests {
             .iter()
             .map(|concept| concept.name())
             .collect();
-        assert!(!names.is_empty());
+        assert!(names.contains(&"http.method"));
         assert_eq!(names, expected);
     }
 
