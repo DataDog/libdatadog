@@ -2986,6 +2986,7 @@ dependencies = [
  "libdd-regex",
  "libdd-tinybytes",
  "libdd-trace-obfuscation",
+ "libdd-trace-semantics",
  "libdd-trace-stats",
  "libdd-trace-utils",
  "libdd-types",
@@ -3492,6 +3493,7 @@ dependencies = [
  "criterion",
  "libc",
  "libdd-profiling-heap-sampler",
+ "tools",
 ]
 
 [[package]]
