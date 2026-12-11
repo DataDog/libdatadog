@@ -2,7 +2,6 @@
 name = "libdd-tinybytes"
 version= "1.2.0"
 description = "Tiny implementation of a bytes::Bytes like type that supports AsRef<[u8]>"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-tinybytes"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-tinybytes"
 edition.workspace = true
 rust-version.workspace = true
@@ -28,3 +27,5 @@ bytes_string = []
 # Implements `libdd_trace_model::TraceText` for `BytesString`.
 trace-model = ["bytes_string", "dep:libdd-trace-model"]
 serialization = ["serde"]
+
+[lints]

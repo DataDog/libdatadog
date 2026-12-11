@@ -2,7 +2,6 @@
 name = "libdd-trace-stats"
 version = "13.0.0"
 description = "This crate provides utilities to compute stats from Datadog traces."
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-stats"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-stats"
 rust-version.workspace = true
 edition.workspace = true
@@ -62,3 +61,5 @@ telemetry = ["libdd-telemetry"]
 dogstatsd = ["libdd-dogstatsd-client"]
 https = ["libdd-capabilities-impl/https", "libdd-shared-runtime/https", "libdd-telemetry?/https"]
 fips = ["libdd-capabilities-impl/fips", "libdd-shared-runtime/fips", "libdd-telemetry?/fips"]
+
+[lints]

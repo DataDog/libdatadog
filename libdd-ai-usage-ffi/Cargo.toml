@@ -7,7 +7,6 @@ version = "1.0.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-ai-usage-ffi"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-ai-usage-ffi"
 description = "C interface to libdd-ai-usage: LLM usage and cost metrics, provider usage parsing and DogStatsD packing for gateways in any language"
 # The checked-in header is what non-Rust callers compile or dlopen against.
@@ -29,3 +28,5 @@ serde_json = { workspace = true, features = ["std"] }
 [dev-dependencies]
 # Regenerates the checked-in header to check that it is current.
 cbindgen = { workspace = true }
+
+[lints]

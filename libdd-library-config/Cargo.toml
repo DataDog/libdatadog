@@ -5,7 +5,6 @@
 name = "libdd-library-config"
 version = "5.0.1"
 description = "Configuration management library for Datadog products."
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-library-config"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-library-config"
 edition.workspace = true
 rust-version.workspace = true
@@ -54,3 +53,5 @@ libc = { workspace = true, optional = true }
 [lints.clippy]
 std_instead_of_alloc = "warn"
 std_instead_of_core = "warn"
+
+[lints]

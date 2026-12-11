@@ -2,7 +2,6 @@
 name = "libdd-trace-protobuf"
 version = "5.1.1"
 description = "Protobuf utils for Datadog's traces serialization"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-protobuf"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-protobuf"
 edition.workspace = true
 rust-version.workspace = true
@@ -35,3 +34,5 @@ trace-model = ["dep:libdd-trace-model"]
 [dev-dependencies]
 serde_json.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread"] }
+
+[lints]

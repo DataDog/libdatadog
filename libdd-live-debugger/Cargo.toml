@@ -2,7 +2,6 @@
 name = "libdd-live-debugger"
 version = "1.0.0"
 description = "Live debugger"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-live-debugger"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-live-debugger"
 edition.workspace = true
 rust-version.workspace = true
@@ -40,3 +39,5 @@ regex-lite = ["libdd-regex/regex-lite"]
 
 [lib]
 bench = false
+
+[lints]

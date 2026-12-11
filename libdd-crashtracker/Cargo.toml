@@ -1,7 +1,6 @@
 [package]
 name = "libdd-crashtracker"
 description = "Detects program crashes and reports them to datadog backend."
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-crashtracker"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-crashtracker"
 edition.workspace = true
 version = "3.0.0"
@@ -103,3 +102,5 @@ cxx-build = { workspace = true, optional = true }
 [lints.clippy]
 std_instead_of_alloc = "warn"
 std_instead_of_core = "warn"
+
+[lints]

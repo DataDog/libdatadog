@@ -199,7 +199,6 @@ fluent-uri = { version = "0.4.1", default-features = false }
 function_name = { version = "0.3.0", default-features = false }
 futures = { version = "0.3", default-features = false }
 futures-channel = { version = "0.3", default-features = false }
-futures-core = { version = "0.3.0", default-features = false }
 futures-util = { version = "0.3.0", default-features = false }
 getrandom = { version = "0.2", default-features = false }
 glibc_version = { version = "0.1.2", default-features = false }
@@ -297,7 +296,6 @@ serde_ignored = { version = "0.1.14", default-features = false }
 # repeating alloc everywhere. Enabling `std` on top of it is fine.
 serde_json = { version = "1.0", default-features = false, features = ["alloc"] }
 serde_with = { version = "3.11.0", default-features = false }
-serde_yaml = { version = "0.9.34", default-features = false }
 yaml_serde = { version = "0.10.7", default-features = false }
 serial_test = { version = "3.2", default-features = false }
 sha2 = { version = "0.10", default-features = false }
@@ -323,7 +321,6 @@ test-case = { version = "2.2", default-features = false }
 thin-vec = { version = "0.2", default-features = false }
 thiserror = { version = "2.0.3", default-features = false }
 thread_local = { version = "1.1", default-features = false }
-time = { version = "0.3", default-features = false }
 tokio = { version = "1.49", default-features = false }
 # Test-only: TLS acceptor for local TLS servers in integration tests.
 # allow(workspace-deps-features): `tls12` matches the TLS clients under test, which enable rustls/tls12.

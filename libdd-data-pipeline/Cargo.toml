@@ -2,7 +2,6 @@
 name = "libdd-data-pipeline"
 version= "14.0.0"
 description = "Trace exporter package allowing sending data from datadog SDKs to the Trace Agent."
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-data-pipeline"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-data-pipeline"
 rust-version.workspace = true
 edition.workspace = true
@@ -156,3 +155,5 @@ compression = [
 
 [package.metadata.cargo-machete]
 ignored = ["libdd-regex"]
+
+[lints]

@@ -7,7 +7,6 @@ version = "10.0.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-sampling"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-sampling"
 description = "Core sampling logic for Datadog tracing"
 authors.workspace = true
@@ -44,3 +43,5 @@ bench-internals = []
 [dev-dependencies]
 criterion.workspace = true
 tools = { path = "../tools", default-features = false, features = ["bench-utils"] }
+
+[lints]

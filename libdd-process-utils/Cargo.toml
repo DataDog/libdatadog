@@ -5,7 +5,6 @@
 name = "libdd-process-utils"
 version = "0.1.0"
 description = "Process management, thread identification, and timeout utilities for Datadog libraries"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-process-utils"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-process-utils"
 edition.workspace = true
 rust-version.workspace = true
@@ -26,3 +25,5 @@ windows-sys = { workspace = true, features = ["Win32_System_Threading"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+[lints]

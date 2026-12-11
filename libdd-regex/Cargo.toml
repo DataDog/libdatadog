@@ -7,7 +7,6 @@ version = "0.1.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-regex"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-regex"
 description = "Workspace-wide regex engine facade, switching between the full `regex` crate and `regex-lite`"
 
@@ -28,3 +27,5 @@ regex-lite = ["dep:regex-lite"]
 # Consumers that handle user-provided regexes can enable this feature to force
 # the full `regex` crate, overriding `regex-lite` when both are active.
 require-regex-full = ["full"]
+
+[lints]

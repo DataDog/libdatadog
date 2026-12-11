@@ -55,3 +55,5 @@ libdd-trace-obfuscation = { version = "12.0.0", path = "../libdd-trace-obfuscati
 
 [package.metadata.cargo-machete]
 ignored = ["libdd-regex"]
+
+[lints]
