@@ -1125,6 +1125,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "crashtracker-nostd-test"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "libdd-crashtracker",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.4.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

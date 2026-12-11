@@ -57,6 +57,7 @@ members = [
   "tests/spawn_from_lib",
   "tests/wasm",
   "bin_tests",
+  "crashtracker-nostd-test",
   "libdd-shared-runtime",
   "libdd-shared-runtime-ffi",
   "libdd-data-pipeline",

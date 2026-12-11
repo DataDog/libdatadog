@@ -1,0 +1,21 @@
+# Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "crashtracker-nostd-test"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "crashtracker-nostd-test"
+path = "src/main.rs"
+
+[dependencies]
+# libdd-crashtracker compiled WITHOUT the std feature.
+# The crate's #![cfg_attr(not(feature = "std"), no_std)] triggers, proving
+# the collector code is truly no_std.
+libdd-crashtracker = { path = "../libdd-crashtracker", default-features = false, features = ["collector"] }
+libc.workspace = true

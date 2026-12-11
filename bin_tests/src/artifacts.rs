@@ -47,6 +47,18 @@ pub fn crashtracker_unix_socket_receiver(profile: BuildProfile) -> ArtifactsBuil
     }
 }
 
+/// Creates an ArtifactsBuild for the no_std crashtracker test binary.
+/// This binary links against libdd-crashtracker with `default-features = false,
+/// features = ["collector"]`, proving the collector compiles as `#![no_std]`.
+pub fn crashtracker_nostd_bin_test(profile: BuildProfile) -> ArtifactsBuild {
+    ArtifactsBuild {
+        name: "crashtracker-nostd-test".to_owned(),
+        build_profile: profile,
+        artifact_type: ArtifactType::ExecutablePackage,
+        ..Default::default()
+    }
+}
+
 /// Creates an ArtifactsBuild for the test_the_tests binary.
 pub fn test_the_tests(profile: BuildProfile) -> ArtifactsBuild {
     ArtifactsBuild {
