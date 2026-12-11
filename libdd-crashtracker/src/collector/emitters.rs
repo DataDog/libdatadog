@@ -39,7 +39,7 @@ pub enum EmitterError {
     AtomicSetError(#[from] crate::collector::atomic_set::AtomicSetError),
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
-    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+    #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
     #[error(transparent)]
     Ptrace(#[from] crate::ptrace_collector::PtraceError),
 }
@@ -156,16 +156,16 @@ pub(crate) fn emit_crashreport(
     // Always emit the OTel TLS resolution data when available, so the receiver
     // can resolve OTel contexts from thread pointers captured during the single
     // ptrace pass (no second ptrace needed).
-    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
-    if config.collect_otel_thread_contexts() {
+    #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+    if config.collect_otel_contexts() {
         let _ = emit_otel_tls_resolution(pipe);
     }
 
     // The collector only does its own otel ptrace pass when it is already doing
     // thread collection (single-pass: TP is captured alongside the stack).
     // When collector_threads is false, the receiver will handle otel collection.
-    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
-    if collector_threads && config.collect_otel_thread_contexts() {
+    #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+    if collector_threads && config.collect_otel_contexts() {
         emit_otel_thread_contexts(
             pipe,
             ppid,
@@ -997,6 +997,40 @@ fn emit_text_file(w: &mut impl Write, path: &str) -> Result<(), EmitterError> {
     Ok(())
 }
 
+/// Emit the OTel process context payload from the parent process, using an
+/// already-open `ProcMemReader` (which requires ptrace to be active).
+///
+/// The OTEL_CTX mapping is marked `MADV_DONTFORK`, so the forked collector must
+/// read it from the parent's address space. Discovery goes through
+/// `/proc/<ppid>/maps` (readable without ptrace); the payload read goes through
+/// the `ProcMemReader` whose fd was opened under an active ptrace relationship.
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+fn emit_otel_process_context(
+    w: &mut impl Write,
+    mem: &mut crate::otel_tls_reader::ProcMemReader,
+    ppid: i32,
+) -> Result<(), EmitterError> {
+    let mapping_addr = match crate::otel_process_ctx_reader::find_otel_mapping(ppid) {
+        Ok(addr) => addr,
+        Err(_) => return Ok(()), // No process context published.
+    };
+
+    writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_PROCESS_CTX}")?;
+    match crate::otel_process_ctx_reader::stream_process_context_hex(mem, mapping_addr, w) {
+        Ok(()) => {
+            writeln!(w)?;
+            writeln!(w, "{DD_CRASHTRACK_END_OTEL_PROCESS_CTX}")?;
+            w.flush()?;
+        }
+        Err(_) => {
+            // Torn read or unreadable — abandon the section. The receiver
+            // will never see the END marker and will discard the partial data
+            // when the next BEGIN or DONE arrives.
+        }
+    }
+    Ok(())
+}
+
 /// Emit the OTel TLS resolution data (DTV walk parameters and/or TP-relative offset)
 /// so the receiver can resolve OTel TLS addresses from saved thread pointers without
 /// a second ptrace pass.
@@ -1005,7 +1039,7 @@ fn emit_text_file(w: &mut impl Write, path: &str) -> Result<(), EmitterError> {
 /// `crashtracker::init()` time (outside signal context) to avoid calling
 /// `dl_iterate_phdr` after fork, which would deadlock if another thread held
 /// the loader lock at crash time.
-#[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
 fn emit_otel_tls_resolution(w: &mut impl Write) -> Result<(), EmitterError> {
     let Some(resolution) = crate::otel_tls_reader::cached_otel_tls_resolution() else {
         return Ok(());
@@ -1033,7 +1067,7 @@ fn emit_otel_tls_resolution(w: &mut impl Write) -> Result<(), EmitterError> {
 ///   context. If another implementation defines the `otel_thread_ctx_v1` TLS symbol in a different
 ///   shared object, this function will resolve libdatadog's unwritten copy and silently produce no
 ///   results.
-#[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
 fn emit_otel_thread_contexts(
     w: &mut impl Write,
     ppid: i32,
@@ -1181,6 +1215,20 @@ fn emit_otel_thread_contexts(
         }
     }
 
+    // Emit the process context using the ProcMemReader that was opened during
+    // thread collection. If no thread was ptrace'd (mem is None), open it now
+    // by briefly attaching to any live thread.
+    if let Some(mem) = mem.as_mut() {
+        let _ = emit_otel_process_context(w, mem, ppid);
+    } else {
+        // No threads were ptrace'd, so mem was never opened. Try opening it
+        // directly — this may fail if Yama ptrace_scope blocks it, but we
+        // still attempt because it succeeds on many configurations.
+        if let Ok(mut m) = ProcMemReader::open(pid) {
+            let _ = emit_otel_process_context(w, &mut m, ppid);
+        }
+    }
+
     Ok(())
 }
 
@@ -1193,7 +1241,7 @@ fn emit_otel_thread_contexts(
 /// `RECORD_HEADER_SIZE` bytes).  In the collector child this is guaranteed
 /// because the pointer was read from the fork'd TLS, which is a copy-on-write
 /// view of the crashing process's memory.
-#[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
 fn read_local_record(ptr: *const u8, buf: &mut [u8; 640]) -> Option<usize> {
     use crate::otel_tls_reader::RECORD_HEADER_SIZE;
 

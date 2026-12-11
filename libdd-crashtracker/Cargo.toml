@@ -24,7 +24,7 @@ harness = false
 path = "benches/main.rs"
 
 [features]
-default = ["collector", "receiver", "collector_windows", "otel-thread-ctx"]
+default = ["collector", "receiver", "collector_windows", "otel-ctx"]
 # Enables the in-process collection of crash-info
 collector = []
 # Enables the use of this library to receiver crash-info from a suitable collector
@@ -34,8 +34,8 @@ collector_windows = []
 generate-unit-test-files = []
 # Enables benchmark functionality
 benchmarking = ["generate-unit-test-files"]
-# Enables reading OTel thread context from the crashing process
-otel-thread-ctx = ["dep:libdd-otel-thread-ctx"]
+# Enables reading OTel context (thread + process) from the crashing process
+otel-ctx = ["dep:libdd-otel-thread-ctx"]
 # Enables C++ bindings via cxx
 cxx = ["dep:cxx", "dep:cxx-build"]
 
@@ -64,6 +64,7 @@ libdd-networking = { path = "../libdd-networking", version = "0.1.0", features =
 libdd-process-utils = { version = "0.1.0", path = "../libdd-process-utils" }
 libdd-telemetry = { version = "12.0.0", path = "../libdd-telemetry" }
 libdd-trace-model = { version = "1.0.0", path = "../libdd-trace-model" }
+libdd-trace-protobuf = { version = "5.1.1", path = "../libdd-trace-protobuf" }
 libdd-trace-utils = { version = "16.0.0", path = "../libdd-trace-utils", default-features = false, features = ["send"] }
 http = { workspace = true, features = ["std"] }
 libc.workspace = true
@@ -74,6 +75,7 @@ num-traits.workspace = true
 # so os_info's own `serde` default feature is unnecessary.
 os_info.workspace = true
 portable-atomic = { workspace = true, default-features = true, features = ["serde"] }
+prost = { workspace = true, features = ["std"] }
 rand = { workspace = true, default-features = true }
 schemars = { workspace = true, default-features = true }
 serde = { workspace = true, features = ["derive"] }

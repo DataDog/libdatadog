@@ -106,6 +106,8 @@ pub(crate) enum StdinState {
     RuntimeStackFrame(Vec<StackFrame>),
     RuntimeStackString(Vec<String>),
     Message,
+    /// Hex-encoded protobuf payload of the OTel process context.
+    OtelProcessCtx,
     /// A single OTel thread context record. The tid comes from the begin
     /// marker; the hex-encoded 640-byte record is on the next line.
     OtelThreadCtx(i32),
@@ -383,13 +385,25 @@ fn process_line(
             StdinState::Waiting
         }
         StdinState::OtelTlsResolution => {
-            #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+            #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
             if let Ok(resolution) =
                 serde_json::from_str::<crate::otel_tls_reader::OtelTlsResolution>(line)
             {
                 builder.otel_tls_resolution = Some(resolution);
             }
             StdinState::OtelTlsResolution
+        }
+        StdinState::Waiting if line.starts_with(DD_CRASHTRACK_BEGIN_OTEL_PROCESS_CTX) => {
+            StdinState::OtelProcessCtx
+        }
+        StdinState::OtelProcessCtx if line.starts_with(DD_CRASHTRACK_END_OTEL_PROCESS_CTX) => {
+            StdinState::Waiting
+        }
+        StdinState::OtelProcessCtx => {
+            if let Some(ctx) = decode_hex_process_context(line.trim()) {
+                let _ = builder.with_otel_process_context(ctx);
+            }
+            StdinState::OtelProcessCtx
         }
         StdinState::Waiting if line.starts_with(DD_CRASHTRACK_BEGIN_OTEL_TLS_RESOLUTION) => {
             StdinState::OtelTlsResolution
@@ -408,14 +422,14 @@ fn process_line(
             StdinState::Waiting
         }
         StdinState::OtelThreadCtx(tid) => {
-            #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
-            if let Some(ctx) = decode_hex_otel_record(tid, line.trim()) {
+            #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+            if let Some(ctx) = decode_hex_otel_thread_record(tid, line.trim()) {
                 builder
                     .otel_thread_contexts
                     .get_or_insert_with(Vec::new)
                     .push(ctx);
             }
-            #[cfg(not(all(target_os = "linux", feature = "otel-thread-ctx")))]
+            #[cfg(not(all(target_os = "linux", feature = "otel-ctx")))]
             let _ = tid;
             StdinState::OtelThreadCtx(tid)
         }
@@ -593,7 +607,7 @@ pub(crate) async fn receive_report_from_stream(
 
     enrich_thread_name(&mut builder)?;
 
-    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+    #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
     if let Some(ref mut contexts) = builder.otel_thread_contexts
         && let Some(proc_info) = builder.proc_info.as_ref()
     {
@@ -705,10 +719,10 @@ fn attach_additional_files(
 
 /// Try to read a single thread's OTel context using the saved thread pointer and
 /// resolution data, via `/proc/<pid>/mem`. Returns `None` on any failure.
-#[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
 /// Read an OTel TLS record while the thread is ptrace-stopped.
 /// Reads the thread pointer register directly (requires ptrace-stop).
-fn try_read_otel_context(
+fn try_read_otel_thread_context(
     tid: libc::pid_t,
     resolution: Option<&crate::otel_tls_reader::OtelTlsResolution>,
     mem: &mut Option<crate::otel_tls_reader::ProcMemReader>,
@@ -761,34 +775,34 @@ fn collect_and_add_thread_contexts(
     // OTel TLS collection: read each thread's OTel record while it is ptrace-
     // stopped, via the `while_stopped` callback.  This guarantees the thread
     // can't update or free its record between reads.
-    #[cfg(feature = "otel-thread-ctx")]
-    let otel_resolution = builder.otel_tls_resolution.as_ref();
-    #[cfg(feature = "otel-thread-ctx")]
-    let mut otel_mem: Option<crate::otel_tls_reader::ProcMemReader> = None;
-    #[cfg(feature = "otel-thread-ctx")]
-    let mut otel_record_buf = [0u8; 640];
-    #[cfg(feature = "otel-thread-ctx")]
-    let mut otel_contexts: Vec<crate::crash_info::OtelThreadContext> = Vec::new();
-    #[cfg(feature = "otel-thread-ctx")]
-    let collect_otel = config.collect_otel_thread_contexts() && otel_resolution.is_some();
+    #[cfg(feature = "otel-ctx")]
+    let otel_tls_resolution = builder.otel_tls_resolution.as_ref();
+    #[cfg(feature = "otel-ctx")]
+    let mut otel_thread_mem: Option<crate::otel_tls_reader::ProcMemReader> = None;
+    #[cfg(feature = "otel-ctx")]
+    let mut otel_thread_record_buf = [0u8; 640];
+    #[cfg(feature = "otel-ctx")]
+    let mut otel_thread_contexts: Vec<crate::crash_info::OtelThreadContext> = Vec::new();
+    #[cfg(feature = "otel-ctx")]
+    let collect_otel_thread_ctx = config.collect_otel_contexts() && otel_tls_resolution.is_some();
 
     // Called while each thread is ptrace-stopped: read OTel TLS record.
     let mut while_stopped = |tid: libc::pid_t| {
-        #[cfg(feature = "otel-thread-ctx")]
-        if collect_otel && otel_contexts.last().is_none_or(|ctx| ctx.tid != tid) {
-            let ctx = try_read_otel_context(
+        #[cfg(feature = "otel-ctx")]
+        if collect_otel_thread_ctx && otel_thread_contexts.last().is_none_or(|ctx| ctx.tid != tid) {
+            let ctx = try_read_otel_thread_context(
                 tid,
-                otel_resolution,
-                &mut otel_mem,
+                otel_tls_resolution,
+                &mut otel_thread_mem,
                 parent_pid as u32,
-                &mut otel_record_buf,
+                &mut otel_thread_record_buf,
             );
             if let Some(mut ctx) = ctx {
                 ctx.thread_name = crate::otel_tls_reader::read_thread_name(parent_pid as u32, tid);
-                otel_contexts.push(ctx);
+                otel_thread_contexts.push(ctx);
             }
         }
-        #[cfg(not(feature = "otel-thread-ctx"))]
+        #[cfg(not(feature = "otel-ctx"))]
         let _ = tid;
     };
 
@@ -867,20 +881,138 @@ fn collect_and_add_thread_contexts(
     }
     let _ = builder.with_threads(threads);
 
-    #[cfg(feature = "otel-thread-ctx")]
-    if !otel_contexts.is_empty() {
+    #[cfg(feature = "otel-ctx")]
+    if !otel_thread_contexts.is_empty() {
         builder
             .otel_thread_contexts
             .get_or_insert_with(Vec::new)
-            .extend(otel_contexts);
+            .extend(otel_thread_contexts);
+    }
+
+    // Read the process context using the ProcMemReader opened during thread
+    // collection. If otel_thread_mem is None (no threads were ptrace'd or otel was
+    // disabled), try opening it directly.
+    #[cfg(feature = "otel-ctx")]
+    if builder.otel_process_context.is_none() {
+        let mut mem_holder;
+        let mem = match otel_thread_mem.as_mut() {
+            Some(m) => Some(m),
+            None => {
+                mem_holder = crate::otel_tls_reader::ProcMemReader::open(parent_pid as u32).ok();
+                mem_holder.as_mut()
+            }
+        };
+        if let Some(mem) = mem
+            && let Ok(mapping_addr) = crate::otel_process_ctx_reader::find_otel_mapping(parent_pid)
+        {
+            // The receiver is a separate process — allocation is fine here.
+            let mut hex_buf = Vec::new();
+            if crate::otel_process_ctx_reader::stream_process_context_hex(
+                mem,
+                mapping_addr,
+                &mut hex_buf,
+            )
+            .is_ok()
+            {
+                let hex = String::from_utf8_lossy(&hex_buf);
+                if let Some(ctx) = decode_hex_process_context(&hex) {
+                    let _ = builder.with_otel_process_context(ctx);
+                }
+            }
+        }
     }
 
     Ok(())
 }
 
+/// Decode a hex-encoded protobuf payload into an `OtelProcessContext`.
+fn decode_hex_process_context(hex: &str) -> Option<crate::crash_info::OtelProcessContext> {
+    use crate::crash_info::{OtelProcessAttribute, OtelProcessContext};
+    use libdd_trace_protobuf::opentelemetry::proto::common::v1::ProcessContext;
+    use prost::Message;
+
+    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+        return None;
+    }
+
+    let byte_len = hex.len() / 2;
+    let mut buf = vec![0u8; byte_len];
+    for i in 0..byte_len {
+        buf[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+
+    let ctx = ProcessContext::decode(buf.as_slice()).ok()?;
+
+    let resource_attributes = ctx
+        .resource
+        .as_ref()
+        .map(|r| {
+            r.attributes
+                .iter()
+                .filter_map(|kv| {
+                    Some(OtelProcessAttribute {
+                        key: kv.key.clone(),
+                        value: convert_any_value(kv.value.as_ref()?),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let extra_attributes = ctx
+        .extra_attributes
+        .iter()
+        .filter_map(|kv| {
+            Some(OtelProcessAttribute {
+                key: kv.key.clone(),
+                value: convert_any_value(kv.value.as_ref()?),
+            })
+        })
+        .collect();
+
+    Some(OtelProcessContext {
+        resource_attributes,
+        extra_attributes,
+    })
+}
+
+/// Convert a protobuf `AnyValue` to an `OtelProcessAttributeValue`.
+fn convert_any_value(
+    value: &libdd_trace_protobuf::opentelemetry::proto::common::v1::AnyValue,
+) -> crate::crash_info::OtelProcessAttributeValue {
+    use crate::crash_info::OtelProcessAttributeValue;
+    use libdd_trace_protobuf::opentelemetry::proto::common::v1::any_value;
+
+    match value.value.as_ref() {
+        Some(any_value::Value::StringValue(s)) => OtelProcessAttributeValue::String(s.clone()),
+        Some(any_value::Value::IntValue(i)) => OtelProcessAttributeValue::Int(*i),
+        Some(any_value::Value::DoubleValue(d)) => OtelProcessAttributeValue::Double(*d),
+        Some(any_value::Value::BoolValue(b)) => OtelProcessAttributeValue::Bool(*b),
+        Some(any_value::Value::ArrayValue(arr)) => {
+            let strings: Vec<String> = arr
+                .values
+                .iter()
+                .filter_map(|v| match v.value.as_ref()? {
+                    any_value::Value::StringValue(s) => Some(s.clone()),
+                    _ => Some(format!("{v:?}")),
+                })
+                .collect();
+            OtelProcessAttributeValue::StringArray(strings)
+        }
+        Some(any_value::Value::BytesValue(b)) => {
+            let hex_str: String = b.iter().map(|byte| format!("{byte:02x}")).collect();
+            OtelProcessAttributeValue::String(hex_str)
+        }
+        _ => OtelProcessAttributeValue::String(String::new()),
+    }
+}
+
 /// Decode a hex-encoded 640-byte OTel record into an `OtelThreadContext`.
-#[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
-fn decode_hex_otel_record(tid: i32, hex: &str) -> Option<crate::crash_info::OtelThreadContext> {
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+fn decode_hex_otel_thread_record(
+    tid: i32,
+    hex: &str,
+) -> Option<crate::crash_info::OtelThreadContext> {
     use crate::otel_tls_reader::RECORD_HEADER_SIZE;
 
     let hex_len = hex.len();

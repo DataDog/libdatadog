@@ -23,7 +23,7 @@ impl Behavior for Test {
             .expect("DD_TEST_UNIX_SOCKET_PATH must be set for sidecar tests");
         config.set_unix_socket_path(socket_path);
         config.set_collect_all_threads(true);
-        config.set_collect_otel_thread_contexts(true);
+        config.set_collect_otel_contexts(true);
         config.set_max_threads(32);
 
         if let Ok(pid_str) = std::env::var("DD_TEST_RECEIVER_PID")

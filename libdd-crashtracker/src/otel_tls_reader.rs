@@ -56,7 +56,7 @@ impl ProcMemReader {
     }
 
     /// Read exactly `buf.len()` bytes at `addr`. Errors on short reads.
-    fn read_exact(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), OtelTlsError> {
+    pub(crate) fn read_exact_at(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), OtelTlsError> {
         self.file.seek(SeekFrom::Start(addr))?;
         self.file.read_exact(buf)?;
         Ok(())
@@ -82,7 +82,7 @@ impl ProcMemReader {
     /// Read a native-endian `u64` at `addr`.
     fn read_u64(&mut self, addr: u64) -> Result<u64, OtelTlsError> {
         let mut buf = [0u8; 8];
-        self.read_exact(addr, &mut buf)?;
+        self.read_exact_at(addr, &mut buf)?;
         Ok(u64::from_ne_bytes(buf))
     }
 
@@ -150,7 +150,7 @@ impl ProcMemReader {
     ) -> Result<Option<usize>, OtelTlsError> {
         debug_assert!(buf.len() >= RECORD_HEADER_SIZE);
 
-        self.read_exact(record_addr, &mut buf[..RECORD_HEADER_SIZE])?;
+        self.read_exact_at(record_addr, &mut buf[..RECORD_HEADER_SIZE])?;
 
         if buf[24] != 1 {
             return Ok(None);
