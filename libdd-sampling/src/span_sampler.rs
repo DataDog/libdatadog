@@ -12,8 +12,10 @@ use crate::dd_sampling::mechanism;
 use crate::glob_matcher::GlobMatcher;
 use crate::rate_limiter::{Clock, RateLimiter};
 use crate::rate_sampler::RateSampler;
+use crate::sampling_rule::SamplingRule;
 use crate::types::{SpanProperties, SpanSamplingData, TraceIdLike};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Deref;
 use std::str::FromStr;
@@ -31,6 +33,16 @@ pub struct SpanSamplingRuleConfig {
     /// empty name.
     #[serde(default)]
     pub name: Option<String>,
+
+    /// Glob pattern of the resource name, any resource if `None`. An empty pattern only matches
+    /// an empty resource.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resource: Option<String>,
+
+    /// Glob patterns of tag values, by tag key: a span matches if it has all the tags, with
+    /// matching values, like for a trace sampling rule.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub tags: HashMap<String, String>,
 
     /// The fraction of the matching spans to keep, from 0.0 to 1.0
     #[serde(default = "default_sample_rate")]
@@ -51,6 +63,8 @@ impl Default for SpanSamplingRuleConfig {
         Self {
             service: None,
             name: None,
+            resource: None,
+            tags: HashMap::new(),
             sample_rate: default_sample_rate(),
             max_per_second: None,
         }
@@ -142,6 +156,8 @@ impl TraceIdLike for SpanId {
 struct SpanSamplingRule {
     service_matcher: Option<GlobMatcher>,
     name_matcher: Option<GlobMatcher>,
+    resource_matcher: Option<GlobMatcher>,
+    tag_matchers: HashMap<String, GlobMatcher>,
     sample_rate: f64,
     rate_sampler: RateSampler,
     max_per_second: Option<f64>,
@@ -156,6 +172,12 @@ impl SpanSamplingRule {
         Self {
             service_matcher: config.service.as_deref().map(GlobMatcher::new),
             name_matcher: config.name.as_deref().map(GlobMatcher::new),
+            resource_matcher: config.resource.as_deref().map(GlobMatcher::new),
+            tag_matchers: config
+                .tags
+                .iter()
+                .map(|(key, value)| (key.clone(), GlobMatcher::new(value)))
+                .collect(),
             sample_rate: config.sample_rate,
             rate_sampler: RateSampler::new(config.sample_rate),
             max_per_second: config.max_per_second,
@@ -171,6 +193,11 @@ impl SpanSamplingRule {
                 .name_matcher
                 .as_ref()
                 .is_none_or(|matcher| matcher.matches(&span.operation_name()))
+            && self
+                .resource_matcher
+                .as_ref()
+                .is_none_or(|matcher| matcher.matches(&span.resource()))
+            && SamplingRule::tags_match(&self.tag_matchers, span)
     }
 }
 
@@ -210,7 +237,7 @@ impl SpanSampler {
         !self.rules.is_empty()
     }
 
-    /// Samples the span with the first rule matching its service and name. Returns a decision if
+    /// Samples the span with the first rule matching it. Returns a decision if
     /// the rule keeps it: when the rule's sample rate keeps the span id, and its limit isn't
     /// reached. The caller then sets the decision's metrics on the span.
     pub fn sample(&self, span: &impl SpanSamplingData) -> Option<SpanSamplingDecision> {
@@ -242,34 +269,39 @@ mod tests {
     struct TestSpan {
         name: &'static str,
         service: &'static str,
+        resource: &'static str,
+        tags: &'static [(&'static str, &'static str)],
     }
 
-    struct NoValue;
+    struct TestValue(&'static str);
 
-    impl ValueLike for NoValue {
+    impl ValueLike for TestValue {
         fn as_float(&self) -> Option<f64> {
             None
         }
         fn as_str(&self) -> Option<Cow<'_, str>> {
-            None
+            Some(Cow::Borrowed(self.0))
         }
     }
 
-    struct NoAttribute;
+    struct TestAttribute {
+        key: &'static str,
+        value: TestValue,
+    }
 
-    impl AttributeLike for NoAttribute {
-        type Value = NoValue;
+    impl AttributeLike for TestAttribute {
+        type Value = TestValue;
         fn key(&self) -> &str {
-            ""
+            self.key
         }
-        fn value(&self) -> &NoValue {
-            &NoValue
+        fn value(&self) -> &TestValue {
+            &self.value
         }
     }
 
     impl SpanProperties for TestSpan {
         type Attribute<'a>
-            = NoAttribute
+            = TestAttribute
         where
             Self: 'a;
 
@@ -283,13 +315,16 @@ mod tests {
             Cow::Borrowed("")
         }
         fn resource(&self) -> Cow<'_, str> {
-            Cow::Borrowed("")
+            Cow::Borrowed(self.resource)
         }
         fn status_code(&self) -> Option<u32> {
             None
         }
-        fn attributes(&self) -> impl Iterator<Item = NoAttribute> + '_ {
-            std::iter::empty()
+        fn attributes(&self) -> impl Iterator<Item = TestAttribute> + '_ {
+            self.tags.iter().map(|&(key, value)| TestAttribute {
+                key,
+                value: TestValue(value),
+            })
         }
         fn get_alternate_key<'b>(&self, _key: &'b str) -> Option<Cow<'b, str>> {
             None
@@ -299,6 +334,8 @@ mod tests {
     const WEB_REQUEST: TestSpan = TestSpan {
         name: "web.request",
         service: "webserver",
+        resource: "POST /api/create_issue",
+        tags: &[("priority", "high")],
     };
 
     struct TestSpanData {
@@ -349,13 +386,14 @@ mod tests {
                     service: Some("webse*".into()),
                     name: Some("web.re?uest".into()),
                     sample_rate: 1.0,
-                    max_per_second: None,
+                    ..Default::default()
                 },
                 SpanSamplingRuleConfig {
                     service: None,
                     name: None,
                     sample_rate: 0.5,
                     max_per_second: Some(2.0),
+                    ..Default::default()
                 },
             ]
         );
@@ -379,6 +417,8 @@ mod tests {
             r#"[{"service": "webserver", "name": "web.request"}]"#,
             r#"[{"service": "webse*", "name": "web.re?uest"}]"#,
             r#"[{"service": "webserver"}]"#,
+            r#"[{"resource": "POST /api/*", "tags": {"priority": "high"}}]"#,
+            r#"[{"tags": {"priority": "hi*"}}]"#,
             r#"[{}]"#,
         ] {
             assert_eq!(
@@ -399,8 +439,36 @@ mod tests {
         for rules in [
             r#"[{"service": "notmatching", "name": "notmatching"}]"#,
             r#"[{"name": "no_match"}]"#,
+            r#"[{"resource": "GET /*"}]"#,
+            r#"[{"tags": {"priority": "low"}}]"#,
+            r#"[{"tags": {"missing": "*"}}]"#,
         ] {
             assert_eq!(sample(&sampler(rules), &WEB_REQUEST, 1), None, "{rules}");
+        }
+    }
+
+    #[test]
+    fn test_resource_and_tags_rule_only_keeps_matching_spans() {
+        // The example of the public documentation
+        let sampler = sampler(
+            r#"[{"resource": "POST /api/create_issue", "tags": {"priority": "high"}, "sample_rate": 1.0}]"#,
+        );
+        assert!(sample(&sampler, &WEB_REQUEST, 1).is_some());
+        for span in [
+            TestSpan {
+                resource: "POST /api/delete_issue",
+                ..WEB_REQUEST
+            },
+            TestSpan {
+                tags: &[("priority", "low")],
+                ..WEB_REQUEST
+            },
+            TestSpan {
+                tags: &[],
+                ..WEB_REQUEST
+            },
+        ] {
+            assert_eq!(sample(&sampler, &span, 1), None, "{}", span.resource);
         }
     }
 
@@ -409,6 +477,8 @@ mod tests {
         let unnamed = TestSpan {
             name: "",
             service: "",
+            resource: "",
+            tags: &[],
         };
         for rules in [r#"[{"service": ""}]"#, r#"[{"name": ""}]"#] {
             let sampler = sampler(rules);
@@ -461,6 +531,8 @@ mod tests {
         let other = TestSpan {
             name: "other",
             service: "other",
+            resource: "other",
+            tags: &[],
         };
 
         assert_eq!(
