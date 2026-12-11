@@ -235,6 +235,75 @@ pub unsafe extern "C" fn ddog_crasht_report_unhandled_exception(
 }
 
 #[unsafe(no_mangle)]
+#[must_use]
+#[named]
+/// Initialize crash-tracking without installing signal handlers.
+///
+/// Pre-computes and stores configuration, metadata, and receiver config — the
+/// same preparation `ddog_crasht_init()` performs — but does NOT register
+/// signal handlers, panic hooks, or the assert interceptor. On Linux with
+/// `otel-thread-ctx`, also caches the OTel TLS resolution data.
+///
+/// After calling this, register your own signal handler and call
+/// `ddog_crasht_report_signal_crash()` from it. That function consumes the
+/// pre-stored state using only async-signal-safe operations.
+///
+/// # Preconditions
+///   None.
+/// # Safety
+///   Must NOT be called from a signal handler (it allocates).
+///   Crash-tracking functions are not reentrant.
+pub unsafe extern "C" fn ddog_crasht_init_without_handlers(
+    config: Config,
+    receiver_config: ReceiverConfig,
+    metadata: Metadata,
+) -> VoidResult {
+    wrap_with_void_ffi_result!({
+        libdd_crashtracker::init_without_handlers(
+            config.try_into()?,
+            receiver_config.try_into()?,
+            metadata.try_into()?,
+        )?;
+    })
+}
+
+#[unsafe(no_mangle)]
+#[must_use]
+#[named]
+/// Report a signal-based crash from an external signal handler.
+///
+/// Consumes configuration pre-stored by `ddog_crasht_init_without_handlers()`.
+/// Performs only async-signal-safe operations: no allocation, no serialization.
+///
+/// # Preconditions
+/// - `ddog_crasht_init_without_handlers()` must have been called first.
+/// - `sig_info` must point to a valid `siginfo_t` (must not be null).
+/// - `ucontext` must point to a valid `ucontext_t` (must not be null).
+///
+/// # Safety
+/// - Must be called from a signal handler or equivalent crash context.
+/// - The caller is responsible for reentrancy protection.
+/// - The caller should suppress SIGPIPE and defer SIGCHLD before calling.
+pub unsafe extern "C" fn ddog_crasht_report_signal_crash(
+    sig_info: *const libc::c_void,
+    ucontext: *const libc::c_void,
+    message: CharSlice,
+) -> VoidResult {
+    wrap_with_void_ffi_result!({
+        let message_opt = if message.is_empty() {
+            None
+        } else {
+            Some(message.to_utf8_lossy())
+        };
+        libdd_crashtracker::report_signal_crash(
+            sig_info as *const libc::siginfo_t,
+            ucontext as *const libc::ucontext_t,
+            message_opt.as_deref(),
+        )?;
+    })
+}
+
+#[unsafe(no_mangle)]
 /// Register the expected PID of the socket-based crash receiver
 ///
 /// When `collect_all_threads` is enabled and the receiver is reached via a Unix

@@ -97,6 +97,40 @@ pub fn init(
     Ok(())
 }
 
+/// Initialize the crash-tracking infrastructure without installing signal
+/// handlers.
+///
+/// Pre-computes and stores configuration, metadata, receiver config, and
+/// (on Linux with `otel-thread-ctx`) the OTel TLS resolution cache — the
+/// same preparation `init()` performs — but does NOT register signal handlers,
+/// panic hooks, or the assert interceptor.
+///
+/// After calling this, the caller registers their own signal handler and
+/// calls `report_signal_crash()` from it when a crash occurs. That function
+/// consumes the pre-stored state using only async-signal-safe operations.
+///
+/// PRECONDITIONS:
+///     None.
+/// SAFETY:
+///     Crash-tracking functions are not reentrant.
+///     No other crash-handler functions should be called concurrently.
+///     Must NOT be called from a signal handler (it allocates).
+pub fn init_without_handlers(
+    config: CrashtrackerConfiguration,
+    receiver_config: CrashtrackerReceiverConfig,
+    metadata: Metadata,
+) -> anyhow::Result<()> {
+    update_metadata(metadata)?;
+    update_config(config.clone())?;
+    Receiver::update_stored_config(receiver_config)?;
+    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+    if config.collect_otel_thread_contexts() {
+        crate::otel_tls_reader::cache_otel_tls_resolution();
+    }
+    enable();
+    Ok(())
+}
+
 /// Reconfigure the crash-tracking infrastructure.
 ///
 /// PRECONDITIONS:

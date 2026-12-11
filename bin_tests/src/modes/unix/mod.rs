@@ -27,3 +27,4 @@ pub mod test_023_sidecar_otel_thread_ctx;
 pub mod test_024_signal_filter_skip_and_chain;
 pub mod test_025_signal_filter_handled_return;
 pub mod test_026_signal_filter_reentrant;
+pub mod test_027_external_handler;

@@ -220,6 +220,7 @@ pub fn get_behavior(mode_str: &str) -> Box<dyn Behavior> {
         "signal_filter_skip_and_chain" => Box::new(test_024_signal_filter_skip_and_chain::Test),
         "signal_filter_handled_return" => Box::new(test_025_signal_filter_handled_return::Test),
         "signal_filter_reentrant" => Box::new(test_026_signal_filter_reentrant::Test),
+        "external_handler" => Box::new(test_027_external_handler::Test),
         _ => panic!("Unknown mode: {mode_str}"),
     }
 }
