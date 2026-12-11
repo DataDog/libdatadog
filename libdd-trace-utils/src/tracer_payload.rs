@@ -1,6 +1,7 @@
 // Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::span::trace_utils::{ENV_KEY, VERSION_KEY};
 #[cfg(feature = "send")]
 use crate::span::vec_map::VecMap;
 use crate::span::{BytesData, SharedDictBytes, TraceData, v1, v04, v05};
@@ -102,6 +103,19 @@ impl TracerPayloadCollection {
     /// diverging V1 tracer metadata). Callers that rely on `other` being fully drained must check
     /// this return value rather than assuming success.
     pub fn append(&mut self, other: &mut Self) -> bool {
+        self.append_with_chunk_env_version(other, false)
+    }
+
+    /// Like [`Self::append`], but with `chunk_env_version_supported`, V1 payloads whose `env` or
+    /// `app_version` differ also merge: `other`'s chunks keep theirs as `env` / `version` chunk
+    /// attributes, which agents 7.87+ prefer over the payload-level values. `self`'s payload-level
+    /// values stay. The merge is skipped if an empty value would have to be stamped, as agents
+    /// ignore empty chunk values.
+    pub fn append_with_chunk_env_version(
+        &mut self,
+        other: &mut Self,
+        chunk_env_version_supported: bool,
+    ) -> bool {
         match (self, other) {
             (TracerPayloadCollection::V07(dest), TracerPayloadCollection::V07(src)) => {
                 dest.append(src);
@@ -112,11 +126,12 @@ impl TracerPayloadCollection {
                 true
             }
             (TracerPayloadCollection::V1(dest), TracerPayloadCollection::V1(src)) => {
-                if metadata_matches_v1(dest, src) {
+                if metadata_matches_v1(dest, src, chunk_env_version_supported) {
                     if dest.runtime_id != src.runtime_id {
                         move_runtime_id_to_spans(dest);
                         move_runtime_id_to_spans(src);
                     }
+                    stamp_chunk_env_version(dest, src);
                     dest.chunks.append(&mut src.chunks);
                     true
                 } else {
@@ -132,13 +147,20 @@ impl TracerPayloadCollection {
         }
     }
 
-    /// Returns a 128-bit hash of V1 metadata, excluding runtime ID, as a sort key, or
-    /// `None` for non-V1 collections. Different runtimes can share a payload after their IDs
-    /// are moved to span attributes.
+    /// Returns a 128-bit hash of V1 metadata, excluding runtime ID, env and app version, then
+    /// whether the env and app version are non-empty, then the env and app version, as a sort key,
+    /// or `None` for non-V1 collections. Different runtimes can share a payload after their IDs
+    /// are moved to span attributes, and different envs/versions after theirs are stamped on
+    /// chunks (see [`Self::append_with_chunk_env_version`]). As an empty value can't be stamped,
+    /// payloads with an empty env, then those with an empty app version, sort first, so that they
+    /// are the merge target whenever the merge can be expressed.
     ///
     /// The coalescer caches this key so each payload's attributes are hashed only once.
     #[cfg(feature = "send")]
-    pub(crate) fn v1_group_key(&self, hashers: &[RandomState; 2]) -> Option<[u64; 2]> {
+    pub(crate) fn v1_group_key(
+        &self,
+        hashers: &[RandomState; 2],
+    ) -> Option<([u64; 2], bool, bool, String, String)> {
         match self {
             TracerPayloadCollection::V1(payload) => {
                 let metadata = [
@@ -146,17 +168,22 @@ impl TracerPayloadCollection {
                     payload.language_name.as_str(),
                     payload.language_version.as_str(),
                     payload.tracer_version.as_str(),
-                    payload.env.as_str(),
                     payload.hostname.as_str(),
-                    payload.app_version.as_str(),
                 ];
                 // Independent seeds give a 128-bit key without adding a hashing dependency.
-                Some(hashers.each_ref().map(|builder| {
+                let hash = hashers.each_ref().map(|builder| {
                     let mut hasher = builder.build_hasher();
                     metadata.hash(&mut hasher);
                     hash_attribute_map(&payload.attributes, &mut hasher);
                     hasher.finish()
-                }))
+                });
+                Some((
+                    hash,
+                    !payload.env.is_empty(),
+                    !payload.app_version.is_empty(),
+                    payload.env.as_str().to_owned(),
+                    payload.app_version.as_str().to_owned(),
+                ))
             }
             _ => None,
         }
@@ -316,7 +343,9 @@ pub fn decode_to_trace_chunks(
 }
 
 /// Returns whether tracer-level metadata matches, excluding the runtime IDs that can be
-/// preserved on individual spans when payloads from different runtimes are merged.
+/// preserved on individual spans when payloads from different runtimes are merged. With
+/// `chunk_env_version_supported`, env and app version may differ too when every chunk of `src` can
+/// keep its own (see [`chunks_keep_value`]).
 ///
 /// V1 payloads carry tracer metadata (env, hostname, language, …) inside the payload itself, so
 /// merging two payloads whose metadata diverges would silently drop one set of values. Callers
@@ -326,6 +355,7 @@ pub fn decode_to_trace_chunks(
 fn metadata_matches_v1(
     dest: &v1::TracerPayload<BytesData>,
     src: &v1::TracerPayload<BytesData>,
+    chunk_env_version_supported: bool,
 ) -> bool {
     let fields = [
         ("container_id", dest.container_id == src.container_id),
@@ -335,9 +365,18 @@ fn metadata_matches_v1(
             dest.language_version == src.language_version,
         ),
         ("tracer_version", dest.tracer_version == src.tracer_version),
-        ("env", dest.env == src.env),
+        (
+            "env",
+            dest.env == src.env
+                || (chunk_env_version_supported && chunks_keep_value(src, ENV_KEY, &src.env)),
+        ),
         ("hostname", dest.hostname == src.hostname),
-        ("app_version", dest.app_version == src.app_version),
+        (
+            "app_version",
+            dest.app_version == src.app_version
+                || (chunk_env_version_supported
+                    && chunks_keep_value(src, VERSION_KEY, &src.app_version)),
+        ),
         ("attributes", dest.attributes == src.attributes),
     ];
 
@@ -352,6 +391,46 @@ fn metadata_matches_v1(
         return false;
     }
     true
+}
+
+/// Whether each of `src`'s chunks keeps its own `key` value once merged under another payload's:
+/// from its non-empty string `key` attribute, or else from `src_value` stamped on it. Agents
+/// ignore empty and non-string chunk values, so neither can carry an empty value.
+fn chunks_keep_value(
+    src: &v1::TracerPayload<BytesData>,
+    key: &str,
+    src_value: &BytesString,
+) -> bool {
+    src.chunks
+        .iter()
+        .all(|chunk| match chunk.attributes.get(key) {
+            Some(value) => value.as_str().is_some_and(|value| !value.is_empty()),
+            None => !src_value.is_empty(),
+        })
+}
+
+/// Stamps `src`'s `env` / `app_version`, where they differ from `dest`'s, as the `env` / `version`
+/// attributes of `src`'s chunks that don't have them yet.
+fn stamp_chunk_env_version(
+    dest: &v1::TracerPayload<BytesData>,
+    src: &mut v1::TracerPayload<BytesData>,
+) {
+    for (key, dest_value, src_value) in [
+        (ENV_KEY, &dest.env, &src.env),
+        (VERSION_KEY, &dest.app_version, &src.app_version),
+    ] {
+        if dest_value == src_value || src_value.is_empty() {
+            continue;
+        }
+        for chunk in &mut src.chunks {
+            if !chunk.attributes.contains_key(key) {
+                chunk.attributes.insert(
+                    BytesString::from_static(key),
+                    v1::AttributeValue::String(src_value.clone()),
+                );
+            }
+        }
+    }
 }
 
 #[cfg(feature = "send")]
