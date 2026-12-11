@@ -128,6 +128,14 @@ jobs:
       - name: Configure git long paths (Windows)
         if: runner.os == 'Windows'
         run: git config --global core.longpaths true
+      - name: Link with rust-lld (Windows)
+        # rust-lld (shipped in the toolchain) replaces link.exe for every test
+        # binary the leg builds (~190 per feature shape). Linker flags are
+        # part of the sccache key: expect one cold wave after this change,
+        # until main repopulates the cache.
+        if: runner.os == 'Windows'
+        shell: bash
+        run: echo "RUSTFLAGS=-C linker=rust-lld -C linker-flavor=lld-link" >> "$GITHUB_ENV"
       - name: "[${{ steps.rust-version.outputs.version}}] cargo build"
         shell: bash
         run: |
@@ -164,13 +172,22 @@ jobs:
         run: |
           cargo nextest run -p libdd-types --no-default-features --profile ci --verbose
           cargo nextest run -p libdd-types --no-default-features --features alloc --profile ci --verbose
-      - name: "[${{ steps.rust-version.outputs.version}}] cargo test (doc) and cargo nextest run"
+      - name: "[${{ steps.rust-version.outputs.version}}] cargo test (doc)"
+        # Doc tests run the same set on every OS, so they only run on Linux.
+        if: runner.os == 'Linux'
         shell: bash
-        # Run doc tests with cargo test and run tests with nextest and generate junit.xml
         run: |
           if [[ -z "$PACKAGES" ]]; then
             # shellcheck disable=SC2086
             cargo test --workspace $CRASHTRACKER_FEATURE --exclude builder --doc --verbose
+          else
+            # shellcheck disable=SC2086
+            cargo test $PACKAGES $CRASHTRACKER_FEATURE --doc --verbose
+          fi
+      - name: "[${{ steps.rust-version.outputs.version}}] cargo nextest run"
+        shell: bash
+        run: |
+          if [[ -z "$PACKAGES" ]]; then
             # shellcheck disable=SC2086
             cargo nextest run --workspace $CRASHTRACKER_FEATURE --profile ci --verbose --no-tests=pass -E '!test(tracing_integration_tests::)'
             cargo nextest run -p libdd-http-client --no-default-features --features hyper-backend,hyper-proxy,https --profile ci --verbose
@@ -180,8 +197,6 @@ jobs:
             cargo nextest run -p libdd-http-client-ffi --no-default-features --features cbindgen,catch_panic,reqwest-backend,https --profile ci --verbose
             cargo nextest run -p libdd-otel-thread-ctx --no-default-features --features shared-context --profile ci --verbose --no-tests=pass
           else
-            # shellcheck disable=SC2086
-            cargo test $PACKAGES $CRASHTRACKER_FEATURE --doc --verbose
             # shellcheck disable=SC2086
             cargo nextest run $PACKAGES $CRASHTRACKER_FEATURE --profile ci --verbose --no-tests=pass -E '!test(tracing_integration_tests::)'
             if echo "$PACKAGES" | grep -q "libdd-http-client"; then
@@ -229,17 +244,6 @@ jobs:
           fi
         env:
           RUST_BACKTRACE: full
-      - name: "[${{ steps.rust-version.outputs.version}}] cargo nextest run --all-features"
-        shell: bash
-        run: |
-          if [[ -z "$PACKAGES" ]]; then
-            cargo nextest run --workspace --all-features --exclude test_spawn_from_lib --verbose --no-tests=pass -E '!test(tracing_integration_tests::)'
-          else
-            # shellcheck disable=SC2086
-            cargo nextest run $PACKAGES --all-features --verbose --no-tests=pass -E '!test(tracing_integration_tests::) & !package(test_spawn_from_lib)'
-          fi
-        env:
-          RUST_BACKTRACE: full
       - name: "[${{ steps.rust-version.outputs.version}}] Tracing integration tests"
         if: runner.os == 'Linux'
         shell: bash
@@ -270,7 +274,7 @@ jobs:
         shell: bash
         run: cargo nextest run --package test_spawn_from_lib --features prefer-dynamic -E '!test(tracing_integration_tests::)'
         env:
-          RUSTFLAGS: "-C prefer-dynamic"
+          RUSTFLAGS: "-C prefer-dynamic ${{ runner.os == 'Windows' && '-C linker=rust-lld -C linker-flavor=lld-link' || '' }}"
           RUST_BACKTRACE: full
       - name: Add file attributes to JUnit XML
         if: success() || failure()
@@ -285,6 +289,141 @@ jobs:
           include_passed: true
       # Forked PRs get no id-token permission, so on failure the upload below
       # runs with an empty key and is itself continue-on-error.
+      - name: Get Datadog credentials via dd-sts
+        id: dd-sts
+        if: success() || failure()
+        continue-on-error: true
+        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2 # v1.0.5
+        with:
+          policy: public-datadog-libdatadog
+      - name: Upload test results to Datadog
+        if: success() || failure()
+        continue-on-error: true
+        shell: bash
+        run: |
+          # Download datadog-ci binary
+          if [ "${{ runner.os }}" == "Linux" ]; then
+            URL="https://github.com/DataDog/datadog-ci/releases/download/v4.2.2/datadog-ci_linux-x64"
+            OUTPUT="datadog-ci"
+            CHECKSUM_CMD="sha256sum"
+            EXPECTED_CHECKSUM="3e1e9649d15d3feacced89ec90de66151046a58c7844217e4112362ad8dbf8d1"
+          elif [ "${{ runner.os }}" == "Windows" ]; then
+            URL="https://github.com/DataDog/datadog-ci/releases/download/v4.2.2/datadog-ci_win-x64"
+            OUTPUT="datadog-ci.exe"
+            CHECKSUM_CMD="sha256sum"
+            EXPECTED_CHECKSUM="13313279cb884fe098e2f80ca21d23e67b78a090a12e891e8e35be653ee2bbd0"
+          elif [ "${{ runner.os }}" == "macOS" ]; then
+            URL="https://github.com/DataDog/datadog-ci/releases/download/v4.2.2/datadog-ci_darwin-x64"
+            OUTPUT="datadog-ci"
+            CHECKSUM_CMD="shasum -a 256"
+            EXPECTED_CHECKSUM="071a6140b17438b3f9dd6c65da48b48ea03fc310034fa624ce874fdb6c325da4"
+          fi
+
+          echo "Downloading datadog-ci from $URL"
+          curl -L --fail --retry 3 -o "$OUTPUT" "$URL"
+          chmod +x "$OUTPUT"
+
+          # Verify checksum
+          ACTUAL_CHECKSUM=$($CHECKSUM_CMD "$OUTPUT" | cut -d' ' -f1)
+          echo "Expected checksum: $EXPECTED_CHECKSUM"
+          echo "Actual checksum: $ACTUAL_CHECKSUM"
+
+          if [ "$ACTUAL_CHECKSUM" != "$EXPECTED_CHECKSUM" ]; then
+            echo "Checksum verification failed!"
+            exit 1
+          fi
+          echo "Checksum verification passed"
+
+          # Upload test results
+          ./"$OUTPUT" junit upload \
+            --service libdatadog \
+            --env ci \
+            --logs \
+            --tags rustc:${{ steps.rust-version.outputs.version }},arch:${{ runner.arch }},os:${{ runner.os }},platform:${{ matrix.platform }} \
+            target/nextest/ci/junit.xml
+        env:
+          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+      - name: sccache statistics
+        if: always() && steps.sccache.outputs.enabled == 'true'
+        shell: bash
+        run: sccache --show-stats
+
+  test-all-features:
+    name: "cargo test (all-features) #${{ matrix.platform }}"
+    needs: setup
+    if: needs.setup.outputs.packages-count != '0'
+    runs-on: ${{ (matrix.platform == 'ubuntu-latest' && fromJSON('{"labels":"ubuntu-latest-16-cores","group":"APM Larger Runners"}')) || matrix.platform }}
+    permissions:
+      checks: write
+      contents: read
+      id-token: write
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      PACKAGES: ${{ needs.setup.outputs.packages }}
+    strategy:
+      matrix:
+        platform: [windows-latest, ubuntu-latest, macos-15]
+      fail-fast: false
+    steps:
+      - name: Free Disk Space (Ubuntu only)
+        if: runner.os == 'Linux' && matrix.platform == 'ubuntu-latest'
+        uses: jlumbroso/free-disk-space@54081f138730dfa15788a46383842cd2f914a1be # 1.3.1
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+      - name: Checkout sources
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        with:
+          submodules: recursive
+      - id: rust-version
+        run: bash -c 'echo "version=$(rustc --version | cut -d" " -f2)" >> $GITHUB_OUTPUT'
+      - name: Install cargo nextest
+        uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+        with:
+          tool: nextest@0.9.96
+      - name: Install Go (macOS and Linux)
+        if: runner.os == 'macOS' || runner.os == 'Linux'
+        uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6.4.0
+        with:
+          go-version: 'stable'
+          cache: false
+      - name: sccache
+        id: sccache
+        uses: ./.github/actions/setup-sccache
+      - name: "Remove nextest CI report"
+        shell: bash
+        run: rm -rf target/nextest/ci/junit.xml
+      - name: Configure git long paths (Windows)
+        if: runner.os == 'Windows'
+        run: git config --global core.longpaths true
+      - name: "[${{ steps.rust-version.outputs.version}}] cargo nextest run --all-features"
+        shell: bash
+        run: |
+          if [[ -z "$PACKAGES" ]]; then
+            cargo nextest run --workspace --all-features --exclude test_spawn_from_lib --profile ci --verbose --no-tests=pass -E '!test(tracing_integration_tests::)'
+          else
+            # shellcheck disable=SC2086
+            cargo nextest run $PACKAGES --all-features --profile ci --verbose --no-tests=pass -E '!test(tracing_integration_tests::) & !package(test_spawn_from_lib)'
+          fi
+        env:
+          RUST_BACKTRACE: full
+      - name: Add file attributes to JUnit XML
+        if: success() || failure()
+        shell: bash
+        run: cargo run --bin add_junit_file_attributes -- target/nextest/ci/junit.xml
+      - name: Report Test Results
+        if: success() || failure()
+        uses: mikepenz/action-junit-report@db71d41eb79864e25ab0337e395c352e84523afe # 4.3.1
+        with:
+          report_paths: "target/nextest/ci/junit.xml"
+          check_name: "[${{ matrix.platform }}:${{ steps.rust-version.outputs.version }}] test report (all-features)"
+          include_passed: true
       - name: Get Datadog credentials via dd-sts
         id: dd-sts
         if: success() || failure()

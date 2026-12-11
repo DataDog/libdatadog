@@ -88,6 +88,11 @@ impl StandardArtifacts {
 }
 
 /// Returns all artifacts that should be pre-built for bin_tests.
+///
+/// Every entry is built on every wave and every platform, so this list must
+/// stay limited to the artifacts tests actually fetch: `fetch_built_artifacts`
+/// fails loudly when an entry is missing, but nothing notices an unused one —
+/// an entry here with no fetcher is pure CI time.
 pub fn all_prebuild_artifacts() -> Vec<ArtifactsBuild> {
     let mut artifacts = Vec::new();
 
@@ -96,10 +101,14 @@ pub fn all_prebuild_artifacts() -> Vec<ArtifactsBuild> {
         artifacts.push(crashtracker_bin_test(profile));
         artifacts.push(crashtracker_receiver(profile));
         artifacts.push(crashtracker_unix_socket_receiver(profile));
-        artifacts.push(test_the_tests(profile));
-        artifacts.push(profiling_ffi(profile));
         artifacts.push(crashing_app(profile));
     }
+
+    // Fetched by the unix-only tests/test_the_tests.rs. Only Debug is
+    // prebuilt: the Release variants are fetched solely by the `#[ignore]`d
+    // test_the_tests_release, which fails loudly if opted in without them.
+    artifacts.push(profiling_ffi(BuildProfile::Debug));
+    artifacts.push(test_the_tests(BuildProfile::Debug));
 
     // Panic abort variants (used by panic hook tests)
     artifacts.push(crashtracker_bin_test(BuildProfile::PanicAbort));
