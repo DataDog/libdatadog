@@ -3530,13 +3530,16 @@ fn test_crash_tracking_sidecar_otel_with_ucontext() {
     );
 }
 
-/// Verify that the receiver reads the OTel process context from the crashing process.
+/// Verify that the receiver reads the OTel process context, thread context, and
+/// resolves thread context attribute key indices to names from the process
+/// context's `threadlocal.attribute_key_map`.
 #[test]
 #[cfg_attr(miri, ignore)]
 #[cfg(target_os = "linux")]
 fn test_crash_tracking_otel_process_ctx() {
     use bin_tests::modes::unix::test_027_otel_process_ctx::{
-        EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
+        EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, HTTP_METHOD, HTTP_ROUTE, SDK_LANGUAGE, SDK_VERSION,
+        SERVICE_NAME, TRACE_ID,
     };
 
     let config = CrashTestConfig::new(
@@ -3548,13 +3551,13 @@ fn test_crash_tracking_otel_process_ctx() {
     let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
 
     let validator: ValidatorFn = Box::new(move |payload, _fixtures| {
+        // --- Process context ---
         let proc_ctx = &payload["experimental"]["otel_process_context"];
         assert!(
             !proc_ctx.is_null(),
             "experimental.otel_process_context should be present"
         );
 
-        // Validate resource attributes.
         let resource_attrs = proc_ctx["resource_attributes"]
             .as_array()
             .expect("resource_attributes should be an array");
@@ -3569,27 +3572,60 @@ fn test_crash_tracking_otel_process_ctx() {
         assert_eq!(
             find_attr(resource_attrs, "service.name"),
             Some(Value::String(SERVICE_NAME.to_string())),
-            "service.name mismatch"
         );
         assert_eq!(
             find_attr(resource_attrs, "telemetry.sdk.language"),
             Some(Value::String(SDK_LANGUAGE.to_string())),
-            "telemetry.sdk.language mismatch"
         );
         assert_eq!(
             find_attr(resource_attrs, "telemetry.sdk.version"),
             Some(Value::String(SDK_VERSION.to_string())),
-            "telemetry.sdk.version mismatch"
         );
 
-        // Validate extra attributes.
         let extra_attrs = proc_ctx["extra_attributes"]
             .as_array()
             .expect("extra_attributes should be an array");
         assert_eq!(
             find_attr(extra_attrs, EXTRA_ATTR_KEY),
             Some(Value::String(EXTRA_ATTR_VALUE.to_string())),
-            "extra attribute mismatch"
+        );
+
+        // --- Thread context with resolved keys ---
+        let contexts = payload["experimental"]["otel_thread_contexts"]
+            .as_array()
+            .expect("otel_thread_contexts should be an array");
+
+        let main_ctx = contexts
+            .iter()
+            .find(|c| c["trace_id"].as_str() == Some(TRACE_ID))
+            .expect("crashing thread context not found");
+
+        let attrs = main_ctx["attributes"]
+            .as_array()
+            .expect("attributes should be an array");
+
+        // Key indices should be resolved to names from the key map.
+        let find_thread_attr = |key: &str| -> Option<String> {
+            attrs
+                .iter()
+                .find(|a| a["key"].as_str() == Some(key))
+                .and_then(|a| a["value"].as_str().map(String::from))
+        };
+
+        assert_eq!(
+            find_thread_attr("local_root_span_id"),
+            Some("deadbeefcafebabe".to_string()),
+            "local_root_span_id should be resolved from key index 0"
+        );
+        assert_eq!(
+            find_thread_attr("http.method"),
+            Some(HTTP_METHOD.to_string()),
+            "http.method should be resolved from key index 1"
+        );
+        assert_eq!(
+            find_thread_attr("http.route"),
+            Some(HTTP_ROUTE.to_string()),
+            "http.route should be resolved from key index 2"
         );
 
         Ok(())

@@ -447,7 +447,12 @@ fn decode_attributes(data: &[u8]) -> Vec<OtelAttribute> {
         }
 
         let value = String::from_utf8_lossy(&data[offset..offset + val_len]).into_owned();
-        attrs.push(OtelAttribute { key_index, value });
+        // Store the index as the key for now; the builder resolves it to the
+        // actual name from the process context key map before finalizing.
+        attrs.push(OtelAttribute {
+            key: key_index.to_string(),
+            value,
+        });
         offset += val_len;
     }
 
@@ -510,7 +515,7 @@ mod tests {
         assert_eq!(ctx.span_id, "1112131415161718");
         assert_eq!(ctx.trace_flags, 0x01);
         assert_eq!(ctx.attributes.len(), 1);
-        assert_eq!(ctx.attributes[0].key_index, 0);
+        assert_eq!(ctx.attributes[0].key, "0");
         assert_eq!(ctx.attributes[0].value, "abcdef0123456789");
     }
 
@@ -552,9 +557,9 @@ mod tests {
         ];
         let attrs = decode_attributes(&data);
         assert_eq!(attrs.len(), 2);
-        assert_eq!(attrs[0].key_index, 0);
+        assert_eq!(attrs[0].key, "0");
         assert_eq!(attrs[0].value, "GET");
-        assert_eq!(attrs[1].key_index, 1);
+        assert_eq!(attrs[1].key, "1");
         assert_eq!(attrs[1].value, "test");
     }
 
