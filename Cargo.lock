@@ -714,7 +714,7 @@ version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d5698b2eda4613b62f3aa3119805df1ca6739e00167a2600b3a234ac49b14803"
 dependencies = [
- "embedded-io",
+ "embedded-io 0.6.1",
  "embedded-io-async",
 ]
 
@@ -1619,12 +1619,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
+name = "embedded-io"
+version = "0.7.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9eb1aa714776b75c7e67e1da744b81a129b3ff919c8712b5e1b32252c1f07cc7"
+
+[[package]]
 name = "embedded-io-async"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ff09972d4073aa8c299395be75161d582e7629cd663171d62af73c8d50dba3f"
 dependencies = [
- "embedded-io",
+ "embedded-io 0.6.1",
 ]
 
 [[package]]
@@ -3645,7 +3651,7 @@ dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
- "embedded-io",
+ "embedded-io 0.7.1",
  "embedded-io-async",
  "futures",
  "hashbrown 0.17.1",
@@ -5312,7 +5318,7 @@ checksum = "fb1be74cb817fa6dbda417110f575d9b9ad5488817f1eb65f2f6468fe6d5d663"
 dependencies = [
  "base64 0.21.7",
  "buffered-io",
- "embedded-io",
+ "embedded-io 0.6.1",
  "embedded-io-async",
  "embedded-nal-async",
  "heapless",
