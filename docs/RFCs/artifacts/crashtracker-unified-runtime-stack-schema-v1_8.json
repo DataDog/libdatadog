@@ -271,18 +271,16 @@
       }
     },
     "OtelAttribute": {
-      "description": "A single key-value attribute from the OTel thread context record.",
+      "description": "A single key-value attribute from the OTel thread context record.\n\nDuring collection the key is stored as the numeric index into the process context's `threadlocal.attribute_key_map`. The builder resolves it to the actual key name before the crash report is finalized.",
       "type": "object",
       "required": [
-        "key_index",
+        "key",
         "value"
       ],
       "properties": {
-        "key_index": {
-          "description": "Key index into the string table (0 = `local_root_span_id`).",
-          "type": "integer",
-          "format": "uint8",
-          "minimum": 0.0
+        "key": {
+          "description": "Attribute key name, resolved from the process context key map.",
+          "type": "string"
         },
         "value": {
           "description": "The attribute value as a UTF-8 string.",

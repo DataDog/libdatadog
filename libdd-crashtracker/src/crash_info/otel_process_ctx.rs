@@ -10,6 +10,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+/// Key used in `extra_attributes` for the thread-local attribute key map.
+const THREADLOCAL_KEY_MAP_ATTR: &str = "threadlocal.attribute_key_map";
+
 /// Decoded OTel process context from the crashing process.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OtelProcessContext {
@@ -19,6 +22,22 @@ pub struct OtelProcessContext {
     /// Extra attributes (e.g. threadlocal.attribute_key_map)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_attributes: Vec<OtelProcessAttribute>,
+}
+
+impl OtelProcessContext {
+    /// Extract the `threadlocal.attribute_key_map` from `extra_attributes`,
+    /// if present. This is an ordered list of key names; thread context
+    /// `OtelAttribute::key_index` values are indices into this list.
+    pub fn threadlocal_attribute_key_map(&self) -> Option<Vec<String>> {
+        let attr = self
+            .extra_attributes
+            .iter()
+            .find(|a| a.key == THREADLOCAL_KEY_MAP_ATTR)?;
+        match &attr.value {
+            OtelProcessAttributeValue::StringArray(arr) => Some(arr.clone()),
+            _ => None,
+        }
+    }
 }
 
 /// A single key-value attribute from the OTel process context.
