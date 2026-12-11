@@ -136,6 +136,34 @@ impl ConfigProductCapabilities {
     }
 }
 
+/// Digest algorithms accepted in agent target metadata.
+#[derive(Clone, Copy, Debug)]
+pub enum FileHashAlgorithm {
+    Sha256,
+    Sha512,
+}
+
+impl FileHashAlgorithm {
+    /// Returns the algorithm name used in target metadata.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sha256 => "sha256",
+            Self::Sha512 => "sha512",
+        }
+    }
+}
+
+/// Hashes the decoded file contents and returns a lowercase hexadecimal digest.
+/// The fetcher calls this synchronously while holding its file cache lock.
+pub type FileHasher = fn(FileHashAlgorithm, &[u8]) -> Result<String, String>;
+
+pub(super) fn hash_file(algorithm: FileHashAlgorithm, contents: &[u8]) -> Result<String, String> {
+    Ok(match algorithm {
+        FileHashAlgorithm::Sha256 => format!("{:x}", Sha256::digest(contents)),
+        FileHashAlgorithm::Sha512 => format!("{:x}", Sha512::digest(contents)),
+    })
+}
+
 pub struct ConfigFetcherState<S, C: HttpClientCapability + SleepCapability> {
     pub(in crate::fetch) target_files_by_path:
         Mutex<HashMap<Arc<RemoteConfigPath>, StoredTargetFile<S>>>,
@@ -143,6 +171,7 @@ pub struct ConfigFetcherState<S, C: HttpClientCapability + SleepCapability> {
     endpoint: Endpoint,
     pub expire_unused_files: bool,
     pub(super) http_client: C,
+    pub(super) file_hasher: FileHasher,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -193,6 +222,14 @@ impl<S: RefcountedFile> ConfigFetcherFilesLock<'_, S> {
 
 impl<S, C: HttpClientCapability + SleepCapability> ConfigFetcherState<S, C> {
     pub fn with_client(invariants: ConfigInvariants, http_client: C) -> Self {
+        Self::with_file_hasher(invariants, http_client, hash_file)
+    }
+
+    pub(super) fn with_file_hasher(
+        invariants: ConfigInvariants,
+        http_client: C,
+        file_hasher: FileHasher,
+    ) -> Self {
         let (endpoint, agentless) = match &invariants.agentless {
             Some(agentless_cfg) => {
                 #[cfg(feature = "agentless")]
@@ -217,6 +254,7 @@ impl<S, C: HttpClientCapability + SleepCapability> ConfigFetcherState<S, C> {
             },
             expire_unused_files: true,
             http_client,
+            file_hasher,
         }
     }
 
@@ -612,16 +650,12 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
         let mut errors = vec![];
         let mut failed_paths = HashSet::new();
         for (path, target_file) in targets_list.signed.targets {
-            fn hash_sha256(v: &[u8]) -> String {
-                format!("{:x}", Sha256::digest(v))
-            }
-            fn hash_sha512(v: &[u8]) -> String {
-                format!("{:x}", Sha512::digest(v))
-            }
-            let (hasher, hash) = if let Some(sha256) = target_file.hashes.get("sha256") {
-                (hash_sha256 as fn(&[u8]) -> String, *sha256)
-            } else if let Some(sha512) = target_file.hashes.get("sha512") {
-                (hash_sha512 as fn(&[u8]) -> String, *sha512)
+            let sha256 = FileHashAlgorithm::Sha256;
+            let sha512 = FileHashAlgorithm::Sha512;
+            let (algorithm, hash) = if let Some(hash) = target_file.hashes.get(sha256.as_str()) {
+                (sha256, *hash)
+            } else if let Some(hash) = target_file.hashes.get(sha512.as_str()) {
+                (sha512, *hash)
             } else {
                 warn!("Found a target file without hashes at path {path}");
                 continue;
@@ -659,7 +693,15 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> ConfigFetcher<S,
                 fail(format!("Failed base64 decoding config for path {path}"));
                 continue;
             };
-            let computed_hash = hasher(decoded.as_slice());
+            let computed_hash = match (self.state.file_hasher)(algorithm, decoded.as_slice()) {
+                Ok(hash) => hash,
+                Err(error) => {
+                    fail(format!(
+                        "Failed hashing remote config file at path {path}: {error}"
+                    ));
+                    continue;
+                }
+            };
             if hash != computed_hash {
                 fail(format!(
                     "Computed hash of file {computed_hash} did not match remote config targets \
