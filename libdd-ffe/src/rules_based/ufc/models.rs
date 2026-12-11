@@ -167,12 +167,7 @@ pub(crate) struct AllocationWire {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub randomization_activated_at: Option<TryParse<OptOutTimestamp>>,
     pub splits: Vec<SplitWire>,
-    #[serde(default = "default_do_log")]
     pub do_log: bool,
-}
-
-fn default_do_log() -> bool {
-    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -838,7 +833,7 @@ mod tests {
                 "variationType": "BOOLEAN",
                 "variations": {{}},
                 "allocations": [{{
-                  "key": "static",
+                  "key": "static", "doLog": true,
                   "splits": [{{
                     "variationKey": "on",
                     "shards": [],
