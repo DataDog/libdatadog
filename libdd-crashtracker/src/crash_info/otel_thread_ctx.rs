@@ -35,7 +35,9 @@ pub struct OtelThreadContext {
 /// actual key name before the crash report is finalized.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OtelAttribute {
-    /// Attribute key name, resolved from the process context key map.
+    /// Attribute key name. When the process context is available, this is
+    /// resolved from its `threadlocal.attribute_key_map`. Otherwise it is the
+    /// numeric key index as a string (e.g. `"0"`, `"1"`).
     pub key: String,
     /// The attribute value as a UTF-8 string.
     pub value: String,

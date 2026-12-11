@@ -279,7 +279,7 @@
       ],
       "properties": {
         "key": {
-          "description": "Attribute key name, resolved from the process context key map.",
+          "description": "Attribute key name. When the process context is available, this is resolved from its `threadlocal.attribute_key_map`. Otherwise it is the numeric key index as a string (e.g. `\"0\"`, `\"1\"`).",
           "type": "string"
         },
         "value": {
