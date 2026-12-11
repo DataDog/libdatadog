@@ -260,7 +260,7 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             } else {
                 1 // skip key
             };
-            args = obfuscate_redis_from_members(args, start);
+            args = obfuscate_redis_token_values(args, start, &["FROMMEMBER"]);
         }
         b"HMSET" | b"HSET" => {
             // Every 2nd argument starting from first.
@@ -467,19 +467,6 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
     args
 }
 
-/// Obfuscates the argument following every `FROMMEMBER`, starting at `start`.
-fn obfuscate_redis_from_members(mut args: Vec<&str>, start: usize) -> Vec<&str> {
-    let mut i = start;
-    while i + 1 < args.len() {
-        if args[i].eq_ignore_ascii_case("FROMMEMBER") {
-            i += 1;
-            args[i] = "?";
-        }
-        i += 1;
-    }
-    args
-}
-
 /// Tokens introducing a value that a conditional `SET` or `DELEX` compares with the stored value.
 /// The IFDEQ and IFDNE digests are obfuscated too, since the digest of a guessable value reveals
 /// that value.
@@ -523,6 +510,7 @@ fn obfuscate_redis_msetex(mut args: Vec<&str>) -> Vec<&str> {
     let pairs_end = args[0]
         .parse::<usize>()
         .ok()
+        .filter(|&numkeys| numkeys > 0)
         .and_then(|numkeys| numkeys.checked_mul(2))
         .and_then(|n| n.checked_add(1))
         .filter(|&end| end <= args.len());
@@ -972,7 +960,7 @@ SET k ?"];
     [test_obfuscate_redis_string_set_ifne_options] ["set key value ifne old-value GET EX 60"] ["set key ? ifne ? GET EX 60"];
     [test_obfuscate_redis_string_set_ifdeq] ["SET key value IFDEQ 4b0d1c0e2f7a9b33 KEEPTTL"] ["SET key ? IFDEQ ? KEEPTTL"];
     [test_obfuscate_redis_string_set_ifdne] ["SET key value IFDNE 4b0d1c0e2f7a9b33"] ["SET key ? IFDNE ?"];
-    [test_obfuscate_redis_string_set_value_named_ifeq] ["SET key IFEQ IFEQ ifeq"] ["SET key ? IFEQ ?"];
+    [test_obfuscate_redis_string_set_value_named_ifeq] ["SET key IFEQ IFEQ ifeq EX 60"] ["SET key ? IFEQ ? EX 60"];
     [test_obfuscate_redis_string_set_ifeq_no_value] ["SET key value IFEQ"] ["SET key ? IFEQ"];
     [test_obfuscate_redis_string_set_nx_px] ["SET key value NX PX 100"] ["SET key ? NX PX 100"];
     [test_obfuscate_redis_string_delex] ["DELEX key"] ["DELEX key"];
@@ -982,6 +970,8 @@ SET k ?"];
     [test_obfuscate_redis_string_delex_key_named_ifeq] ["DELEX ifeq IFNE value"] ["DELEX ifeq IFNE ?"];
     [test_obfuscate_redis_string_msetex] ["MSETEX 2 k1 v1 k2 v2 NX EX 60"] ["MSETEX 2 k1 ? k2 ? NX EX 60"];
     [test_obfuscate_redis_string_msetex_keepttl] ["msetex 1 key value keepttl"] ["msetex 1 key ? keepttl"];
+    [test_obfuscate_redis_string_msetex_zero_numkeys] ["MSETEX 0 k1 v1"] ["MSETEX 0 ?"];
+    [test_obfuscate_redis_string_msetex_zero_numkeys_only] ["MSETEX 0"] ["MSETEX 0"];
     [test_obfuscate_redis_string_msetex_too_few_pairs] ["MSETEX 3 k1 v1 k2 v2"] ["MSETEX 3 ?"];
     [test_obfuscate_redis_string_msetex_invalid_numkeys] ["MSETEX notanumber k1 v1"] ["MSETEX notanumber ?"];
     [test_obfuscate_redis_string_msetex_overflowing_numkeys] ["MSETEX 18446744073709551615 k1 v1"] ["MSETEX 18446744073709551615 ?"];
