@@ -650,6 +650,42 @@ mod tests {
     }
 
     #[test]
+    fn test_integration_span_sampler_matches_resource_and_tags() {
+        let span = |resource: &'static str, priority: &'static str, status_code: f64| {
+            let mut span = make_span("web.request", "webserver", resource);
+            span.meta
+                .insert(Cow::Borrowed("priority"), Cow::Borrowed(priority));
+            span.metrics
+                .insert(Cow::Borrowed("http.status_code"), status_code);
+            span
+        };
+        let mut chunk = vec![
+            span("POST /api/create_issue", "high", 500.0),
+            span("GET /api/issues", "high", 500.0),
+            span("POST /api/create_issue", "low", 500.0),
+            span("POST /api/create_issue", "high", 200.0),
+        ];
+        sample_chunk(
+            &dropping_sampler(),
+            &span_sampler(
+                r#"[{"resource": "POST /api/*", "tags": {"priority": "high", "http.status_code": "5??"}}]"#,
+            ),
+            &mut chunk,
+        );
+
+        assert_eq!(
+            span_sampling_metrics(&chunk[0]),
+            [
+                ("_dd.span_sampling.mechanism", 8.0),
+                ("_dd.span_sampling.rule_rate", 1.0),
+            ]
+        );
+        for span in &chunk[1..] {
+            assert_eq!(span_sampling_metrics(span), [], "{span:?}");
+        }
+    }
+
+    #[test]
     fn test_integration_span_sampler_skips_kept_trace() {
         let mut chunk = chunk("web.request", "db.query");
         sample_chunk(

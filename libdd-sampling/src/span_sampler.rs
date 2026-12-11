@@ -48,7 +48,8 @@ pub struct SpanSamplingRuleConfig {
     #[serde(default = "default_sample_rate")]
     pub sample_rate: f64,
 
-    /// The maximum number of matching spans to keep per second, no limit if `None`
+    /// The maximum number of matching spans to keep per second, no limit if `None` or not
+    /// positive
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_per_second: Option<f64>,
 }
@@ -166,9 +167,10 @@ struct SpanSamplingRule {
 
 impl SpanSamplingRule {
     fn new(config: &SpanSamplingRuleConfig, clock: &Clock) -> Self {
-        let rate_limiter = config
-            .max_per_second
-            .map(|max_per_second| rate_limiter(max_per_second, clock.clone()));
+        // Like an absent limit, as in Go and Python, rather than a limit dropping every span
+        let max_per_second = config.max_per_second.filter(|&limit| limit > 0.0);
+        let rate_limiter =
+            max_per_second.map(|max_per_second| rate_limiter(max_per_second, clock.clone()));
         Self {
             service_matcher: config.service.as_deref().map(GlobMatcher::new),
             name_matcher: config.name.as_deref().map(GlobMatcher::new),
@@ -180,7 +182,7 @@ impl SpanSamplingRule {
                 .collect(),
             sample_rate: config.sample_rate,
             rate_sampler: RateSampler::new(config.sample_rate),
-            max_per_second: config.max_per_second,
+            max_per_second,
             rate_limiter,
         }
     }
@@ -202,12 +204,14 @@ impl SpanSamplingRule {
 }
 
 /// A limiter of `max_per_second` spans per second. A fractional limit allows one span per
-/// `1 / max_per_second` seconds.
+/// `1 / max_per_second` seconds. `max_per_second` is positive.
 fn rate_limiter(max_per_second: f64, clock: Clock) -> RateLimiter {
-    if max_per_second.fract() == 0.0 || max_per_second <= 0.0 {
-        let rate_limit = max_per_second.clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32;
+    if max_per_second.fract() == 0.0 {
+        // A whole number from 1 to i32::MAX, so the cast is exact
+        let rate_limit = max_per_second.min(f64::from(i32::MAX)) as i32;
         RateLimiter::new_with_clock(clock, rate_limit, None)
     } else {
+        // At least 1, and float-to-int casts saturate: a tiny limit gets the largest window
         let time_window_ns = (NANOS_PER_SECOND / max_per_second).max(1.0) as u64;
         RateLimiter::new_with_clock(clock, 1, Some(time_window_ns))
     }
@@ -511,6 +515,17 @@ mod tests {
             .filter(|&span_id| sample(&sampler, &WEB_REQUEST, span_id).is_some())
             .count();
         assert!((4_500..=5_500).contains(&kept), "{kept}");
+        // A kept span has the rule's rate, not 1.0
+        let metrics = (1..=10_000u64)
+            .find_map(|span_id| sample(&sampler, &WEB_REQUEST, span_id))
+            .unwrap();
+        assert_eq!(
+            metrics,
+            [
+                ("_dd.span_sampling.mechanism", 8.0),
+                ("_dd.span_sampling.rule_rate", 0.5),
+            ]
+        );
         // The decision only depends on the span id
         for span_id in 1..=100 {
             assert_eq!(
@@ -552,6 +567,28 @@ mod tests {
         clock.advance(Duration::from_secs(1));
         assert!(sample(&sampler, &WEB_REQUEST, 6).is_some());
         assert!(sample(&sampler, &other, 7).is_some());
+    }
+
+    #[test]
+    fn test_non_positive_max_per_second_is_no_limit() {
+        let clock = Clock::mock();
+        for max_per_second in ["0", "-0.5", "-1"] {
+            let rules: ParsedSpanSamplingRules =
+                format!(r#"[{{"max_per_second": {max_per_second}}}]"#)
+                    .parse()
+                    .unwrap();
+            let sampler = SpanSampler::new_with_clock(&rules, &clock);
+            for span_id in 1..=10 {
+                assert_eq!(
+                    sample(&sampler, &WEB_REQUEST, span_id),
+                    Some(vec![
+                        ("_dd.span_sampling.mechanism", 8.0),
+                        ("_dd.span_sampling.rule_rate", 1.0),
+                    ]),
+                    "{max_per_second}"
+                );
+            }
+        }
     }
 
     #[test]
