@@ -16,6 +16,9 @@ use crate::service::SidecarServer;
 use tokio::{select, sync::mpsc::Receiver};
 use tracing::error;
 
+/// The memory limit of the sidecar unless configured: it exits once its RSS exceeds it.
+pub(crate) const DEFAULT_MAX_MEMORY_USAGE_BYTES: usize = 1024 * 1024 * 1024;
+
 pub struct Watchdog {
     interval: tokio::time::Interval,
     pub max_memory_usage_bytes: usize,
@@ -38,7 +41,7 @@ impl Watchdog {
     pub fn from_receiver(shutdown_receiver: Receiver<()>) -> Self {
         Watchdog {
             interval: tokio::time::interval(Duration::from_secs(10)),
-            max_memory_usage_bytes: 1024 * 1024 * 1024, // 1 GB
+            max_memory_usage_bytes: DEFAULT_MAX_MEMORY_USAGE_BYTES,
             shutdown_receiver,
         }
     }

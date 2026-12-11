@@ -15,7 +15,9 @@ use crate::service::{
     tracing::TraceFlusher,
 };
 use libdd_ipc::SeqpacketConn;
-use libdd_ipc::platform::{FileBackedHandle, ShmHandle};
+use libdd_ipc::platform::{AnonHandle, FileBackedHandle, MappedMem, MemoryHandle, ShmHandle};
+#[cfg(unix)]
+use libdd_ipc::rate_limiter::LocalLimiter;
 use libdd_telemetry::metrics::MetricContext;
 use libdd_telemetry::worker::{LifecycleAction, TelemetryActions, TelemetryWorkerStats};
 use libdd_trace_normalization::normalizer_v1;
@@ -64,7 +66,7 @@ use crate::service::stats_flusher::{
 };
 #[cfg(unix)]
 use crate::service::telemetry::InProcessTelemetryClientFactory;
-use crate::service::tracing::trace_flusher::TraceFlusherStats;
+use crate::service::tracing::trace_flusher::{PayloadPermit, TraceFlusherStats};
 use crate::tracer::ShmLimiters;
 use futures::FutureExt;
 use libdd_capabilities_impl::NativeCapabilities;
@@ -99,7 +101,7 @@ pub struct SidecarStats {
 /// It holds the state shared across connections: the `TraceFlusher` for sending trace data,
 /// telemetry clients, remote config fetchers, and similar aggregators. Session and application
 /// state lives on the individual connections.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct SidecarServer {
     /// An `Arc` wrapped `TraceFlusher` used for sending trace data.
     pub(crate) trace_flusher: Arc<TraceFlusher>,
@@ -131,6 +133,9 @@ pub struct SidecarServer {
     /// Kafka cluster ids by bootstrap servers, published for all processes (global across all
     /// sessions).
     pub(crate) kafka_cluster_ids: KafkaClusterIds,
+    /// Rate limit of the reports of descriptors dropped on receive, shared by all connections.
+    #[cfg(unix)]
+    dropped_descriptors_log: Arc<LocalLimiter>,
     /// HTTP client shared by FFE fire-and-forget forwarders for connection reuse.
     pub(crate) ffe_http_client: NativeCapabilities,
     /// Sidecar-owned exposure cache, shared across sessions/connections.
@@ -197,6 +202,18 @@ impl ApplicationSlot {
 impl Drop for ApplicationSlot {
     fn drop(&mut self) {
         self.modify(|app| *app = None);
+    }
+}
+
+/// Whether a receive error dropped the descriptors passed with a message: ENOBUFS, for MSG_CTRUNC,
+/// or on macOS EMFILE, as `recvmsg_raw` reads XNU's EMSGSIZE for descriptors that do not fit.
+#[cfg(unix)]
+fn drops_passed_descriptors(e: &std::io::Error) -> bool {
+    match e.raw_os_error() {
+        Some(libc::ENOBUFS) => true,
+        #[cfg(target_os = "macos")]
+        Some(libc::EMFILE) => true,
+        _ => false,
     }
 }
 
@@ -570,7 +587,42 @@ impl Drop for ConnectionSidecarHandler {
     }
 }
 
+impl Default for SidecarServer {
+    fn default() -> Self {
+        Self::new(crate::watchdog::DEFAULT_MAX_MEMORY_USAGE_BYTES)
+    }
+}
+
 impl SidecarServer {
+    /// A server whose received payloads hold at most a share of `max_memory`, the watchdog's
+    /// limit.
+    pub(crate) fn new(max_memory: usize) -> Self {
+        Self {
+            trace_flusher: Arc::new(TraceFlusher::new(max_memory)),
+            connection_stats: Default::default(),
+            telemetry_clients: Default::default(),
+            self_telemetry_config: Default::default(),
+            connection_counters: Default::default(),
+            agent_infos: Default::default(),
+            dogstatsd: Default::default(),
+            remote_configs: Default::default(),
+            cdn_configs: Default::default(),
+            cdn_enabled: false,
+            allow_liveness_watch: false,
+            debugger_diagnostics_bookkeeper: Default::default(),
+            span_concentrators: Default::default(),
+            dsm_tables: Default::default(),
+            kafka_cluster_ids: Default::default(),
+            #[cfg(unix)]
+            dropped_descriptors_log: Default::default(),
+            ffe_http_client: Default::default(),
+            ffe_exposure_deduplicator: Default::default(),
+            #[cfg(unix)]
+            appsec: None,
+            ffe_flagevaluation_coalescer: Default::default(),
+        }
+    }
+
     pub(crate) fn with_liveness_watch(mut self, enabled: bool) -> Self {
         self.allow_liveness_watch = enabled;
         self
@@ -630,6 +682,28 @@ impl SidecarServer {
             .await;
     }
 
+    /// Maps a received trace payload of `len` bytes, if the budget of
+    /// [`TraceFlusher::reserve_mapped`] takes it. Rejected, it is never mapped, and dropping the
+    /// handle closes its descriptor.
+    fn receive_trace_shm(
+        &self,
+        handle: ShmHandle,
+        len: usize,
+    ) -> Option<(PayloadPermit, MappedMem<AnonHandle>)> {
+        // Producers size a handle for the largest payload, and fill a few pages of it.
+        let size = len.min(handle.get_size());
+        let permit = self.trace_flusher.reserve_mapped(size, "trace")?;
+        match handle.map() {
+            // The spans decoded from the payload borrow the mapping until their flush; detached,
+            // it holds no descriptor meanwhile.
+            Ok(mapped) => Some((permit, mapped.into_detached())),
+            Err(e) => {
+                error!("Failed mapping shared trace data memory: {}", e);
+                None
+            }
+        }
+    }
+
     /// Returns the number of open connections.
     pub fn active_connection_count(&self) -> usize {
         self.connection_stats.connections.load(Ordering::Relaxed) as usize
@@ -642,6 +716,7 @@ impl SidecarServer {
         target: &Endpoint,
         retry_interval: u64,
         flush_interval: Duration,
+        permit: PayloadPermit,
     ) {
         let headers: TracerHeaderTags = match headers.try_into() {
             Ok(headers) => headers,
@@ -660,6 +735,7 @@ impl SidecarServer {
             retry_interval,
             flush_interval,
             TraceEncoding::V04,
+            permit,
         )
     }
 
@@ -693,6 +769,7 @@ impl SidecarServer {
         retry_interval: u64,
         flush_interval: Duration,
         force_v04: bool,
+        permit: PayloadPermit,
     ) {
         let supports_v1 = !force_v04 && Self::agent_supports_v1(session, v04_target);
         match decode_to_trace_chunks(data, TraceEncoding::V1) {
@@ -755,6 +832,7 @@ impl SidecarServer {
                         retry_interval,
                         flush_interval,
                         session.agent_info().cloned(),
+                        permit,
                     );
                     return;
                 }
@@ -786,6 +864,7 @@ impl SidecarServer {
                             retry_interval,
                             flush_interval,
                             None,
+                            permit,
                         );
                     }
                     Err(e) => error!(
@@ -827,6 +906,7 @@ impl SidecarServer {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn send_trace(
         &self,
         headers: TracerHeaderTags,
@@ -835,6 +915,7 @@ impl SidecarServer {
         retry_interval: u64,
         flush_interval: Duration,
         encoding: TraceEncoding,
+        permit: PayloadPermit,
     ) {
         debug!(
             "Received {} bytes of data for {:?} with headers {:?}",
@@ -854,6 +935,7 @@ impl SidecarServer {
                     retry_interval,
                     flush_interval,
                     None,
+                    permit,
                 );
             }
             Err(e) => {
@@ -876,6 +958,7 @@ impl SidecarServer {
         retry_interval: u64,
         flush_interval: Duration,
         v1_agent_info: Option<Arc<AgentInfoGuard>>,
+        permit: PayloadPermit,
     ) {
         let mut data = SendData::new(
             size,
@@ -886,7 +969,7 @@ impl SidecarServer {
         let strategy = RetryStrategy::new(5, retry_interval, RetryBackoffType::Exponential, None);
         data.set_retry_strategy(strategy);
         self.trace_flusher
-            .enqueue(data, flush_interval, v1_agent_info);
+            .enqueue(data, flush_interval, v1_agent_info, permit);
     }
 
     pub async fn compute_stats(&self) -> SidecarStats {
@@ -998,6 +1081,29 @@ impl SidecarInterface for ConnectionSidecarHandler {
 
     fn connection(&self) -> &OwnedServerConn {
         &self.connection
+    }
+
+    /// A full descriptor table drops the descriptors of every message passing some, on every
+    /// connection: reported at error level at most every 5 s, the rest at debug.
+    #[cfg(unix)]
+    fn on_receive_error(&self, e: &std::io::Error) {
+        if !drops_passed_descriptors(e) {
+            return;
+        }
+        let dropped = format_args!(
+            "IPC receive: {e}: the descriptors passed with a message were dropped, as the \
+             descriptor table is full or more were passed than a message takes; the connection \
+             is closed"
+        );
+        if self
+            .server
+            .dropped_descriptors_log
+            .inc(1, Duration::from_secs(5))
+        {
+            error!("{dropped}");
+        } else {
+            debug!("{dropped}");
+        }
     }
 
     async fn enter_crashtracker_receiver(&mut self) {
@@ -1164,7 +1270,7 @@ impl SidecarInterface for ConnectionSidecarHandler {
     async fn send_trace_v04_shm(
         &mut self,
         handle: ShmHandle,
-        _len: usize,
+        len: usize,
         headers: SerializedTracerHeaderTags,
     ) {
         let Some(session) = self.session.load() else {
@@ -1173,23 +1279,21 @@ impl SidecarInterface for ConnectionSidecarHandler {
         };
         let trace_config = &session.tracer_config;
         if let Some(endpoint) = trace_config.endpoint.clone() {
+            let Some((permit, mapped)) = self.server.receive_trace_shm(handle, len) else {
+                return;
+            };
             let server = self.server.clone();
             let retry_interval = trace_config.retry_interval;
             let flush_interval = trace_config.flush_interval;
-            tokio::spawn(async move {
-                match handle.map() {
-                    Ok(mapped) => {
-                        let bytes = tinybytes::Bytes::from(mapped);
-                        server.send_trace_v04(
-                            &headers,
-                            bytes,
-                            &endpoint,
-                            retry_interval,
-                            flush_interval,
-                        );
-                    }
-                    Err(e) => error!("Failed mapping shared trace data memory: {}", e),
-                }
+            self.server.trace_flusher.submit(permit, move |permit| {
+                server.send_trace_v04(
+                    &headers,
+                    tinybytes::Bytes::from(mapped),
+                    &endpoint,
+                    retry_interval,
+                    flush_interval,
+                    permit,
+                );
             });
         } else {
             warn!(
@@ -1207,12 +1311,22 @@ impl SidecarInterface for ConnectionSidecarHandler {
         let trace_config = &session.tracer_config;
 
         if let Some(endpoint) = trace_config.endpoint.clone() {
+            let Some(permit) = self.server.trace_flusher.reserve_bytes(data.len(), "trace") else {
+                return;
+            };
             let server = self.server.clone();
             let retry_interval = trace_config.retry_interval;
             let flush_interval = trace_config.flush_interval;
-            tokio::spawn(async move {
+            self.server.trace_flusher.submit(permit, move |permit| {
                 let bytes = tinybytes::Bytes::from(data);
-                server.send_trace_v04(&headers, bytes, &endpoint, retry_interval, flush_interval);
+                server.send_trace_v04(
+                    &headers,
+                    bytes,
+                    &endpoint,
+                    retry_interval,
+                    flush_interval,
+                    permit,
+                );
             });
         } else {
             warn!(
@@ -1225,7 +1339,7 @@ impl SidecarInterface for ConnectionSidecarHandler {
     async fn send_trace_v1_shm(
         &mut self,
         handle: ShmHandle,
-        _len: usize,
+        len: usize,
         generic: TracerGenericTags,
         lang_interpreter: String,
         lang_vendor: String,
@@ -1239,30 +1353,28 @@ impl SidecarInterface for ConnectionSidecarHandler {
             trace_config.endpoint_v1.clone(),
             trace_config.endpoint.clone(),
         ) {
+            let Some((permit, mapped)) = self.server.receive_trace_shm(handle, len) else {
+                return;
+            };
             let server = self.server.clone();
             let retry_interval = trace_config.retry_interval;
             let flush_interval = trace_config.flush_interval;
             let force_v04 = trace_config.force_v04;
             let session = session.clone();
-            tokio::spawn(async move {
-                match handle.map() {
-                    Ok(mapped) => {
-                        let bytes = tinybytes::Bytes::from(mapped);
-                        server.send_trace_v1(
-                            &session,
-                            generic,
-                            &lang_interpreter,
-                            &lang_vendor,
-                            bytes,
-                            &v1_endpoint,
-                            &v04_endpoint,
-                            retry_interval,
-                            flush_interval,
-                            force_v04,
-                        );
-                    }
-                    Err(e) => error!("Failed mapping shared trace data memory: {}", e),
-                }
+            self.server.trace_flusher.submit(permit, move |permit| {
+                server.send_trace_v1(
+                    &session,
+                    generic,
+                    &lang_interpreter,
+                    &lang_vendor,
+                    tinybytes::Bytes::from(mapped),
+                    &v1_endpoint,
+                    &v04_endpoint,
+                    retry_interval,
+                    flush_interval,
+                    force_v04,
+                    permit,
+                );
             });
         } else {
             warn!(
@@ -1289,12 +1401,15 @@ impl SidecarInterface for ConnectionSidecarHandler {
             trace_config.endpoint_v1.clone(),
             trace_config.endpoint.clone(),
         ) {
+            let Some(permit) = self.server.trace_flusher.reserve_bytes(data.len(), "trace") else {
+                return;
+            };
             let server = self.server.clone();
             let retry_interval = trace_config.retry_interval;
             let flush_interval = trace_config.flush_interval;
             let force_v04 = trace_config.force_v04;
             let session = session.clone();
-            tokio::spawn(async move {
+            self.server.trace_flusher.submit(permit, move |permit| {
                 let bytes = tinybytes::Bytes::from(data);
                 server.send_trace_v1(
                     &session,
@@ -1307,6 +1422,7 @@ impl SidecarInterface for ConnectionSidecarHandler {
                     retry_interval,
                     flush_interval,
                     force_v04,
+                    permit,
                 );
             });
         } else {
@@ -1322,10 +1438,25 @@ impl SidecarInterface for ConnectionSidecarHandler {
             warn!("Received live debugger data on a connection without configuration");
             return;
         };
+        // Within the budget of trace payloads: it may wait for a slow agent too. Its handle is
+        // sized to its data, as no length comes with it.
+        let Some(permit) = self
+            .server
+            .trace_flusher
+            .reserve_mapped(handle.get_size(), "live debugger")
+        else {
+            return;
+        };
         match handle.map() {
             Ok(mapped) => {
                 if let Some(app) = self.application.app.as_mut() {
-                    session.send_debugger_data(app, debugger_type, mapped);
+                    // Detached like trace payloads.
+                    session.send_debugger_data(
+                        app,
+                        debugger_type,
+                        mapped.into_detached(),
+                        Some(permit),
+                    );
                 } else {
                     warn!(
                         "No application for {:?} - skipping live debugger data",
@@ -1362,6 +1493,7 @@ impl SidecarInterface for ConnectionSidecarHandler {
                     app,
                     DebuggerType::Diagnostics,
                     serde_json::to_vec(&vec![payload]).unwrap(),
+                    None,
                 );
             } else {
                 warn!(
@@ -3734,6 +3866,70 @@ mod tests {
         send_v1_and_flush(&mut handler, sample_v1_trace_payload_bytes()).await;
         v1_mock.assert_async().await;
         v04_mock.assert_calls_async(1).await;
+    }
+
+    /// The serve loop hands the receive error that ends a connection to its handler, which reports
+    /// the descriptors dropped with a message. The loop itself returns nothing, as it always did.
+    #[cfg(all(feature = "tracing", target_os = "linux"))]
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "requires native IPC sockets")]
+    async fn a_receive_error_ending_a_connection_reaches_its_handler() {
+        use std::os::fd::AsRawFd;
+
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (client, server) = SeqpacketConn::socketpair().unwrap();
+        // More than a message takes: MSG_CTRUNC.
+        let files: Vec<_> = (0..64)
+            .map(|_| std::fs::File::open("/dev/null").unwrap())
+            .collect();
+        let fds: Vec<_> = files.iter().map(|file| file.as_raw_fd()).collect();
+        client.send_raw_blocking(vec![0; 16], &fds).unwrap();
+        let mut handler = ConnectionSidecarHandler::new(
+            SidecarServer::default(),
+            OwnedServerConn::new(server).unwrap(),
+        );
+        let output = LogBuffer::default();
+        let writer = output.clone();
+        let _logging = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::ERROR)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let () = serve_sidecar_interface_connection(&mut handler).await;
+        let output = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("the descriptors passed with a message were dropped"),
+            "not reported: {output}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn descriptors_dropped_on_receive_are_told_by_their_error() {
+        let error = std::io::Error::from_raw_os_error;
+        assert!(drops_passed_descriptors(&error(libc::ENOBUFS)));
+        // As `recvmsg_raw` reads XNU's EMSGSIZE for descriptors that do not fit.
+        assert_eq!(
+            drops_passed_descriptors(&error(libc::EMFILE)),
+            cfg!(target_os = "macos")
+        );
+        assert!(!drops_passed_descriptors(&error(libc::ECONNRESET)));
     }
 }
 
