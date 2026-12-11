@@ -113,8 +113,11 @@ pub fn quantize_redis_string(query: &str) -> String {
 pub fn obfuscate_redis_string(cmd: &str) -> String {
     // Go's newRedisTokenizer calls bytes.TrimSpace before tokenizing
     let cmd = cmd.trim();
+    if cmd.is_empty() {
+        return String::new();
+    }
     let mut tokenizer = RedisTokenizer::new(cmd);
-    let mut s = String::new();
+    let mut s = String::with_capacity(cmd.len());
     let mut cmd: Option<&str> = None;
     let mut args: Vec<&str> = Vec::new();
 
@@ -148,7 +151,6 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
     if args.is_empty() {
         return args;
     }
-    str.push(' ');
     let mut uppercase_cmd = [0; 32]; // no redis cmd is longer than 32 chars
     let uppercase_cmd = ascii_uppercase(cmd, &mut uppercase_cmd).unwrap_or(&[]);
     match uppercase_cmd {
@@ -463,7 +465,10 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
         }
         _ => {}
     }
-    str.push_str(&args.join(" "));
+    for arg in &args {
+        str.push(' ');
+        str.push_str(arg);
+    }
     args
 }
 
