@@ -22,7 +22,7 @@ static bool check_runtime_error(ddog_SharedRuntimeFFIError *error, const char *w
   if (error == NULL) {
     return true;
   }
-  fprintf(stderr, "%s failed\n", what);
+  fprintf(stderr, "%s failed: %s\n", what, error->msg);
   ddog_shared_runtime_error_free(error);
   return false;
 }

@@ -55,14 +55,12 @@ pub enum SharedRuntimeErrorCode {
     WorkerError,
     /// Failed to create the tokio runtime.
     RuntimeCreation,
-    /// Shutdown timed out.
-    ShutdownTimedOut,
+    /// The bounded wait did not complete before its timeout.
+    TimedOut,
     /// The worker has already been stopped.
     WorkerStopped,
     /// The worker was dropped before completing the flush.
     FlushAborted,
-    /// The flush did not complete before the timeout.
-    FlushTimedOut,
     /// An unexpected panic occurred inside the FFI call.
     #[cfg(feature = "catch_panic")]
     Panic,
@@ -93,7 +91,7 @@ impl From<SharedRuntimeError> for SharedRuntimeFFIError {
             SharedRuntimeError::LockFailed(_) => SharedRuntimeErrorCode::LockFailed,
             SharedRuntimeError::WorkerError(_) => SharedRuntimeErrorCode::WorkerError,
             SharedRuntimeError::RuntimeCreation(_) => SharedRuntimeErrorCode::RuntimeCreation,
-            SharedRuntimeError::ShutdownTimedOut(_) => SharedRuntimeErrorCode::ShutdownTimedOut,
+            SharedRuntimeError::ShutdownTimedOut(_) => SharedRuntimeErrorCode::TimedOut,
         };
         SharedRuntimeFFIError::new(code, &err.to_string())
     }
@@ -114,7 +112,7 @@ impl From<BlockOnTimeoutError> for SharedRuntimeFFIError {
     fn from(err: BlockOnTimeoutError) -> Self {
         let code = match &err {
             BlockOnTimeoutError::Io(_) => SharedRuntimeErrorCode::RuntimeUnavailable,
-            BlockOnTimeoutError::TimedOut(_) => SharedRuntimeErrorCode::FlushTimedOut,
+            BlockOnTimeoutError::TimedOut(_) => SharedRuntimeErrorCode::TimedOut,
         };
         SharedRuntimeFFIError::new(code, &err.to_string())
     }
@@ -334,7 +332,7 @@ pub unsafe extern "C" fn ddog_shared_runtime_after_fork_child(
 /// `timeout_ms` is the maximum time to wait for workers to stop, in
 /// milliseconds.  Pass `0` for no timeout.
 ///
-/// Returns `None` on success, or `SharedRuntimeErrorCode::ShutdownTimedOut`
+/// Returns `None` on success, or `SharedRuntimeErrorCode::TimedOut`
 /// if the timeout was reached.
 /// The handle must have been initialized with `ddog_shared_runtime_new`.
 ///
@@ -475,6 +473,20 @@ pub unsafe extern "C" fn ddog_shared_runtime_worker_handle_free(handle: Option<B
     catch_panic!(drop(handle), ())
 }
 
+/// Free a worker that was never spawned.
+///
+/// Use this only for a worker that [`ddog_shared_runtime_spawn_worker`] never consumed: a
+/// spawned worker is owned by the runtime, so stop it with
+/// [`ddog_shared_runtime_worker_stop`] instead of freeing it.
+///
+/// # Safety
+/// `worker` is null or a boxed worker not owned by a runtime, and is not used after this
+/// call.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_shared_runtime_worker_free(worker: Option<Box<DynWorker>>) {
+    catch_panic!(drop(worker), ())
+}
+
 /// Stop a worker and block until its shutdown logic completed.
 ///
 /// `worker` is consumed on success and on error. Stopping pauses the worker, runs its
@@ -482,11 +494,9 @@ pub unsafe extern "C" fn ddog_shared_runtime_worker_handle_free(handle: Option<B
 /// shared runtime is torn down without shutting the whole runtime down (see
 /// [`ddog_shared_runtime_shutdown`] for that).
 ///
-/// `timeout_ms` bounds the wait, in milliseconds; pass `0` for no timeout. If the timeout
-/// elapses, the stop is cancelled midway and the worker can end up mid-stop. Shut the
-/// runtime down to recover. The stop is also deferred while the runtime is paused for a
-/// fork, so the call blocks until the timeout: do not call it between
-/// [`ddog_shared_runtime_before_fork`] and the `after_fork_*` calls.
+/// `timeout_ms` bounds the wait, in milliseconds; pass `0` for no timeout. If the stop times
+/// out, buffered data may be lost, and the call returns [`SharedRuntimeErrorCode::TimedOut`].
+/// A timed-out stop cannot be retried: this call consumed the worker.
 ///
 /// Returns `None` on success, or an error if an argument is null, the worker has already
 /// been stopped, or the timeout was reached.
@@ -761,5 +771,56 @@ mod tests {
 
         let err = unsafe { ddog_shared_runtime_worker_stop(Some(&runtime), None, 0) };
         assert_eq!(err.unwrap().code, SharedRuntimeErrorCode::InvalidArgument);
+    }
+
+    // A stop whose shutdown never completes times out with the unified `TimedOut` code.
+    // timeout code.
+    #[test]
+    fn test_worker_stop_timeout() {
+        #[derive(Debug)]
+        struct StalledShutdownWorker;
+
+        #[async_trait::async_trait]
+        impl libdd_shared_runtime::Worker for StalledShutdownWorker {
+            async fn run(&mut self) {}
+            async fn trigger(&mut self) {
+                std::future::pending::<()>().await
+            }
+            async fn shutdown(&mut self) {
+                // A shutdown that never completes, like a send that hangs.
+                std::future::pending::<()>().await
+            }
+        }
+
+        let runtime = ForkSafeRuntime::new().unwrap();
+        let mut out_handle = std::mem::MaybeUninit::<*mut WorkerHandle>::uninit();
+        let err = unsafe {
+            ddog_shared_runtime_spawn_worker(
+                Some(&runtime),
+                Some(Box::new(DynWorker::new(Box::new(StalledShutdownWorker)))),
+                NonNull::new_unchecked(out_handle.as_mut_ptr()),
+            )
+        };
+        assert!(err.is_none(), "{:?}", err.map(|e| e.code));
+
+        let err = unsafe {
+            ddog_shared_runtime_worker_stop(
+                Some(&runtime),
+                Some(Box::from_raw(out_handle.assume_init())),
+                50,
+            )
+        };
+        assert_eq!(err.unwrap().code, SharedRuntimeErrorCode::TimedOut);
+    }
+
+    // The FFI free drops a worker that was never spawned, and accepts null.
+    #[test]
+    fn test_worker_free() {
+        unsafe {
+            ddog_shared_runtime_worker_free(None);
+            ddog_shared_runtime_worker_free(Some(Box::new(DynWorker::new(Box::new(FlushWorker(
+                std::sync::mpsc::channel().0,
+            ))))));
+        }
     }
 }

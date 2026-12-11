@@ -285,7 +285,8 @@ pub unsafe extern "C" fn ddog_telemetry_builder_run_metric_logs(
 ///
 /// Returns the worker as a `ddog_DynWorker`, meant to be spawned on a shared runtime with
 /// `ddog_shared_runtime_spawn_worker` from the shared-runtime FFI. Until the worker runs,
-/// the handle only queues messages.
+/// the handle only queues messages. If the worker is never spawned, free it with
+/// `ddog_shared_runtime_worker_free` instead.
 ///
 /// Stop the worker through the shared runtime: flush with `ddog_shared_runtime_worker_flush`,
 /// stop it with `ddog_shared_runtime_worker_stop` (which runs the final flush), or tear the
