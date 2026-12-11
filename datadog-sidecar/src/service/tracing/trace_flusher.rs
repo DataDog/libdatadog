@@ -439,7 +439,7 @@ impl TraceFlusher {
             )
         };
         (
-            trace_utils::coalesce_send_data_with(trace_buffer, |endpoint| {
+            trace_utils::coalesce_send_data_with_chunk_env_version(trace_buffer, |endpoint| {
                 // Agentless stays off: only agents 7.87+ are known to read the chunk attributes.
                 endpoint.api_key().is_none()
                     && v1_agent_infos

@@ -349,16 +349,17 @@ pub(crate) fn cmp_send_data_payloads(a: &pb::TracerPayload, b: &pb::TracerPayloa
 
 #[cfg(feature = "send")]
 pub fn coalesce_send_data(data: Vec<SendData>) -> Vec<SendData> {
-    coalesce_send_data_with(data, |_| false)
+    coalesce_send_data_with_chunk_env_version(data, |_| false)
 }
 
 /// Like [`coalesce_send_data`], but V1 payloads whose `env` / `app_version` differ also merge for
-/// the targets where `chunk_env_version` holds, see [`TracerPayloadCollection::append_with`].
+/// the targets where `chunk_env_version_support` holds, see
+/// [`TracerPayloadCollection::append_with_chunk_env_version`].
 /// Only enable it for agents that read the `env` / `version` chunk attributes (7.87+).
 #[cfg(feature = "send")]
-pub fn coalesce_send_data_with(
+pub fn coalesce_send_data_with_chunk_env_version(
     mut data: Vec<SendData>,
-    chunk_env_version: impl Fn(&Endpoint) -> bool,
+    chunk_env_version_support: impl Fn(&Endpoint) -> bool,
 ) -> Vec<SendData> {
     let hashers = [RandomState::new(), RandomState::new()];
     data.sort_by_cached_key(|data| {
@@ -380,9 +381,10 @@ pub fn coalesce_send_data_with(
                 // Note: dedup_by drops a, and retains b. Only drop a if the append actually
                 // merged its data into b; otherwise keep both entries (e.g. diverging V1
                 // tracer metadata) so a's traces aren't silently lost.
-                if b.tracer_payloads
-                    .append_with(&mut a.tracer_payloads, chunk_env_version(b.get_target()))
-                {
+                if b.tracer_payloads.append_with_chunk_env_version(
+                    &mut a.tracer_payloads,
+                    chunk_env_version_support(b.get_target()),
+                ) {
                     b.size += a.size;
                     return true;
                 }
@@ -1251,10 +1253,10 @@ mod tests {
 
     #[test]
     fn test_coalesce_v1_interleaved_env_version_with_chunk_overrides() {
-        let coalesced =
-            coalesce_send_data_with(v1_env_versions_send_data(INTERLEAVED_ENV_VERSIONS), |_| {
-                true
-            });
+        let coalesced = coalesce_send_data_with_chunk_env_version(
+            v1_env_versions_send_data(INTERLEAVED_ENV_VERSIONS),
+            |_| true,
+        );
         assert_eq!(coalesced.len(), 1);
         let expected = (
             ("prod", "1"),
@@ -1277,9 +1279,10 @@ mod tests {
     fn test_coalesce_v1_env_version_without_chunk_overrides() {
         for coalesced in [
             coalesce_send_data(v1_env_versions_send_data(INTERLEAVED_ENV_VERSIONS)),
-            coalesce_send_data_with(v1_env_versions_send_data(INTERLEAVED_ENV_VERSIONS), |_| {
-                false
-            }),
+            coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(INTERLEAVED_ENV_VERSIONS),
+                |_| false,
+            ),
         ] {
             let mut entries: Vec<_> = coalesced
                 .iter()
@@ -1303,7 +1306,10 @@ mod tests {
     #[test]
     fn test_coalesce_v1_empty_env_is_never_inherited() {
         for input in [[("", "1"), ("prod", "1")], [("prod", "1"), ("", "1")]] {
-            let coalesced = coalesce_send_data_with(v1_env_versions_send_data(&input), |_| true);
+            let coalesced = coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(&input),
+                |_| true,
+            );
             assert_eq!(coalesced.len(), 1);
             assert_eq!(
                 v1_env_versions(v1_payload(&coalesced[0])),
@@ -1316,7 +1322,10 @@ mod tests {
 
         // Neither payload can take the other's chunks: an empty value can't be stamped.
         for input in [[("", "2"), ("prod", "")], [("prod", ""), ("", "2")]] {
-            let coalesced = coalesce_send_data_with(v1_env_versions_send_data(&input), |_| true);
+            let coalesced = coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(&input),
+                |_| true,
+            );
             let mut entries: Vec<_> = coalesced
                 .iter()
                 .map(|send_data| v1_env_versions(v1_payload(send_data)))
@@ -1334,8 +1343,50 @@ mod tests {
         // Appending directly in the other direction is refused too.
         let mut dest = v1_env_version_send_data("prod", "1").tracer_payloads;
         let mut src = v1_env_version_send_data("", "1").tracer_payloads;
-        assert!(!dest.append_with(&mut src, true));
+        assert!(!dest.append_with_chunk_env_version(&mut src, true));
         assert_eq!((dest.size(), src.size()), (1, 1));
+    }
+
+    #[test]
+    fn test_coalesce_v1_payload_with_empty_value_is_the_target() {
+        // Only ("b", "") can be the target, whatever the input order: an empty value can't be
+        // stamped on chunks, even when the other payload's env sorts first.
+        for input in [[("a", "1"), ("b", "")], [("b", ""), ("a", "1")]] {
+            let coalesced = coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(&input),
+                |_| true,
+            );
+            assert_eq!(coalesced.len(), 1, "{input:?}");
+            assert_eq!(
+                v1_env_versions(v1_payload(&coalesced[0])),
+                (
+                    ("b", ""),
+                    vec![("a/1", Some("a"), Some("1")), ("b/", None, None)]
+                ),
+                "{input:?}"
+            );
+        }
+
+        // Neither can be the target: each has an empty value where the other has a non-empty one.
+        for input in [[("a", ""), ("", "1")], [("", "1"), ("a", "")]] {
+            let coalesced = coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(&input),
+                |_| true,
+            );
+            let mut entries: Vec<_> = coalesced
+                .iter()
+                .map(|send_data| v1_env_versions(v1_payload(send_data)))
+                .collect();
+            entries.sort_unstable();
+            assert_eq!(
+                entries,
+                [
+                    (("", "1"), vec![("/1", None, None)]),
+                    (("a", ""), vec![("a/", None, None)]),
+                ],
+                "{input:?}"
+            );
+        }
     }
 
     #[test]
@@ -1356,7 +1407,7 @@ mod tests {
             payload.chunks.push(chunk);
             vec![v1_env_version_send_data("prod", "1"), send_data]
         };
-        let coalesced = coalesce_send_data_with(
+        let coalesced = coalesce_send_data_with_chunk_env_version(
             with_chunk_env(v1::AttributeValue::String(bs("canary"))),
             |_| true,
         );
@@ -1378,7 +1429,8 @@ mod tests {
             v1::AttributeValue::String(bs("")),
             v1::AttributeValue::Int(1),
         ] {
-            let coalesced = coalesce_send_data_with(with_chunk_env(env), |_| true);
+            let coalesced =
+                coalesce_send_data_with_chunk_env_version(with_chunk_env(env), |_| true);
             assert_eq!(coalesced.len(), 2);
         }
     }
@@ -1395,7 +1447,7 @@ mod tests {
                 send_data
             })
             .collect();
-        let coalesced = coalesce_send_data_with(data, |_| true);
+        let coalesced = coalesce_send_data_with_chunk_env_version(data, |_| true);
         assert_eq!(coalesced.len(), 1);
         let payload = v1_payload(&coalesced[0]);
         assert_eq!(
