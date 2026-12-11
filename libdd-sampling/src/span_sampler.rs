@@ -22,6 +22,8 @@ use std::str::FromStr;
 
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 
+/// Configuration of a single span sampling rule, an element of `DD_SPAN_SAMPLING_RULES`. A span
+/// matches the rule if it matches all its patterns.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpanSamplingRuleConfig {
     /// Glob pattern of the service name, any service if `None`. An empty pattern only matches
@@ -75,6 +77,7 @@ impl Default for SpanSamplingRuleConfig {
 /// `DD_SPAN_SAMPLING_RULES`: a JSON array of [`SpanSamplingRuleConfig`]
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ParsedSpanSamplingRules {
+    /// The rules, in the order they are applied
     pub rules: Vec<SpanSamplingRuleConfig>,
 }
 
@@ -224,6 +227,7 @@ pub struct SpanSampler {
 }
 
 impl SpanSampler {
+    /// Creates a span sampler applying `rules` in order: the first rule matching a span decides.
     pub fn new(rules: &[SpanSamplingRuleConfig]) -> Self {
         Self::new_with_clock(rules, &Clock::system())
     }
@@ -237,6 +241,7 @@ impl SpanSampler {
         }
     }
 
+    /// Whether any rule is configured, so the caller can skip sampling the spans otherwise.
     pub fn is_enabled(&self) -> bool {
         !self.rules.is_empty()
     }
