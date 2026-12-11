@@ -223,9 +223,22 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             args = obfuscate_redis_args_n(args, 2);
         }
         b"LINSERT" => {
-            // Obfuscate 4th argument:
-            // • LINSERT key BEFORE|AFTER pivot value
+            // Obfuscate the pivot and the inserted element, both list element values:
+            // • LINSERT key BEFORE|AFTER pivot element
+            args = obfuscate_redis_args_n(args, 2);
             args = obfuscate_redis_args_n(args, 3);
+        }
+        b"COMMAND"
+            // Obfuscate all arguments of the command whose keys are extracted, since they can
+            // hold values and credentials (e.g. MIGRATE ... AUTH password):
+            // • COMMAND GETKEYS command [arg [arg ...]]
+            // • COMMAND GETKEYSANDFLAGS command [arg [arg ...]]
+            if args.len() > 2
+                && (args[0].eq_ignore_ascii_case("GETKEYS")
+                    || args[0].eq_ignore_ascii_case("GETKEYSANDFLAGS")) =>
+        {
+            args[2] = "?";
+            args.drain(3..);
         }
         b"GEOADD" => {
             // Obfuscate every 3rd argument after potential optional ones.
@@ -648,8 +661,19 @@ mod tests {
     [test_obfuscate_redis_string_46] ["ZINCRBY key increment member"] ["ZINCRBY key increment ?"];
     [test_obfuscate_redis_string_47] ["SMOVE source destination member"] ["SMOVE source destination ?"];
     [test_obfuscate_redis_string_48] ["RESTORE key ttl serialized-value [REPLACE]"] ["RESTORE key ttl ? [REPLACE]"];
-    [test_obfuscate_redis_string_49] ["LINSERT key BEFORE pivot value"] ["LINSERT key BEFORE pivot ?"];
-    [test_obfuscate_redis_string_50] ["LINSERT key AFTER pivot value"] ["LINSERT key AFTER pivot ?"];
+    [test_obfuscate_redis_string_49] ["LINSERT key BEFORE pivot value"] ["LINSERT key BEFORE ? ?"];
+    [test_obfuscate_redis_string_50] ["LINSERT key AFTER pivot value"] ["LINSERT key AFTER ? ?"];
+    [test_obfuscate_redis_string_linsert_lowercase] ["linsert key before alice@example.com bob@example.com"] ["linsert key before ? ?"];
+    [test_obfuscate_redis_string_linsert_no_element] ["LINSERT key BEFORE pivot"] ["LINSERT key BEFORE ?"];
+    [test_obfuscate_redis_string_linsert_no_pivot] ["LINSERT key BEFORE"] ["LINSERT key BEFORE"];
+    [test_obfuscate_redis_string_command_getkeys] ["COMMAND GETKEYS SET key value"] ["COMMAND GETKEYS SET ?"];
+    [test_obfuscate_redis_string_command_getkeys_migrate_auth] ["COMMAND GETKEYS MIGRATE host 6379 \"\" 0 5000 AUTH s3cret KEYS k1 k2"] ["COMMAND GETKEYS MIGRATE ?"];
+    [test_obfuscate_redis_string_command_getkeys_lowercase] ["command getkeys georadiusbymember key member 10 km store dst"] ["command getkeys georadiusbymember ?"];
+    [test_obfuscate_redis_string_command_getkeysandflags] ["COMMAND GETKEYSANDFLAGS LMOVE src dst LEFT RIGHT"] ["COMMAND GETKEYSANDFLAGS LMOVE ?"];
+    [test_obfuscate_redis_string_command_getkeys_no_args] ["COMMAND GETKEYS DBSIZE"] ["COMMAND GETKEYS DBSIZE"];
+    [test_obfuscate_redis_string_command_getkeys_only] ["COMMAND GETKEYS"] ["COMMAND GETKEYS"];
+    [test_obfuscate_redis_string_command_info] ["COMMAND INFO get set"] ["COMMAND INFO get set"];
+    [test_obfuscate_redis_string_command_docs] ["COMMAND DOCS SET"] ["COMMAND DOCS SET"];
     [test_obfuscate_redis_string_51] ["HMSET key field value field value"] ["HMSET key field ? field ?"];
     [test_obfuscate_redis_string_52] ["HMSET key field value \n HMSET key field value\n\n "] ["HMSET key field ?\nHMSET key field ?"];
     [test_obfuscate_redis_string_53] ["HMSET key field"] ["HMSET key field"];
