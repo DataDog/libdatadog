@@ -138,3 +138,50 @@ mod tests {
             });
     }
 }
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_proofs::check_len_matches_encode;
+
+    /// `Sample::proto_len` matches the bytes `encode` writes, for the empty sample and for any
+    /// location id, value and label, one of each.
+    ///
+    /// Only one element per field: two took a minute, and a symbolic length (which unrolls every
+    /// slice loop to the unwind bound) timed out. The `&[T]` impl behind `location_ids` and
+    /// `values` is proven for up to `MAX_SLICE_LEN` elements in the crate root;
+    /// `sample_labels_len_matches_encode` covers `Sample`'s own loop over `labels`.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn sample_len_matches_encode() {
+        check_len_matches_encode(&Sample::default());
+        let location_ids: [u64; 1] = kani::any();
+        let values: [i64; 1] = kani::any();
+        let labels: [Record<Label, 3, NO_OPT_ZERO>; 1] = kani::any();
+        let sample = Sample {
+            location_ids: Record::from(location_ids.as_slice()),
+            values: Record::from(values.as_slice()),
+            labels: labels.as_slice(),
+        };
+        check_len_matches_encode(&sample);
+        kani::cover!(labels[0].value == Label::default());
+        kani::cover!(location_ids[0] != 0 && values[0] != 0 && labels[0].value != Label::default());
+    }
+
+    /// `Sample::proto_len` matches the bytes `encode` writes with 0, 1 and 2 symbolic labels and
+    /// no location ids or values. Each label count is concrete, as in the crate root's slice
+    /// proofs.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn sample_labels_len_matches_encode() {
+        let labels: [Record<Label, 3, NO_OPT_ZERO>; 2] = kani::any();
+        for len in 0..=labels.len() {
+            let sample = Sample {
+                labels: &labels[..len],
+                ..Sample::default()
+            };
+            check_len_matches_encode(&sample);
+        }
+        kani::cover!(labels[0].value != Label::default() && labels[1].value != Label::default());
+    }
+}
