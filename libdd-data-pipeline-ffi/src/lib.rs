@@ -7,6 +7,7 @@
 #![cfg_attr(not(test), deny(clippy::unimplemented))]
 
 mod error;
+mod ffi_utils;
 #[cfg(feature = "external-observations")]
 mod observations;
 mod response;

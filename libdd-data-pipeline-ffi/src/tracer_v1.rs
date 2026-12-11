@@ -4,19 +4,17 @@
 //! FFI functions for building native V1 spans and trace chunks, and sending them through the
 //! in-process [`TraceExporter`]. V1 counterpart of [`crate::tracer`], with the same conventions.
 //!
-//! - [`TracerSpanV1`] wraps a V1 `Span<BytesData>`; it has no trace id, which belongs to the chunk.
+//! - [`TracerSpanV1`] wraps a V1 `Span<BytesData>`
 //! - [`TracerTraceChunksV1`] wraps `Vec<TraceChunk<BytesData>>`, with chunk-level fields.
 //!
 //! Payload-level metadata comes from the exporter's configuration.
 
 use crate::error::{ExporterError, ExporterErrorCode as ErrorCode};
+use crate::ffi_utils::{TokioCancellationToken, charslice_to_bytesstring, slice_to_rust_slice};
 use crate::response::ExporterResponse;
 use crate::structured_value::{TracerValueToken, encode_value};
 use crate::trace_exporter::TraceExporter;
-use crate::tracer::{
-    TokioCancellationToken, TracerSpanEvent, TracerSpanLink, charslice_to_bytesstring,
-    slice_to_rust_slice,
-};
+use crate::tracer::{TracerSpanEvent, TracerSpanLink};
 use crate::{catch_panic, gen_error};
 use libdd_tinybytes::{Bytes, BytesString};
 use libdd_trace_utils::span::BytesData;
@@ -47,10 +45,11 @@ fn trace_id_bytes(high: u64, low: u64) -> [u8; 16] {
 /// Opaque handle wrapping a single V1 `Span<BytesData>`.
 pub struct TracerSpanV1(pub(crate) SpanBytes);
 
-/// FFI-safe bundle of scalar fields for creating a [`TracerSpanV1`].
+/// FFI-safe bundle of scalar fields for creating a [`TracerSpanV1`]. The trace id is set on the
+/// chunk (see [`TracerTraceChunkV1Fields`]).
 ///
-/// Passed by reference to [`ddog_tracer_span_v1_new`] so that adding fields does not break the
-/// function signature.
+/// Passed by reference to [`ddog_tracer_span_v1_new`]. Adding a field changes the struct layout, so
+/// callers must rebuild against the matching header.
 #[derive(Debug)]
 #[repr(C)]
 pub struct TracerSpanV1Fields<'a> {

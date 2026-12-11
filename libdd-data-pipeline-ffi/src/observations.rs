@@ -63,6 +63,8 @@ pub unsafe extern "C" fn ddog_trace_exporter_builder_enable_observations(
 /// Native telemetry is not submitted for this operation. Both outputs are initialised
 /// before validation; invalid input and contained panics leave zero observations.
 /// `chunks` is consumed on every return, including invalid arguments and panics.
+/// `response_out` may be null, in which case the agent response is dropped. `observations_out`
+/// is required: a null pointer returns `InvalidArgument`.
 ///
 /// # Safety
 /// Non-null pointers must be valid for their types. Output slots must be writable,
@@ -121,6 +123,8 @@ pub unsafe extern "C" fn ddog_trace_exporter_send_trace_chunks_observed(
 /// V1 counterpart of [`ddog_trace_exporter_send_trace_chunks_observed`], sending chunks built
 /// with the `ddog_tracer_span_v1_*` and `ddog_tracer_trace_chunks_v1_*` functions. Same output,
 /// ownership and safety contract.
+/// `response_out` may be null, in which case the agent response is dropped. `observations_out`
+/// is required: a null pointer returns `InvalidArgument`.
 ///
 /// # Safety
 /// Non-null pointers must be valid for their types. Output slots must be writable,

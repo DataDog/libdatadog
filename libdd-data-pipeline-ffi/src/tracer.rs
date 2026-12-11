@@ -10,11 +10,12 @@
 //!   export.
 
 use crate::error::{ExporterError, ExporterErrorCode as ErrorCode};
+use crate::ffi_utils::{TokioCancellationToken, charslice_to_bytesstring, slice_to_rust_slice};
 use crate::response::ExporterResponse;
 use crate::structured_value::{TracerValueToken, encode_value};
 use crate::trace_exporter::TraceExporter;
 use crate::{catch_panic, gen_error};
-use libdd_tinybytes::{Bytes, BytesString};
+use libdd_tinybytes::Bytes;
 use libdd_trace_utils::span::span_pool::PooledChunks;
 use libdd_trace_utils::span::v04::{
     AttributeAnyValueBytes, AttributeArrayValueBytes, SpanBytes, SpanEventBytes, SpanLinkBytes,
@@ -23,26 +24,6 @@ use libdd_types_ffi::CharSlice;
 use libdd_types_ffi::slice::{AsBytes, ByteSlice, Slice};
 use std::collections::HashMap;
 use std::ptr::NonNull;
-
-pub(crate) type TokioCancellationToken = tokio_util::sync::CancellationToken;
-
-#[inline]
-pub(crate) fn slice_to_rust_slice<'a, T>(
-    s: Slice<'a, T>,
-) -> Result<&'a [T], Option<Box<ExporterError>>> {
-    s.try_as_slice()
-        .map_err(|_| gen_error!(ErrorCode::InvalidArgument))
-}
-
-#[inline]
-pub(crate) fn charslice_to_bytesstring(
-    s: CharSlice,
-) -> Result<BytesString, Option<Box<ExporterError>>> {
-    let bytes = s
-        .try_as_bytes()
-        .map_err(|_| gen_error!(ErrorCode::InvalidArgument))?;
-    BytesString::from_slice(bytes).map_err(|_| gen_error!(ErrorCode::InvalidInput))
-}
 
 // ---------------------------------------------------------------------------
 // TracerSpan
@@ -56,8 +37,8 @@ pub struct TracerSpanEvent(pub(crate) SpanEventBytes);
 
 /// FFI-safe bundle of scalar fields for creating a [`TracerSpan`].
 ///
-/// Passed by reference to [`ddog_tracer_span_new`] so that adding or
-/// changing fields does not break the function signature.
+/// Passed by reference to [`ddog_tracer_span_new`]. Adding a field changes the struct layout, so
+/// callers must rebuild against the matching header.
 #[derive(Debug)]
 #[repr(C)]
 pub struct TracerSpanFields<'a> {
@@ -810,6 +791,7 @@ mod tests {
         TracerEncodedValue, ddog_tracer_encode_value, ddog_tracer_encoded_value_as_slice,
         ddog_tracer_encoded_value_free,
     };
+    use libdd_tinybytes::BytesString;
     use std::mem::MaybeUninit;
 
     fn cs(s: &str) -> CharSlice<'_> {
