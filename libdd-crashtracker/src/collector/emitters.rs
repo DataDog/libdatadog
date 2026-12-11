@@ -80,9 +80,16 @@ pub(crate) fn emit_crashreport(
     crash: CrashKindData,
     ppid: i32,
     crashing_tid: libc::pid_t,
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "std")),
+        allow(unused_variables)
+    )]
     threads_deadline: MonotonicInstant,
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] collector_threads: bool,
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "std")),
+        allow(unused_variables)
+    )]
+    collector_threads: bool,
 ) -> Result<(), EmitterError> {
     // Crash-ping
     // The receiver dispatches the crash ping as soon as it sees the metadata
@@ -113,14 +120,21 @@ pub(crate) fn emit_crashreport(
     #[cfg(target_os = "linux")]
     emit_proc_self_maps(pipe)?;
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", feature = "std"))]
     let mut crashing_context = None;
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[cfg_attr(
+        not(all(target_os = "linux", feature = "std")),
+        allow(unused_variables)
+    )]
     let supplied_main = match crash {
         CrashKindData::UnixSignal { ucontext, .. } => {
-            #[cfg(target_os = "linux")]
+            #[cfg(all(target_os = "linux", feature = "std"))]
             {
                 crashing_context = Some(emit_ucontext(pipe, ucontext)?);
+            }
+            #[cfg(all(target_os = "linux", not(feature = "std")))]
+            {
+                let _ = emit_ucontext(pipe, ucontext);
             }
             #[cfg(target_os = "macos")]
             emit_ucontext(pipe, ucontext)?;

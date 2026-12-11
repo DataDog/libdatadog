@@ -2,10 +2,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 mod builder;
+use alloc::string::String;
+use alloc::vec::Vec;
 pub use builder::CrashtrackerConfigurationBuilder;
 use core::time::Duration;
+#[cfg(feature = "std")]
 use libdd_types::Endpoint;
 use serde::{Deserialize, Serialize};
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
 
 /// Stacktrace collection occurs in the context of a crashing process.
 /// If the stack is sufficiently corruputed, it is possible (but unlikely),
@@ -34,11 +41,12 @@ pub struct CrashtrackerConfiguration {
     collect_all_threads: bool,
     /// Read OTel thread-level contexts from all threads at crash time and include
     /// them in the crash report. Requires the `otel-thread-ctx` feature.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "is_false")]
     collect_otel_thread_contexts: bool,
     create_alt_stack: bool,
     // Whether to demangle symbol names in stack traces
     demangle_names: bool,
+    #[cfg(feature = "std")]
     endpoint: Option<Endpoint>,
     #[serde(default = "default_max_threads")]
     max_threads: usize,
@@ -47,33 +55,33 @@ pub struct CrashtrackerConfiguration {
     timeout: Duration,
     unix_socket_path: Option<String>,
     #[serde(skip, default = "default_unix_socket_connector_value")]
-    unix_socket_connector: fn(&str) -> std::os::fd::RawFd,
+    unix_socket_connector: fn(&str) -> i32,
     use_alt_stack: bool,
     /// Seed the crashing thread's remote unwind from the saved ucontext and use
     /// it as the error stack. Requires `collect_all_threads` and
     /// `EnabledWithSymbolsInReceiver`; other modes retain the collector stack.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "is_false")]
     unwind_from_ucontext: bool,
     /// For software-generated signals, drop leading signal-delivery libc frames
     /// from the crashing stack. Normally identifies frames by function name;
     /// for thread-directed signals on musl, also recognizes the misnamed raise
     /// path. Requires `EnabledWithSymbolsInReceiver`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "is_false")]
     trim_signal_delivery_frames: bool,
     /// Name frames that symbolization could not resolve as `module+offset`.
     /// Requires `EnabledWithSymbolsInReceiver`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "is_false")]
     name_unresolved_frames: bool,
 }
 
 impl PartialEq for CrashtrackerConfiguration {
+    #[allow(unused_mut)]
     fn eq(&self, other: &Self) -> bool {
-        self.additional_files == other.additional_files
+        let mut eq = self.additional_files == other.additional_files
             && self.collect_all_threads == other.collect_all_threads
             && self.collect_otel_thread_contexts == other.collect_otel_thread_contexts
             && self.create_alt_stack == other.create_alt_stack
             && self.demangle_names == other.demangle_names
-            && self.endpoint == other.endpoint
             && self.max_threads == other.max_threads
             && self.resolve_frames == other.resolve_frames
             && self.signals == other.signals
@@ -82,7 +90,12 @@ impl PartialEq for CrashtrackerConfiguration {
             && self.use_alt_stack == other.use_alt_stack
             && self.unwind_from_ucontext == other.unwind_from_ucontext
             && self.trim_signal_delivery_frames == other.trim_signal_delivery_frames
-            && self.name_unresolved_frames == other.name_unresolved_frames
+            && self.name_unresolved_frames == other.name_unresolved_frames;
+        #[cfg(feature = "std")]
+        {
+            eq = eq && self.endpoint == other.endpoint;
+        }
+        eq
     }
 }
 
@@ -90,7 +103,8 @@ pub const fn default_max_threads() -> usize {
     256
 }
 
-pub fn default_unix_socket_connector(unix_socket_path: &str) -> std::os::fd::RawFd {
+#[cfg(feature = "std")]
+pub fn default_unix_socket_connector(unix_socket_path: &str) -> i32 {
     use std::os::fd::IntoRawFd;
     use std::os::unix::net::UnixStream;
     #[cfg(target_os = "linux")]
@@ -111,8 +125,14 @@ pub fn default_unix_socket_connector(unix_socket_path: &str) -> std::os::fd::Raw
     }
 }
 
-fn default_unix_socket_connector_value() -> fn(&str) -> std::os::fd::RawFd {
+#[cfg(feature = "std")]
+pub(super) fn default_unix_socket_connector_value() -> fn(&str) -> i32 {
     default_unix_socket_connector
+}
+
+#[cfg(not(feature = "std"))]
+pub(super) fn default_unix_socket_connector_value() -> fn(&str) -> i32 {
+    |_| -1
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -124,6 +144,7 @@ pub struct CrashtrackerReceiverConfig {
     pub stdout_filename: Option<String>,
 }
 
+#[cfg(feature = "std")]
 impl CrashtrackerReceiverConfig {
     pub fn new(
         args: Vec<String>,
@@ -178,6 +199,7 @@ impl CrashtrackerConfiguration {
         self.use_alt_stack
     }
 
+    #[cfg(feature = "std")]
     pub(crate) fn endpoint(&self) -> &Option<Endpoint> {
         &self.endpoint
     }
@@ -198,7 +220,7 @@ impl CrashtrackerConfiguration {
         &self.unix_socket_path
     }
 
-    pub fn unix_socket_connector(&self) -> fn(&str) -> std::os::fd::RawFd {
+    pub fn unix_socket_connector(&self) -> fn(&str) -> i32 {
         self.unix_socket_connector
     }
 
@@ -230,6 +252,7 @@ impl CrashtrackerConfiguration {
         self.max_threads = max;
     }
 
+    #[cfg(feature = "std")]
     pub fn set_create_alt_stack(&mut self, create_alt_stack: bool) -> anyhow::Result<()> {
         anyhow::ensure!(
             !create_alt_stack || self.use_alt_stack,
@@ -239,6 +262,7 @@ impl CrashtrackerConfiguration {
         Ok(())
     }
 
+    #[cfg(feature = "std")]
     pub fn set_use_alt_stack(&mut self, use_alt_stack: bool) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.create_alt_stack || use_alt_stack,
@@ -252,7 +276,7 @@ impl CrashtrackerConfiguration {
         self.unix_socket_path = Some(path);
     }
 
-    pub fn set_unix_socket_connector(&mut self, connector: fn(&str) -> std::os::fd::RawFd) {
+    pub fn set_unix_socket_connector(&mut self, connector: fn(&str) -> i32) {
         self.unix_socket_connector = connector;
     }
 }

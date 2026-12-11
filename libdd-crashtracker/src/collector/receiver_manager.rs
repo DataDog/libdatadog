@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::process_handle::ProcessHandle;
+use alloc::boxed::Box;
 use libdd_process_utils::timeout::TimeoutManager;
 
 use super::signal_safe::{SaFlags, SigHandler, SigSet, set_sigaction, unix_socketpair};

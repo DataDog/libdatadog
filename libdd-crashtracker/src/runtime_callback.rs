@@ -7,7 +7,12 @@
 //! callbacks that can provide runtime-specific stack traces during crash handling.
 
 use crate::crash_info::StackFrame;
+#[cfg(unix)]
+use alloc::boxed::Box;
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::ffi::c_char;
+#[cfg(feature = "std")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -121,7 +126,8 @@ pub type SignalFilterCallback = unsafe extern "C" fn(
 static SIGNAL_FILTER_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 
 /// Runtime stack representation for JSON serialization
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 pub struct RuntimeStack {
     pub format: String,
     /// Array of runtime-specific stack frames (optional, mutually exclusive with

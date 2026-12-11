@@ -8,34 +8,33 @@
 //! If this is useful for other cases, we can consider moving it to libdd-types.
 
 use super::crash_writer::CrashWriter;
+use alloc::boxed::Box;
+use alloc::string::String;
 use core::fmt::Debug;
 use core::num::NonZeroU128;
 use core::ptr::null_mut;
 use core::sync::atomic::Ordering::SeqCst;
 use portable_atomic::AtomicUsize;
 
-/// Simple pseudo-random index generator. Uses a thread-local xorshift32 state
-/// seeded from the thread's stack address (which provides decent entropy
-/// without requiring `std` or OS calls). Good enough for randomized probing
+/// Simple pseudo-random index generator. Uses a global xorshift32 state
+/// seeded from the stack address (which provides decent entropy
+/// without requiring `std` or OS calls). Good enough for randomized probing.
+/// The state is global (not per-thread) so concurrent callers can perturb each
+/// other, but that only improves randomness for probing.
 /// https://en.wikipedia.org/wiki/Xorshift
 fn random_index(len: usize) -> usize {
-    use core::cell::Cell;
-    thread_local! {
-        static STATE: Cell<u32> = const { Cell::new(0) };
+    static STATE: portable_atomic::AtomicU32 = portable_atomic::AtomicU32::new(0);
+    let mut s = STATE.load(core::sync::atomic::Ordering::Relaxed);
+    if s == 0 {
+        // Seed from the stack address — cheap, unique per call site
+        s = (&s as *const _ as u32) | 1;
     }
-    STATE.with(|cell| {
-        let mut s = cell.get();
-        if s == 0 {
-            // Seed from the stack address — cheap, unique per thread
-            s = (&s as *const _ as u32) | 1;
-        }
-        // xorshift32
-        s ^= s << 13;
-        s ^= s >> 17;
-        s ^= s << 5;
-        cell.set(s);
-        (s as usize) % len
-    })
+    // xorshift32
+    s ^= s << 13;
+    s ^= s >> 17;
+    s ^= s << 5;
+    STATE.store(s, core::sync::atomic::Ordering::Relaxed);
+    (s as usize) % len
 }
 
 #[derive(Debug, thiserror::Error)]

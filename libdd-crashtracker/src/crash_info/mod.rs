@@ -1,50 +1,76 @@
 // Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(feature = "std")]
 mod builder;
 #[cfg(feature = "cxx")]
 pub mod cxx;
 mod error_data;
+#[cfg(feature = "std")]
 mod errors_intake;
+#[cfg(feature = "std")]
 mod experimental;
 mod metadata;
+#[cfg(feature = "std")]
 mod os_info;
+#[cfg(feature = "std")]
 mod otel_thread_ctx;
+#[cfg(feature = "std")]
 mod proc_info;
 mod sig_info;
 mod spans;
+#[cfg(feature = "std")]
 mod spans_to_close;
 mod stacktrace;
+#[cfg(feature = "std")]
 mod telemetry;
+#[cfg(feature = "std")]
 pub(crate) mod test_utils;
 mod ucontext;
 mod unknown_value;
 
 // This is set compile time
+#[cfg(feature = "std")]
 pub(crate) const TARGET_TRIPLE: &str = env!("TARGET");
 
+#[cfg(feature = "std")]
 pub use builder::*;
 pub use error_data::*;
+#[cfg(feature = "std")]
 pub use errors_intake::*;
+#[cfg(feature = "std")]
 pub use experimental::*;
-use libdd_types::Endpoint;
 pub use metadata::Metadata;
+#[cfg(feature = "std")]
 pub use os_info::*;
+#[cfg(feature = "std")]
 pub use otel_thread_ctx::*;
+#[cfg(feature = "std")]
 pub use proc_info::*;
 pub use sig_info::*;
 pub use spans::*;
+#[cfg(feature = "std")]
 pub use spans_to_close::*;
 pub use stacktrace::*;
+#[cfg(feature = "std")]
 pub use telemetry::*;
+#[cfg(feature = "std")]
 pub use ucontext::*;
 pub use unknown_value::*;
 
+#[cfg(feature = "std")]
 use anyhow::Context;
+#[cfg(feature = "std")]
 use schemars::JsonSchema;
+#[cfg(feature = "std")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "std")]
 use std::{collections::HashMap, fs::File, path::Path};
 
+#[cfg(feature = "std")]
+use libdd_types::Endpoint;
+
+#[cfg(feature = "std")]
 /// Parses a `key:value` tag iterator into named local `Option<&str>` variables.
 /// Each arm supports one or more literal keys (separated by `|`) mapping to a
 /// single variable
@@ -67,6 +93,7 @@ macro_rules! parse_tags {
     };
 }
 
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CrashInfo {
     /// Spans the crash ends, from `DD_CRASHTRACK_BEGIN_SPANS_TO_CLOSE` blocks.
@@ -103,6 +130,7 @@ pub struct CrashInfo {
     pub uuid: String,
 }
 
+#[cfg(feature = "std")]
 impl CrashInfo {
     pub fn current_schema_version() -> String {
         "1.8".to_string()
@@ -157,7 +185,7 @@ impl CrashInfo {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 impl CrashInfo {
     pub fn normalize_ips(&mut self, pid: u32) -> anyhow::Result<()> {
         self.error.normalize_ips(pid)
@@ -187,6 +215,7 @@ impl CrashInfo {
     }
 }
 
+#[cfg(feature = "std")]
 impl CrashInfo {
     /// Emit the CrashInfo as structured json in file `path`.
     ///

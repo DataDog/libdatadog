@@ -15,6 +15,9 @@ use crate::runtime_callback::{
     SignalFilterAction, SignalFilterCallback, get_signal_filter_callback,
 };
 use crate::shared::configuration::CrashtrackerConfiguration;
+use alloc::boxed::Box;
+use alloc::format;
+use alloc::string::String;
 use core::ptr;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize};
@@ -400,11 +403,11 @@ fn handle_posix_signal_impl(
         // in the panic hook and has not been freed.
         Some(unsafe { &*panic_message_ptr })
     } else {
-        #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+        #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "std"))]
         {
             super::assert_interceptor::take_assert_message()
         }
-        #[cfg(not(all(target_os = "linux", target_pointer_width = "64")))]
+        #[cfg(not(all(target_os = "linux", target_pointer_width = "64", feature = "std")))]
         {
             None
         }

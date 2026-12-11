@@ -1,10 +1,13 @@
 // Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
+use alloc::string::String;
 use num_derive::{FromPrimitive, ToPrimitive};
+#[cfg(feature = "std")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 pub struct SigInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub si_addr: Option<String>,
@@ -14,7 +17,8 @@ pub struct SigInfo {
     pub si_signo_human_readable: SignalNames,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
 #[repr(C)]
 /// See <https://man7.org/linux/man-pages/man7/signal.7.html>
@@ -142,6 +146,7 @@ mod unix {
         assert_eq!(translate_si_code(libc::SIGSEGV, 42), SiCodes::UNKNOWN);
     }
 
+    #[cfg(feature = "std")]
     impl From<nix::sys::signal::Signal> for SignalNames {
         fn from(value: nix::sys::signal::Signal) -> Self {
             match value {
@@ -199,6 +204,7 @@ mod unix {
     }
 
     /// Converts a signum into a Signal.  Can't use the from trait because we don't own either type.
+    #[cfg(feature = "std")]
     pub fn signal_from_signum(value: libc::c_int) -> anyhow::Result<nix::sys::signal::Signal> {
         let rval = match value {
             libc::SIGHUP => nix::sys::signal::Signal::SIGHUP,
@@ -255,9 +261,8 @@ mod unix {
     }
 }
 
-#[derive(
-    Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, FromPrimitive, ToPrimitive,
-)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, FromPrimitive, ToPrimitive)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
 #[repr(C)]
 /// See <https://man7.org/linux/man-pages/man2/sigaction.2.html>

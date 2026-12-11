@@ -10,6 +10,7 @@ use crate::{
     reset_counters, shared::configuration::CrashtrackerReceiverConfig, update_config,
     update_metadata,
 };
+use alloc::vec::Vec;
 
 /// Error type for crashtracker initialization operations.
 ///
@@ -107,7 +108,7 @@ pub fn init(
     Receiver::update_stored_config(receiver_config)?;
     register_crash_handlers(&config)?;
     register_panic_hook()?;
-    #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+    #[cfg(all(target_os = "linux", target_pointer_width = "64", feature = "std"))]
     super::assert_interceptor::install_assert_hook();
     #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
     if config.collect_otel_thread_contexts() {

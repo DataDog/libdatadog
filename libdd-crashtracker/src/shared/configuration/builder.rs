@@ -1,11 +1,18 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
+#[cfg(feature = "std")]
 use crate::{default_signals, shared::constants, signal_from_signum};
+#[cfg(feature = "std")]
 use alloc::borrow::Cow;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
 use core::time::Duration;
+#[cfg(feature = "std")]
 use libdd_types::Endpoint;
 
-use super::{CrashtrackerConfiguration, StacktraceCollection, default_max_threads};
+use super::StacktraceCollection;
+#[cfg(feature = "std")]
+use super::{CrashtrackerConfiguration, default_max_threads};
 
 #[derive(Debug, Default)]
 pub struct CrashtrackerConfigurationBuilder {
@@ -25,7 +32,7 @@ pub struct CrashtrackerConfigurationBuilder {
     timeout: Option<Duration>,
     unix_socket_path: Option<String>,
     #[cfg(unix)]
-    unix_socket_connector: Option<fn(&str) -> std::os::fd::RawFd>,
+    unix_socket_connector: Option<fn(&str) -> i32>,
     use_alt_stack: bool,
     unwind_from_ucontext: bool,
     trim_signal_delivery_frames: bool,
@@ -130,11 +137,12 @@ impl CrashtrackerConfigurationBuilder {
         self
     }
 
-    pub fn unix_socket_connector(mut self, connector: fn(&str) -> std::os::fd::RawFd) -> Self {
+    pub fn unix_socket_connector(mut self, connector: fn(&str) -> i32) -> Self {
         self.unix_socket_connector = Some(connector);
         self
     }
 
+    #[cfg(feature = "std")]
     pub fn build(self) -> anyhow::Result<CrashtrackerConfiguration> {
         // Requesting to create, but not use, the altstack is considered paradoxical.
         anyhow::ensure!(
@@ -202,7 +210,7 @@ impl CrashtrackerConfigurationBuilder {
             unix_socket_path: self.unix_socket_path,
             unix_socket_connector: self
                 .unix_socket_connector
-                .unwrap_or(super::default_unix_socket_connector),
+                .unwrap_or(super::default_unix_socket_connector_value()),
             demangle_names: self.demangle_names,
             unwind_from_ucontext: self.unwind_from_ucontext,
             trim_signal_delivery_frames: self.trim_signal_delivery_frames,

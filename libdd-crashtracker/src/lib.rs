@@ -44,6 +44,7 @@
 //! Handling of forks
 //! Safety issues
 
+#![cfg_attr(not(feature = "std"), no_std)]
 #![cfg_attr(not(test), deny(clippy::panic))]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
@@ -56,7 +57,7 @@ extern crate alloc;
 mod collector;
 #[cfg(all(windows, feature = "collector_windows"))]
 mod collector_windows;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 mod common;
 mod crash_info;
 /// Read OTel thread-level context from a remote (crashing) process via ptrace
@@ -64,13 +65,18 @@ mod crash_info;
 /// resolution) and the receiver (fork-exec path, single-pass collection).
 #[cfg(all(
     target_os = "linux",
+    feature = "std",
     feature = "otel-thread-ctx",
     any(feature = "collector", feature = "receiver")
 ))]
 mod otel_tls_reader;
 /// Ptrace-based thread collection. Used by the collector, which unwinds the crashing process
 /// with that process's own privileges, and by the receiver for trusted reports only.
-#[cfg(all(target_os = "linux", any(feature = "collector", feature = "receiver")))]
+#[cfg(all(
+    target_os = "linux",
+    feature = "std",
+    any(feature = "collector", feature = "receiver")
+))]
 mod ptrace_collector;
 #[cfg(all(unix, feature = "receiver"))]
 mod receiver;
@@ -117,5 +123,5 @@ pub use shared::configuration::{
 #[cfg(all(unix, feature = "benchmarking"))]
 pub use receiver::benchmark;
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 pub use common::{SharedLibrary, get_tests_folder_path};

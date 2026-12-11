@@ -4,6 +4,9 @@
 #[cfg(not(unix))]
 fn main() {}
 
+#[cfg(all(unix, not(feature = "receiver")))]
+fn main() {}
+
 #[cfg(unix)]
 #[cfg(feature = "receiver")]
 fn main() -> anyhow::Result<()> {

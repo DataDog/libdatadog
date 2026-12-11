@@ -1,11 +1,17 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
+#[cfg(feature = "std")]
+use alloc::string::String;
+#[cfg(feature = "std")]
 use schemars::JsonSchema;
+#[cfg(feature = "std")]
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "std")]
 use std::collections::HashMap;
 
 /// Structured representation of the CPU register state captured from a
 /// `ucontext_t` at the time of a crash signal.
+#[cfg(feature = "std")]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct Ucontext {
     /// Target architecture: "x86_64" or "aarch64"

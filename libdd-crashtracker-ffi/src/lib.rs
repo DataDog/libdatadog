@@ -11,6 +11,7 @@
 mod collector;
 #[cfg(all(windows, feature = "collector_windows"))]
 mod collector_windows;
+#[cfg(any(feature = "collector", feature = "receiver"))]
 mod crash_info;
 #[cfg(feature = "demangler")]
 mod demangler;
@@ -21,6 +22,7 @@ mod runtime_callback;
 pub use collector::*;
 #[cfg(all(windows, feature = "collector_windows"))]
 pub use collector_windows::api::ddog_crasht_init_windows;
+#[cfg(any(feature = "collector", feature = "receiver"))]
 pub use crash_info::*;
 #[cfg(feature = "demangler")]
 pub use demangler::*;

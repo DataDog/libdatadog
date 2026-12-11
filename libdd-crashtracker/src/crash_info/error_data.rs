@@ -1,18 +1,22 @@
 // Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 use super::stacktrace::StackTrace;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 use alloc::rc::Rc;
-#[cfg(unix)]
+use alloc::string::String;
+use alloc::vec::Vec;
+#[cfg(all(unix, feature = "std"))]
 use blazesym::helper::ElfResolver;
+#[cfg(feature = "std")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 use std::collections::HashMap;
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 pub struct ErrorData {
     pub is_crash: bool,
     pub kind: ErrorKind,
@@ -26,13 +30,13 @@ pub struct ErrorData {
     pub threads: Option<Vec<ThreadData>>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 pub struct CachedElfResolvers<'a> {
     symbolizer: &'a mut blazesym::symbolize::Symbolizer,
     elf_resolvers: HashMap<PathBuf, Rc<ElfResolver>>,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 impl<'a> CachedElfResolvers<'a> {
     pub fn new(symbolizer: &'a mut blazesym::symbolize::Symbolizer) -> Self {
         Self {
@@ -79,7 +83,7 @@ impl<'a> CachedElfResolvers<'a> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 impl ErrorData {
     pub fn normalize_ips(&mut self, pid: u32) -> anyhow::Result<()> {
         let mut symbolizer = blazesym::symbolize::Symbolizer::new();
@@ -168,6 +172,7 @@ impl ErrorData {
     }
 }
 
+#[cfg(feature = "std")]
 impl ErrorData {
     pub fn demangle_names(&mut self) -> anyhow::Result<()> {
         let mut errors = 0;
@@ -188,12 +193,14 @@ impl ErrorData {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 pub enum SourceType {
     Crashtracking,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 #[repr(C)]
 pub enum ErrorKind {
     Panic,
@@ -201,7 +208,8 @@ pub enum ErrorKind {
     UnixSignal,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 pub struct ThreadData {
     pub crashed: bool,
     pub name: String,

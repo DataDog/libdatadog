@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::crash_handler::handle_posix_sigaction;
 use super::signal_safe::{self, SaFlags, SavedSigAction, SigHandler, SigSet, set_sigaction};
+use crate::SignalNames;
 use crate::shared::configuration::CrashtrackerConfiguration;
-use crate::signal_from_signum;
 use core::ptr;
 use core::sync::atomic::AtomicBool;
 use core::sync::atomic::Ordering::SeqCst;
@@ -222,8 +222,9 @@ unsafe fn register_signal_handler(
 ) -> Result<(libc::c_int, SavedSigAction), SignalRegistrationError> {
     unsafe {
         // Validate the signal number is recognized
-        signal_from_signum(signum)
-            .map_err(|_| SignalRegistrationError::UnrecognizedSignal(signum))?;
+        if matches!(SignalNames::from(signum), SignalNames::UNKNOWN) {
+            return Err(SignalRegistrationError::UnrecognizedSignal(signum));
+        }
 
         let extra_saflags = if config.use_alt_stack() {
             SaFlags::SA_ONSTACK

@@ -11,7 +11,7 @@ publish = false
 
 [lib]
 bench = false
-crate-type = ["lib", "cdylib"]
+crate-type = ["lib", "staticlib", "cdylib"]
 
 [[bin]]
 name = "test_app"
@@ -23,12 +23,14 @@ required-features = ["collector_windows"]
 default = ["cbindgen", "collector", "demangler", "receiver", "otel-thread-ctx"]
 cbindgen = ["build_common/cbindgen"]
 regex-lite = ["libdd-regex/regex-lite"]
-# Enables the in-process collection of crash-info
-collector = []
-collector_windows = []
+# Enables the in-process collection of crash-info.
+# Implies std on libdd-crashtracker because the FFI boundary layer needs std types.
+collector = ["libdd-crashtracker/collector", "libdd-crashtracker/std"]
+collector_windows = ["libdd-crashtracker/collector_windows"]
 demangler = ["dep:symbolic-demangle", "dep:symbolic-common"]
-# Enables the use of this library to receiver crash-info from a suitable collector
-receiver = []
+# Enables the use of this library to receive crash-info from a suitable collector.
+# Implies std on libdd-crashtracker (the receiver requires std).
+receiver = ["libdd-crashtracker/receiver"]
 # Enables reading OTel thread context from the crashing process
 otel-thread-ctx = ["libdd-crashtracker/otel-thread-ctx"]
 
@@ -37,8 +39,8 @@ build_common = { path = "../build-common" }
 
 [dependencies]
 anyhow.workspace = true
-# libdd-crashtracker defaults minus otel-thread-ctx, which is opt-in through the feature above.
-libdd-crashtracker = { path = "../libdd-crashtracker", default-features = false, features = ["collector", "receiver", "collector_windows"] }
+# Features forwarded through the FFI crate's own feature flags (collector, receiver, etc.)
+libdd-crashtracker = { path = "../libdd-crashtracker", default-features = false }
 libdd-types = { path = "../libdd-types" }
 libdd-types-ffi = { path = "../libdd-types-ffi", default-features = false, features = ["std"] }
 libdd-regex = { path = "../libdd-regex" }

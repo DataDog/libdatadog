@@ -3,6 +3,7 @@
 
 use super::atomic_set::{AtomicSetError, AtomicStringMultiset};
 use super::crash_writer::CrashWriter;
+use alloc::string::String;
 
 static ADDITIONAL_TAGS: AtomicStringMultiset<2048> = AtomicStringMultiset::new();
 

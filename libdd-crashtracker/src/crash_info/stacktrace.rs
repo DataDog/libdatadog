@@ -1,9 +1,13 @@
 // Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 use crate::CachedElfResolvers;
-#[cfg(unix)]
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+#[cfg(all(unix, feature = "std"))]
 use blazesym::{
     Pid,
     normalize::Normalizer,
@@ -13,12 +17,16 @@ use blazesym::{
     },
 };
 
+#[cfg(feature = "std")]
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "std")]
 use symbolic_common::Name;
+#[cfg(feature = "std")]
 use symbolic_demangle::{Demangle, DemangleOptions};
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 pub struct StackTrace {
     pub format: String,
     pub frames: Vec<StackFrame>,
@@ -61,6 +69,7 @@ impl StackTrace {
     }
 }
 
+#[cfg(feature = "std")]
 impl StackTrace {
     pub fn set_complete(&mut self) -> anyhow::Result<()> {
         self.incomplete = false;
@@ -90,7 +99,7 @@ impl StackTrace {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 impl StackTrace {
     pub fn normalize_ips(
         &mut self,
@@ -134,7 +143,8 @@ impl Default for StackTrace {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 pub struct StackFrame {
     // Absolute addresses
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -183,7 +193,7 @@ impl StackFrame {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 impl StackFrame {
     pub fn normalize_ip(
         &mut self,
@@ -262,6 +272,7 @@ impl StackFrame {
     }
 }
 
+#[cfg(feature = "std")]
 impl StackFrame {
     pub fn demangle_name(&mut self) -> anyhow::Result<()> {
         if let Some(name) = self.function.take() {
@@ -277,7 +288,9 @@ impl StackFrame {
         }
         Ok(())
     }
+}
 
+impl StackFrame {
     pub fn set_build_id_type(&mut self, build_id_type: BuildIdType) {
         self.build_id_type = Some(build_id_type);
     }
@@ -331,7 +344,8 @@ impl StackFrame {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 #[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
 pub enum BuildIdType {
@@ -341,7 +355,8 @@ pub enum BuildIdType {
     SHA1,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "std", derive(JsonSchema))]
 #[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
 pub enum FileType {
@@ -350,7 +365,7 @@ pub enum FileType {
     PE,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, feature = "std"))]
 fn byte_slice_as_hex(bv: &[u8]) -> String {
     use core::fmt::Write;
 

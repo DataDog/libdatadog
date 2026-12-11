@@ -27,11 +27,35 @@ path = "benches/main.rs"
 default = ["std", "collector", "receiver", "collector_windows", "otel-thread-ctx"]
 # Enables std library support. When disabled (no_std + alloc), only crash-time
 # code is available; init-time helpers that need std are gated behind this flag.
-std = []
+std = [
+    "dep:anyhow",
+    "dep:blazesym",
+    "dep:chrono",
+    "dep:http",
+    "dep:libdd-capabilities",
+    "dep:libdd-capabilities-impl",
+    "dep:libdd-env",
+    "dep:libdd-gotter",
+    "dep:libdd-host-identity",
+    "dep:libdd-networking",
+    "dep:libdd-telemetry",
+    "dep:libdd-trace-model",
+    "dep:libdd-trace-utils",
+    "dep:libdd-types",
+    "dep:nix",
+    "dep:os_info",
+    "dep:schemars",
+    "dep:serde_json",
+    "dep:symbolic-common",
+    "dep:symbolic-demangle",
+    "dep:tokio",
+    "dep:uuid",
+]
 # Enables the in-process collection of crash-info
 collector = []
-# Enables the use of this library to receiver crash-info from a suitable collector
-receiver = []
+# Enables the use of this library to receive crash-info from a suitable collector.
+# Requires std.
+receiver = ["std"]
 # Enables the collection of crash-info on Windows
 collector_windows = []
 generate-unit-test-files = []
@@ -45,44 +69,47 @@ cxx = ["dep:cxx", "dep:cxx-build"]
 [target.'cfg(unix)'.dependencies]
 # Should be kept in sync with the libdatadog symbolizer crate (also using blazesym)
 # Symbolization needs DWARF info, name demangling, and compressed debug sections.
-blazesym = { workspace = true, default-features = true }
+blazesym = { workspace = true, default-features = true, optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
-libdd-gotter = { version = "1.1.0", path = "../libdd-gotter" }
+libdd-gotter = { version = "1.1.0", path = "../libdd-gotter", optional = true }
 libdd-libunwind-sys.workspace = true
 libdd-otel-thread-ctx = { version = "2.0.0", path = "../libdd-otel-thread-ctx", default-features = false, features = ["owned-context"], optional = true }
 
 [dependencies]
-anyhow.workspace = true
-chrono = { workspace = true, features = ["std", "clock", "serde"] }
-cxx = { workspace = true, default-features = true, optional = true }
-libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities" }
-libdd-capabilities-impl = { version = "9.0.0", path = "../libdd-capabilities-impl" }
-libdd-types = { version = "0.1.0", path = "../libdd-types" }
-libdd-env = { version = "0.1.0", path = "../libdd-env" }
-libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity" }
-libdd-networking = { path = "../libdd-networking", version = "0.1.0", features = ["hyper-proxy"] }
-libdd-process-utils = { version = "0.1.0", path = "../libdd-process-utils" }
-libdd-telemetry = { version = "12.0.0", path = "../libdd-telemetry" }
-libdd-trace-model = { version = "1.0.0", path = "../libdd-trace-model" }
-libdd-trace-utils = { version = "16.0.0", path = "../libdd-trace-utils", default-features = false, features = ["send"] }
-http = { workspace = true, features = ["std"] }
+# --- Always required (collector + receiver) ---
 libc.workspace = true
-nix = { workspace = true, features = ["poll", "signal", "socket"] }
 num-derive.workspace = true
 num-traits.workspace = true
+portable-atomic = { workspace = true, default-features = true, features = ["serde"] }
+serde = { workspace = true, features = ["derive", "alloc"] }
+thiserror = { workspace = true, default-features = true }
+libdd-process-utils = { version = "0.1.0", path = "../libdd-process-utils" }
+
+# --- Required only with std (receiver, crash_info builder, telemetry, etc.) ---
+anyhow = { workspace = true, optional = true }
+chrono = { workspace = true, features = ["std", "clock", "serde"], optional = true }
+cxx = { workspace = true, default-features = true, optional = true }
+http = { workspace = true, features = ["std"], optional = true }
+nix = { workspace = true, features = ["poll", "signal", "socket"], optional = true }
 # os_info::get() is converted into our own OsInfo type before serialization,
 # so os_info's own `serde` default feature is unnecessary.
-os_info.workspace = true
-portable-atomic = { workspace = true, default-features = true, features = ["serde"] }
-schemars = { workspace = true, default-features = true }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true, features = ["std"] }
-symbolic-demangle = { workspace = true, features = ["rust", "cpp", "msvc"] }
-symbolic-common.workspace = true
-tokio = { workspace = true, features = ["rt", "macros", "io-std", "io-util"] }
-uuid = { workspace = true, features = ["v4", "serde", "std"] }
-thiserror = { workspace = true, default-features = true }
+os_info = { workspace = true, optional = true }
+schemars = { workspace = true, default-features = true, optional = true }
+serde_json = { workspace = true, features = ["std"], optional = true }
+symbolic-demangle = { workspace = true, features = ["rust", "cpp", "msvc"], optional = true }
+symbolic-common = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "macros", "io-std", "io-util"], optional = true }
+uuid = { workspace = true, features = ["v4", "serde", "std"], optional = true }
+libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities", optional = true }
+libdd-capabilities-impl = { version = "9.0.0", path = "../libdd-capabilities-impl", optional = true }
+libdd-types = { version = "0.1.0", path = "../libdd-types", optional = true }
+libdd-env = { version = "0.1.0", path = "../libdd-env", optional = true }
+libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity", optional = true }
+libdd-networking = { path = "../libdd-networking", version = "0.1.0", features = ["hyper-proxy"], optional = true }
+libdd-telemetry = { version = "12.0.0", path = "../libdd-telemetry", optional = true }
+libdd-trace-model = { version = "1.0.0", path = "../libdd-trace-model", optional = true }
+libdd-trace-utils = { version = "16.0.0", path = "../libdd-trace-utils", default-features = false, features = ["send"], optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = ["std", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ErrorReporting", "Win32_System_Kernel", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading", "Win32_Security"] }
