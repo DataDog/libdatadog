@@ -90,9 +90,10 @@ pub mod shared;
 pub use collector::{
     DEFAULT_SYMBOLS, OpTypes, begin_op, clear_additional_tags, clear_spans, clear_traces,
     consume_and_emit_additional_tags, default_signals, disable, enable, end_op,
-    get_expected_receiver_pid, init, insert_additional_tag, insert_span, insert_trace, on_fork,
-    reconfigure, remove_additional_tag, remove_span, remove_trace, report_unhandled_exception,
-    reset_counters, set_expected_receiver_pid, update_config, update_metadata,
+    get_expected_receiver_pid, init, init_without_handlers, insert_additional_tag, insert_span,
+    insert_trace, on_fork, reconfigure, remove_additional_tag, remove_span, remove_trace,
+    report_signal_crash, report_unhandled_exception, reset_counters, set_expected_receiver_pid,
+    update_config, update_metadata,
 };
 
 #[cfg(all(windows, feature = "collector_windows"))]

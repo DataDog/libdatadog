@@ -138,17 +138,22 @@ mod unix {
         behavior.setup(output_dir, &mut config)?;
         behavior.pre(output_dir)?;
 
-        crashtracker::init(
-            config,
-            CrashtrackerReceiverConfig::new(
-                vec![],
-                env::vars().collect(),
-                receiver_binary.to_string(),
-                Some(stderr_filename),
-                Some(stdout_filename),
-            )?,
-            metadata,
+        let receiver_config = CrashtrackerReceiverConfig::new(
+            vec![],
+            env::vars().collect(),
+            receiver_binary.to_string(),
+            Some(stderr_filename),
+            Some(stdout_filename),
         )?;
+
+        if mode_str == "external_handler" {
+            // External handler mode: pre-store config/metadata without installing
+            // signal handlers. The behavior's post() installs its own handler and
+            // calls report_signal_crash() which consumes the pre-stored state.
+            crashtracker::init_without_handlers(config, receiver_config, metadata)?;
+        } else {
+            crashtracker::init(config, receiver_config, metadata)?;
+        }
 
         // Conduct the post-init test
         behavior.post(output_dir)?;

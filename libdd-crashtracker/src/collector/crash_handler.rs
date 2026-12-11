@@ -555,6 +555,69 @@ fn grant_ptracer_permission(receiver: &Receiver) {
     }
 }
 
+/// Report a signal-based crash from an external signal handler.
+///
+/// Consumes configuration pre-stored by `init_without_handlers()`. This
+/// function performs only async-signal-safe operations: it reads pre-serialized
+/// config/metadata from atomic pointers (no allocation, no serialization),
+/// forks the collector child, and waits for the receiver.
+///
+/// # Preconditions
+/// - `init_without_handlers()` (or `init()`) must have been called first to pre-compute and store
+///   config, metadata, and receiver config.
+/// - `sig_info` must point to a valid `siginfo_t` (must not be null).
+/// - `ucontext` must point to a valid `ucontext_t` (must not be null).
+///
+/// # Safety
+/// - Must be called from a signal handler or equivalent crash context.
+/// - The caller is responsible for reentrancy protection (call at most once).
+/// - The caller should suppress SIGPIPE and defer SIGCHLD before calling.
+pub fn report_signal_crash(
+    sig_info: *const siginfo_t,
+    ucontext: *const ucontext_t,
+    message: Option<&str>,
+) -> Result<(), CrashHandlerError> {
+    // Borrow config and metadata via raw pointer — intentionally leak to avoid
+    // calling free() in signal handler context (not async-signal-safe).
+    let config_ptr = take_config_ptr();
+    if config_ptr.is_null() {
+        return Err(CrashHandlerError::NoConfig);
+    }
+    let (config, config_str) = unsafe { &*config_ptr };
+
+    let metadata_ptr = take_metadata_ptr();
+    if metadata_ptr.is_null() {
+        return Err(CrashHandlerError::NoMetadata);
+    }
+    let (_metadata, metadata_string) = unsafe { &*metadata_ptr };
+
+    let timeout_manager = TimeoutManager::new(config.timeout());
+
+    let receiver = Receiver::from_crashtracker_config(config)?;
+
+    #[cfg(target_os = "linux")]
+    let collector_threads = receiver.handle.pid.is_none() && config.collect_all_threads();
+
+    #[cfg(target_os = "linux")]
+    if !collector_threads && config.collect_all_threads() && receiver.handle.pid.is_some() {
+        grant_ptracer_permission(&receiver);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    let collector_threads = false;
+
+    collect_and_finish(
+        receiver,
+        config,
+        config_str,
+        metadata_string,
+        message,
+        CrashKindData::UnixSignal { sig_info, ucontext },
+        &timeout_manager,
+        collector_threads,
+    )
+}
+
 /// This function is designed to be when a program is at a terminal state
 /// and the application wants to report an unhandled exception to the crashtracker
 /// If this crashes, then the application will also crash. Ensure that this API is
