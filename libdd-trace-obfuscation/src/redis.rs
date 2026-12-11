@@ -152,18 +152,21 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
     let mut uppercase_cmd = [0; 32]; // no redis cmd is longer than 32 chars
     let uppercase_cmd = ascii_uppercase(cmd, &mut uppercase_cmd).unwrap_or(&[]);
     match uppercase_cmd {
-        b"AUTH" | b"MIGRATE" | b"HELLO"
+        b"AUTH" | b"MIGRATE" | b"HELLO" | b"ECHO" | b"PING"
             // Obfuscate everything after command:
             // • AUTH password
             // • MIGRATE host port key|"" destination-db timeout [COPY] [REPLACE] [AUTH password]
             //   [AUTH2 username password] [KEYS key [key ...]]
             // • HELLO [protover [AUTH username password] [SETNAME clientname]]
+            // • ECHO message
+            // • PING [message]
             if !args.is_empty() => {
                 args.clear();
                 args.push("?");
             }
         b"ACL" | b"GEOHASH" | b"GEOPOS" | b"GEODIST" | b"LPUSH" | b"LPUSHX" | b"RPUSH"
-        | b"RPUSHX" | b"SREM" | b"ZREM" | b"SADD" | b"SMISMEMBER" | b"ZMSCORE"
+        | b"RPUSHX" | b"SREM" | b"ZREM" | b"SADD" | b"SMISMEMBER" | b"ZMSCORE" | b"PFADD"
+        | b"ARINSERT"
             // Obfuscate all arguments after the first token:
             // • ACL SETUSER username on >password ~keys &channels +commands
             // • ACL GETUSER username
@@ -182,12 +185,14 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             // • ZREM key member [member ...]
             // • SADD key member [member ...]
             // • ZMSCORE key member [member ...]
+            // • PFADD key element [element ...]
+            // • ARINSERT key value [value ...]
             if args.len() > 1 => {
                 args[1] = "?";
                 args.drain(2..);
             }
         b"APPEND" | b"GETSET" | b"LPOS" | b"GEORADIUSBYMEMBER" | b"GEORADIUSBYMEMBER_RO"
-        | b"PUBLISH" | b"SET" | b"SETNX" | b"SISMEMBER" | b"SPUBLISH" | b"ZRANK"
+        | b"PUBLISH" | b"SETNX" | b"SISMEMBER" | b"SPUBLISH" | b"ZRANK"
         | b"ZREVRANK" | b"ZSCORE" => {
             // Obfuscate 2nd argument:
             // • APPEND key value
@@ -198,7 +203,6 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             // • GEORADIUSBYMEMBER_RO key member radius m|km|ft|mi [WITHCOORD] [WITHDIST]
             // [WITHHASH] [COUNT count] [ASC|DESC]
             // • PUBLISH channel message
-            // • SET key value [expiration EX seconds|PX milliseconds] [NX|XX]
             // • SETNX key value
             // • SISMEMBER key member
             // • SPUBLISH shardchannel message
@@ -208,7 +212,7 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             args = obfuscate_redis_args_n(args, 1);
         }
         b"HSETNX" | b"LREM" | b"LSET" | b"SETBIT" | b"SETEX" | b"PSETEX" | b"SETRANGE"
-        | b"ZINCRBY" | b"SMOVE" | b"RESTORE" => {
+        | b"ZINCRBY" | b"SMOVE" | b"RESTORE" | b"RESTORE-ASKING" => {
             // Obfuscate 3rd argument:
             // • HSETNX key field value
             // • LREM key count value
@@ -219,7 +223,9 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             // • SETRANGE key offset value
             // • ZINCRBY key increment member
             // • SMOVE source destination member
-            // • RESTORE key ttl serialized-value [REPLACE]
+            // • RESTORE key ttl serialized-value [REPLACE]
+            // • RESTORE-ASKING key ttl serialized-value [REPLACE] [ABSTTL] [IDLETIME seconds]
+            //   [FREQ frequency]
             args = obfuscate_redis_args_n(args, 2);
         }
         b"LINSERT" => {
@@ -366,6 +372,95 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
                 }
             }
         }
+        b"SET" => {
+            // Obfuscate the value and the value compared by IFEQ, IFNE, IFDEQ and IFDNE.
+            // • SET key value [NX|XX|IFEQ ifeq-value|IFNE ifne-value|IFDEQ ifdeq-digest|IFDNE
+            //   ifdne-digest] [GET] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT
+            //   unix-time-milliseconds|KEEPTTL]
+            args = obfuscate_redis_args_n(args, 1);
+            args = obfuscate_redis_token_values(args, 2, REDIS_COMPARE_TOKENS);
+        }
+        b"DELEX" => {
+            // Obfuscate the value compared by IFEQ, IFNE, IFDEQ and IFDNE.
+            // • DELEX key [IFEQ ifeq-value|IFNE ifne-value|IFDEQ ifdeq-digest|IFDNE
+            //   ifdne-digest]
+            args = obfuscate_redis_token_values(args, 1, REDIS_COMPARE_TOKENS);
+        }
+        b"MSETEX" => {
+            // Obfuscate the value of every key/value pair.
+            // • MSETEX numkeys key value [key value ...] [NX|XX] [EX seconds|PX milliseconds|EXAT
+            //   unix-time-seconds|PXAT unix-time-milliseconds|KEEPTTL]
+            args = obfuscate_redis_msetex(args);
+        }
+        b"SADDEX" | b"SEXPIRE" | b"SEXPIREAT" | b"SPEXPIRE" | b"SPEXPIREAT" | b"SPERSIST"
+        | b"STTL" | b"SPTTL" | b"SEXPIRETIME" | b"SPEXPIRETIME" | b"ZMOVEMEMBER" => {
+            // Obfuscate the members following MEMBERS nummembers.
+            // • SADDEX key [MNX|MXX] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT
+            //   unix-time-milliseconds|KEEPTTL] MEMBERS nummembers member [member ...]
+            // • SEXPIRE key seconds [NX|XX|GT|LT] MEMBERS nummembers member [member ...]
+            // • SEXPIREAT key unix-time-seconds [NX|XX|GT|LT] MEMBERS nummembers member [member
+            //   ...]
+            // • SPEXPIRE key milliseconds [NX|XX|GT|LT] MEMBERS nummembers member [member ...]
+            // • SPEXPIREAT key unix-time-milliseconds [NX|XX|GT|LT] MEMBERS nummembers member
+            //   [member ...]
+            // • SPERSIST, STTL, SPTTL, SEXPIRETIME, SPEXPIRETIME key MEMBERS nummembers member
+            //   [member ...]
+            // • ZMOVEMEMBER source destination [NX|XX] MEMBERS num-members member [member ...]
+            let start = if uppercase_cmd == b"ZMOVEMEMBER" {
+                2 // skip source and destination
+            } else {
+                1 // skip key
+            };
+            args = obfuscate_redis_members(args, start);
+        }
+        b"ARSET" | b"ARRING" => {
+            // Obfuscate all arguments after the second one.
+            // • ARSET key index value [value ...]
+            // • ARRING key size value [value ...]
+            args = obfuscate_redis_args_from(args, 2);
+        }
+        b"ARMSET" => {
+            // Every 2nd argument starting from first.
+            // • ARMSET key index value [index value ...]
+            args = obfuscate_redis_args_step(args, 1, 2);
+        }
+        b"AROP" => {
+            // Obfuscate the value following MATCH.
+            // • AROP key start end SUM|MIN|MAX|AND|OR|XOR|MATCH value|USED
+            args = obfuscate_redis_token_values(args, 3, &["MATCH"]);
+        }
+        b"ARGREP" => {
+            // Obfuscate the string or pattern of every predicate.
+            // • ARGREP key start end EXACT string|MATCH string|GLOB pattern|RE pattern
+            //   [EXACT string|MATCH string|GLOB pattern|RE pattern ...] [AND|OR|LIMIT
+            //   limit|WITHVALUES|NOCASE ...]
+            args = obfuscate_redis_argrep(args);
+        }
+        b"HIMPORT" => {
+            // Obfuscate the values of the SET sub-command.
+            // • HIMPORT SET key fieldset-name value [value ...]
+            if args[0].eq_ignore_ascii_case("SET") {
+                args = obfuscate_redis_args_from(args, 3);
+            }
+        }
+        b"FUNCTION" => {
+            // Obfuscate the serialized value of the RESTORE sub-command.
+            // • FUNCTION RESTORE serialized-value [FLUSH|APPEND|REPLACE]
+            if args[0].eq_ignore_ascii_case("RESTORE") {
+                args = obfuscate_redis_args_n(args, 1);
+            }
+        }
+        b"MODULE" => {
+            // Obfuscate the module arguments and configuration values.
+            // • MODULE LOAD path [arg [arg ...]]
+            // • MODULE LOADEX path [CONFIG name value [CONFIG name value ...]] [ARGS args [args
+            //   ...]]
+            if args[0].eq_ignore_ascii_case("LOAD") {
+                args = obfuscate_redis_args_from(args, 2);
+            } else if args[0].eq_ignore_ascii_case("LOADEX") {
+                args = obfuscate_redis_module_loadex(args);
+            }
+        }
         _ => {}
     }
     str.push_str(&args.join(" "));
@@ -381,6 +476,122 @@ fn obfuscate_redis_from_members(mut args: Vec<&str>, start: usize) -> Vec<&str> 
             args[i] = "?";
         }
         i += 1;
+    }
+    args
+}
+
+/// Tokens introducing a value that a conditional `SET` or `DELEX` compares with the stored value.
+/// The IFDEQ and IFDNE digests are obfuscated too, since the digest of a guessable value reveals
+/// that value.
+const REDIS_COMPARE_TOKENS: &[&str] = &["IFEQ", "IFNE", "IFDEQ", "IFDNE"];
+
+/// Obfuscates the argument following every token of `tokens`, starting at `start`.
+fn obfuscate_redis_token_values<'a>(
+    mut args: Vec<&'a str>,
+    start: usize,
+    tokens: &[&str],
+) -> Vec<&'a str> {
+    let mut i = start;
+    while i + 1 < args.len() {
+        if tokens
+            .iter()
+            .any(|token| args[i].eq_ignore_ascii_case(token))
+        {
+            // Skip the value, so that a value spelled like a token isn't taken for one.
+            i += 1;
+            args[i] = "?";
+        }
+        i += 1;
+    }
+    args
+}
+
+/// Collapses all arguments from index `n` into a single `?`.
+fn obfuscate_redis_args_from(mut args: Vec<&str>, n: usize) -> Vec<&str> {
+    if args.len() > n {
+        args[n] = "?";
+        args.truncate(n + 1);
+    }
+    args
+}
+
+/// Obfuscates every value of an `MSETEX` command.
+/// • MSETEX numkeys key value [key value ...] [NX|XX] [EX seconds|PX milliseconds|EXAT
+///   unix-time-seconds|PXAT unix-time-milliseconds|KEEPTTL]
+fn obfuscate_redis_msetex(mut args: Vec<&str>) -> Vec<&str> {
+    // The key/value pairs end after numkeys and 2 * numkeys arguments.
+    let pairs_end = args[0]
+        .parse::<usize>()
+        .ok()
+        .and_then(|numkeys| numkeys.checked_mul(2))
+        .and_then(|n| n.checked_add(1))
+        .filter(|&end| end <= args.len());
+    let Some(pairs_end) = pairs_end else {
+        // numkeys is invalid or doesn't match the arguments: fail closed by obfuscating
+        // everything after numkeys.
+        return obfuscate_redis_args_from(args, 1);
+    };
+    for i in (2..pairs_end).step_by(2) {
+        args[i] = "?";
+    }
+    args
+}
+
+/// Collapses the members following the first `MEMBERS nummembers` found from `start` into a
+/// single `?`. The members are the last arguments of these commands.
+fn obfuscate_redis_members(args: Vec<&str>, start: usize) -> Vec<&str> {
+    match args
+        .iter()
+        .skip(start)
+        .position(|arg| arg.eq_ignore_ascii_case("MEMBERS"))
+    {
+        // `i` is relative to `skip(start)`; keep MEMBERS and nummembers.
+        Some(i) => obfuscate_redis_args_from(args, start + i + 2),
+        // No MEMBERS block: fail closed by obfuscating everything from `start`.
+        None => obfuscate_redis_args_from(args, start),
+    }
+}
+
+/// Obfuscates the string or pattern of every `ARGREP` predicate.
+/// • ARGREP key start end EXACT string|MATCH string|GLOB pattern|RE pattern [...] [AND|OR|LIMIT
+///   limit|WITHVALUES|NOCASE ...]
+fn obfuscate_redis_argrep(mut args: Vec<&str>) -> Vec<&str> {
+    let mut i = 3; // skip key, start and end
+    while i < args.len() {
+        let mut uppercase_arg = [0; 16];
+        let uppercase_arg = ascii_uppercase(args[i], &mut uppercase_arg).unwrap_or(b"");
+        match uppercase_arg {
+            b"EXACT" | b"MATCH" | b"GLOB" | b"RE" => {
+                if i + 1 < args.len() {
+                    args[i + 1] = "?";
+                }
+                i += 2;
+            }
+            b"AND" | b"OR" | b"WITHVALUES" | b"NOCASE" => i += 1,
+            b"LIMIT" => i += 2, // limit
+            // Unknown token: fail closed by obfuscating everything from here.
+            _ => return obfuscate_redis_args_from(args, i),
+        }
+    }
+    args
+}
+
+/// Obfuscates the configuration values and the arguments of a `MODULE LOADEX` command.
+/// • MODULE LOADEX path [CONFIG name value [CONFIG name value ...]] [ARGS args [args ...]]
+fn obfuscate_redis_module_loadex(mut args: Vec<&str>) -> Vec<&str> {
+    let mut i = 2; // skip LOADEX and path
+    while i < args.len() {
+        if args[i].eq_ignore_ascii_case("CONFIG") {
+            if i + 2 < args.len() {
+                args[i + 2] = "?";
+            }
+            i += 3; // name value
+        } else if args[i].eq_ignore_ascii_case("ARGS") {
+            return obfuscate_redis_args_from(args, i + 1);
+        } else {
+            // Unknown token: fail closed by obfuscating everything from here.
+            return obfuscate_redis_args_from(args, i);
+        }
     }
     args
 }
@@ -755,6 +966,64 @@ SET k ?"];
     [test_obfuscate_redis_string_zrange_bounds_named_bylex] ["ZRANGE key bylex bylex"] ["ZRANGE key bylex bylex"];
     [test_obfuscate_redis_string_lpushx_multi] ["LPUSHX key value1 value2 value3"] ["LPUSHX key ?"];
     [test_obfuscate_redis_string_rpushx_multi] ["RPUSHX key value1 value2 value3"] ["RPUSHX key ?"];
+    [test_obfuscate_redis_string_pfadd] ["PFADD key element1 element2"] ["PFADD key ?"];
+    [test_obfuscate_redis_string_pfadd_key_only] ["PFADD key"] ["PFADD key"];
+    [test_obfuscate_redis_string_set_ifeq] ["SET key value IFEQ old-value"] ["SET key ? IFEQ ?"];
+    [test_obfuscate_redis_string_set_ifne_options] ["set key value ifne old-value GET EX 60"] ["set key ? ifne ? GET EX 60"];
+    [test_obfuscate_redis_string_set_ifdeq] ["SET key value IFDEQ 4b0d1c0e2f7a9b33 KEEPTTL"] ["SET key ? IFDEQ ? KEEPTTL"];
+    [test_obfuscate_redis_string_set_ifdne] ["SET key value IFDNE 4b0d1c0e2f7a9b33"] ["SET key ? IFDNE ?"];
+    [test_obfuscate_redis_string_set_value_named_ifeq] ["SET key IFEQ IFEQ ifeq"] ["SET key ? IFEQ ?"];
+    [test_obfuscate_redis_string_set_ifeq_no_value] ["SET key value IFEQ"] ["SET key ? IFEQ"];
+    [test_obfuscate_redis_string_set_nx_px] ["SET key value NX PX 100"] ["SET key ? NX PX 100"];
+    [test_obfuscate_redis_string_delex] ["DELEX key"] ["DELEX key"];
+    [test_obfuscate_redis_string_delex_ifeq] ["DELEX key IFEQ value"] ["DELEX key IFEQ ?"];
+    [test_obfuscate_redis_string_delex_ifne_lowercase] ["delex key ifne value"] ["delex key ifne ?"];
+    [test_obfuscate_redis_string_delex_ifdeq] ["DELEX key IFDEQ 4b0d1c0e2f7a9b33"] ["DELEX key IFDEQ ?"];
+    [test_obfuscate_redis_string_delex_key_named_ifeq] ["DELEX ifeq IFNE value"] ["DELEX ifeq IFNE ?"];
+    [test_obfuscate_redis_string_msetex] ["MSETEX 2 k1 v1 k2 v2 NX EX 60"] ["MSETEX 2 k1 ? k2 ? NX EX 60"];
+    [test_obfuscate_redis_string_msetex_keepttl] ["msetex 1 key value keepttl"] ["msetex 1 key ? keepttl"];
+    [test_obfuscate_redis_string_msetex_too_few_pairs] ["MSETEX 3 k1 v1 k2 v2"] ["MSETEX 3 ?"];
+    [test_obfuscate_redis_string_msetex_invalid_numkeys] ["MSETEX notanumber k1 v1"] ["MSETEX notanumber ?"];
+    [test_obfuscate_redis_string_msetex_overflowing_numkeys] ["MSETEX 18446744073709551615 k1 v1"] ["MSETEX 18446744073709551615 ?"];
+    [test_obfuscate_redis_string_saddex] ["SADDEX key MNX EX 60 MEMBERS 2 m1 m2"] ["SADDEX key MNX EX 60 MEMBERS 2 ?"];
+    [test_obfuscate_redis_string_saddex_key_named_members] ["saddex members members 1 m1"] ["saddex members members 1 ?"];
+    [test_obfuscate_redis_string_saddex_no_members] ["SADDEX key m1 m2"] ["SADDEX key ?"];
+    [test_obfuscate_redis_string_sexpire] ["SEXPIRE key 60 NX MEMBERS 2 m1 m2"] ["SEXPIRE key 60 NX MEMBERS 2 ?"];
+    [test_obfuscate_redis_string_sexpireat] ["SEXPIREAT key 1893456000 MEMBERS 1 m1"] ["SEXPIREAT key 1893456000 MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_spexpire] ["SPEXPIRE key 60000 GT MEMBERS 1 m1"] ["SPEXPIRE key 60000 GT MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_spexpireat] ["SPEXPIREAT key 1893456000000 MEMBERS 1 m1"] ["SPEXPIREAT key 1893456000000 MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_spersist] ["SPERSIST key MEMBERS 2 m1 m2"] ["SPERSIST key MEMBERS 2 ?"];
+    [test_obfuscate_redis_string_sttl] ["STTL key MEMBERS 1 m1"] ["STTL key MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_spttl] ["spttl key members 1 m1"] ["spttl key members 1 ?"];
+    [test_obfuscate_redis_string_sexpiretime] ["SEXPIRETIME key MEMBERS 1 m1"] ["SEXPIRETIME key MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_spexpiretime] ["SPEXPIRETIME key MEMBERS 1 m1"] ["SPEXPIRETIME key MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_sttl_no_members_count] ["STTL key MEMBERS"] ["STTL key MEMBERS"];
+    [test_obfuscate_redis_string_zmovemember] ["ZMOVEMEMBER src dst XX MEMBERS 2 m1 m2"] ["ZMOVEMEMBER src dst XX MEMBERS 2 ?"];
+    [test_obfuscate_redis_string_zmovemember_dst_named_members] ["ZMOVEMEMBER src members MEMBERS 1 m1"] ["ZMOVEMEMBER src members MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_arset] ["ARSET key 0 v1 v2"] ["ARSET key 0 ?"];
+    [test_obfuscate_redis_string_armset] ["ARMSET key 0 v1 5 v2"] ["ARMSET key 0 ? 5 ?"];
+    [test_obfuscate_redis_string_arinsert] ["arinsert key v1 v2"] ["arinsert key ?"];
+    [test_obfuscate_redis_string_arring] ["ARRING key 10 v1 v2"] ["ARRING key 10 ?"];
+    [test_obfuscate_redis_string_arop_match] ["AROP key 0 -1 MATCH value"] ["AROP key 0 -1 MATCH ?"];
+    [test_obfuscate_redis_string_arop_sum] ["AROP key 0 -1 SUM"] ["AROP key 0 -1 SUM"];
+    [test_obfuscate_redis_string_argrep] ["ARGREP key 0 -1 EXACT foo MATCH bar OR LIMIT 10 WITHVALUES NOCASE"] ["ARGREP key 0 -1 EXACT ? MATCH ? OR LIMIT 10 WITHVALUES NOCASE"];
+    [test_obfuscate_redis_string_argrep_patterns] ["argrep key 0 100 glob user:* re ^a.*z$ and"] ["argrep key 0 100 glob ? re ? and"];
+    [test_obfuscate_redis_string_argrep_string_named_match] ["ARGREP key 0 -1 EXACT MATCH"] ["ARGREP key 0 -1 EXACT ?"];
+    [test_obfuscate_redis_string_argrep_unknown_token] ["ARGREP key 0 -1 EXACT foo UNKNOWN bar"] ["ARGREP key 0 -1 EXACT ? ?"];
+    [test_obfuscate_redis_string_himport_set] ["HIMPORT SET key fieldset v1 v2"] ["HIMPORT SET key fieldset ?"];
+    [test_obfuscate_redis_string_himport_prepare] ["HIMPORT PREPARE fieldset f1 f2"] ["HIMPORT PREPARE fieldset f1 f2"];
+    [test_obfuscate_redis_string_restore_asking] ["RESTORE-ASKING key 0 serialized REPLACE ABSTTL"] ["RESTORE-ASKING key 0 ? REPLACE ABSTTL"];
+    [test_obfuscate_redis_string_function_restore] ["FUNCTION RESTORE serialized REPLACE"] ["FUNCTION RESTORE ? REPLACE"];
+    [test_obfuscate_redis_string_function_list] ["FUNCTION LIST LIBRARYNAME mylib"] ["FUNCTION LIST LIBRARYNAME mylib"];
+    [test_obfuscate_redis_string_module_load] ["MODULE LOAD /path/to/module.so arg1 arg2"] ["MODULE LOAD /path/to/module.so ?"];
+    [test_obfuscate_redis_string_module_load_no_args] ["MODULE LOAD /path/to/module.so"] ["MODULE LOAD /path/to/module.so"];
+    [test_obfuscate_redis_string_module_loadex] ["MODULE LOADEX /path/to/module.so CONFIG name1 value1 CONFIG name2 value2 ARGS arg1 arg2"] ["MODULE LOADEX /path/to/module.so CONFIG name1 ? CONFIG name2 ? ARGS ?"];
+    [test_obfuscate_redis_string_module_loadex_args_only] ["module loadex /path/to/module.so args arg1"] ["module loadex /path/to/module.so args ?"];
+    [test_obfuscate_redis_string_module_loadex_unknown_token] ["MODULE LOADEX /path/to/module.so arg1 arg2"] ["MODULE LOADEX /path/to/module.so ?"];
+    [test_obfuscate_redis_string_module_unload] ["MODULE UNLOAD mymodule"] ["MODULE UNLOAD mymodule"];
+    [test_obfuscate_redis_string_echo] ["ECHO message"] ["ECHO ?"];
+    [test_obfuscate_redis_string_ping] ["PING message"] ["PING ?"];
+    [test_obfuscate_redis_string_ping_no_message] ["PING"] ["PING"];
     )]
     #[cfg_attr(miri, ignore = "pure redis string obfuscation; no unsafe in path")]
     #[test]
