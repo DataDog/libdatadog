@@ -893,7 +893,7 @@ fn collect_and_add_thread_contexts(
     // collection. If otel_thread_mem is None (no threads were ptrace'd or otel was
     // disabled), try opening it directly.
     #[cfg(feature = "otel-ctx")]
-    if builder.otel_process_context.is_none() {
+    if config.collect_otel_contexts() && builder.otel_process_context.is_none() {
         let mut mem_holder;
         let mem = match otel_thread_mem.as_mut() {
             Some(m) => Some(m),
@@ -931,14 +931,17 @@ fn decode_hex_process_context(hex: &str) -> Option<crate::crash_info::OtelProces
     use libdd_trace_protobuf::opentelemetry::proto::common::v1::ProcessContext;
     use prost::Message;
 
-    if hex.is_empty() || !hex.len().is_multiple_of(2) {
+    let hex = hex.as_bytes();
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.is_ascii() {
         return None;
     }
 
     let byte_len = hex.len() / 2;
     let mut buf = vec![0u8; byte_len];
     for i in 0..byte_len {
-        buf[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+        let hi = hex_digit(hex[i * 2])?;
+        let lo = hex_digit(hex[i * 2 + 1])?;
+        buf[i] = (hi << 4) | lo;
     }
 
     let ctx = ProcessContext::decode(buf.as_slice()).ok()?;
@@ -974,6 +977,15 @@ fn decode_hex_process_context(hex: &str) -> Option<crate::crash_info::OtelProces
         resource_attributes,
         extra_attributes,
     })
+}
+
+fn hex_digit(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
 }
 
 /// Convert a protobuf `AnyValue` to an `OtelProcessAttributeValue`.

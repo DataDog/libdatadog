@@ -1016,18 +1016,16 @@ fn emit_otel_process_context(
     };
 
     writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_PROCESS_CTX}")?;
-    match crate::otel_process_ctx_reader::stream_process_context_hex(mem, mapping_addr, w) {
-        Ok(()) => {
-            writeln!(w)?;
-            writeln!(w, "{DD_CRASHTRACK_END_OTEL_PROCESS_CTX}")?;
-            w.flush()?;
-        }
-        Err(_) => {
-            // Torn read or unreadable — abandon the section. The receiver
-            // will never see the END marker and will discard the partial data
-            // when the next BEGIN or DONE arrives.
-        }
+    let payload_ok =
+        crate::otel_process_ctx_reader::stream_process_context_hex(mem, mapping_addr, w).is_ok();
+    if payload_ok {
+        writeln!(w)?;
     }
+    // Always close the section so the receiver exits OtelProcessCtx state.
+    // On failure the receiver sees an empty or partial hex line which
+    // decode_hex_process_context will reject harmlessly.
+    writeln!(w, "{DD_CRASHTRACK_END_OTEL_PROCESS_CTX}")?;
+    w.flush()?;
     Ok(())
 }
 

@@ -77,7 +77,27 @@ pub(crate) fn stream_process_context_hex(
     mapping_addr: u64,
     w: &mut impl std::io::Write,
 ) -> io::Result<()> {
-    // Read the 32-byte header.
+    const TIMESTAMP_OFFSET: u64 = 16;
+
+    // Read the timestamp first, before copying the rest of the header. The
+    // header copy via /proc/<pid>/mem is not atomic: if another thread updates
+    // the process context concurrently, we could observe the old payload_size
+    // with the new timestamp and pointer. By capturing the timestamp in a
+    // separate read and comparing it after the payload copy, we detect any
+    // update that overlaps with our reads.
+    let mut ts_bytes = [0u8; 8];
+    mem.read_exact_at(mapping_addr + TIMESTAMP_OFFSET, &mut ts_bytes)
+        .map_err(|e| io::Error::other(format!("timestamp read: {e}")))?;
+    let published_at = u64::from_ne_bytes(ts_bytes);
+
+    if published_at == UNPUBLISHED_OR_UPDATING {
+        return Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "process context is currently being updated",
+        ));
+    }
+
+    // Now read the full 32-byte header.
     let mut header_bytes = [0u8; HEADER_SIZE];
     mem.read_exact_at(mapping_addr, &mut header_bytes)
         .map_err(|e| io::Error::other(format!("header read: {e}")))?;
@@ -94,12 +114,6 @@ pub(crate) fn stream_process_context_hex(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             format!("unsupported process context version {}", header.version),
-        ));
-    }
-    if header.monotonic_published_at_ns == UNPUBLISHED_OR_UPDATING {
-        return Err(io::Error::new(
-            io::ErrorKind::WouldBlock,
-            "process context is currently being updated",
         ));
     }
     if header.payload_ptr == 0 {
@@ -127,12 +141,11 @@ pub(crate) fn stream_process_context_hex(
     }
 
     // Re-read the timestamp to detect torn reads (seqlock validation).
-    let mut ts_bytes = [0u8; 8];
-    mem.read_exact_at(mapping_addr + 16, &mut ts_bytes)
+    mem.read_exact_at(mapping_addr + TIMESTAMP_OFFSET, &mut ts_bytes)
         .map_err(|e| io::Error::other(format!("seqlock re-read: {e}")))?;
     let published_at_after = u64::from_ne_bytes(ts_bytes);
 
-    if published_at_after != header.monotonic_published_at_ns {
+    if published_at_after != published_at {
         return Err(io::Error::new(
             io::ErrorKind::WouldBlock,
             "process context changed while being read",
@@ -142,12 +155,14 @@ pub(crate) fn stream_process_context_hex(
     Ok(())
 }
 
-/// Snapshot of the 32-byte mapping header.
+/// Snapshot of the 32-byte mapping header. The timestamp field is read
+/// separately for seqlock validation, so only the fields needed for the
+/// payload read are kept here.
 struct MappingHeader {
     signature: [u8; 8],
     version: u32,
     payload_size: u32,
-    monotonic_published_at_ns: u64,
+    // monotonic_published_at_ns at offset 16 is read separately for the seqlock.
     payload_ptr: u64,
 }
 
@@ -159,10 +174,6 @@ impl MappingHeader {
             signature,
             version: u32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
             payload_size: u32::from_ne_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            monotonic_published_at_ns: u64::from_ne_bytes([
-                bytes[16], bytes[17], bytes[18], bytes[19], bytes[20], bytes[21], bytes[22],
-                bytes[23],
-            ]),
             payload_ptr: u64::from_ne_bytes([
                 bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
                 bytes[31],
