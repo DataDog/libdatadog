@@ -312,7 +312,7 @@ syn = { version = "^2", default-features = false }
 sys-info = { version = "0.9.0", default-features = false }
 sysinfo = { version = "0.29.8", default-features = false }
 tar = { version = "0.4.45", default-features = false }
-target-triple = { version = "0.1.4", default-features = false }
+target-triple = { version = "2.0.0", default-features = false }
 # allow(workspace-deps-features): without `getrandom`, tempfile seeds its
 # temp-name RNG weakly and its own docs flag that an attacker may then be able
 # to predict the file names. We enable it by default for security reasons.
