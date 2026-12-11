@@ -500,4 +500,86 @@ mod tests {
             assert!(err.is_none(), "{:?}", err.map(|e| e.code));
         }
     }
+
+    /// Builds a worker around a shared mutable metadata handle set through its own FFI, and
+    /// proves the handle drives the worker identity: the runtime id set on the metadata shows
+    /// up in the telemetry payloads.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_worker_shares_mutable_metadata() {
+        use libdd_types_ffi::mutable_metadata::{
+            ddog_mutable_metadata_free, ddog_mutable_metadata_new,
+            ddog_mutable_metadata_set_runtime_id,
+        };
+
+        unsafe {
+            // A handle created and updated through the mutable metadata FFI.
+            let mut metadata: MaybeUninit<
+                Box<libdd_types::mutable_metadata::MutableMetadataHandle>,
+            > = MaybeUninit::uninit();
+            ddog_mutable_metadata_new(NonNull::new_unchecked(metadata.as_mut_ptr().cast()));
+            let metadata = metadata.assume_init();
+            let rt_id = "meta-shared-rt-id";
+            assert!(matches!(
+                ddog_mutable_metadata_set_runtime_id(Some(&metadata), ffi::CharSlice::from(rt_id)),
+                ffi::VoidResult::Ok
+            ));
+
+            let mut builder: MaybeUninit<Box<TelemetryWorkerBuilder>> = MaybeUninit::uninit();
+            assert_eq!(
+                ddog_telemetry_builder_instantiate(
+                    NonNull::new(&mut builder).unwrap().cast(),
+                    ffi::CharSlice::from("service_name"),
+                    ffi::CharSlice::from("language_name"),
+                    ffi::CharSlice::from("language_version"),
+                    ffi::CharSlice::from("tracer_version"),
+                ),
+                MaybeError::None
+            );
+            let mut builder = builder.assume_init();
+
+            // A builder-level runtime id that the metadata handle overrides.
+            assert_eq!(
+                ddog_telemetry_builder_with_str_runtime_id(
+                    &mut builder,
+                    ffi::CharSlice::from("builder-ignored-id")
+                ),
+                MaybeError::None
+            );
+            ddog_telemetry_builder_set_mutable_metadata(&mut builder, Some(&metadata))
+                .unwrap_none();
+
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let url = format!("file://{}", f.path().as_os_str().to_str().unwrap());
+            assert_eq!(
+                ddog_telemetry_builder_with_endpoint_config_endpoint(
+                    &mut builder,
+                    ffi::CharSlice::from(url.as_str()),
+                    ffi::CharSlice::from(""),
+                    0,
+                    ffi::CharSlice::from(""),
+                    false,
+                ),
+                MaybeError::None
+            );
+
+            // Build and run the worker through the thread mode: the stop flush makes the
+            // output deterministic.
+            let mut handle: MaybeUninit<Box<TelemetryWorkerHandle>> = MaybeUninit::uninit();
+            ddog_telemetry_builder_run(builder, NonNull::new(&mut handle).unwrap().cast())
+                .unwrap_none();
+            let handle = handle.assume_init();
+            ddog_telemetry_handle_start(&handle).unwrap_none();
+            ddog_telemetry_handle_stop(&handle).unwrap_none();
+            ddog_telemetry_handle_wait_for_shutdown(handle);
+
+            let output = std::fs::read_to_string(f.path()).unwrap();
+            assert!(
+                output.contains(&format!("\"runtime_id\":\"{rt_id}\"")),
+                "payloads must carry the metadata runtime id, got: {output}"
+            );
+
+            ddog_mutable_metadata_free(metadata);
+        }
+    }
 }

@@ -9,6 +9,7 @@ use libdd_telemetry::{
     config, data,
     worker::{TelemetryWorkerBuilder, TelemetryWorkerFlavor},
 };
+use libdd_types::mutable_metadata::MutableMetadataHandle;
 use libdd_types_ffi as ffi;
 use std::ptr::NonNull;
 
@@ -213,6 +214,32 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_product(
                 )
                 .map_err(|(name, _)| format!("unable to store product {name}"))
         );
+        MaybeError::None
+    })
+}
+
+#[unsafe(no_mangle)]
+#[named]
+/// Shares a mutable metadata handle with the worker.
+///
+/// The worker reads its identity (runtime id, sessions) from the handle. The builder-level
+/// `ddog_telemetry_builder_with_str_runtime_id` is ignored while a handle is set. All clones
+/// of the handle share one state: the worker reads the current values when it builds each
+/// payload, so later changes made through the `ddog_mutable_metadata_*` functions are
+/// visible to it.
+///
+/// The handle is cloned: the caller keeps ownership and must still free its own handle with
+/// `ddog_mutable_metadata_free`.
+///
+/// # Safety
+/// * `telemetry_builder` must be a valid, non-null pointer to a live builder, not dropped during
+///   the call. `metadata` is null or a handle that stays alive for the duration of the call.
+pub unsafe extern "C" fn ddog_telemetry_builder_set_mutable_metadata(
+    telemetry_builder: &mut TelemetryWorkerBuilder,
+    metadata: Option<&MutableMetadataHandle>,
+) -> MaybeError {
+    catch_panic!({
+        telemetry_builder.mutable_metadata = metadata.cloned();
         MaybeError::None
     })
 }
