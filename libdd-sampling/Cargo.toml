@@ -23,6 +23,12 @@ path = "benches/sampling_bench.rs"
 required-features = ["v04_span"]
 
 [[bench]]
+name = "span_sampler_bench"
+harness = false
+path = "benches/span_sampler_bench.rs"
+required-features = ["v04_span"]
+
+[[bench]]
 name = "glob_matcher_bench"
 harness = false
 path = "benches/glob_matcher_bench.rs"
