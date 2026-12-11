@@ -23,6 +23,7 @@ rules:
   - require: commit-signatures
     excluded_emails:
       - '41898282+github-actions[bot]@users.noreply.github.com' # version-bump bots
+      - '49699333+dependabot[bot]@users.noreply.github.com'
 ---
 schema-version: v2
 kind: adms
