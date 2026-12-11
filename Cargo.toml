@@ -329,7 +329,7 @@ tokio = { version = "1.49", default-features = false }
 # allow(workspace-deps-features): `tls12` matches the TLS clients under test, which enable rustls/tls12.
 tokio-rustls = { version = "0.26", default-features = false, features = ["tls12"] }
 tokio-util = { version = "0.7.12", default-features = false }
-toml = { version = "0.8.19", default-features = false }
+toml = { version = "1.2.3", default-features = false }
 tonic = { version = "0.14", default-features = false }
 tower-service = { version = "0.3", default-features = false }
 tracing = { version = "0.1", default-features = false }
