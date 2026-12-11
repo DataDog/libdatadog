@@ -9,6 +9,7 @@ use libdd_telemetry::{
     config, data,
     worker::{TelemetryWorkerBuilder, TelemetryWorkerFlavor},
 };
+use libdd_types::mutable_metadata::MutableMetadataHandle;
 use libdd_types_ffi as ffi;
 use std::ptr::NonNull;
 
@@ -29,6 +30,7 @@ mod expanded;
 pub use expanded::*;
 
 use crate::try_c;
+use libdd_shared_runtime_ffi::DynWorker;
 
 /// # Safety
 /// * builder should be a non null pointer to a null pointer to a builder
@@ -279,6 +281,32 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_product(
 }
 
 #[unsafe(no_mangle)]
+#[named]
+/// Shares a mutable metadata handle with the worker.
+///
+/// The worker reads its identity (runtime id, sessions) from the handle. The builder-level
+/// `ddog_telemetry_builder_with_str_runtime_id` is ignored while a handle is set. All clones
+/// of the handle share one state: the worker reads the current values when it builds each
+/// payload, so later changes made through the `ddog_mutable_metadata_*` functions are
+/// visible to it.
+///
+/// The handle is cloned: the caller keeps ownership and must still free its own handle with
+/// `ddog_mutable_metadata_free`.
+///
+/// # Safety
+/// * `telemetry_builder` must be a valid, non-null pointer to a live builder, not dropped during
+///   the call. `metadata` is null or a handle that stays alive for the duration of the call.
+pub unsafe extern "C" fn ddog_telemetry_builder_set_mutable_metadata(
+    telemetry_builder: &mut TelemetryWorkerBuilder,
+    metadata: Option<&MutableMetadataHandle>,
+) -> MaybeError {
+    catch_panic!({
+        telemetry_builder.mutable_metadata = metadata.cloned();
+        MaybeError::None
+    })
+}
+
+#[unsafe(no_mangle)]
 /// Builds the telemetry worker and return a handle to it
 ///
 /// # Safety
@@ -312,6 +340,41 @@ pub unsafe extern "C" fn ddog_telemetry_builder_run_metric_logs(
             .as_ptr()
             .write(Box::new(crate::try_c!(builder.run::<NativeCapabilities>())));
         MaybeError::None
+    }
+}
+
+/// Builds the telemetry worker and its handle, without starting a thread or a runtime.
+///
+/// Returns the worker as a `ddog_DynWorker`, meant to be spawned on a shared runtime with
+/// `ddog_shared_runtime_spawn_worker` from the shared-runtime FFI. Until the worker runs,
+/// the handle only queues messages. If the worker is never spawned, free it with
+/// `ddog_shared_runtime_worker_free` instead.
+///
+/// Stop the worker through the shared runtime: flush with `ddog_shared_runtime_worker_flush`,
+/// stop it with `ddog_shared_runtime_worker_stop` (which runs the final flush), or tear the
+/// whole runtime down with `ddog_shared_runtime_shutdown`.
+/// `ddog_telemetry_handle_wait_for_shutdown` and `ddog_telemetry_handle_wait_for_shutdown_ms`
+/// log an error and return without blocking in this mode.
+///
+/// # Safety
+/// * `out_handle` and `out_worker` must be non-null pointers to uninitialized (or disposable)
+///   slots.
+#[unsafe(no_mangle)]
+#[named]
+pub unsafe extern "C" fn ddog_telemetry_builder_build_worker(
+    builder: Box<TelemetryWorkerBuilder>,
+    out_handle: NonNull<Box<TelemetryWorkerHandle>>,
+    out_worker: NonNull<*mut DynWorker>,
+) -> MaybeError {
+    unsafe {
+        catch_panic!({
+            let (handle, worker) = builder.build_worker::<NativeCapabilities>();
+            out_handle.as_ptr().write(Box::new(handle));
+            out_worker
+                .as_ptr()
+                .write(Box::into_raw(Box::new(DynWorker::new(Box::new(worker)))));
+            MaybeError::None
+        })
     }
 }
 

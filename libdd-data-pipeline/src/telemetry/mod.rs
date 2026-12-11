@@ -155,9 +155,6 @@ impl TelemetryClientBuilder {
 
         // No cancellation runtime handle: telemetry workers driven by SharedRuntime
         // handle shutdown via WorkerHandle::stop, not the per-handle deadline path.
-        #[cfg(not(target_arch = "wasm32"))]
-        let (worker_handle, worker) = builder.build_worker::<C>(None);
-        #[cfg(target_arch = "wasm32")]
         let (worker_handle, worker) = builder.build_worker::<C>();
 
         Ok((

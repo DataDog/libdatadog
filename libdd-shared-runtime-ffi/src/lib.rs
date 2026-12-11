@@ -8,6 +8,10 @@
 
 mod shared_runtime;
 
+// Re-export the FFI surface so other libraries (and tests) can link against these symbols
+// through this crate, the way libdd-profiling-ffi re-exports them to C.
+pub use shared_runtime::*;
+
 #[cfg(all(feature = "catch_panic", panic = "unwind"))]
 macro_rules! catch_panic {
     ($f:expr, $err:expr) => {
