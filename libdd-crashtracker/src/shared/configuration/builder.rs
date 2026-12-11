@@ -11,7 +11,7 @@ use super::{CrashtrackerConfiguration, StacktraceCollection, default_max_threads
 pub struct CrashtrackerConfigurationBuilder {
     additional_files: Vec<String>,
     collect_all_threads: bool,
-    collect_otel_thread_contexts: bool,
+    collect_otel_contexts: bool,
     create_alt_stack: bool,
     demangle_names: bool,
     endpoint_url: Option<String>,
@@ -43,8 +43,8 @@ impl CrashtrackerConfigurationBuilder {
         self
     }
 
-    pub fn collect_otel_thread_contexts(mut self, collect: bool) -> Self {
-        self.collect_otel_thread_contexts = collect;
+    pub fn collect_otel_contexts(mut self, collect: bool) -> Self {
+        self.collect_otel_contexts = collect;
         self
     }
 
@@ -147,8 +147,8 @@ impl CrashtrackerConfigurationBuilder {
             "trim_signal_delivery_frames and name_unresolved_frames require EnabledWithSymbolsInReceiver"
         );
         anyhow::ensure!(
-            !self.collect_otel_thread_contexts || self.collect_all_threads,
-            "collect_otel_thread_contexts requires collect_all_threads"
+            !self.collect_otel_contexts || self.collect_all_threads,
+            "collect_otel_contexts requires collect_all_threads"
         );
         let timeout = self
             .timeout
@@ -191,7 +191,7 @@ impl CrashtrackerConfigurationBuilder {
         Ok(CrashtrackerConfiguration {
             additional_files: self.additional_files,
             collect_all_threads: self.collect_all_threads,
-            collect_otel_thread_contexts: self.collect_otel_thread_contexts,
+            collect_otel_contexts: self.collect_otel_contexts,
             create_alt_stack: self.create_alt_stack,
             use_alt_stack: self.use_alt_stack,
             endpoint,

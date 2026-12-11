@@ -52,6 +52,34 @@ mod tests {
         Ok(())
     }
 
+    /// Build a hex-encoded protobuf payload for a simple ProcessContext.
+    #[cfg(target_os = "linux")]
+    fn hex_encoded_process_context() -> String {
+        use libdd_trace_protobuf::opentelemetry::proto::common::v1::{
+            AnyValue, KeyValue, ProcessContext, any_value,
+        };
+        use libdd_trace_protobuf::opentelemetry::proto::resource::v1::Resource;
+        use prost::Message;
+
+        let ctx = ProcessContext {
+            resource: Some(Resource {
+                attributes: vec![KeyValue {
+                    key: "service.name".to_string(),
+                    value: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue("test-svc".to_string())),
+                    }),
+                    key_ref: 0,
+                }],
+                dropped_attributes_count: 0,
+                entity_refs: vec![],
+            }),
+            extra_attributes: vec![],
+        };
+
+        let bytes = ctx.encode_to_vec();
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     async fn send_report_prelude(sender: &mut UnixStream) -> anyhow::Result<()> {
         to_socket(sender, DD_CRASHTRACK_BEGIN_SIGINFO).await?;
         to_socket(
@@ -127,6 +155,44 @@ mod tests {
         let (_config, crashinfo) = crash_report.expect("Expect a report");
         assert!(crashinfo.incomplete);
         join_handle2.await??;
+        Ok(())
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    #[cfg(target_os = "linux")]
+    async fn test_receive_report_with_otel_process_context() -> anyhow::Result<()> {
+        let (mut sender, receiver) = tokio::net::UnixStream::pair()?;
+
+        send_report_prelude(&mut sender).await?;
+
+        // Send a process context section.
+        to_socket(&mut sender, DD_CRASHTRACK_BEGIN_OTEL_PROCESS_CTX).await?;
+        to_socket(&mut sender, hex_encoded_process_context()).await?;
+        to_socket(&mut sender, DD_CRASHTRACK_END_OTEL_PROCESS_CTX).await?;
+
+        to_socket(&mut sender, DD_CRASHTRACK_DONE).await?;
+        drop(sender);
+
+        let mut stream = BufReader::new(receiver);
+        let crash_report = receive_report_from_stream(
+            Duration::from_secs(5),
+            &mut stream,
+            super::ReceiverFileAccess::Trusted,
+        )
+        .await?;
+
+        let (_config, crashinfo) = crash_report.expect("Expect a report");
+        let experimental = crashinfo
+            .experimental
+            .expect("experimental should be present");
+        let proc_ctx = experimental
+            .otel_process_context
+            .expect("otel_process_context should be present");
+
+        assert_eq!(proc_ctx.resource_attributes.len(), 1);
+        assert_eq!(proc_ctx.resource_attributes[0].key, "service.name");
+
         Ok(())
     }
 
