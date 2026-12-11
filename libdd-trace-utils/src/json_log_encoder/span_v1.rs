@@ -24,7 +24,6 @@ use crate::v1_downgrade_attrs::{dedup_first_wins, flatten_attr_into};
 use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 use std::borrow::{Borrow, Cow};
-use std::collections::HashSet;
 
 use super::span::{HexTraceId, HexU64};
 
