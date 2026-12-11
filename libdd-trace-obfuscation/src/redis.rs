@@ -791,4 +791,294 @@ SET k ?"];
         let result = remove_all_redis_args(input);
         assert_eq!(result, expected);
     }
+
+    /// A line of `tests/data/redis_go_parity.jsonl`.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RedisGoParityCase {
+        /// Which Go function produced `out`: `quantize` (`QuantizeRedisString`), `obfuscate`
+        /// (`ObfuscateRedisString`) or `remove_all_args` (`RemoveAllRedisArgs`).
+        #[serde(rename = "fn")]
+        func: String,
+        #[serde(rename = "in")]
+        input: String,
+        /// What Go returns for `input`, with a default obfuscator config.
+        out: String,
+    }
+
+    /// The Agent's Redis obfuscation test cases, as `(file line number, case)`.
+    ///
+    /// `tests/data/redis_go_parity.jsonl` is a byte-for-byte copy of
+    /// `pkg/obfuscate/testdata/redis_obfuscation.jsonl` in DataDog/datadog-agent, which is the
+    /// source of truth: change cases there, never here. `scripts/update-redis-go-parity.sh`
+    /// refreshes the copy and the agent SHA pinned in `.github/workflows/verify-proto-files.yml`,
+    /// which checks on every PR that the copy matches that SHA. A weekly job diffs it against the
+    /// agent's `main`. Where we differ from Go, `REDIS_GO_PARITY_EXCEPTIONS` says what we return
+    /// instead, and why.
+    fn redis_go_parity() -> Vec<(usize, RedisGoParityCase)> {
+        include_str!("../tests/data/redis_go_parity.jsonl")
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let case = serde_json::from_str(line)
+                    .unwrap_or_else(|err| panic!("redis_go_parity.jsonl:{}: {err}: {line}", i + 1));
+                (i + 1, case)
+            })
+            .collect()
+    }
+
+    /// The Rust function that matches each Go function of the corpus.
+    fn redis_go_parity_fn(func: &str) -> Option<fn(&str) -> String> {
+        match func {
+            "quantize" => Some(quantize_redis_string),
+            "obfuscate" => Some(obfuscate_redis_string),
+            "remove_all_args" => Some(remove_all_redis_args),
+            _ => None,
+        }
+    }
+
+    /// Where we differ from `redis_go_parity`: `(fn, input, our output, reason)`. The test fails
+    /// when an entry matches Go or no corpus line, so this list can only shrink.
+    const REDIS_GO_PARITY_EXCEPTIONS: &[(&str, &str, &str, &str)] = &[
+        (
+            "obfuscate",
+            "PFADD key element [element ...]",
+            "PFADD key element [element ...]",
+            PFADD,
+        ),
+        (
+            "obfuscate",
+            "PFADD visitors alice@example.com 203.0.113.7",
+            "PFADD visitors alice@example.com 203.0.113.7",
+            PFADD,
+        ),
+        (
+            "obfuscate",
+            "SET session:42 new-token ifeq old-token GET EX 60",
+            "SET session:42 ? ifeq old-token GET EX 60",
+            SET_IFEQ,
+        ),
+        (
+            "obfuscate",
+            "SET key value IFDEQ ifdeq-digest",
+            "SET key ? IFDEQ ifdeq-digest",
+            SET_IFEQ,
+        ),
+        (
+            "obfuscate",
+            "SET key IFEQ IFEQ ifeq",
+            "SET key ? IFEQ ifeq",
+            SET_IFEQ,
+        ),
+        (
+            "obfuscate",
+            "DELEX ifeq IFNE value",
+            "DELEX ifeq IFNE value",
+            DELEX,
+        ),
+        (
+            "obfuscate",
+            "MSETEX 2 user:1 alice@example.com user:2 bob@example.com nx ex 60",
+            "MSETEX 2 user:1 alice@example.com user:2 bob@example.com nx ex 60",
+            MSETEX,
+        ),
+        (
+            "obfuscate",
+            "MSETEX 1 k1 v1 k2 v2",
+            "MSETEX 1 k1 v1 k2 v2",
+            MSETEX,
+        ),
+        (
+            "obfuscate",
+            "MSETEX 3 k1 v1 k2 v2",
+            "MSETEX 3 k1 v1 k2 v2",
+            MSETEX,
+        ),
+        (
+            "obfuscate",
+            "MSETEX 0 key value",
+            "MSETEX 0 key value",
+            MSETEX,
+        ),
+        (
+            "obfuscate",
+            "MSETEX k1 v1 k2 v2",
+            "MSETEX k1 v1 k2 v2",
+            MSETEX,
+        ),
+        (
+            "obfuscate",
+            "saddex online:users mnx ex 300 members 2 alice@example.com bob",
+            "saddex online:users mnx ex 300 members 2 alice@example.com bob",
+            SADDEX,
+        ),
+        (
+            "obfuscate",
+            "SEXPIRE key 60 NX MEMBERS 2 member1 member2",
+            "SEXPIRE key 60 NX MEMBERS 2 member1 member2",
+            SEXPIRE,
+        ),
+        ("obfuscate", "SADDEX key m1 m2", "SADDEX key m1 m2", SADDEX),
+        (
+            "obfuscate",
+            "zmovemember members queue:done xx members 1 job-alice",
+            "zmovemember members queue:done xx members 1 job-alice",
+            ZMOVEMEMBER,
+        ),
+        (
+            "obfuscate",
+            "ARSET key 0 value1 value2",
+            "ARSET key 0 value1 value2",
+            ARRAY,
+        ),
+        (
+            "obfuscate",
+            "ARRING events 100 user-alice-login",
+            "ARRING events 100 user-alice-login",
+            ARRAY,
+        ),
+        (
+            "obfuscate",
+            "ARMSET key 0 value1 5 value2",
+            "ARMSET key 0 value1 5 value2",
+            ARRAY,
+        ),
+        (
+            "obfuscate",
+            "ARINSERT key value1 value2",
+            "ARINSERT key value1 value2",
+            ARRAY,
+        ),
+        (
+            "obfuscate",
+            "arop key 0 -1 match secret",
+            "arop key 0 -1 match secret",
+            ARRAY,
+        ),
+        (
+            "obfuscate",
+            "ARGREP logs - + MATCH alice GLOB *@example.com RE ^bob OR LIMIT 10 WITHVALUES NOCASE",
+            "ARGREP logs - + MATCH alice GLOB *@example.com RE ^bob OR LIMIT 10 WITHVALUES NOCASE",
+            ARRAY,
+        ),
+        (
+            "obfuscate",
+            "argrep key 0 10 exact limit and match and",
+            "argrep key 0 10 exact limit and match and",
+            ARRAY,
+        ),
+        (
+            "obfuscate",
+            "ARGREP k 0 -1 EXACT foo UNKNOWN bar",
+            "ARGREP k 0 -1 EXACT foo UNKNOWN bar",
+            ARRAY,
+        ),
+        (
+            "obfuscate",
+            "himport set user:1 profile alice alice@example.com",
+            "himport set user:1 profile alice alice@example.com",
+            HIMPORT,
+        ),
+        (
+            "obfuscate",
+            "RESTORE-ASKING key 0 serialized-value REPLACE",
+            "RESTORE-ASKING key 0 serialized-value REPLACE",
+            RESTORE_ASKING,
+        ),
+        (
+            "obfuscate",
+            "FUNCTION RESTORE serialized-value REPLACE",
+            "FUNCTION RESTORE serialized-value REPLACE",
+            FUNCTION_RESTORE,
+        ),
+        (
+            "obfuscate",
+            "MODULE LOAD /path/to/module.so arg1 arg2",
+            "MODULE LOAD /path/to/module.so arg1 arg2",
+            MODULE_LOAD,
+        ),
+        (
+            "obfuscate",
+            "module loadex /path/to/module.so config password secret config name2 value2 args arg1 arg2",
+            "module loadex /path/to/module.so config password secret config name2 value2 args arg1 arg2",
+            MODULE_LOAD,
+        ),
+        (
+            "obfuscate",
+            "MODULE LOADEX /path/to/module.so UNKNOWN secret",
+            "MODULE LOADEX /path/to/module.so UNKNOWN secret",
+            MODULE_LOAD,
+        ),
+        (
+            "obfuscate",
+            "echo \"hello alice@example.com\"",
+            "echo \"hello alice@example.com\"",
+            ECHO_PING,
+        ),
+        ("obfuscate", "PING message", "PING message", ECHO_PING),
+    ];
+
+    // Reasons for `REDIS_GO_PARITY_EXCEPTIONS`. Each is a real gap, where the Agent obfuscates
+    // arguments that we still send as is, not a deliberate difference.
+    const PFADD: &str = "gap: PFADD elements are not obfuscated in Rust yet";
+    const SET_IFEQ: &str = "gap: SET IFEQ/IFDEQ comparison values are not obfuscated in Rust yet";
+    const DELEX: &str = "gap: DELEX is not supported in Rust yet";
+    const MSETEX: &str = "gap: MSETEX is not supported in Rust yet";
+    const SADDEX: &str = "gap: SADDEX is not supported in Rust yet";
+    const SEXPIRE: &str = "gap: SEXPIRE is not supported in Rust yet";
+    const ZMOVEMEMBER: &str = "gap: ZMOVEMEMBER is not supported in Rust yet";
+    const ARRAY: &str = "gap: array commands (AR*) are not supported in Rust yet";
+    const HIMPORT: &str = "gap: HIMPORT SET is not supported in Rust yet";
+    const RESTORE_ASKING: &str = "gap: RESTORE-ASKING is not supported in Rust yet";
+    const FUNCTION_RESTORE: &str = "gap: FUNCTION RESTORE is not supported in Rust yet";
+    const MODULE_LOAD: &str = "gap: MODULE LOAD/LOADEX arguments are not obfuscated in Rust yet";
+    const ECHO_PING: &str = "gap: ECHO and PING messages are not obfuscated in Rust yet";
+
+    #[cfg_attr(miri, ignore = "pure redis string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_redis_matches_go() {
+        use core::fmt::Write;
+
+        let cases = redis_go_parity();
+        let mut errors = String::new();
+        let mut used = vec![false; REDIS_GO_PARITY_EXCEPTIONS.len()];
+        for (line, case) in &cases {
+            let (func, input) = (case.func.as_str(), case.input.as_str());
+            let Some(rust_fn) = redis_go_parity_fn(func) else {
+                panic!("redis_go_parity.jsonl:{line}: unknown fn {func:?}");
+            };
+            let exception = REDIS_GO_PARITY_EXCEPTIONS
+                .iter()
+                .position(|&(f, i, _, _)| f == func && i == input);
+            let want = match exception {
+                Some(e) => {
+                    used[e] = true;
+                    let ours = REDIS_GO_PARITY_EXCEPTIONS[e].2;
+                    if ours == case.out {
+                        let _ = writeln!(
+                            errors,
+                            "redis_go_parity.jsonl:{line}: {func} {input:?}: exception matches \
+                             Go, remove it"
+                        );
+                    }
+                    ours
+                }
+                None => case.out.as_str(),
+            };
+            let got = rust_fn(input);
+            if got != want {
+                let _ = writeln!(
+                    errors,
+                    "redis_go_parity.jsonl:{line}: {func} {input:?}\n  expected {want:?}\n  \
+                     got      {got:?}"
+                );
+            }
+        }
+        for (&(func, input, _, _), used) in REDIS_GO_PARITY_EXCEPTIONS.iter().zip(used) {
+            if !used {
+                let _ = writeln!(errors, "{func} {input:?}: exception without a corpus line");
+            }
+        }
+        assert!(errors.is_empty(), "{errors}");
+    }
 }

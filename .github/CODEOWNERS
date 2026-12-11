@@ -114,6 +114,7 @@ scripts/semver-rustdoc.sh            @DataDog/apm-common-components-core
 scripts/split_lcov.sh                @DataDog/apm-common-components-core
 scripts/test_sidecar_ffi.sh          @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 scripts/update_license_3rdparty.sh   @DataDog/apm-common-components-core
+scripts/update-redis-go-parity.sh    @DataDog/agent-apm @DataDog/apm-common-components-core
 scripts/Dockerfile.license           @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 spawn_worker/                        @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 symbolizer-ffi                       @DataDog/libdatadog-profiling

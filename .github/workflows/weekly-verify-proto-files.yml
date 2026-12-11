@@ -10,7 +10,7 @@ env:
 
 jobs:
   weekly-verify-proto-files:
-    name: "Verify trace-protobuf .proto files are in sync with datadog-agent"
+    name: "Verify trace-protobuf .proto files and the Redis obfuscation corpus are in sync with datadog-agent"
     runs-on: ubuntu-latest
 
     permissions:
@@ -61,6 +61,13 @@ jobs:
         if: always()
         run: |
           ../../../.github/workflows/diff-proto-files.sh --file idx/span.proto --tag ${{ env.DATADOG_AGENT_TAG }}
+
+      - name: diff redis_go_parity.jsonl
+        id: redis_go_parity
+        if: always()
+        run: |
+          .github/workflows/diff-agent-file.sh --file libdd-trace-obfuscation/tests/data/redis_go_parity.jsonl --agent-path pkg/obfuscate/testdata/redis_obfuscation.jsonl --tag ${{ env.DATADOG_AGENT_TAG }}
+
       - name: Get Datadog credentials via dd-sts
         id: dd-sts
         continue-on-error: true
