@@ -82,6 +82,14 @@ pub trait HttpClientCapability: Clone + std::fmt::Debug {
         req: http::Request<bytes::Bytes>,
     ) -> impl Future<Output = Result<http::Response<bytes::Bytes>, HttpError>> + MaybeSend;
 
+    /// Compress a request body using the host's Zstandard encoder.
+    ///
+    /// The encoder borrows the input for this call and returns owned bytes on success.
+    /// Return `None` if the encoder is unavailable or compression fails.
+    fn compress_zstd(&self, _body: &[u8], _level: i32) -> Option<Vec<u8>> {
+        None
+    }
+
     /// Like [`Self::request`], but the request body is provided incrementally, one chunk at a
     /// time, via the returned [`BodySender`].
     fn request_streamed(&self, req: http::Request<()>) -> (BodySender, ResponseFuture)

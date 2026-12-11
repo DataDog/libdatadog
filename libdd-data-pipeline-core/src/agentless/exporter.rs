@@ -212,9 +212,9 @@ where
         None,
     );
 
-    #[cfg(feature = "compression")]
+    #[cfg(any(feature = "compression", feature = "host-compression"))]
     let compression_strategy = CompressionStrategy::Zstd { level: 1 };
-    #[cfg(not(feature = "compression"))]
+    #[cfg(not(any(feature = "compression", feature = "host-compression")))]
     let compression_strategy = CompressionStrategy::None;
 
     let (result, payload_size) = send_with_retry_and_size(

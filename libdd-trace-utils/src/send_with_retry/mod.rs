@@ -7,7 +7,7 @@
 mod retry_strategy;
 pub use retry_strategy::{RetryBackoffType, RetryStrategy};
 
-pub(crate) mod compression;
+mod compression;
 pub use compression::CompressionStrategy;
 
 use bytes::Bytes;
@@ -144,6 +144,12 @@ pub async fn send_with_retry_and_size<C: HttpClientCapability + SleepCapability>
         "Sending with retry"
     );
 
+    #[cfg(feature = "host-compression")]
+    let (compressed, compression_strategy) =
+        compression::compress_with(payload, compression_strategy, |body, level| {
+            capabilities.compress_zstd(body, level)
+        });
+    #[cfg(not(feature = "host-compression"))]
     let (compressed, compression_strategy) = compression::compress(payload, compression_strategy);
     let payload = Bytes::from(compressed);
     let payload_size = payload.len();
@@ -305,6 +311,145 @@ mod tests {
     use httpmock::MockServer;
     use libdd_capabilities::HttpClientCapability;
     use libdd_capabilities_impl::NativeCapabilities;
+
+    #[cfg(feature = "host-compression")]
+    mod host_compression {
+        use super::*;
+        use crate::send_data::SendDataBuilder;
+        use crate::tracer_payload::TracerPayloadCollection;
+        use libdd_trace_protobuf::pb::{AgentPayload, TracerPayload};
+        use prost::Message;
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Debug, Default)]
+        struct Host {
+            encoded_body: Option<&'static [u8]>,
+            inputs: Arc<Mutex<Vec<Vec<u8>>>>,
+            requests: Arc<Mutex<Vec<http::Request<Bytes>>>>,
+        }
+
+        impl HttpClientCapability for Host {
+            fn new_client() -> Self {
+                Self::default()
+            }
+
+            fn new_periodic() -> Self {
+                Self::default()
+            }
+
+            fn compress_zstd(&self, body: &[u8], level: i32) -> Option<Vec<u8>> {
+                assert_eq!(level, 1);
+                self.inputs.lock().unwrap().push(body.to_vec());
+                self.encoded_body.map(<[u8]>::to_vec)
+            }
+
+            async fn request(
+                &self,
+                request: http::Request<Bytes>,
+            ) -> Result<http::Response<Bytes>, HttpError> {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                let mut response = http::Response::new(Bytes::new());
+                *response.status_mut() = if requests.len() == 1 {
+                    http::StatusCode::SERVICE_UNAVAILABLE
+                } else {
+                    http::StatusCode::ACCEPTED
+                };
+                Ok(response)
+            }
+        }
+
+        impl SleepCapability for Host {
+            fn new() -> Self {
+                Self::default()
+            }
+
+            async fn sleep(&self, _duration: Duration) {}
+        }
+
+        #[tokio::test]
+        async fn prepares_host_compressed_body_once_for_all_attempts() {
+            const BODY: &[u8] = b"body";
+            const ZSTD_BODY: &[u8] = &[40, 181, 47, 253, 32, 4, 33, 0, 0, 98, 111, 100, 121];
+            let zstd = CompressionStrategy::Zstd { level: 1 };
+            let (fallback, fallback_strategy) = compression::compress(BODY.to_vec(), zstd);
+            let fallback_encoding = match fallback_strategy {
+                CompressionStrategy::Zstd { .. } => Some("zstd"),
+                CompressionStrategy::None => None,
+            };
+            let cases = [
+                (zstd, Some(ZSTD_BODY), ZSTD_BODY, Some("zstd"), 1),
+                (CompressionStrategy::None, Some(ZSTD_BODY), BODY, None, 0),
+                (zstd, None, fallback.as_slice(), fallback_encoding, 1),
+            ];
+
+            for (strategy, encoded_body, body, encoding, encodes) in cases {
+                let host = Host {
+                    encoded_body,
+                    ..Default::default()
+                };
+                let (result, size) = send_with_retry_and_size(
+                    &host,
+                    &Endpoint::from_slice("http://localhost/traces"),
+                    BODY.to_vec(),
+                    &HeaderMap::new(),
+                    &RetryStrategy::new(1, 0, RetryBackoffType::Constant, None),
+                    strategy,
+                )
+                .await;
+
+                assert_eq!(result.unwrap().1, 2);
+                assert_eq!(size, body.len());
+                assert_eq!(*host.inputs.lock().unwrap(), vec![BODY.to_vec(); encodes]);
+                for request in host.requests.lock().unwrap().iter() {
+                    assert_eq!(request.body().as_ref(), body);
+                    assert_eq!(
+                        request
+                            .headers()
+                            .get(http::header::CONTENT_ENCODING)
+                            .map(|value| value.to_str().unwrap()),
+                        encoding,
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn protobuf_send_counts_host_compressed_bytes() {
+            const COMPRESSED: &[u8] = b"compressed";
+            let host = Host {
+                encoded_body: Some(COMPRESSED),
+                ..Default::default()
+            };
+            let tracer_payload = TracerPayload {
+                env: "test".to_string(),
+                ..Default::default()
+            };
+            let result = SendDataBuilder::new(
+                0,
+                TracerPayloadCollection::V07(vec![tracer_payload.clone()]),
+                Default::default(),
+                &Endpoint::from_slice("http://localhost/traces"),
+            )
+            .with_api_key("test")
+            .with_compression(CompressionStrategy::Zstd { level: 1 })
+            .with_retry_strategy(RetryStrategy::new(1, 0, RetryBackoffType::Constant, None))
+            .build()
+            .send(&host)
+            .await;
+
+            assert!(result.last_result.is_ok());
+            assert_eq!(result.bytes_sent, COMPRESSED.len() as u64);
+            let inputs = host.inputs.lock().unwrap();
+            assert_eq!(inputs.len(), 1);
+            let payload = AgentPayload::decode(inputs[0].as_slice()).unwrap();
+            assert_eq!(payload.tracer_payloads, vec![tracer_payload]);
+            for request in host.requests.lock().unwrap().iter() {
+                assert_eq!(request.headers()[http::header::CONTENT_ENCODING], "zstd");
+                assert_eq!(request.body().as_ref(), COMPRESSED);
+            }
+        }
+    }
 
     #[cfg_attr(miri, ignore)]
     #[tokio::test]
