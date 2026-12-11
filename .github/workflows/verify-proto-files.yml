@@ -4,11 +4,14 @@ on:
     types: [ opened, synchronize, reopened ]
 env:
   DATADOG_AGENT_TAG: "14f65ca3802739e69ea2951a60c87814c21f7161"
+  # datadog-agent commit that libdd-trace-obfuscation/tests/data/redis_go_parity.jsonl is copied
+  # from, independent of DATADOG_AGENT_TAG. Bump it with scripts/update-redis-go-parity.sh.
+  DATADOG_AGENT_REDIS_CORPUS_SHA: "5c4dfbe726afdb93a13e97659dc3e9763f244f09"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 jobs:
   verify-proto-files:
-    name: "Verify trace-protobuf .proto files are in sync with datadog-agent"
+    name: "Verify trace-protobuf .proto files and the Redis obfuscation corpus are in sync with datadog-agent"
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -46,6 +49,10 @@ jobs:
         working-directory: libdd-trace-protobuf/src/pb
         run: |
           ../../../.github/workflows/diff-proto-files.sh --file idx/span.proto --tag ${{ env.DATADOG_AGENT_TAG }}
+      - name: diff redis_go_parity.jsonl
+        if: success() || failure()
+        run: |
+          .github/workflows/diff-agent-file.sh --file libdd-trace-obfuscation/tests/data/redis_go_parity.jsonl --agent-path pkg/obfuscate/testdata/redis_obfuscation.jsonl --tag ${{ env.DATADOG_AGENT_REDIS_CORPUS_SHA }}
       - name: Read Rust version from rust-toolchain.toml
         id: rust-version
         run: echo "version=$(grep -Po '^channel = "\K[^"]+' rust-toolchain.toml)" >> $GITHUB_OUTPUT
