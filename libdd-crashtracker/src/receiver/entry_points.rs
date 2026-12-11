@@ -315,9 +315,13 @@ async fn upload_report(
     // notes any that could not be finished, then sent alongside the report
     // so neither waits on, or is lost with, the other. Blocks without an
     // agent URL go to the agent the report is sent to.
-    let traces = spans_to_close::prepare_all(crash_info, config.endpoint().as_ref());
+    let endpoint = config
+        .endpoint()
+        .clone()
+        .unwrap_or_else(crate::crash_info::default_agent_endpoint);
+    let traces = spans_to_close::prepare_all(crash_info, &endpoint);
     let (upload, ()) = tokio::join!(
-        crash_info.async_upload_to_endpoint(config.endpoint()),
+        crash_info.async_upload_to_endpoint(&endpoint),
         spans_to_close::submit_all(traces)
     );
     upload

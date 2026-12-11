@@ -48,9 +48,8 @@ struct DebugLoggerInputs {
 ///
 /// - Missing metadata degrades to [`Metadata::unknown_value`]. It only supplies tags, and
 ///   [`TelemetryCrashUploader`] already defaults each missing tag to `unknown`.
-/// - A missing config leaves the endpoint unset, so `libdd-telemetry`'s env-derived default applies
-///   (`DD_TRACE_AGENT_URL`, `DD_AGENT_HOST` / `DD_TRACE_AGENT_PORT`, the APM socket, then the local
-///   agent).
+/// - A missing config leaves the endpoint unset, so `libdd-telemetry`'s default agent applies (the
+///   APM socket if present, then the local agent). It never reads environment variables.
 ///
 /// [`DebugLogger::update`] rebuilds the uploader once the real config and
 /// metadata show up, so later logs are properly attributed and go to the
@@ -70,7 +69,10 @@ impl DebugLogger {
             metadata: metadata.is_some(),
         };
         let owned_metadata = metadata.cloned().unwrap_or_else(Metadata::unknown_value);
-        let endpoint = config.and_then(|config| config.endpoint().clone());
+        let endpoint = config
+            .and_then(|config| config.endpoint().clone())
+            .unwrap_or_else(crate::crash_info::default_agent_endpoint);
+
         // A failure here leaves the logger disabled rather than aborting the
         // report: debug logs are strictly best-effort.
         let uploader = TelemetryCrashUploader::new(&owned_metadata, &endpoint)

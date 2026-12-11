@@ -652,6 +652,8 @@ pub struct RemoteConfigNotification {
 ///
 /// `default_service_name` is the process-stable service name the tracer resolves when `DD_SERVICE`
 /// is not set, reported as `svc.auto:<name>`. Pass an empty `CharSlice` if it is not reported.
+///
+/// `telemetry_debug_enabled` turns on debug logging of the telemetry worker.
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ddog_sidecar_set_connection_config(
@@ -685,6 +687,7 @@ pub unsafe extern "C" fn ddog_sidecar_set_connection_config(
     root_session_id: ffi::CharSlice,
     parent_session_id: ffi::CharSlice,
     force_v04_traces: bool,
+    telemetry_debug_enabled: bool,
 ) -> MaybeError {
     unsafe {
         let otlp_metrics_endpoint: Option<Endpoint> = otlp_metrics_endpoint.as_ref().cloned();
@@ -750,6 +753,7 @@ pub unsafe extern "C" fn ddog_sidecar_set_connection_config(
             },
             retry_interval: Duration::from_millis(retry_interval_milliseconds as u64),
             force_v04_traces,
+            telemetry_debug_enabled,
         };
         #[cfg(unix)]
         let _ = win_remote_config_notification;

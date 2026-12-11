@@ -109,6 +109,46 @@ impl ConnectionSessionHandle {
     }
 }
 
+/// Builds the telemetry configuration of a session exclusively from its [`SessionConfig`].
+fn telemetry_config_from_session(
+    instance_id: &InstanceId,
+    config: &SessionConfig,
+) -> libdd_telemetry::config::Config {
+    let mut telemetry_config = libdd_telemetry::config::Config::default();
+    let endpoint = get_product_endpoint(
+        libdd_telemetry::config::PROD_INTAKE_SUBDOMAIN,
+        &config.endpoint,
+    );
+    // An API key means agentless: telemetry goes straight to the intake instead of the agent proxy.
+    telemetry_config
+        .set_direct_submission_enabled(endpoint.api_key().is_some())
+        .ok();
+    telemetry_config
+        .set_endpoint(TelemetryEndpoint {
+            api_key: endpoint.api_key().map(str::to_owned),
+            test_token: endpoint.test_token().map(str::to_owned),
+            timeout_ms: endpoint.timeout_ms(),
+            use_system_resolver: endpoint.use_system_resolver(),
+            ..Default::default()
+        })
+        .ok();
+    telemetry_config
+        .set_endpoint_uri(endpoint.url().clone())
+        .ok();
+    telemetry_config
+        .set_heartbeat_interval(config.telemetry_heartbeat_interval)
+        .set_extended_heartbeat_interval(config.telemetry_extended_heartbeat_interval)
+        .set_debug_logging_enabled(config.telemetry_debug_enabled);
+    telemetry_config.session_id = Some(instance_id.session_id.clone());
+    telemetry_config
+        .parent_session_id
+        .clone_from(&config.parent_session_id);
+    telemetry_config
+        .root_session_id
+        .clone_from(&config.root_session_id);
+    telemetry_config
+}
+
 impl ConnectionSession {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_config(
@@ -119,29 +159,7 @@ impl ConnectionSession {
         agent_infos: &AgentInfos,
         dogstatsd: &DogStatsDPool,
     ) -> ConnectionSession {
-        let mut telemetry_config = libdd_telemetry::config::Config::from_env();
-        let endpoint = get_product_endpoint(
-            libdd_telemetry::config::PROD_INTAKE_SUBDOMAIN,
-            &config.endpoint,
-        );
-        telemetry_config
-            .set_endpoint(TelemetryEndpoint {
-                api_key: endpoint.api_key().map(str::to_owned),
-                test_token: endpoint.test_token().map(str::to_owned),
-                timeout_ms: endpoint.timeout_ms(),
-                use_system_resolver: endpoint.use_system_resolver(),
-                ..Default::default()
-            })
-            .ok();
-        telemetry_config
-            .set_endpoint_uri(endpoint.url().clone())
-            .ok();
-        telemetry_config.telemetry_heartbeat_interval = config.telemetry_heartbeat_interval;
-        telemetry_config.telemetry_extended_heartbeat_interval =
-            config.telemetry_extended_heartbeat_interval;
-        telemetry_config.session_id = Some(instance_id.session_id.clone());
-        telemetry_config.parent_session_id = config.parent_session_id;
-        telemetry_config.root_session_id = config.root_session_id;
+        let telemetry_config = telemetry_config_from_session(&instance_id, &config);
 
         let mut tracer_config = tracer::Config::default();
         tracer_config
@@ -552,6 +570,47 @@ impl ConnectionSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_config_is_agentless_when_an_api_key_is_set() {
+        // `for_test` is agentless: the endpoint carries an API key.
+        let config = SessionConfig::for_test();
+        let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
+        assert!(telemetry.direct_submission_enabled);
+        let url = telemetry.endpoint().unwrap().url().to_string();
+        assert!(url.contains("instrumentation-telemetry-intake"), "{url}");
+        assert!(url.ends_with("/api/v2/apmtelemetry"), "{url}");
+        assert!(!url.contains("/telemetry/proxy/"), "{url}");
+        assert_eq!(telemetry.session_id.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn telemetry_config_uses_the_agent_proxy_without_an_api_key() {
+        let mut config = SessionConfig::for_test();
+        config.endpoint = Endpoint::from_slice("http://localhost:8126");
+        let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
+        assert!(!telemetry.direct_submission_enabled);
+        let url = telemetry.endpoint().unwrap().url().to_string();
+        assert!(
+            url.ends_with("/telemetry/proxy/api/v2/apmtelemetry"),
+            "{url}"
+        );
+    }
+
+    #[test]
+    fn telemetry_debug_logging_follows_the_dedicated_flag() {
+        for (log_level, flag) in [("error", false), ("debug", false), ("error", true)] {
+            let mut config = SessionConfig::for_test();
+            config.log_level = log_level.to_owned();
+            config.telemetry_debug_enabled = flag;
+            let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
+            assert_eq!(
+                telemetry.telemetry_debug_logging_enabled, flag,
+                "{log_level}/{flag}"
+            );
+        }
+    }
+
     #[cfg(feature = "tracing")]
     use std::sync::Mutex;
 
