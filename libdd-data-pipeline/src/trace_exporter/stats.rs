@@ -393,6 +393,7 @@ pub(crate) fn process_traces_for_stats<
     header_tags: &mut libdd_trace_utils::trace_utils::TracerHeaderTags,
     client_side_stats: &ArcSwap<StatsComputationStatus>,
     client_computed_top_level: bool,
+    strict_sampling_drop: bool,
     trace_filterer: &TraceFilterer,
     #[cfg(feature = "telemetry")] telemetry: Option<&crate::telemetry::TelemetryClient<C>>,
 ) -> bool {
@@ -408,7 +409,11 @@ pub(crate) fn process_traces_for_stats<
         add_spans_to_stats(stats_concentrator, traces, client_computed_top_level);
         // Once stats have been computed we can drop all chunks that are not going to be
         // sampled by the agent
-        let dropped_p0_stats = libdd_trace_utils::span::trace_utils::drop_chunks(traces);
+        let dropped_p0_stats = if strict_sampling_drop {
+            libdd_trace_utils::span::trace_utils::drop_chunks_strict(traces)
+        } else {
+            libdd_trace_utils::span::trace_utils::drop_chunks(traces)
+        };
 
         // Update the headers to indicate that stats have been computed and forward dropped
         // traces counts
@@ -469,6 +474,7 @@ pub(crate) fn process_traces_for_stats_v1<
     header_tags: &mut libdd_trace_utils::trace_utils::TracerHeaderTags,
     client_side_stats: &ArcSwap<StatsComputationStatus>,
     client_computed_top_level: bool,
+    strict_sampling_drop: bool,
     trace_filterer: &TraceFilterer,
     #[cfg(feature = "telemetry")] telemetry: Option<&crate::telemetry::TelemetryClient<C>>,
 ) -> bool {
@@ -489,7 +495,11 @@ pub(crate) fn process_traces_for_stats_v1<
         add_spans_to_stats_v1(stats_concentrator, traces);
         // Once stats have been computed we can drop all chunks that are not going to be
         // sampled by the agent
-        let dropped_p0_stats = libdd_trace_utils::span::trace_utils_v1::drop_chunks(traces);
+        let dropped_p0_stats = if strict_sampling_drop {
+            libdd_trace_utils::span::trace_utils_v1::drop_chunks_strict(traces)
+        } else {
+            libdd_trace_utils::span::trace_utils_v1::drop_chunks(traces)
+        };
 
         // Update the headers to indicate that stats have been computed and forward dropped
         // traces counts
@@ -918,6 +928,7 @@ mod tests {
                 &mut header_tags,
                 &client_side_stats,
                 false,
+                false,
                 &trace_filterer,
                 #[cfg(feature = "telemetry")]
                 None::<
@@ -979,6 +990,7 @@ mod tests {
                 &mut traces,
                 &mut header_tags,
                 &client_side_stats,
+                false,
                 false,
                 &trace_filterer,
                 #[cfg(feature = "telemetry")]

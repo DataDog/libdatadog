@@ -182,12 +182,29 @@ pub fn drop_chunks<T>(traces: &mut PooledChunks<T>) -> DroppedP0Stats
 where
     T: TraceData,
 {
+    drop_chunks_impl(traces, false)
+}
+
+/// Like [`drop_chunks`], but strict: every chunk whose sampling priority is `<= 0` is dropped,
+/// even if it contains an error span or single-span / analyzed-span sampled spans. Chunks with
+/// no priority or a positive priority are kept.
+pub fn drop_chunks_strict<T>(traces: &mut PooledChunks<T>) -> DroppedP0Stats
+where
+    T: TraceData,
+{
+    drop_chunks_impl(traces, true)
+}
+
+fn drop_chunks_impl<T>(traces: &mut PooledChunks<T>, strict: bool) -> DroppedP0Stats
+where
+    T: TraceData,
+{
     let mut dropped_p0_traces = 0;
     let mut dropped_p0_spans = 0;
 
     traces.retain_mut(|chunk| {
         // ErrorSampler
-        if chunk.iter().any(|s| s.error == 1) {
+        if !strict && chunk.iter().any(|s| s.error == 1) {
             // We send chunks containing an error
             return true;
         }
@@ -199,6 +216,12 @@ where
         if chunk_priority.is_none_or(|p| *p > 0.0) {
             // We send chunks with positive priority or no priority
             return true;
+        }
+
+        if strict {
+            dropped_p0_traces += 1;
+            dropped_p0_spans += chunk.len();
+            return false;
         }
 
         // SingleSpanSampler and AnalyzedSpansSampler
@@ -492,6 +515,49 @@ mod tests {
                 assert!(traces.is_empty(), "failed at item {i}");
             } else {
                 assert_eq!(traces[0].len(), expected_count, "failed at item {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_drop_chunks_strict() {
+        let span = |priority: Option<f64>, error: i32| SpanBytes {
+            span_id: 1,
+            error,
+            metrics: priority
+                .map(|p| vec![(SAMPLING_PRIORITY_KEY.into(), p)])
+                .unwrap_or_default()
+                .into(),
+            ..Default::default()
+        };
+        let single_span = SpanBytes {
+            span_id: 2,
+            metrics: vec![(SAMPLING_SINGLE_SPAN_MECHANISM.into(), 8.0)].into(),
+            ..Default::default()
+        };
+        let cases = vec![
+            // (chunk, kept by non-strict, kept by strict)
+            (vec![span(Some(1.0), 0)], 1, 1),
+            (vec![span(None, 0)], 1, 1),
+            (vec![span(Some(0.0), 0)], 0, 0),
+            (vec![span(Some(-1.0), 1)], 1, 0),
+            (vec![span(Some(0.0), 0), single_span], 1, 0),
+        ];
+        for (i, (chunk, lenient, strict)) in cases.into_iter().enumerate() {
+            let n = chunk.len();
+            let mut traces = PooledChunks::unpooled(vec![chunk.clone()]);
+            drop_chunks(&mut traces);
+            assert_eq!(
+                traces.iter().map(|c| c.len()).sum::<usize>() > 0,
+                lenient == 1,
+                "{i}"
+            );
+            let mut traces = PooledChunks::unpooled(vec![chunk]);
+            let stats = drop_chunks_strict(&mut traces);
+            assert_eq!(traces.len(), strict, "case {i}");
+            if strict == 0 {
+                assert_eq!(stats.dropped_p0_traces, 1);
+                assert_eq!(stats.dropped_p0_spans, n);
             }
         }
     }

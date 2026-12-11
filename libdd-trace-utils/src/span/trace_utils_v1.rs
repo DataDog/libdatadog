@@ -70,6 +70,28 @@ pub fn drop_chunks<T: TraceData>(traces: &mut PooledTraceChunks<'_, T>) -> Dropp
     stats
 }
 
+/// Like [`drop_chunks`], but strict: every chunk whose priority is `<= 0` is dropped, even if it
+/// contains an error span or single-span / analyzed-span sampled spans. Chunks with no priority
+/// or a positive priority are kept.
+pub fn drop_chunks_strict<T: TraceData>(traces: &mut PooledTraceChunks<'_, T>) -> DroppedP0Stats {
+    let mut stats = DroppedP0Stats {
+        dropped_p0_traces: 0,
+        dropped_p0_spans: 0,
+    };
+    traces.retain_mut(|chunk| drop_non_positive_priority(chunk, &mut stats));
+    stats
+}
+
+/// Returns false (counting the chunk in `stats`) if `chunk` has a priority `<= 0`.
+fn drop_non_positive_priority<C: TraceChunkMut>(chunk: &mut C, stats: &mut DroppedP0Stats) -> bool {
+    if chunk.priority().is_none_or(|p| p > 0) {
+        return true;
+    }
+    stats.dropped_p0_traces += 1;
+    stats.dropped_p0_spans += chunk.spans().count();
+    false
+}
+
 /// Drops the spans of `chunk` the agent won't sample, returning false if the whole chunk should
 /// be dropped. Dropped traces and spans are counted in `stats`.
 fn drop_p0_spans<C>(chunk: &mut C, stats: &mut DroppedP0Stats) -> bool
@@ -421,6 +443,42 @@ mod tests {
             let mut traces = PooledTraceChunks::unpooled(vec![chunk]);
             drop_chunks(&mut traces);
             assert_eq!(traces.len(), 1, "priority={priority:?}");
+        }
+    }
+
+    #[test]
+    fn test_drop_chunks_strict() {
+        let spans = || {
+            vec![
+                SpanBytes {
+                    span_id: 1,
+                    error: true,
+                    ..Default::default()
+                },
+                SpanBytes {
+                    span_id: 2,
+                    parent_id: 1,
+                    ..Default::default()
+                },
+            ]
+        };
+        for (priority, lenient_keeps, strict_keeps) in [
+            (Some(1), true, true),
+            (None, true, true),
+            (Some(0), true, false), // error chunk: kept by `drop_chunks` only
+            (Some(-1), true, false),
+        ] {
+            let mut traces = PooledTraceChunks::unpooled(vec![chunk_with_spans(priority, spans())]);
+            drop_chunks(&mut traces);
+            assert_eq!(!traces.is_empty(), lenient_keeps, "{priority:?}");
+
+            let mut traces = PooledTraceChunks::unpooled(vec![chunk_with_spans(priority, spans())]);
+            let stats = drop_chunks_strict(&mut traces);
+            assert_eq!(!traces.is_empty(), strict_keeps, "{priority:?}");
+            if !strict_keeps {
+                assert_eq!(stats.dropped_p0_traces, 1);
+                assert_eq!(stats.dropped_p0_spans, 2);
+            }
         }
     }
 }
