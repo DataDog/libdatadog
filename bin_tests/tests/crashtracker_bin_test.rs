@@ -3529,3 +3529,71 @@ fn test_crash_tracking_sidecar_otel_with_ucontext() {
         all_threads.len()
     );
 }
+
+/// Verify that the receiver reads the OTel process context from the crashing process.
+#[test]
+#[cfg_attr(miri, ignore)]
+#[cfg(target_os = "linux")]
+fn test_crash_tracking_otel_process_ctx() {
+    use bin_tests::modes::unix::test_027_otel_process_ctx::{
+        EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
+    };
+
+    let config = CrashTestConfig::new(
+        BuildProfile::Release,
+        TestMode::OtelProcessCtx,
+        CrashType::NullDeref,
+    );
+    let artifacts = StandardArtifacts::new(config.profile);
+    let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
+
+    let validator: ValidatorFn = Box::new(move |payload, _fixtures| {
+        let proc_ctx = &payload["experimental"]["otel_process_context"];
+        assert!(
+            !proc_ctx.is_null(),
+            "experimental.otel_process_context should be present"
+        );
+
+        // Validate resource attributes.
+        let resource_attrs = proc_ctx["resource_attributes"]
+            .as_array()
+            .expect("resource_attributes should be an array");
+
+        let find_attr = |attrs: &[Value], key: &str| -> Option<Value> {
+            attrs
+                .iter()
+                .find(|a| a["key"].as_str() == Some(key))
+                .map(|a| a["value"].clone())
+        };
+
+        assert_eq!(
+            find_attr(resource_attrs, "service.name"),
+            Some(Value::String(SERVICE_NAME.to_string())),
+            "service.name mismatch"
+        );
+        assert_eq!(
+            find_attr(resource_attrs, "telemetry.sdk.language"),
+            Some(Value::String(SDK_LANGUAGE.to_string())),
+            "telemetry.sdk.language mismatch"
+        );
+        assert_eq!(
+            find_attr(resource_attrs, "telemetry.sdk.version"),
+            Some(Value::String(SDK_VERSION.to_string())),
+            "telemetry.sdk.version mismatch"
+        );
+
+        // Validate extra attributes.
+        let extra_attrs = proc_ctx["extra_attributes"]
+            .as_array()
+            .expect("extra_attributes should be an array");
+        assert_eq!(
+            find_attr(extra_attrs, EXTRA_ATTR_KEY),
+            Some(Value::String(EXTRA_ATTR_VALUE.to_string())),
+            "extra attribute mismatch"
+        );
+
+        Ok(())
+    });
+
+    run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
