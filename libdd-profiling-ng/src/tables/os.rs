@@ -6,8 +6,7 @@
 //! | | Unix | Windows |
 //! |---|---|---|
 //! | reserve | `mmap(MAP_SHARED \| MAP_ANON)`, plus `MAP_NORESERVE` on Linux | `VirtualAlloc(MEM_RESERVE)` |
-//! | commit | nothing: pages fault in on first touch | `VirtualAlloc(MEM_COMMIT)` |
-//! | populate | `MADV_POPULATE_WRITE` on Linux, else touch each page | nothing: commit already charged it |
+//! | soft populate | `MADV_POPULATE_WRITE` on Linux, `MADV_WILLNEED` on macOS, otherwise no-op | `VirtualAlloc(MEM_COMMIT)` |
 //! | release | `munmap` | `VirtualFree(MEM_RELEASE)` |
 //!
 //! A table meant for forked children gets a shared Unix mapping, so children
@@ -18,64 +17,34 @@
 //! process-local state ([`map_private`]); a forked child gets a copy-on-write
 //! copy of it.
 
+#[cfg(test)]
+mod tests;
+
 pub use imp::{map_private, page_size, release, reserve};
 
-/// Makes `len` bytes at `start` usable, so writing them cannot fail later.
+/// Prepares a range without changing its contents. On Windows this commits
+/// the pages; on Linux and Android it attempts to fault them in for writing;
+/// on macOS it advises that they will be needed. If the Linux advice is
+/// unavailable, or on other Unix systems, this is a no-op. A successful call
+/// does not pin pages or guarantee that later accesses will not fault or fail
+/// under memory pressure. Failure may leave part of the range prepared.
+///
+/// Calls may overlap each other and ordinary accesses, including through a
+/// shared mapping in another process; no table lock is required. Preparing a
+/// private mapping in one process does not prepare another process's mapping.
+/// The caller must separately synchronize access to the range's contents.
 ///
 /// # Safety
 ///
-/// The range lies within a live reservation.
-#[allow(
-    clippy::missing_const_for_fn,
-    reason = "const only on Unix; on Windows it is a system call"
-)]
-pub unsafe fn commit(start: core::ptr::NonNull<u8>, len: usize) -> bool {
-    // SAFETY: forwarded.
-    len == 0 || unsafe { imp::commit(start, len) }
-}
-
-/// Commits `len` bytes at `start` and faults them in now, so the first
-/// writes under the lock do not each take a page fault. A failure here means
-/// the memory is not available, reported instead of a later fault.
-///
-/// # Safety
-///
-/// The range lies within a live reservation, is page-aligned, and holds only
-/// zero bytes that no one else is using: populating may write zeros.
-pub unsafe fn populate(start: core::ptr::NonNull<u8>, len: usize, page: usize) -> bool {
-    // SAFETY: forwarded.
-    unsafe { commit(start, len) && imp::populate(start, len, page) }
-}
-
-/// Writes a zero to each page in the range.
-///
-/// # Safety
-///
-/// As for [`populate`].
-#[cfg_attr(windows, allow(dead_code, reason = "commit already charges pages"))]
-unsafe fn touch(start: core::ptr::NonNull<u8>, len: usize, page: usize) {
-    let mut offset = 0;
-    while offset < len {
-        // SAFETY: within the range, which holds zeros no one else uses.
-        unsafe { start.add(offset).write_volatile(0) };
-        offset = offset.saturating_add(page);
-    }
-}
-
-#[cfg(unix)]
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "android")),
-    allow(dead_code, reason = "only Linux's populate fallback reads it")
-)]
-pub fn errno() -> libc::c_int {
-    // SAFETY: libc returns a valid pointer to this thread's errno.
-    unsafe {
-        #[cfg(any(target_os = "linux", target_os = "android"))]
-        let errno = *libc::__errno_location();
-        #[cfg(target_vendor = "apple")]
-        let errno = *libc::__error();
-        errno
-    }
+/// `page` is the OS page size. `start` and `len` are multiples of `page`, and
+/// the entire range lies within a live writable reservation that cannot be
+/// unmapped, decommitted or have its protection changed during this call.
+pub unsafe fn soft_populate(start: core::ptr::NonNull<u8>, len: usize, page: usize) -> bool {
+    debug_assert!(page.is_power_of_two());
+    debug_assert!(start.as_ptr().addr().is_multiple_of(page));
+    debug_assert!(len.is_multiple_of(page));
+    // SAFETY: forwarded; an empty range needs no system call.
+    len == 0 || unsafe { imp::soft_populate(start, len) }
 }
 
 #[cfg(unix)]
@@ -135,26 +104,30 @@ mod imp {
         NonNull::new(start.cast())
     }
 
-    pub const unsafe fn commit(_: NonNull<u8>, _: usize) -> bool {
-        true
+    #[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
+    pub unsafe fn soft_populate(start: NonNull<u8>, len: usize) -> bool {
+        // SAFETY: the range is page-aligned and within a live reservation.
+        let result =
+            unsafe { libc::madvise(start.as_ptr().cast(), len, libc::MADV_POPULATE_WRITE) };
+        if result == 0 {
+            return true;
+        }
+        // EINVAL includes kernels before 5.14, which do not know the advice.
+        // SAFETY: libc returns this thread's errno pointer.
+        unsafe { *libc::__errno_location() == libc::EINVAL }
     }
 
-    pub unsafe fn populate(start: NonNull<u8>, len: usize, page: usize) -> bool {
-        #[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
-        {
-            // SAFETY: the range is page-aligned and within the reservation.
-            let result =
-                unsafe { libc::madvise(start.as_ptr().cast(), len, libc::MADV_POPULATE_WRITE) };
-            if result == 0 {
-                return true;
-            }
-            // Kernels before 5.14 do not know the advice: touch instead.
-            if super::errno() != libc::EINVAL {
-                return false;
-            }
-        }
-        // SAFETY: forwarded from `populate`.
-        unsafe { super::touch(start, len, page) };
+    #[cfg(all(not(miri), target_os = "macos"))]
+    pub unsafe fn soft_populate(start: NonNull<u8>, len: usize) -> bool {
+        // SAFETY: the range is page-aligned and within a live reservation.
+        unsafe { libc::madvise(start.as_ptr().cast(), len, libc::MADV_WILLNEED) == 0 }
+    }
+
+    #[cfg(any(
+        miri,
+        not(any(target_os = "linux", target_os = "android", target_os = "macos"))
+    ))]
+    pub const unsafe fn soft_populate(_: NonNull<u8>, _: usize) -> bool {
         true
     }
 
@@ -231,13 +204,9 @@ mod imp {
         NonNull::new(start.cast())
     }
 
-    pub unsafe fn commit(start: NonNull<u8>, len: usize) -> bool {
+    pub unsafe fn soft_populate(start: NonNull<u8>, len: usize) -> bool {
         // SAFETY: the range is within the reservation; recommitting is allowed.
         !unsafe { VirtualAlloc(start.as_ptr().cast(), len, MEM_COMMIT, PAGE_READWRITE) }.is_null()
-    }
-
-    pub const unsafe fn populate(_: NonNull<u8>, _: usize, _: usize) -> bool {
-        true
     }
 
     /// # Safety

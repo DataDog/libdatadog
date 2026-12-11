@@ -195,6 +195,138 @@ fn a_held_thread_lock_reports_busy() {
 }
 
 #[test]
+fn insertion_rechecks_after_preparation() {
+    let table = strings(2, 1 << 16);
+    let local = table.local();
+    // Force the next insert to request its slot page again. Repreparing an
+    // already prepared page is safe and keeps this test independent of the
+    // host page size and the number of reserved strings.
+    local
+        .slots_prepared
+        .store(local.slots_offset, Ordering::Release);
+    let observed = local.header().publication.sealed.load(Ordering::Acquire);
+    let hash = FixedState::default().hash_one("raced");
+    let mut writer = local.writer().unwrap();
+    let InsertResult::Prepare(preparation) =
+        local.insert(&mut writer, observed, hash, b"raced").unwrap()
+    else {
+        panic!("expected slot preparation");
+    };
+    assert!(matches!(preparation, Preparation::Slots(_)));
+    assert_eq!(
+        local.slots_prepared.load(Ordering::Acquire),
+        local.slots_offset
+    );
+    writer.finish().unwrap();
+
+    // Another writer can insert the same key before this preparation finishes.
+    let index = table.intern("raced").unwrap();
+    local.prepare(preparation).unwrap();
+    let mut writer = local.writer().unwrap();
+    let InsertResult::Index(found) = local.insert(&mut writer, observed, hash, b"raced").unwrap()
+    else {
+        panic!("expected the existing key");
+    };
+    writer.finish().unwrap();
+    assert_eq!(found, index);
+    assert_eq!(table.len(), usize_from(first_free_index()) + 1);
+}
+
+#[test]
+fn concurrent_preparations_never_move_the_watermark_backwards() {
+    let table = strings(2, 1 << 16);
+    let local = table.local();
+    let start = local.slots_offset;
+    let end = start + 2 * local.page;
+    assert!(end <= local.arena_offset);
+    local.slots_prepared.store(start, Ordering::Release);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            local
+                .prepare(Preparation::Slots(start + local.page))
+                .unwrap();
+        });
+        scope.spawn(|| local.prepare(Preparation::Slots(end)).unwrap());
+    });
+    assert!(local.slots_prepared.load(Ordering::Acquire) >= end);
+    assert_eq!(
+        table.intern("after preparation").map(|i| table.resolve(i)),
+        Ok(Some("after preparation"))
+    );
+}
+
+#[cfg_attr(miri, ignore = "filling and rebuilding a region is slow under Miri")]
+#[test]
+fn recovery_prepares_the_next_region_before_sealing() {
+    let table = functions(2);
+    let local = table.local();
+    let capacity = local.region(0).unwrap().end_index();
+    for i in 1..capacity {
+        let value = Function {
+            name: Index::new(i),
+            ..Function::ZERO
+        };
+        assert_eq!(table.intern(value).unwrap().index(), i);
+    }
+    assert_eq!(local.header().publication.sealed.load(Ordering::Acquire), 1);
+    // Recreate the state after publishing the last index but before sealing.
+    let mut writer = local.writer().unwrap();
+    local
+        .header()
+        .publication
+        .sealed
+        .store(0, Ordering::Release);
+    local.header().dirty.0.store(1, Ordering::Release);
+    local
+        .regions_prepared
+        .fetch_and(!(1_u32 << 1), Ordering::Release);
+    assert!(matches!(local.recover(), Ok(Some(Preparation::Region(1)))));
+    assert!(!local.region_prepared(1));
+    writer.clean = false;
+    writer.finish().unwrap();
+    let value = Function {
+        name: Index::new(capacity),
+        ..Function::ZERO
+    };
+    assert_eq!(table.intern(value).unwrap().index(), capacity);
+    assert!(local.region_prepared(1));
+    assert_eq!(local.header().publication.sealed.load(Ordering::Acquire), 1);
+    assert_eq!(table.resolve(Index::new(capacity)), Some(value));
+}
+
+#[test]
+fn intern_slice_retries_preparation_and_keeps_indices_stable() {
+    let table = strings(2, 1 << 18);
+    let local = table.local();
+    // Force the first insertion to prepare both its slot and arena pages.
+    local
+        .slots_prepared
+        .store(local.slots_offset, Ordering::Release);
+    local
+        .arena_prepared
+        .store(local.arena_offset, Ordering::Release);
+    let count = if cfg!(miri) {
+        40
+    } else {
+        STRINGS_PER_BLOCK + 100
+    };
+    let keys: Vec<String> = (0..count).map(|i| format!("batch-{i}")).collect();
+    let mut borrowed: Vec<&str> = keys.iter().map(String::as_str).collect();
+    borrowed.push(&keys[0]);
+    let mut indices = Vec::new();
+    indices.resize(borrowed.len(), StringIndex::ZERO);
+    table.intern_slice(&borrowed, &mut indices).unwrap();
+    for (key, &index) in borrowed.iter().zip(&indices) {
+        assert_eq!(table.resolve(index), Some(*key));
+    }
+    assert_eq!(indices[0], indices[count]);
+    assert_eq!(table.len(), usize_from(first_free_index()) + count);
+    if !cfg!(miri) {
+        assert!(local.region_prepared(1));
+    }
+}
+
+#[test]
 fn threads_agree_on_indices() {
     use std::thread;
 

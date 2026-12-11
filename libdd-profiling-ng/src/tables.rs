@@ -5,9 +5,10 @@
 //! profiles dictionary's strings and functions are stored in these.
 //!
 //! A table maps each distinct value of a [`Record`] type to an
-//! [`Index<R>`], and resolves indices back to values. Equal values always get the
-//! same index, and index 0 is always the record's zero value (`""` for strings):
-//! the empty state, matching OTLP's index-0 convention. Nothing is ever removed.
+//! [`Index<R>`], and resolves indices back to values. Equal values always get
+//! the same index, and index 0 is always the record's zero value (`""` for
+//! strings): the empty state, matching OTLP's index-0 convention. Nothing is
+//! ever removed.
 //!
 //! # The table type
 //!
@@ -35,51 +36,55 @@
 //! later.
 //!
 //! It is a handle to a small private page holding the process-local state: a
-//! count of this process's handles, the thread lock and the commit marks. The
-//! last handle dropped in a process unmaps that process's view and page.
+//! count of this process's handles, the thread lock and the preparation marks.
+//! The last handle dropped in a process unmaps that process's view and page.
 //!
 //! ```text
 //! [ header page ][ region 0 ][ region 1 ] … [ region R-1 ][ slot table ][ arena ]
 //! ```
 //!
-//! - The **header** holds the published index count, the number of sealed regions, the dirty marker
-//!   and the arena cursor.
-//! - **Region** `k` is a [`HashTable`] filling the blocks [`regions`] gives it: one [`BLOCK_BYTES`]
-//!   block for regions 0 and 1, then doubling. Regions fill in order; the insert that fills one
-//!   seals it, and it is never written again. So region `k` holds a contiguous run of indices.
-//! - The **slot table** has one slot per possible index, so it is indexed by it.
+//! - The **header** holds the published index count, the number of sealed
+//!   regions, the dirty marker and the arena cursor.
+//! - **Region** `k` is a [`HashTable`] filling the blocks [`regions`] gives
+//!   it: one [`BLOCK_BYTES`] block for regions 0 and 1, then doubling. Regions
+//!   fill in order; the insert that fills one seals it, and it is never
+//!   written again. So region `k` holds a contiguous run of indices.
+//! - The **slot table** has one slot per possible index, so it is indexed by
+//!   it.
 //! - The **arena** exists only for [`Arena`] storage.
 //!
 //! A fresh reservation is all zeros, which is an empty hash table, so no
-//! region is ever zeroed except by recovery. Memory is made usable at three
-//! points, each before anything is written:
+//! region is ever zeroed except by recovery. Memory is soft-populated before
+//! it is written:
 //!
-//! - **Regions:** region 0 when the table is created, and region `k + 1` by the insert that fills
-//!   region `k`. The whole region is committed and populated (faulted in) at once.
-//! - **Slot table and arena:** committed only when an insert crosses into a new page, so most
-//!   inserts make no system call.
+//! - **Regions:** region 0 when the table is created, and region `k + 1` by
+//!   the insert that fills region `k`. The whole region is prepared at once.
+//! - **Slot table and arena:** prepared when an insert crosses into a new
+//!   page, so most inserts make no system call.
 //!
-//! Committing is real only on Windows. Unix pages fault in on first touch,
-//! so exhausted memory shows up as the OS's overcommit behavior, not an
-//! error. Populating does report it, where the OS supports
-//! `MADV_POPULATE_WRITE` (Linux 5.14).
+//! Soft population happens outside the writer locks. It commits pages on
+//! Windows, attempts to fault them in on Linux with `MADV_POPULATE_WRITE`
+//! where supported, and advises macOS that pages will be needed. Other
+//! platforms do nothing. It does not pin pages or guarantee that later
+//! accesses cannot fault or fail under memory pressure.
 //!
 //! # Concurrency
 //!
 //! Every method of a [`ThreadTable`] takes `&self`, and the table is `Sync`.
 //!
-//! - [`ThreadTable::resolve`] is lock-free. It acquire-loads the published count and reads the slot
-//!   (and arena record) of a smaller index. That memory is written before the count is released,
-//!   and never again.
-//! - [`ThreadTable::intern`] first searches the sealed regions without a lock. Sealed regions never
-//!   change. It then takes the writer lock and searches or inserts in the current region.
+//! - [`ThreadTable::resolve`] is lock-free. It acquire-loads the published
+//!   count and reads the slot (and arena record) of a smaller index. That
+//!   memory is written before the count is released, and never again.
+//! - [`ThreadTable::intern`] first searches the sealed regions without a lock.
+//!   Sealed regions never change. It then takes the writer lock and searches
+//!   or inserts in the current region.
 //!
 //!   An insert writes the arena record and the slot, then
 //!   release-stores the count; that store is the commit point. Only then are
 //!   the hash bucket and the arena cursor written, and the region sealed if
 //!   it is now full.
-//! - Writers take the table's **thread lock**, a bounded spin, without waiting: it being held gives
-//!   [`Error::Busy`].
+//! - Writers take the table's **thread lock**, a bounded spin, without
+//!   waiting: it being held gives [`Error::Busy`].
 //!
 //! # Fork and recovery
 //!
@@ -147,8 +152,8 @@ macro_rules! table_methods {
         ///
         /// # Safety
         ///
-        /// `raw` came from `into_raw` on a table of this type and the same `R`,
-        /// in this process, and each `into_raw` is matched by at most one
+        /// `raw` came from `into_raw` on a table of this type and the same
+        /// `R`, in this process, and each `into_raw` is matched by at most one
         /// `from_raw`.
         #[must_use]
         pub const unsafe fn from_raw(raw: NonNull<core::ffi::c_void>) -> Self {
@@ -165,30 +170,30 @@ macro_rules! table_methods {
         /// # Errors
         ///
         /// See [`Error`]. An error leaves the table unchanged, except
-        /// [`Error::InvalidData`] after a lock could not be released: the value
-        /// may then have been added, and this process stops writing.
+        /// [`Error::InvalidData`] after a lock could not be released: the
+        /// value may then have been added, and this process stops writing.
         pub fn intern(&self, key: R::Key<'_>) -> Result<Index<R>, Error> {
             self.0.intern(key)
         }
 
         /// Interns `keys` in order, writing each one's index to the same
-        /// position of `out`, under one acquisition of the writer locks.
+        /// position of `out`.
         ///
         /// Keys found in sealed regions need no lock, as for
-        /// [`Self::intern`]. The locks are taken at the first key that misses
-        /// them and held until the slice is done, so a stack of new frames
-        /// costs one acquisition, not one per frame.
+        /// [`Self::intern`]. Otherwise the writer locks are retained between
+        /// keys, except when they must be released to prepare more memory.
         ///
         /// # Errors
         ///
-        /// [`Error::InvalidInput`] if the slices differ in length; otherwise as
-        /// for [`Self::intern`]. On an error the keys before the failing one
-        /// may have been added, and `out` holds no meaningful indices.
+        /// [`Error::InvalidInput`] if the slices differ in length; otherwise
+        /// as for [`Self::intern`]. On an error the keys before the failing
+        /// one may have been added, and `out` holds no meaningful indices.
         pub fn intern_slice(&self, keys: &[R::Key<'_>], out: &mut [Index<R>]) -> Result<(), Error> {
             self.0.intern_slice(keys, out)
         }
 
-        /// The value with index `index`, or `None` if no such index has been published.
+        /// The value with index `index`, or `None` if no such index has been
+        /// published.
         #[must_use]
         pub fn resolve(&self, index: Index<R>) -> Option<R::Key<'_>> {
             self.0.resolve(index)
@@ -227,19 +232,22 @@ macro_rules! table_methods {
         /// lock would inherit it held, with no thread to release it. A process
         /// lock needs no such care: a child does not inherit record locks.
         ///
-        /// With several tables, prepare them in a consistent order. Do not call
-        /// this from a thread that is inside an operation on the same table.
+        /// With several tables, prepare them in a consistent order. Do not
+        /// call this from a thread that is inside an operation on the same
+        /// table.
         #[cfg(unix)]
         pub fn prepare_fork(&self) -> $crate::tables::ForkGuard<'_> {
             self.0.prepare_fork()
         }
 
-        /// [`Self::prepare_fork`] for callers without a guard (FFI): takes this
-        /// process's thread lock and keeps it held until [`Self::finish_fork`].
+        /// [`Self::prepare_fork`] for callers without a guard (FFI): takes
+        /// this process's thread lock and keeps it held until
+        /// [`Self::finish_fork`].
         ///
-        /// Preparing again before finishing does nothing, so reaching one table
-        /// through several handles is safe. Do not mix it with
-        /// [`Self::prepare_fork`] on the same table: that one waits for the lock.
+        /// Preparing again before finishing does nothing, so reaching one
+        /// table through several handles is safe. Do not mix it with
+        /// [`Self::prepare_fork`] on the same table: that one waits for the
+        /// lock.
         #[cfg(unix)]
         pub fn prepare_fork_unguarded(&self) {
             self.0.prepare_fork_unguarded();
@@ -339,8 +347,8 @@ const fn indices_fit_28_bits<B: Bucket>() -> bool {
     }
 }
 
-// Every table's indices are below 2^28 whichever storage it uses: the most regions
-// it can be configured with, added up, never reach `MAX_INDICES`.
+// Every table's indices are below 2^28 whichever storage it uses: the most
+// regions it can be configured with, added up, never reach `MAX_INDICES`.
 const _: () = {
     assert!(indices_fit_28_bits::<<Arena as Storage>::Bucket>());
     assert!(indices_fit_28_bits::<<Inline<Function> as Storage>::Bucket>());
@@ -595,9 +603,10 @@ impl Plan {
                 capacity,
             };
             offset = offset.checked_add(len)?;
-            // The regions so far hold at most MAX_INDICES indices, so every index is
-            // below 2^INDEX_BITS. `max_regions` already guarantees it, and the
-            // assertion below checks that; this is the last line of defense.
+            // The regions so far hold at most MAX_INDICES indices, so every
+            // index is below 2^INDEX_BITS. `max_regions` already guarantees
+            // it, and the assertion below checks that; this is the last line
+            // of defense.
             first_index = first_index
                 .checked_add(capacity)
                 .filter(|&indices| usize_from(indices) <= MAX_INDICES)?;
@@ -626,8 +635,25 @@ impl Plan {
     }
 }
 
+/// Memory that must be prepared before an insertion or recovery can proceed.
+#[derive(Clone, Copy, Debug)]
+enum Preparation {
+    Region(usize),
+    Slots(usize),
+    Arena(usize),
+}
+
+/// Either a completed insertion or a range to prepare outside the locks.
+enum InsertResult<R: Record + ?Sized> {
+    Index(Index<R>),
+    Prepare(Preparation),
+}
+
+// Region preparation is tracked in a bitset.
+const _: () = assert!(MAX_REGIONS <= usize_from(u32::BITS));
+
 /// A table's process-local state, on its own private page: the handle count,
-/// the thread lock, the process lock's descriptor and the commit marks. A
+/// the thread lock, the process lock's descriptor and the preparation marks. A
 /// forked child gets a copy-on-write copy, over the same shared reservation.
 struct Local<R: Record + ?Sized> {
     /// Thread lock; first, for its alignment.
@@ -654,12 +680,13 @@ struct Local<R: Record + ?Sized> {
     #[cfg(unix)]
     fork_prepared: AtomicBool,
     process_lock: ProcessLock,
-    /// Reservation offsets up to which the slot table and the arena are
-    /// committed. Only writers use them. They are per process, which is
-    /// enough: commits do real work only on Windows, which shares tables
-    /// with no other process.
-    slots_committed: AtomicUsize,
-    arena_committed: AtomicUsize,
+    /// Regions prepared in this process. Concurrent preparations may overlap.
+    regions_prepared: AtomicU32,
+    /// Reservation offsets up to which the slot table and arena have been
+    /// prepared in this process. A forked child inherits a copy; soft
+    /// population does not pin pages in either process.
+    slots_prepared: AtomicUsize,
+    arena_prepared: AtomicUsize,
     _record: PhantomData<fn() -> R>,
 }
 
@@ -692,7 +719,7 @@ impl<R: Record + ?Sized> Local<R> {
             total,
         } = plan;
         // SAFETY: the first page is the header's, and the reservation is new.
-        if !unsafe { os::commit(base, page) } {
+        if !unsafe { os::soft_populate(base, page, page) } {
             // SAFETY: nothing uses the new reservation.
             unsafe { os::release(base, total) };
             return Err(Error::OutOfMemory);
@@ -737,8 +764,9 @@ impl<R: Record + ?Sized> Local<R> {
             #[cfg(unix)]
             fork_prepared: AtomicBool::new(false),
             process_lock,
-            slots_committed: AtomicUsize::new(slots_offset),
-            arena_committed: AtomicUsize::new(arena_offset),
+            regions_prepared: AtomicU32::new(0),
+            slots_prepared: AtomicUsize::new(slots_offset),
+            arena_prepared: AtomicUsize::new(arena_offset),
             _record: PhantomData,
         })
     }
@@ -746,7 +774,8 @@ impl<R: Record + ?Sized> Local<R> {
     /// Makes region 0 usable and adds the zero value, then the reserved
     /// values.
     fn initialize(&self) -> Result<(), Error> {
-        self.populate(0).map_err(|_| Error::OutOfMemory)?;
+        self.soft_populate_region(0)
+            .map_err(|_| Error::OutOfMemory)?;
         let reserved = (0..).map_while(R::reserved);
         for (index, value) in (0_u32..).zip(core::iter::once(R::ZERO).chain(reserved)) {
             match self.intern(value) {
@@ -787,9 +816,15 @@ impl<R: Record + ?Sized> Local<R> {
         if usize_from(observed) >= self.region_count {
             return Err(Error::Full);
         }
-        let mut writer = self.writer()?;
-        let result = self.insert(&mut writer, observed, hash, item);
-        writer.finish().and(result)
+        loop {
+            let mut writer = self.writer()?;
+            let result = self.insert(&mut writer, observed, hash, item);
+            writer.finish()?;
+            match result? {
+                InsertResult::Index(index) => return Ok(index),
+                InsertResult::Prepare(preparation) => self.prepare(preparation)?,
+            }
+        }
     }
 
     /// See [`ThreadTable::intern_slice`].
@@ -797,11 +832,10 @@ impl<R: Record + ?Sized> Local<R> {
         if keys.len() != out.len() {
             return Err(Error::InvalidInput);
         }
-        // Taken at the first key that misses the sealed regions, and held for
-        // the rest of the slice.
+        // Retain the writer between keys, except while preparing memory.
         let mut writer: Option<Writer<'_, R>> = None;
         let mut result = Ok(());
-        for (&key, slot) in keys.iter().zip(out.iter_mut()) {
+        'keys: for (&key, slot) in keys.iter().zip(out.iter_mut()) {
             let hash = FixedState::default().hash_one(key);
             let item = R::encode(key);
             let observed = self.header().publication.sealed.load(Ordering::Acquire);
@@ -813,21 +847,38 @@ impl<R: Record + ?Sized> Local<R> {
                 result = Err(Error::Full);
                 break;
             }
-            let held = match writer.as_mut() {
-                Some(held) => held,
-                None => match self.writer() {
-                    Ok(taken) => writer.insert(taken),
-                    Err(error) => {
-                        result = Err(error);
+            loop {
+                let held = match writer.as_mut() {
+                    Some(held) => held,
+                    None => match self.writer() {
+                        Ok(taken) => writer.insert(taken),
+                        Err(error) => {
+                            result = Err(error);
+                            break 'keys;
+                        }
+                    },
+                };
+                match self.insert(held, observed, hash, item) {
+                    Ok(InsertResult::Index(index)) => {
+                        *slot = index;
                         break;
                     }
-                },
-            };
-            match self.insert(held, observed, hash, item) {
-                Ok(index) => *slot = index,
-                Err(error) => {
-                    result = Err(error);
-                    break;
+                    Ok(InsertResult::Prepare(preparation)) => {
+                        if let Some(held) = writer.take()
+                            && let Err(error) = held.finish()
+                        {
+                            result = Err(error);
+                            break 'keys;
+                        }
+                        if let Err(error) = self.prepare(preparation) {
+                            result = Err(error);
+                            break 'keys;
+                        }
+                    }
+                    Err(error) => {
+                        result = Err(error);
+                        break 'keys;
+                    }
                 }
             }
         }
@@ -863,31 +914,39 @@ impl<R: Record + ?Sized> Local<R> {
 
     /// Takes both writer locks, and recovers if the last writer died.
     fn writer(&self) -> Result<Writer<'_, R>, Error> {
-        let thread_lock = self.thread_lock.try_lock().ok_or(Error::Busy)?;
-        if self.broken.load(Ordering::Acquire) {
-            return Err(Error::InvalidData);
+        loop {
+            let thread_lock = self.thread_lock.try_lock().ok_or(Error::Busy)?;
+            if self.broken.load(Ordering::Acquire) {
+                return Err(Error::InvalidData);
+            }
+            self.process_lock
+                .try_acquire()
+                .map_err(|error| match error {
+                    LockError::Busy => Error::Busy,
+                    LockError::Failed => Error::InvalidData,
+                })?;
+            let mut writer = Writer {
+                table: self,
+                thread_lock: Some(thread_lock),
+                clean: false,
+            };
+            // Acquire what the last writer published, and order every write
+            // below after the mark.
+            match self.header().dirty.0.swap(1, Ordering::AcqRel) {
+                0 => {}
+                // A failed or deferred recovery leaves the mark set.
+                1 => {
+                    if let Some(preparation) = self.recover()? {
+                        writer.finish()?;
+                        self.prepare(preparation)?;
+                        continue;
+                    }
+                }
+                _ => return Err(Error::InvalidData),
+            }
+            writer.clean = true;
+            return Ok(writer);
         }
-        self.process_lock
-            .try_acquire()
-            .map_err(|error| match error {
-                LockError::Busy => Error::Busy,
-                LockError::Failed => Error::InvalidData,
-            })?;
-        let mut writer = Writer {
-            table: self,
-            thread_lock: Some(thread_lock),
-            clean: false,
-        };
-        // Acquire what the last writer published, and order every write
-        // below after the mark.
-        match self.header().dirty.0.swap(1, Ordering::AcqRel) {
-            0 => {}
-            // A failed recovery leaves the mark set for the next writer.
-            1 => self.recover()?,
-            _ => return Err(Error::InvalidData),
-        }
-        writer.clean = true;
-        Ok(writer)
     }
 
     /// Searches regions `from..to` (sealed region indices) for `item`.
@@ -918,13 +977,13 @@ impl<R: Record + ?Sized> Local<R> {
         observed: u32,
         hash: u64,
         item: <R::Storage as Storage>::Item<'_>,
-    ) -> Result<Index<R>, Error> {
+    ) -> Result<InsertResult<R>, Error> {
         let header = self.header();
         let publication = &header.publication;
         let sealed = publication.sealed.load(Ordering::Acquire);
         // Regions sealed while this writer waited may hold the key.
         if let Some(index) = self.search_sealed(observed, sealed, hash, item) {
-            return Ok(Index::new(index));
+            return Ok(InsertResult::Index(Index::new(index)));
         }
         let index = usize_from(sealed);
         let region = self.region(index).ok_or(Error::Full)?;
@@ -941,13 +1000,15 @@ impl<R: Record + ?Sized> Local<R> {
         // SAFETY: the current region's buckets name published records.
         let vacant =
             match index_table.entry(hash, |b| unsafe { R::Storage::matches(&self.mem, b, item) }) {
-                Entry::Occupied(bucket) => return Ok(Index::new(R::Storage::index(bucket))),
+                Entry::Occupied(bucket) => {
+                    return Ok(InsertResult::Index(Index::new(R::Storage::index(bucket))));
+                }
                 Entry::Vacant(vacant) => vacant,
                 // The insert that fills a region seals it.
                 Entry::Full => return Err(Error::InvalidData),
             };
 
-        // Check and commit everything first, so a failure changes nothing.
+        // Prepare everything first, so a failure publishes no new record.
         let record_size = R::Storage::record_size(item)?;
         let arena_start = header.arena_used.0.load(Ordering::Relaxed);
         let arena_end = arena_start
@@ -955,16 +1016,21 @@ impl<R: Record + ?Sized> Local<R> {
             .filter(|&end| end <= self.arena_len)
             .ok_or(Error::Full)?;
         let fills_region = count + 1 == region.end_index();
-        if fills_region && index + 1 < self.region_count {
-            self.populate(index + 1)?;
+        if fills_region && index + 1 < self.region_count && !self.region_prepared(index + 1) {
+            return Ok(InsertResult::Prepare(Preparation::Region(index + 1)));
         }
         let slot_end = usize_from(count + 1)
             .checked_mul(size_of::<<R::Storage as Storage>::Slot>())
             .and_then(|len| self.slots_offset.checked_add(len))
             .ok_or(Error::InvalidData)?;
-        self.commit_to(&self.slots_committed, slot_end)?;
+        if slot_end > self.slots_prepared.load(Ordering::Acquire) {
+            return Ok(InsertResult::Prepare(Preparation::Slots(slot_end)));
+        }
         if record_size > 0 {
-            self.commit_to(&self.arena_committed, self.arena_offset + arena_end)?;
+            let end = self.arena_offset + arena_end;
+            if end > self.arena_prepared.load(Ordering::Acquire) {
+                return Ok(InsertResult::Prepare(Preparation::Arena(end)));
+            }
         }
 
         writer.clean = false;
@@ -983,13 +1049,13 @@ impl<R: Record + ?Sized> Local<R> {
             publication.sealed.store(sealed + 1, Ordering::Release);
         }
         writer.clean = true;
-        Ok(Index::new(count))
+        Ok(InsertResult::Index(Index::new(count)))
     }
 
     /// Rebuilds after a writer died: the current region's hash table from
     /// the published indices, the arena cursor from the last published record,
     /// and the seal of a full region.
-    fn recover(&self) -> Result<(), Error> {
+    fn recover(&self) -> Result<Option<Preparation>, Error> {
         let header = self.header();
         let publication = &header.publication;
         // Read-modify-writes observe the latest values, so nothing a reader
@@ -1007,6 +1073,14 @@ impl<R: Record + ?Sized> Local<R> {
         } else {
             return Err(Error::InvalidData);
         };
+
+        if let Some(region) = current
+            && count == region.end_index()
+            && index + 1 < self.region_count
+            && !self.region_prepared(index + 1)
+        {
+            return Ok(Some(Preparation::Region(index + 1)));
+        }
 
         if let Some(region) = current {
             // SAFETY: the locks are held and the region is not sealed, so no
@@ -1043,12 +1117,9 @@ impl<R: Record + ?Sized> Local<R> {
         if let Some(region) = current
             && count == region.end_index()
         {
-            if index + 1 < self.region_count {
-                self.populate(index + 1)?;
-            }
             publication.sealed.store(sealed + 1, Ordering::Release);
         }
-        Ok(())
+        Ok(None)
     }
 
     fn region(&self, index: usize) -> Option<Region> {
@@ -1058,36 +1129,53 @@ impl<R: Record + ?Sized> Local<R> {
             .filter(|_| index < self.region_count)
     }
 
-    /// Commits and faults in a whole region, which must never have been
-    /// current.
-    fn populate(&self, index: usize) -> Result<(), Error> {
+    fn region_prepared(&self, index: usize) -> bool {
+        self.regions_prepared.load(Ordering::Acquire) & (1_u32 << index) != 0
+    }
+
+    /// Soft-populates a whole region without changing its contents.
+    fn soft_populate_region(&self, index: usize) -> Result<(), Error> {
         let region = self.region(index).ok_or(Error::InvalidData)?;
-        // SAFETY: the region lies within the reservation, starts on a page
-        // and has never been used, so its bytes are zero.
+        if self.region_prepared(index) {
+            return Ok(());
+        }
+        // SAFETY: the page-aligned region lies within the live reservation.
         let start = unsafe { self.base.add(region.offset) };
-        // SAFETY: as above.
-        if unsafe { os::populate(start, region.len, self.page) } {
-            Ok(())
-        } else {
-            Err(Error::OutOfMemory)
+        // SAFETY: as above; the reservation remains live throughout this call.
+        if !unsafe { os::soft_populate(start, region.len, self.page) } {
+            return Err(Error::OutOfMemory);
+        }
+        self.regions_prepared
+            .fetch_or(1_u32 << index, Ordering::Release);
+        Ok(())
+    }
+
+    /// Prepares the requested range without holding either writer lock.
+    fn prepare(&self, preparation: Preparation) -> Result<(), Error> {
+        match preparation {
+            Preparation::Region(index) => self.soft_populate_region(index),
+            Preparation::Slots(end) => self.prepare_to(&self.slots_prepared, end),
+            Preparation::Arena(end) => self.prepare_to(&self.arena_prepared, end),
         }
     }
 
-    /// Commits up to reservation offset `end`, a page at a time, if needed.
-    fn commit_to(&self, mark: &AtomicUsize, end: usize) -> Result<(), Error> {
-        let committed = mark.load(Ordering::Relaxed);
-        if end <= committed {
+    /// Soft-populates through reservation offset `end`, if needed.
+    fn prepare_to(&self, mark: &AtomicUsize, end: usize) -> Result<(), Error> {
+        let prepared = mark.load(Ordering::Acquire);
+        if end <= prepared {
             return Ok(());
         }
         let new_mark = end
             .checked_next_multiple_of(self.page)
             .map_or(self.total, |mark| mark.min(self.total));
-        // SAFETY: `committed..new_mark` lies within the reservation.
-        let ok = unsafe { os::commit(self.base.add(committed), new_mark - committed) };
+        // SAFETY: `prepared..new_mark` is page-aligned and within the live reservation.
+        let ok =
+            unsafe { os::soft_populate(self.base.add(prepared), new_mark - prepared, self.page) };
         if !ok {
             return Err(Error::OutOfMemory);
         }
-        mark.store(new_mark, Ordering::Relaxed);
+        // Another thread may have prepared a longer range concurrently.
+        mark.fetch_max(new_mark, Ordering::Release);
         Ok(())
     }
 
@@ -1157,9 +1245,10 @@ impl<R: Record + ?Sized> Handle<R> {
         Ok(table)
     }
 
-    /// [`Self::new`], then interns `reserved` in order, writing value `i`'s index
-    /// to `indices[i]`. The table is still private to this call, so nothing can
-    /// hold its locks: interning cannot be busy. See [`with_reserved_in`].
+    /// [`Self::new`], then interns `reserved` in order, writing value `i`'s
+    /// index to `indices[i]`. The table is still private to this call, so
+    /// nothing can hold its locks: interning cannot be busy. See
+    /// [`with_reserved_in`].
     fn with_reserved_by<T>(
         config: Config,
         process_lock: ProcessLock,
@@ -1239,7 +1328,8 @@ impl<R: Record + ?Sized> Handle<R> {
         self.local().intern_slice(keys, out)
     }
 
-    /// The value with index `index`, or `None` if no such index has been published.
+    /// The value with index `index`, or `None` if no such index has been
+    /// published.
     #[must_use]
     pub fn resolve(&self, index: Index<R>) -> Option<R::Key<'_>> {
         self.local().resolve(index)
