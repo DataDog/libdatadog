@@ -506,6 +506,10 @@ fn current_chunk_attributes(handle: Option<&mut TracerTraceChunksV1>) -> Option<
 
 /// Add or overwrite a string attribute on the current chunk (trace-level tag).
 ///
+/// Origin (`_dd.origin`), sampling priority (`_sampling_priority_v1`) and decision maker
+/// (`_dd.p.dm`) have dedicated fields: set them through [`TracerTraceChunkV1Fields`], not as
+/// attributes.
+///
 /// Returns `InvalidArgument` if no chunk has been started.
 ///
 /// # Safety
@@ -526,6 +530,10 @@ pub unsafe extern "C" fn ddog_tracer_trace_chunks_v1_set_attr_string(
 }
 
 /// Add or overwrite a floating-point attribute on the current chunk (trace-level metric).
+///
+/// Origin (`_dd.origin`), sampling priority (`_sampling_priority_v1`) and decision maker
+/// (`_dd.p.dm`) have dedicated fields: set them through [`TracerTraceChunkV1Fields`], not as
+/// attributes.
 ///
 /// Returns `InvalidArgument` if no chunk has been started.
 ///
@@ -625,8 +633,9 @@ pub unsafe extern "C" fn ddog_trace_exporter_send_trace_chunks_v1(
 mod tests {
     use super::*;
     use crate::tracer::{
-        TracerSpanLinkAttribute, ddog_tracer_span_event_new, ddog_tracer_span_event_set_int,
-        ddog_tracer_span_event_set_string_array,
+        TracerSpanLinkAttribute, ddog_tracer_span_event_new, ddog_tracer_span_event_set_bool,
+        ddog_tracer_span_event_set_double, ddog_tracer_span_event_set_double_array,
+        ddog_tracer_span_event_set_int, ddog_tracer_span_event_set_string_array,
     };
     use std::mem::MaybeUninit;
 
@@ -713,6 +722,43 @@ mod tests {
                     .unwrap();
             assert_eq!(err.code, ErrorCode::InvalidArgument);
             assert!(chunks.0.is_empty());
+
+            // add_event rejects a null span (still consuming the event) and a null event.
+            let mut event = MaybeUninit::<Box<TracerSpanEvent>>::uninit();
+            let out = NonNull::new(event.as_mut_ptr()).unwrap();
+            assert!(ddog_tracer_span_event_new(out, cs("e"), 1).is_none());
+            let err = ddog_tracer_span_v1_add_event(None, Some(event.assume_init())).unwrap();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            let mut span = new_span(&fields());
+            let err = ddog_tracer_span_v1_add_event(Some(&mut span), None).unwrap();
+            assert_eq!(err.code, ErrorCode::InvalidArgument);
+            assert!(span.0.span_events.is_empty());
+
+            // A structured value that fails to encode leaves the span unchanged.
+            let invalid = [TracerValueToken {
+                kind: 255,
+                bool_value: 0,
+                child_count: 0,
+                i64_value: 0,
+                u64_value: 0,
+                f64_value: 0.0,
+                bytes: ByteSlice::empty(),
+            }];
+            let err = ddog_tracer_span_v1_set_attr_structured(
+                Some(&mut span),
+                cs("k"),
+                Slice::from(&invalid[..]),
+            );
+            assert!(err.is_some());
+            assert!(span.0.attributes.is_empty());
+
+            // An invalid origin fails begin_chunk without adding a chunk.
+            let mut bad_origin = chunk_fields();
+            bad_origin.origin = CharSlice::from_bytes(&bad);
+            let err = ddog_tracer_trace_chunks_v1_begin_chunk(Some(&mut chunks), Some(&bad_origin))
+                .unwrap();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(chunks.0.is_empty());
         }
     }
 
@@ -731,6 +777,100 @@ mod tests {
         let chunk = &chunks.0[0];
         assert_eq!((chunk.priority, chunk.sampling_mechanism), (None, None));
         assert!(chunk.origin.as_str().is_empty());
+    }
+
+    #[test]
+    fn push_and_attributes_target_the_last_chunk() {
+        let mut chunks = new_chunks();
+        let mut second_fields = chunk_fields();
+        second_fields.trace_id_low = 0xbeef;
+        unsafe {
+            for (chunk_f, key, span_id) in
+                [(chunk_fields(), "first", 1), (second_fields, "second", 2)]
+            {
+                assert!(
+                    ddog_tracer_trace_chunks_v1_begin_chunk(Some(&mut chunks), Some(&chunk_f))
+                        .is_none()
+                );
+                assert!(
+                    ddog_tracer_trace_chunks_v1_set_attr_string(
+                        Some(&mut chunks),
+                        cs(key),
+                        cs("v")
+                    )
+                    .is_none()
+                );
+                let mut f = fields();
+                f.span_id = span_id;
+                assert!(
+                    ddog_tracer_trace_chunks_v1_push_span(Some(&mut chunks), Some(new_span(&f)))
+                        .is_none()
+                );
+            }
+        }
+        let [first, second] = &chunks.0[..] else {
+            panic!("expected two chunks, got {}", chunks.0.len());
+        };
+        let span_ids = |c: &TraceChunkBytes| c.spans.iter().map(|s| s.span_id).collect::<Vec<_>>();
+        assert_eq!(span_ids(first), [1]);
+        assert_eq!(span_ids(second), [2]);
+        assert!(first.attributes.contains_key("first") && !first.attributes.contains_key("second"));
+        assert!(
+            second.attributes.contains_key("second") && !second.attributes.contains_key("first")
+        );
+        assert_eq!(u128::from_be_bytes(second.trace_id) & 0xffff, 0xbeef);
+    }
+
+    // Capacity overflow panics inside the FFI call; with `catch_panic` it must come back as a
+    // `Panic` error instead of aborting the process (mirrors the v0.4 tests).
+    #[cfg(all(feature = "catch_panic", panic = "unwind"))]
+    #[test]
+    fn trace_chunks_new_with_overflow_capacity_returns_panic_error() {
+        let mut handle = MaybeUninit::<Box<TracerTraceChunksV1>>::uninit();
+        let out = NonNull::new(handle.as_mut_ptr()).unwrap();
+        let err = unsafe { ddog_tracer_trace_chunks_v1_new(usize::MAX, out) }.unwrap();
+        assert_eq!(err.code, ErrorCode::Panic);
+    }
+
+    #[cfg(all(feature = "catch_panic", panic = "unwind"))]
+    #[test]
+    fn begin_chunk_with_overflow_capacity_returns_panic_error() {
+        let mut chunks = new_chunks();
+        let mut fields = chunk_fields();
+        fields.span_capacity = usize::MAX;
+        let err =
+            unsafe { ddog_tracer_trace_chunks_v1_begin_chunk(Some(&mut chunks), Some(&fields)) }
+                .unwrap();
+        assert_eq!(err.code, ErrorCode::Panic);
+        assert!(chunks.0.is_empty());
+    }
+
+    #[test]
+    fn set_links_replaces_atomically() {
+        let mut span = new_span(&fields());
+        let link_ids = |span: &TracerSpanV1| -> Vec<u64> {
+            span.0.span_links.iter().map(|l| l.span_id).collect()
+        };
+        let set = |span: &mut TracerSpanV1, links: &[TracerSpanLink]| unsafe {
+            ddog_tracer_span_v1_set_links(Some(span), Slice::from(links))
+        };
+
+        assert!(set(&mut span, &[link(1, 0), link(2, 0)]).is_none());
+        assert_eq!(link_ids(&span), [1, 2]);
+
+        // An invalid entry fails the whole call and leaves the existing links untouched.
+        let bad = [0xff_u8, 0xfe];
+        let mut invalid = link(4, 0);
+        invalid.tracestate = CharSlice::from_bytes(&bad);
+        let err = set(&mut span, &[link(3, 0), invalid]).unwrap();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+        assert_eq!(link_ids(&span), [1, 2]);
+
+        // Each call replaces all links; an empty slice clears them.
+        assert!(set(&mut span, &[link(5, 0)]).is_none());
+        assert_eq!(link_ids(&span), [5]);
+        assert!(set(&mut span, &[]).is_none());
+        assert!(span.0.span_links.is_empty());
     }
 
     // -----------------------------------------------------------------------------------------
@@ -888,8 +1028,8 @@ mod tests {
             assert!(
                 ddog_tracer_trace_chunks_v1_set_attr_string(
                     Some(&mut chunks),
-                    cs("_dd.p.dm"),
-                    cs("-3")
+                    cs("_dd.p.ts"),
+                    cs("02")
                 )
                 .is_none()
             );
@@ -964,6 +1104,20 @@ mod tests {
                     Some(&mut event),
                     cs("arr"),
                     Slice::from(&values[..])
+                )
+                .is_none()
+            );
+            let e = Some(&mut *event);
+            assert!(ddog_tracer_span_event_set_bool(e, cs("handled"), true).is_none());
+            let e = Some(&mut *event);
+            assert!(ddog_tracer_span_event_set_double(e, cs("ratio"), 0.5).is_none());
+            let doubles = [1.5, 2.5];
+            let e = Some(&mut *event);
+            assert!(
+                ddog_tracer_span_event_set_double_array(
+                    e,
+                    cs("doubles"),
+                    Slice::from(&doubles[..])
                 )
                 .is_none()
             );
@@ -1047,7 +1201,9 @@ mod tests {
         assert_eq!(chunk.priority, Some(2));
         assert_eq!(chunk.origin.as_str(), "synthetics");
         assert_eq!(chunk.sampling_mechanism, Some(3));
-        assert_eq!(attr_str(&chunk.attributes, "_dd.p.dm"), Some("-3"));
+        // The decision maker is only carried by its field, never as a chunk attribute.
+        assert!(!chunk.attributes.contains_key("_dd.p.dm"));
+        assert_eq!(attr_str(&chunk.attributes, "_dd.p.ts"), Some("02"));
         assert_eq!(attr_f64(&chunk.attributes, "_dd.rule_psr"), Some(0.5));
 
         assert_eq!(chunk.spans.len(), 2);
@@ -1129,14 +1285,24 @@ mod tests {
             (event.name.as_str(), event.time_unix_nano),
             ("exception", 77)
         );
-        assert!(matches!(
-            event.attributes.get("n"),
-            Some(AttributeValueBytes::Int(3))
-        ));
-        assert!(matches!(
-            event.attributes.get("arr"),
-            Some(AttributeValueBytes::Array(a)) if a.len() == 2
-        ));
+        // Every v0.4 event attribute type is converted to the matching V1 value.
+        let ev = |k: &str| event.attributes.get(k);
+        assert_eq!(ev("n"), Some(&AttributeValueBytes::Int(3)));
+        assert_eq!(ev("handled"), Some(&AttributeValueBytes::Bool(true)));
+        assert_eq!(ev("ratio"), Some(&AttributeValueBytes::Float(0.5)));
+        let string =
+            |s: &str| AttributeValueBytes::String(BytesString::from_slice(s.as_bytes()).unwrap());
+        assert_eq!(
+            ev("arr"),
+            Some(&AttributeValueBytes::Array(vec![string("a"), string("b")]))
+        );
+        assert_eq!(
+            ev("doubles"),
+            Some(&AttributeValueBytes::Array(vec![
+                AttributeValueBytes::Float(1.5),
+                AttributeValueBytes::Float(2.5),
+            ]))
+        );
     }
 
     #[test]
@@ -1223,6 +1389,62 @@ mod tests {
                 )
             };
             unsafe { (err, response.assume_init(), observations.assume_init()) }
+        }
+
+        #[test]
+        fn observed_rejects_null_observations() {
+            let mut response = MaybeUninit::<Option<Box<ExporterResponse>>>::uninit();
+            let err = unsafe {
+                ddog_trace_exporter_send_trace_chunks_v1_observed(
+                    None,
+                    Some(new_chunks()), // consumed even on this early return
+                    NonNull::new(response.as_mut_ptr()),
+                    None,
+                    None,
+                )
+            };
+            assert_eq!(err.unwrap().code, ErrorCode::InvalidArgument);
+            // The response slot is initialised before the observations slot is checked.
+            assert!(unsafe { response.assume_init() }.is_none());
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn observed_rejects_null_chunks() {
+            let agent = mock_agent(V1_AND_V04, 200);
+            let exporter = v1_exporter(&agent);
+            let (err, response, observations) = send_observed(Some(exporter.as_ref()), None, None);
+            free_exporter(exporter);
+            assert_eq!(err.unwrap().code, ErrorCode::InvalidArgument);
+            assert!(response.is_none());
+            assert_eq!(observations.requests_count, 0);
+            assert_eq!(agent.v1.calls(), 0);
+        }
+
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn observed_succeeds_without_response_out() {
+            let agent = mock_agent(V1_AND_V04, 200);
+            let exporter = v1_exporter(&agent);
+            let mut observations = MaybeUninit::<TraceExporterObservations>::uninit();
+            let err = unsafe {
+                ddog_trace_exporter_send_trace_chunks_v1_observed(
+                    Some(exporter.as_ref()),
+                    Some(rich_chunks()),
+                    None,
+                    NonNull::new(observations.as_mut_ptr()),
+                    None,
+                )
+            };
+            free_exporter(exporter);
+            assert!(err.is_none(), "send failed: {err:?}");
+            let observations = unsafe { observations.assume_init() };
+            assert_eq!(agent.v1.calls(), 1);
+            assert_eq!(
+                (observations.requests_count, observations.status_code),
+                (1, 200)
+            );
+            assert_eq!(observations.chunks_sent, 1);
         }
 
         #[test]

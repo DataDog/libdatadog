@@ -267,14 +267,36 @@ int verify_v1_trace_chunks(void) {
         .flags = (1u << 31) | 1, // flags set, sampled
     }};
     const char bad_utf8[] = {'\xff', '\xfe'};
+    const uint8_t blob[] = {0x01, 0x02};
+    // Structured value {"a": 1}, stored as a msgpack bytes attribute.
+    uint8_t key_a[] = "a";
+    ddog_TracerValueToken structured[] = {
+        {.kind = DDOG_TRACER_VALUE_MAP, .child_count = 1},
+        {.kind = DDOG_TRACER_VALUE_STRING, .bytes = {.ptr = key_a, .len = 1}},
+        {.kind = DDOG_TRACER_VALUE_I64, .i64_value = 1},
+    };
 
     if (failed(ddog_tracer_trace_chunks_v1_begin_chunk(chunks, &chunk_fields)) ||
-        failed(ddog_tracer_trace_chunks_v1_set_attr_string(chunks, DDOG_CHARSLICE_C("_dd.p.dm"),
-                                                           DDOG_CHARSLICE_C("-3"))) ||
+        // Trace-level tags go on the chunk; the promoted ones (origin, priority, decision maker)
+        // only go through `chunk_fields`.
+        failed(ddog_tracer_trace_chunks_v1_set_attr_string(chunks, DDOG_CHARSLICE_C("_dd.p.ts"),
+                                                           DDOG_CHARSLICE_C("02"))) ||
+        failed(ddog_tracer_trace_chunks_v1_set_attr_double(chunks, DDOG_CHARSLICE_C("_dd.rule_psr"),
+                                                           1.0)) ||
         (span = new_span_v1(1, 0)) == NULL ||
         failed(ddog_tracer_span_v1_set_attr_string(span, DDOG_CHARSLICE_C("http.method"),
                                                    DDOG_CHARSLICE_C("GET"))) ||
         failed(ddog_tracer_span_v1_set_attr_int(span, DDOG_CHARSLICE_C("http.status_code"), 200)) ||
+        failed(ddog_tracer_span_v1_set_attr_double(span, DDOG_CHARSLICE_C("_sample_rate"), 1.0)) ||
+        failed(ddog_tracer_span_v1_set_attr_bool(span, DDOG_CHARSLICE_C("cached"), true)) ||
+        failed(ddog_tracer_span_v1_set_attr_bytes(
+            span, DDOG_CHARSLICE_C("blob"), (ddog_ByteSlice){.ptr = blob, .len = sizeof(blob)})) ||
+        failed(ddog_tracer_span_v1_set_attr_structured(
+            span, DDOG_CHARSLICE_C("_dd.stack"),
+            (ddog_Slice_TracerValueToken){
+                .ptr = structured,
+                .len = sizeof(structured) / sizeof(structured[0]),
+            })) ||
         failed(ddog_tracer_span_v1_set_links(
             span, (ddog_Slice_TracerSpanLink){.ptr = links, .len = 1})) ||
         // Invalid UTF-8 is rejected and leaves the span usable.
