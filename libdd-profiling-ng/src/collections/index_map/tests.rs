@@ -265,7 +265,7 @@ fn empty_map_allocates_nothing() {
 }
 
 #[test]
-fn seeded_hasher_gives_the_same_results() {
+fn seeded_hasher_supports_lookup_and_insertion_order() {
     let mut map = IndexMap::with_hasher_in(DefaultHashBuilder::with_seed(0xdead_beef), Global);
     for i in 0..300_u32 {
         map.try_insert(i, i + 1).unwrap();

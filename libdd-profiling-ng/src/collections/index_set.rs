@@ -175,21 +175,4 @@ impl<K: fmt::Debug> fmt::Debug for Iter<'_, K> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::collections::alloc::Global;
-
-    #[test]
-    fn indexes_follow_first_insertion() {
-        let mut set = IndexSet::<&str, Global>::new_in(Global);
-        assert_eq!(set.try_insert("a"), Ok((0, true)));
-        assert_eq!(set.try_insert("b"), Ok((1, true)));
-        assert_eq!(set.try_insert("a"), Ok((0, false)));
-        assert_eq!(set.len(), 2);
-        assert_eq!(set.get_index_of("b"), Some(1));
-        assert_eq!(set.get_index(1), Some(&"b"));
-        assert_eq!(set.get_index(2), None);
-        assert!(set.contains("a") && !set.contains("c"));
-        assert!(set.iter().copied().eq(["a", "b"]));
-    }
-}
+mod tests;
