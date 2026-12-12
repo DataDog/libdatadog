@@ -1,0 +1,705 @@
+// Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+use super::*;
+use crate::rules_based::{
+    AssignmentReason, AssignmentValue, Configuration, EvaluationContext, EvaluationError,
+    ExpectedFlagType,
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use std::{collections::HashMap, sync::Arc};
+
+fn fixture() -> FlagsConfiguration {
+    let wires: Value =
+        serde_json::from_str(include_str!("../../../tests/data/portable-rules.json")).unwrap();
+    let bytes = STANDARD
+        .decode(wires["initial"]["rules"]["response"].as_str().unwrap())
+        .unwrap();
+    FlagsConfiguration::decode(bytes.as_slice()).unwrap()
+}
+
+fn compile(value: &FlagsConfiguration) -> Configuration {
+    Configuration::from_server_response(
+        UniversalFlagConfig::from_protobuf(&value.encode_to_vec()).unwrap(),
+    )
+}
+
+fn context(country: &str) -> EvaluationContext {
+    EvaluationContext::new(
+        Some("subject".into()),
+        Arc::new(HashMap::from([("country".into(), country.into())])),
+    )
+}
+
+#[test]
+fn portable_fixture_uses_existing_evaluator_and_preserves_metadata() {
+    let wire = fixture();
+    let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();
+    let roundtrip = Configuration::from_server_response(
+        UniversalFlagConfig::from_json(flags.to_json().to_vec()).unwrap(),
+    );
+    for config in [Configuration::from_server_response(flags), roundtrip] {
+        assert_eq!(config.environment(), "prod");
+        for (country, value, variant, reason, allocation) in [
+            (
+                "US",
+                true,
+                "on",
+                AssignmentReason::TargetingMatch,
+                "allocation",
+            ),
+            ("FR", false, "off", AssignmentReason::Split, "fallback"),
+        ] {
+            let result = config
+                .eval_flag(
+                    "test-flag",
+                    &context(country),
+                    ExpectedFlagType::Boolean,
+                    Utc::now(),
+                )
+                .unwrap();
+            assert_eq!(result.value, AssignmentValue::Boolean(value));
+            assert_eq!(result.variation_key.as_str(), variant);
+            assert_eq!(result.allocation_key.as_str(), allocation);
+            assert_eq!(result.reason, reason);
+            assert_eq!(result.serial_id, Some(7));
+            assert!(result.do_log);
+        }
+    }
+}
+
+#[test]
+fn invalid_and_unsupported_flags_are_isolated() {
+    let mut wire = fixture();
+    let good = wire.flags["test-flag"].clone();
+    let mut future = good.clone();
+    future.minimum_feature_level = 1;
+    let mut invalid = good.clone();
+    invalid.allocations[0].splits[0].variation_index = u32::MAX;
+    wire.flags.insert("future".into(), future);
+    wire.flags.insert("invalid".into(), invalid);
+    let config = compile(&wire);
+    for key in ["future", "invalid"] {
+        assert!(matches!(
+            config.eval_flag(key, &context("US"), ExpectedFlagType::Boolean, Utc::now()),
+            Err(EvaluationError::FlagConfigurationInvalid)
+        ));
+    }
+    assert!(
+        config
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now()
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn malformed_protobuf_and_timestamp_have_sanitized_errors() {
+    assert!(matches!(
+        UniversalFlagConfig::from_protobuf(&[10]),
+        Err(ProtobufConfigurationError::Decode(_))
+    ));
+    let mut wire = fixture();
+    wire.created_at = Some(prost_types::Timestamp {
+        seconds: 0,
+        nanos: -1,
+    });
+    assert_eq!(
+        UniversalFlagConfig::from_protobuf(&wire.encode_to_vec())
+            .unwrap_err()
+            .to_string(),
+        "invalid protobuf configuration timestamp"
+    );
+}
+
+#[test]
+fn integer_and_json_variations_keep_their_types() {
+    let mut wire = fixture();
+    let template = wire.flags["test-flag"].clone();
+    for (name, kind, value) in [
+        (
+            "integer",
+            2,
+            variation::Value::IntegerValue(9_007_199_254_740_993),
+        ),
+        ("json", 5, variation::Value::JsonStringIndex(0)),
+    ] {
+        let mut flag = template.clone();
+        flag.variation_type = kind;
+        for variation in &mut flag.variations {
+            variation.value = Some(value);
+        }
+        wire.flags.insert(name.into(), flag);
+    }
+    wire.json_strings = vec!["null".into()];
+    let config = compile(&wire);
+    let result = config
+        .eval_flag(
+            "integer",
+            &context("US"),
+            ExpectedFlagType::Integer,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(result.value.as_integer(), Some(9_007_199_254_740_993));
+    let result = config
+        .eval_flag("json", &context("US"), ExpectedFlagType::Object, Utc::now())
+        .unwrap();
+    assert_eq!(result.value.as_json(), Some(&Value::Null));
+}
+
+#[test]
+fn cycles_unknown_conditions_and_bad_references_do_not_match() {
+    for kind in [
+        None,
+        Some(condition::Kind::All(wire::ConditionOperands {
+            condition_indexes: vec![0],
+        })),
+        Some(condition::Kind::StringMembership(
+            wire::StringMembershipCondition {
+                attribute_index: u32::MAX,
+                string_indexes: vec![],
+                negate: true,
+            },
+        )),
+    ] {
+        let mut wire = fixture();
+        wire.conditions[0].kind = kind;
+        let config = compile(&wire);
+        assert!(matches!(
+            config.eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now()
+            ),
+            Err(EvaluationError::FlagConfigurationInvalid)
+        ));
+    }
+}
+
+#[test]
+fn empty_boolean_groups_preserve_their_truth_values() {
+    for (all, expected) in [(true, true), (false, false)] {
+        let mut wire = fixture();
+        let operands = wire::ConditionOperands {
+            condition_indexes: vec![],
+        };
+        wire.conditions[0].kind = Some(if all {
+            condition::Kind::All(operands)
+        } else {
+            condition::Kind::Any(operands)
+        });
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context("FR"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(expected));
+    }
+}
+
+#[test]
+fn optional_privacy_and_retrieval_state_do_not_create_global_effects() {
+    let mut wire = fixture();
+    wire.observe_full_evaluation_data = true;
+    assert!(compile(&wire).observe_full_evaluation_data());
+    wire.observe_full_evaluation_data = false;
+    assert!(!compile(&wire).observe_full_evaluation_data());
+}
+
+#[test]
+fn time_ranges_keep_the_exclusive_end_at_submillisecond_precision() {
+    let mut wire = fixture();
+    let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+    allocation.partition_key.push(wire::PartitionKey {
+        kind: Some(partition_key::Kind::Time(wire::TimePartitionKey {})),
+    });
+    allocation.splits[0].ranges.push(wire::PartitionRange {
+        from: Some(1000),
+        to: Some(2000),
+    });
+    let config = compile(&wire);
+    for (millis, nanos, expected) in [(1000, 0, true), (1999, 500_000, true), (2000, 0, false)] {
+        let now = DateTime::<Utc>::from_timestamp_millis(millis).unwrap()
+            + chrono::Duration::nanoseconds(nanos);
+        let result = config
+            .eval_flag("test-flag", &context("US"), ExpectedFlagType::Boolean, now)
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(expected));
+    }
+}
+
+fn assert_invalid_flag(config: &Configuration, key: &str) {
+    assert!(matches!(
+        config.eval_flag(key, &context("US"), ExpectedFlagType::Boolean, Utc::now()),
+        Err(EvaluationError::FlagConfigurationInvalid)
+    ));
+}
+
+fn country_attribute(wire: &FlagsConfiguration) -> u32 {
+    match wire.conditions[0].kind.as_ref().unwrap() {
+        condition::Kind::StringMembership(value) => value.attribute_index,
+        other => panic!("unexpected fixture condition: {other:?}"),
+    }
+}
+
+#[test]
+fn cross_product_is_rejected_before_expanding_thousands_of_conditions() {
+    let mut wire = fixture();
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::Any(wire::ConditionOperands {
+            condition_indexes: vec![0; MAX_RULES],
+        })),
+    });
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::All(wire::ConditionOperands {
+            condition_indexes: std::iter::once(1)
+                .chain(std::iter::repeat_n(0, 3900))
+                .collect(),
+        })),
+    });
+    let mut visits = 0;
+    assert!(
+        wire.rules(
+            2,
+            0,
+            &mut visits,
+            &mut ResponseBudget::new(wire.encoded_len())
+        )
+        .is_err()
+    );
+    assert!(
+        visits < 512,
+        "reject the projected size before visiting the full expression"
+    );
+    let mut oversized = wire.flags["test-flag"].clone();
+    oversized.allocations[0].targeting_condition_index = Some(2);
+    wire.flags.insert("oversized".into(), oversized);
+    let config = compile(&wire);
+    assert_invalid_flag(&config, "oversized");
+    assert!(
+        config
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now()
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn condition_visits_are_shared_by_allocations_in_one_flag() {
+    let mut wire = fixture();
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::All(wire::ConditionOperands {
+            condition_indexes: vec![0; 2100],
+        })),
+    });
+    let flag = &wire.flags["test-flag"];
+    let mut allocation = flag.allocations[0].clone();
+    allocation.targeting_condition_index = Some(1);
+    let mut flag_budget = FlagBudget::default();
+    let mut response_budget = ResponseBudget::new(MAX_RESPONSE_BUDGET);
+    wire.allocation(flag, &allocation, &mut flag_budget, &mut response_budget)
+        .unwrap();
+    assert!(
+        wire.allocation(flag, &allocation, &mut flag_budget, &mut response_budget)
+            .is_err()
+    );
+    assert!(flag_budget.visits > MAX_CONDITIONS);
+    assert!(!response_budget.exceeded);
+}
+
+#[test]
+fn retained_conditions_are_shared_by_allocations_in_one_flag() {
+    let mut wire = fixture();
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::Any(wire::ConditionOperands {
+            condition_indexes: vec![0; 128],
+        })),
+    });
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::All(wire::ConditionOperands {
+            condition_indexes: std::iter::once(1)
+                .chain(std::iter::repeat_n(0, 20))
+                .collect(),
+        })),
+    });
+    let flag = &wire.flags["test-flag"];
+    let mut allocation = flag.allocations[0].clone();
+    allocation.targeting_condition_index = Some(2);
+    let mut flag_budget = FlagBudget::default();
+    let mut response_budget = ResponseBudget::new(MAX_RESPONSE_BUDGET);
+    wire.allocation(flag, &allocation, &mut flag_budget, &mut response_budget)
+        .unwrap();
+    assert!(
+        wire.allocation(flag, &allocation, &mut flag_budget, &mut response_budget)
+            .is_err()
+    );
+    assert!(flag_budget.visits < MAX_CONDITIONS);
+    assert!(flag_budget.expanded_conditions > MAX_CONDITIONS);
+}
+
+#[test]
+fn false_conjunction_stops_before_unreachable_operands() {
+    let mut wire = fixture();
+    wire.conditions = vec![
+        wire::Condition {
+            kind: Some(condition::Kind::Any(wire::ConditionOperands::default())),
+        },
+        wire::Condition {
+            kind: Some(condition::Kind::All(wire::ConditionOperands {
+                condition_indexes: vec![0, u32::MAX],
+            })),
+        },
+    ];
+    let mut visits = 0;
+    assert!(
+        wire.rules(
+            1,
+            0,
+            &mut visits,
+            &mut ResponseBudget::new(wire.encoded_len())
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(visits, 2);
+}
+
+fn set_shard(wire: &mut FlagsConfiguration, from: u64, to: u64) {
+    let attribute_index = u32::try_from(wire.attributes.len()).unwrap();
+    wire.attributes.push(wire::AttributeReference {
+        kind: Some(wire::attribute_reference::Kind::TargetingKey(())),
+    });
+    let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+    allocation.partition_key = vec![wire::PartitionKey {
+        kind: Some(partition_key::Kind::ShardMd5(wire::Md5ShardPartitionKey {
+            salt: "salt".into(),
+            attribute_index,
+            total_shards: 100,
+        })),
+    }];
+    allocation.splits[0].ranges = vec![wire::PartitionRange {
+        from: Some(from),
+        to: Some(to),
+    }];
+}
+
+#[test]
+fn md5_sharding_does_not_add_a_separator_to_the_protobuf_salt() {
+    // The protocol hashes salt + subject: md5("saltsubject") % 100 == 33.
+    // The JSON evaluator's legacy salt + "-" + subject would produce 78.
+    for (from, to, expected) in [(33, 34, true), (78, 79, false)] {
+        let mut wire = fixture();
+        set_shard(&mut wire, from, to);
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(expected));
+    }
+}
+
+#[test]
+fn consecutive_splits_share_rules_without_changing_shard_selection() {
+    let mut wire = fixture();
+    set_shard(&mut wire, 0, 100);
+    let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+    let template = allocation.splits[0].clone();
+    allocation.splits = (0..100)
+        .map(|index| {
+            let mut split = template.clone();
+            split.ranges[0] = wire::PartitionRange {
+                from: Some(index),
+                to: Some(index + 1),
+            };
+            split.serial_id = Some(i32::try_from(index).unwrap());
+            split
+        })
+        .collect();
+    let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();
+    let json: Value = serde_json::from_slice(flags.to_json()).unwrap();
+    let allocations = json["flags"]["test-flag"]["allocations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(allocations.len(), 2);
+    assert_eq!(allocations[0]["splits"].as_array().unwrap().len(), 100);
+    let result = Configuration::from_server_response(flags)
+        .eval_flag(
+            "test-flag",
+            &context("US"),
+            ExpectedFlagType::Boolean,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(result.serial_id, Some(33));
+}
+
+#[test]
+fn split_groups_keep_their_time_windows_and_original_order() {
+    let mut wire = fixture();
+    let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+    allocation.partition_key = vec![wire::PartitionKey {
+        kind: Some(partition_key::Kind::Time(wire::TimePartitionKey {})),
+    }];
+    let template = allocation.splits[0].clone();
+    allocation.splits = [(1000, 2000, 1), (2000, 3000, 2), (1000, 2000, 3)]
+        .into_iter()
+        .map(|(from, to, serial_id)| {
+            let mut split = template.clone();
+            split.ranges = vec![wire::PartitionRange {
+                from: Some(from),
+                to: Some(to),
+            }];
+            split.serial_id = Some(serial_id);
+            split
+        })
+        .collect();
+    let config = compile(&wire);
+    for (millis, serial_id) in [(1500, 1), (2500, 2), (3500, 7)] {
+        let result = config
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                DateTime::from_timestamp_millis(millis).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(result.serial_id, Some(serial_id));
+    }
+}
+
+#[test]
+fn explicit_reasons_override_the_json_evaluators_inferred_reasons() {
+    for (country, reason, expected) in [
+        ("US", wire::Reason::Split, AssignmentReason::Split),
+        ("US", wire::Reason::Static, AssignmentReason::Static),
+        ("US", wire::Reason::Default, AssignmentReason::Default),
+        (
+            "FR",
+            wire::Reason::TargetingMatch,
+            AssignmentReason::TargetingMatch,
+        ),
+    ] {
+        let mut wire = fixture();
+        for allocation in &mut wire.flags.get_mut("test-flag").unwrap().allocations {
+            for split in &mut allocation.splits {
+                split.reason = reason.into();
+            }
+        }
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context(country),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.reason, expected);
+    }
+}
+
+#[test]
+fn unspecified_and_future_reasons_round_trip_as_unknown() {
+    for reason in [i32::from(wire::Reason::Unspecified), 999] {
+        let mut wire = fixture();
+        wire.flags.get_mut("test-flag").unwrap().allocations[0].splits[0].reason = reason;
+        let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();
+        let flags = UniversalFlagConfig::from_json(flags.to_json().to_vec()).unwrap();
+        let result = Configuration::from_server_response(flags)
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(true));
+        assert_eq!(result.reason, AssignmentReason::Unknown);
+        assert_eq!(serde_json::to_value(result.reason).unwrap(), "UNKNOWN");
+    }
+}
+
+#[test]
+fn empty_shard_and_time_ranges_skip_the_split_not_the_flag() {
+    for (time, bound) in [(false, 33), (true, 33), (true, u64::MAX)] {
+        let mut wire = fixture();
+        set_shard(&mut wire, bound, bound);
+        if time {
+            wire.flags.get_mut("test-flag").unwrap().allocations[0].partition_key =
+                vec![wire::PartitionKey {
+                    kind: Some(partition_key::Kind::Time(wire::TimePartitionKey {})),
+                }];
+        }
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(false));
+        assert_eq!(result.allocation_key.as_str(), "fallback");
+    }
+    let mut wire = fixture();
+    set_shard(&mut wire, 34, 33);
+    assert_invalid_flag(&compile(&wire), "test-flag");
+}
+
+#[test]
+fn protobuf_version_parts_cannot_inject_separators_or_build_metadata() {
+    for (components, prerelease) in [
+        (vec![], vec![]),
+        (vec!["1", ""], vec![]),
+        (vec!["1.2"], vec![]),
+        (vec!["01"], vec![]),
+        (vec!["1"], vec!["rc+x"]),
+        (vec!["1"], vec!["rc.1"]),
+        (vec!["1"], vec![""]),
+        (vec!["1"], vec!["01"]),
+    ] {
+        let mut wire = fixture();
+        let attribute_index = country_attribute(&wire);
+        wire.versions = vec![wire::Version {
+            components: components.into_iter().map(str::to_owned).collect(),
+            prerelease: prerelease.into_iter().map(str::to_owned).collect(),
+        }];
+        wire.conditions[0].kind = Some(condition::Kind::Version(wire::VersionCondition {
+            attribute_index,
+            comparator: wire::VersionComparator::Equal.into(),
+            version_index: 0,
+        }));
+        assert_invalid_flag(&compile(&wire), "test-flag");
+    }
+}
+
+#[test]
+fn protobuf_versions_keep_short_extended_and_prerelease_forms() {
+    for (components, prerelease, actual) in [
+        (vec!["1"], vec![], "1.0.0"),
+        (vec!["1", "2"], vec![], "1.2.0"),
+        (vec!["1", "2", "3", "4"], vec![], "1.2.3.4"),
+        (vec!["1", "2"], vec!["rc", "1"], "1.2.0-rc.1"),
+    ] {
+        let mut wire = fixture();
+        let attribute_index = country_attribute(&wire);
+        wire.versions = vec![wire::Version {
+            components: components.into_iter().map(str::to_owned).collect(),
+            prerelease: prerelease.into_iter().map(str::to_owned).collect(),
+        }];
+        wire.conditions[0].kind = Some(condition::Kind::Version(wire::VersionCondition {
+            attribute_index,
+            comparator: wire::VersionComparator::Equal.into(),
+            version_index: 0,
+        }));
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context(actual),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(true));
+    }
+}
+
+fn membership_fixture(repeats: usize) -> FlagsConfiguration {
+    let mut wire = fixture();
+    let attribute_index = country_attribute(&wire);
+    let string_index = u32::try_from(wire.strings.len()).unwrap();
+    wire.strings.push("x".repeat(4096));
+    wire.conditions[0].kind = Some(condition::Kind::StringMembership(
+        wire::StringMembershipCondition {
+            attribute_index,
+            string_indexes: vec![string_index; repeats],
+            negate: false,
+        },
+    ));
+    wire
+}
+
+#[test]
+fn copied_membership_text_exhausts_the_response_budget_before_amplification() {
+    let wire = membership_fixture(128);
+    assert!(matches!(
+        UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()),
+        Err(ProtobufConfigurationError::ResourceLimit)
+    ));
+    assert!(UniversalFlagConfig::from_protobuf(&membership_fixture(1).encode_to_vec()).is_ok());
+}
+
+#[test]
+fn aggregate_exhaustion_rejects_the_response_for_any_flag_order() {
+    let template = membership_fixture(4);
+    // Each flag is within its own limits; together their shared table references
+    // exceed the response-wide allowance. Random HashMap iteration cannot select survivors.
+    assert!(UniversalFlagConfig::from_protobuf(&template.encode_to_vec()).is_ok());
+    for reverse in [false, true] {
+        let mut wire = template.clone();
+        wire.flags.clear();
+        for index in 0..16 {
+            let index = if reverse { 15 - index } else { index };
+            wire.flags
+                .insert(format!("flag-{index}"), template.flags["test-flag"].clone());
+        }
+        let error = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap_err();
+        assert!(matches!(error, ProtobufConfigurationError::ResourceLimit));
+        assert_eq!(
+            error.to_string(),
+            "protobuf configuration resource limit exceeded"
+        );
+    }
+}
+
+#[test]
+fn response_budget_has_bounded_allowances_and_accounts_for_regex_text() {
+    assert_eq!(ResponseBudget::new(0).remaining, MIN_RESPONSE_BUDGET);
+    assert_eq!(
+        ResponseBudget::new(usize::MAX).remaining,
+        MAX_RESPONSE_BUDGET
+    );
+    let mut wire = fixture();
+    let attribute_index = country_attribute(&wire);
+    wire.regexes = vec!["x".repeat(4096)];
+    wire.conditions[0].kind = Some(condition::Kind::Regex(wire::RegexCondition {
+        attribute_index,
+        regex_index: 0,
+        negate: false,
+    }));
+    let mut budget = ResponseBudget {
+        remaining: 1024,
+        exceeded: false,
+    };
+    assert!(wire.condition(0, &mut budget).is_err());
+    assert!(budget.exceeded);
+}
+
+#[test]
+fn condition_visits_consume_the_shared_response_budget() {
+    let wire = fixture();
+    let mut budget = ResponseBudget {
+        remaining: 64,
+        exceeded: false,
+    };
+    let mut visits = 0;
+    assert!(wire.rules(0, 0, &mut visits, &mut budget).is_ok());
+    assert!(wire.rules(0, 0, &mut visits, &mut budget).is_err());
+    assert!(budget.exceeded);
+}

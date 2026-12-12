@@ -215,6 +215,7 @@ pub enum Reason {
     Split,
     Disabled,
     Error,
+    Unknown,
 }
 
 /// Evaluates a feature flag.
@@ -692,6 +693,7 @@ impl From<AssignmentReason> for Reason {
             AssignmentReason::Split => Reason::Split,
             AssignmentReason::Default => Reason::Default,
             AssignmentReason::Static => Reason::Static,
+            AssignmentReason::Unknown => Reason::Unknown,
         }
     }
 }
@@ -838,6 +840,14 @@ mod tests {
 
     use super::*;
     use libdd_ffe::rules_based::{AssignmentReason, Feature as FfeFeature};
+
+    #[test]
+    fn unknown_assignment_reason_is_preserved_by_ffi() {
+        assert!(matches!(
+            Reason::from(AssignmentReason::Unknown),
+            Reason::Unknown
+        ));
+    }
 
     fn assignment_with_features(features: Vec<FfeFeature>) -> ResolutionDetails {
         ResolutionDetails::from(Assignment {
