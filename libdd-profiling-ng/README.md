@@ -20,6 +20,9 @@ avoiding patterns which can cause issues:
  - No `pthread_atfork` handlers, but has methods for callers to get any locks
    for thread-safe code.
  - Locks do not wait indefinitely; return a Busy error if needed.
+    - Exception: fork preparation waits for the table's writer lock without
+      a timeout. Callers must ensure that any thread holding the lock can
+      continue running until it releases the lock.
  - No env var reads nor writes.
  - No hidden side-effects, like automatically reading `/proc`.
  - Few dependencies. We need all of the above items to hold across all deps and
