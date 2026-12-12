@@ -43,24 +43,22 @@
 //! [ header page ][ region 0 ][ region 1 ] … [ region R-1 ][ slot table ][ arena ]
 //! ```
 //!
-//! - The **header** holds the published index count, the number of sealed
-//!   regions, the dirty marker and the arena cursor.
-//! - **Region** `k` is a [`HashTable`] filling the blocks [`regions`] gives
-//!   it: one [`BLOCK_BYTES`] block for regions 0 and 1, then doubling. Regions
-//!   fill in order; the insert that fills one seals it, and it is never
-//!   written again. So region `k` holds a contiguous run of indices.
-//! - The **slot table** has one slot per possible index, so it is indexed by
-//!   it.
+//! - The **header** holds the published index count, the number of sealed regions, the dirty marker
+//!   and the arena cursor.
+//! - **Region** `k` is a [`HashTable`] filling the blocks [`regions`] gives it: one [`BLOCK_BYTES`]
+//!   block for regions 0 and 1, then doubling. Regions fill in order; the insert that fills one
+//!   seals it, and it is never written again. So region `k` holds a contiguous run of indices.
+//! - The **slot table** has one slot per possible index, so it is indexed by it.
 //! - The **arena** exists only for [`Arena`] storage.
 //!
 //! A fresh reservation is all zeros, which is an empty hash table, so no
 //! region is ever zeroed except by recovery. Memory is soft-populated before
 //! it is written:
 //!
-//! - **Regions:** region 0 when the table is created, and region `k + 1` by
-//!   the insert that fills region `k`. The whole region is prepared at once.
-//! - **Slot table and arena:** prepared when an insert crosses into a new
-//!   page, so most inserts make no system call.
+//! - **Regions:** region 0 when the table is created, and region `k + 1` by the insert that fills
+//!   region `k`. The whole region is prepared at once.
+//! - **Slot table and arena:** prepared when an insert crosses into a new page, so most inserts
+//!   make no system call.
 //!
 //! Soft population happens outside the writer locks. It commits pages on
 //! Windows, attempts to fault them in on Linux with `MADV_POPULATE_WRITE`
@@ -72,19 +70,18 @@
 //!
 //! Every method of a [`ThreadTable`] takes `&self`, and the table is `Sync`.
 //!
-//! - [`ThreadTable::resolve`] is lock-free. It acquire-loads the published
-//!   count and reads the slot (and arena record) of a smaller index. That
-//!   memory is written before the count is released, and never again.
-//! - [`ThreadTable::intern`] first searches the sealed regions without a lock.
-//!   Sealed regions never change. It then takes the writer lock and searches
-//!   or inserts in the current region.
+//! - [`ThreadTable::resolve`] is lock-free. It acquire-loads the published count and reads the slot
+//!   (and arena record) of a smaller index. That memory is written before the count is released,
+//!   and never again.
+//! - [`ThreadTable::intern`] first searches the sealed regions without a lock. Sealed regions never
+//!   change. It then takes the writer lock and searches or inserts in the current region.
 //!
 //!   An insert writes the arena record and the slot, then
 //!   release-stores the count; that store is the commit point. Only then are
 //!   the hash bucket and the arena cursor written, and the region sealed if
 //!   it is now full.
-//! - Writers take the table's **thread lock**, a bounded spin, without
-//!   waiting: it being held gives [`Error::Busy`].
+//! - Writers take the table's **thread lock**, a bounded spin, without waiting: it being held gives
+//!   [`Error::Busy`].
 //!
 //! # Fork and recovery
 //!
@@ -690,10 +687,10 @@ struct Local<R: Record + ?Sized> {
     _record: PhantomData<fn() -> R>,
 }
 
-// SAFETY: the reservation holds only plain data, read and written through
-// atomics or under the writer locks, following the protocol in the module
-// documentation. The table owns the reservation, which has no thread
-// affinity.
+// SAFETY: the sealed Storage implementations require Send for values copied
+// between threads and Sync for items shared by reference. Writers publish
+// immutable records using the protocol in the module documentation. The
+// table owns the reservation, which has no thread affinity.
 unsafe impl<R: Record + ?Sized> Send for Local<R> {}
 // SAFETY: as above.
 unsafe impl<R: Record + ?Sized> Sync for Local<R> {}
