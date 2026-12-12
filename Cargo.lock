@@ -3534,6 +3534,7 @@ version = "1.0.0"
 dependencies = [
  "equivalent",
  "foldhash 0.2.0",
+ "libc",
 ]
 
 [[package]]
