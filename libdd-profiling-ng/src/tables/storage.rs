@@ -244,7 +244,8 @@ impl ArenaMem {
     }
 }
 
-impl<T: Bucket + Eq> Storage for Inline<T> {
+// Threads read published slots by value; no reference to a stored T escapes.
+impl<T: Bucket + Eq + Send> Storage for Inline<T> {
     type Item<'a> = T;
     type Bucket = u32;
     type Slot = T;
@@ -346,7 +347,8 @@ impl Storage for Arena {
     }
 }
 
-impl<H: Plain, T: Plain> Storage for Slices<H, T> {
+// Headers are copied out, but readers can share references to the same arena items.
+impl<H: Plain + Send, T: Plain + Send + Sync> Storage for Slices<H, T> {
     type Item<'a> = (H, &'a [T]);
     type Bucket = u32;
     type Slot = u32;
