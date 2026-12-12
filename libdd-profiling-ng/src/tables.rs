@@ -131,8 +131,10 @@ macro_rules! table_methods {
         ///
         /// # Safety
         ///
-        /// No other handle to this table in this process is used afterwards,
-        /// including by dropping it.
+        /// No other operation on this table may be in progress in this process.
+        /// Afterwards, do not use or drop any other handle to this table, or
+        /// use any reference or pointer into its memory, including borrows
+        /// returned by [`Self::resolve`].
         pub unsafe fn destroy(self) {
             // SAFETY: the caller's contract.
             unsafe { self.0.destroy() }
@@ -474,9 +476,9 @@ pub struct Config {
 ///
 /// # Errors
 ///
-/// [`Error::InvalidInput`] if the slices' lengths differ or a value does
-/// not fit, and otherwise as for `make` and [`Error`] (see its
-/// conversion to [`Error`]). `indices` is then all zeros.
+/// [`Error::InvalidInput`] if the slices differ in length. Errors from `make`
+/// and `intern` are returned unchanged, including [`Error::Full`] if the table
+/// runs out of capacity. On error, `indices` is all zeros.
 fn with_reserved_in<R: Record + ?Sized, T, V>(
     make: impl FnOnce() -> Result<T, Error>,
     intern: impl Fn(&T, R::Key<'_>) -> Result<Index<R>, Error>,
@@ -1278,8 +1280,10 @@ impl<R: Record + ?Sized> Handle<R> {
     ///
     /// # Safety
     ///
-    /// No other handle to this table in this process is used afterwards,
-    /// including by dropping it.
+    /// No other operation on this table may be in progress in this process.
+    /// Afterwards, do not use or drop any other handle to this table, or
+    /// use any reference or pointer into its memory, including borrows
+    /// returned by [`Self::resolve`].
     pub unsafe fn destroy(self) {
         let local = core::mem::ManuallyDrop::new(self).0;
         // SAFETY: the caller rules out every other use.

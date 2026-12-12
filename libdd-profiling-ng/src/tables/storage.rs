@@ -105,7 +105,7 @@ pub struct Inline<T>(PhantomData<fn() -> T>);
 /// then arena record. The bucket is half the size of one that also held the
 /// offset, so a block of buckets holds nearly twice the entries.
 ///
-/// A record is a little-endian `u16` length followed by the bytes, padded to
+/// A record is a native-endian `u16` length followed by the bytes, padded to
 /// 2-byte alignment. Offsets are stored halved, so a `u32` reaches 8 GiB.
 pub struct Arena(core::convert::Infallible);
 
@@ -131,7 +131,7 @@ unsafe impl<R: ?Sized + 'static> Plain for super::Index<R> {}
 /// The bucket and slot are as for [`Arena`]: the hash bucket holds only the
 /// index, and the slot holds the record's arena offset. Records are 8-byte
 /// aligned, so what comes back is a real `&[T]` and not a copy. A record is a
-/// little-endian `u32` item count, 4 reserved bytes, the header padded to 8
+/// native-endian `u32` item count, 4 reserved bytes, the header padded to 8
 /// bytes, the items, and padding to 8 bytes. Offsets are stored divided by 8.
 pub struct Slices<H, T>(PhantomData<fn() -> (H, T)>);
 
@@ -235,7 +235,7 @@ impl ArenaMem {
         let start = offset.checked_add(2).filter(|&s| s <= self.len)?;
         // SAFETY: `offset + 2` is within the arena.
         let prefix = unsafe { self.base.add(offset).cast::<[u8; 2]>().read() };
-        let len = usize::from(u16::from_le_bytes(prefix));
+        let len = usize::from(u16::from_ne_bytes(prefix));
         let end = start.checked_add(len).filter(|&e| e <= self.len)?;
         // SAFETY: `start..end` is within the arena, and the caller rules out
         // writes to it.
@@ -330,7 +330,7 @@ impl Storage for Arena {
         // caller's contract), and no one reads it yet.
         unsafe {
             let record = arena.base.add(offset);
-            record.cast::<[u8; 2]>().write(len.to_le_bytes());
+            record.cast::<[u8; 2]>().write(len.to_ne_bytes());
             ptr::copy_nonoverlapping(item.as_ptr(), record.add(2).as_ptr(), end - offset - 2);
         }
         Ok(half)
