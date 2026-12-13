@@ -25,9 +25,11 @@ pub use imp::{map_private, page_size, release, reserve};
 /// Prepares a range without changing its contents. On Windows this commits
 /// the pages; on Linux and Android it attempts to fault them in for writing;
 /// on macOS it advises that they will be needed. If the Linux advice is
-/// unavailable, or on other Unix systems, this is a no-op. A successful call
-/// does not pin pages or guarantee that later accesses will not fault or fail
-/// under memory pressure. Failure may leave part of the range prepared.
+/// unavailable, or on other Unix systems, this is a no-op. Returns `true` if
+/// preparation succeeds or is a no-op, and `false` if the OS reports failure.
+/// A successful call does not pin pages or guarantee that later accesses will
+/// not fault or fail under memory pressure. Failure may leave part of the range
+/// prepared.
 ///
 /// Calls may overlap each other and ordinary accesses, including through a
 /// shared mapping in another process; no table lock is required. Preparing a
