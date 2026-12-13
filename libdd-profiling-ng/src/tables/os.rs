@@ -145,43 +145,20 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
-    use core::ffi::c_void;
     use core::ptr::{self, NonNull};
-
-    const MEM_COMMIT: u32 = 0x1000;
-    const MEM_RESERVE: u32 = 0x2000;
-    const MEM_RELEASE: u32 = 0x8000;
-    const PAGE_READWRITE: u32 = 0x04;
-
-    #[repr(C)]
-    struct SystemInfo {
-        architecture: u32,
-        page_size: u32,
-        minimum_address: *mut c_void,
-        maximum_address: *mut c_void,
-        processor_mask: usize,
-        processors: u32,
-        processor_type: u32,
-        allocation_granularity: u32,
-        processor_level: u16,
-        processor_revision: u16,
-    }
-
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetSystemInfo(info: *mut SystemInfo);
-        fn VirtualAlloc(address: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
-        fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32;
-    }
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
 
     pub fn page_size() -> Option<usize> {
-        let mut info = core::mem::MaybeUninit::<SystemInfo>::uninit();
+        let mut info = core::mem::MaybeUninit::<SYSTEM_INFO>::uninit();
         // SAFETY: GetSystemInfo fills in the whole structure.
         let info = unsafe {
             GetSystemInfo(info.as_mut_ptr());
             info.assume_init()
         };
-        usize::try_from(info.page_size)
+        usize::try_from(info.dwPageSize)
             .ok()
             .filter(|&size| size > 0)
     }
