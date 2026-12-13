@@ -18,10 +18,10 @@
 //!
 //! | Type | Threads | `fork` | Locks | Where |
 //! |---|---|---|---|---|
-//! | [`MapSharedTable`] | any number | children forked later share it | thread and process | Unix |
+//! | `MapSharedTable` | any number | children forked later share it | thread and process | Unix |
 //! | [`ThreadTable`] | any number | a child gets a copy | thread | everywhere |
 //!
-//! [`MapSharedTable`] and [`ThreadTable`] are built from the same pieces,
+//! `MapSharedTable` and [`ThreadTable`] are built from the same pieces,
 //! described below. They differ in whether the reservation is a shared
 //! mapping (`MAP_SHARED`) and whether there is a process lock.
 //!
@@ -38,16 +38,16 @@
 //!
 //! # Memory
 //!
-//! A [`MapSharedTable`] or [`ThreadTable`] owns one virtual-memory
+//! A `MapSharedTable` or [`ThreadTable`] owns one virtual-memory
 //! reservation. It is not an
 //! [`Allocator`](crate::collections::alloc::Allocator) user: it relies on
 //! reserving address space without backing it, on committing parts of it
-//! later, and, for a [`MapSharedTable`] on Unix, on the mapping being shared
+//! later, and, for a `MapSharedTable` on Unix, on the mapping being shared
 //! with forked children.
 //!
 //! Either type is a handle to a small private page holding the
 //! process-local state: a count of this process's handles, the thread lock,
-//! the process lock's descriptor (a [`MapSharedTable`] only), and the
+//! the process lock's descriptor (a `MapSharedTable` only), and the
 //! preparation marks. The last handle dropped in a process unmaps that
 //! process's view and page; other processes are unaffected.
 //!
@@ -80,13 +80,13 @@
 //!
 //! # Concurrency
 //!
-//! Every method of a [`MapSharedTable`] or [`ThreadTable`] takes `&self`, and
+//! Every method of a `MapSharedTable` or [`ThreadTable`] takes `&self`, and
 //! the table is `Sync`.
 //!
-//! - [`MapSharedTable::resolve`] is lock-free. It acquire-loads the published count and reads the
+//! - `MapSharedTable::resolve` is lock-free. It acquire-loads the published count and reads the
 //!   slot (and arena record) of a smaller index. That memory is written before the count is
 //!   released, and never again.
-//! - [`MapSharedTable::intern`] (and [`ThreadTable::intern`]) first searches the sealed regions
+//! - `MapSharedTable::intern` (and [`ThreadTable::intern`]) first searches the sealed regions
 //!   without a lock. Sealed regions never change. It then takes the writer locks and searches or
 //!   inserts in the current region.
 //!
@@ -95,14 +95,14 @@
 //!   the hash bucket and the arena cursor written, and the region sealed if
 //!   it is now full.
 //! - Writers take their locks without waiting: the table's **thread lock** (a bounded spin) and,
-//!   for a [`MapSharedTable`] only, then the **process lock**, an `fcntl` record lock on a private
+//!   for a `MapSharedTable` only, then the **process lock**, an `fcntl` record lock on a private
 //!   unlinked file in the caller's directory. Either being held gives [`Error::Busy`]. A
 //!   [`ThreadTable`] takes only the thread lock, so a hit that needs the writer lock costs far
 //!   less.
 //!
 //! # Processes and recovery
 //!
-//! A [`MapSharedTable`] is shared between processes: children forked after
+//! A `MapSharedTable` is shared between processes: children forked after
 //! it is created see every later insert, and indices agree across the whole
 //! process tree. A [`ThreadTable`] never is. Its mapping is private, so a
 //! forked child gets a copy, not a view of the parent's table, with every
@@ -112,7 +112,7 @@
 //!
 //! A writer marks the header dirty before changing anything and clears the
 //! mark when done. If a writer is interrupted mid-insert, the next writer
-//! finds the mark set: for a [`MapSharedTable`] because a process died (the
+//! finds the mark set: for a `MapSharedTable` because a process died (the
 //! kernel drops its process lock), and for either type because a thread
 //! unwound. The next writer rebuilds the current region's hash table from the
 //! published indices, restores the arena cursor from the last published
