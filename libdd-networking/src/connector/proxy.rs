@@ -136,6 +136,7 @@ mod tests {
     use alloc::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure proxy URL matching")]
     #[test]
     fn proxy_url_routable_pins_the_matcher_quirks() {
         for url in [
@@ -265,6 +266,7 @@ mod tests {
         assert!(connector.build_conn_stream(uri, false).await.is_ok());
     }
 
+    #[cfg_attr(miri, ignore = "native proxy machinery; no crate unsafe in path")]
     #[tokio::test]
     async fn undialable_proxy_fails_instead_of_connecting_directly() {
         let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

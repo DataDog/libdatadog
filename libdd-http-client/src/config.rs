@@ -366,7 +366,7 @@ mod tests {
         let _ = rustls::crypto::ring::default_provider().install_default();
     }
 
-    #[cfg_attr(miri, ignore = "no unsafe in path; pure config getter logic")]
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure debug formatting check")]
     #[test]
     fn debug_redacts_proxy_urls() {
         let proxy = ProxyConfig::all("http://user:secret-all@proxy:3128")
@@ -392,6 +392,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure config getter logic")]
     #[test]
     fn config_getters() {
         let config =

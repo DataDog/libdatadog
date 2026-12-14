@@ -301,6 +301,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure validation logic")]
     #[test]
     fn proxy_urls_the_transport_cannot_route_through_are_rejected() {
         let mut config = CdnConfig {

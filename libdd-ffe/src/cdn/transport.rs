@@ -662,6 +662,7 @@ mod tests {
         server.abort();
     }
 
+    #[cfg_attr(miri, ignore = "tokio TCP + hyper machinery; no crate unsafe")]
     #[tokio::test]
     async fn retry_after_survives_discarding_an_error_body() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
