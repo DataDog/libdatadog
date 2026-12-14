@@ -478,7 +478,7 @@ jobs:
             --service libdatadog \
             --env ci \
             --logs \
-            --tags rustc:${{ steps.rust-version.outputs.version }},arch:${{ runner.arch }},os:${{ runner.os }},platform:${{ matrix.platform }} \
+            --tags rustc:${{ steps.rust-version.outputs.version }},arch:${{ runner.arch }},os:${{ runner.os }},platform:${{ matrix.platform }},test.configuration.name:all-features \
             target/nextest/ci/junit.xml
         env:
           DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
