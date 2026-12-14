@@ -10,8 +10,8 @@ use crate::retry::RetryConfig;
 /// Proxy configuration for an [`crate::HttpClient`].
 ///
 /// Proxy URLs use the `http://` or `https://` scheme and may embed basic auth
-/// credentials (`http://user:pass@proxy:8080`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// credentials (`http://user:pass@proxy:8080`), so Debug redacts them.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProxyConfig {
     /// Proxy URL applied to every destination.
     all: Option<String>,
@@ -22,6 +22,18 @@ pub struct ProxyConfig {
     /// Entries (domains, IPs, CIDRs, `*`) that bypass the proxy, mirroring the
     /// `NO_PROXY` syntax.
     no_proxy: Vec<String>,
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |url: &Option<String>| url.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("ProxyConfig")
+            .field("all", &redact(&self.all))
+            .field("http", &redact(&self.http))
+            .field("https", &redact(&self.https))
+            .field("no_proxy", &self.no_proxy)
+            .finish()
+    }
 }
 
 impl ProxyConfig {
@@ -352,6 +364,31 @@ mod tests {
 
     fn ensure_crypto_provider() {
         let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
+    #[test]
+    fn debug_redacts_proxy_urls() {
+        let proxy = ProxyConfig::all("http://user:secret-all@proxy:3128")
+            .with_http("http://user:secret-http@proxy:3128")
+            .with_https("http://user:secret-https@proxy:3128")
+            .with_no_proxy(["localhost".to_owned()]);
+        let builder = HttpClientBuilder::new()
+            .base_url("http://localhost:8126".to_owned())
+            .timeout(Duration::from_secs(3))
+            .proxy(proxy.clone());
+        let debugs = [
+            format!("{proxy:?}"),
+            format!("{builder:?}"),
+            #[cfg(any(feature = "reqwest-backend", feature = "hyper-proxy"))]
+            {
+                ensure_crypto_provider();
+                format!("{:?}", builder.build().unwrap())
+            },
+        ];
+        for debug in debugs {
+            assert!(!debug.contains("secret"), "{debug}");
+            assert!(debug.contains("localhost"), "{debug}");
+        }
     }
 
     #[test]
