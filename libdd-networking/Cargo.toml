@@ -50,6 +50,9 @@ tokio = { workspace = true, features = ["fs", "io-util", "macros", "net", "rt", 
 tower-service = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
+# Resolves names for the hyper connector instead of libc's getaddrinfo, which is not fork safe
+# (see connector/resolver.rs).
+hickory-resolver = { workspace = true, features = ["system-config", "tokio"], optional = true }
 # Used by conn_stream.rs and dump_server.rs (both gated by `http-client`).
 libdd-process-utils = { version = "0.1.0", path = "../libdd-process-utils", optional = true }
 
@@ -69,6 +72,7 @@ fips = ["hyper-rustls/fips", "tls-core"]
 http-client = [
   "dep:bytes",
   "dep:futures",
+  "dep:hickory-resolver",
   "dep:http-body",
   "dep:http-body-util",
   "dep:hyper",

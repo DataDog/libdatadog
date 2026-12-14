@@ -6,13 +6,13 @@ use std::sync::LazyLock;
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel};
+use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::proxy::matcher::Matcher;
 
 use super::Connector;
 use super::conn_stream::{ConnStream, ConnStreamError};
 #[cfg(feature = "tls-core")]
-use super::https;
+use super::{HttpConnector, https};
 
 // Read getenv only once at init to avoid concurrency issues with the environment.
 static PROXY_MATCHER: LazyLock<Matcher> = LazyLock::new(Matcher::from_env);
@@ -86,7 +86,7 @@ impl HttpProxyConnector {
 
         // No crypto provider is available, proxy only via http
         if !require_tls && intercept.uri().scheme_str() == Some("http") {
-            let mut tunnel = Tunnel::new(intercept.uri().clone(), HttpConnector::new());
+            let mut tunnel = Tunnel::new(intercept.uri().clone(), super::new_http_connector());
             if let Some(auth) = intercept.basic_auth() {
                 tunnel = tunnel.with_auth(auth.clone());
             }
