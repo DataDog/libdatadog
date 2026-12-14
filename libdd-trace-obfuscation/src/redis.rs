@@ -117,7 +117,9 @@ pub fn obfuscate_redis_string(cmd: &str) -> String {
         return String::new();
     }
     let mut tokenizer = RedisTokenizer::new(cmd);
-    let mut s = String::with_capacity(cmd.len());
+    // Capped so that a long, heavily obfuscated command doesn't keep an input-sized buffer in
+    // the span: tracers cap raw commands at around 1 KiB anyway.
+    let mut s = String::with_capacity(cmd.len().min(1024));
     let mut cmd: Option<&str> = None;
     let mut args: Vec<&str> = Vec::new();
 
@@ -520,14 +522,41 @@ fn obfuscate_redis_msetex(mut args: Vec<&str>) -> Vec<&str> {
         .and_then(|n| n.checked_add(1))
         .filter(|&end| end <= args.len());
     let Some(pairs_end) = pairs_end else {
-        // numkeys is invalid or doesn't match the arguments: fail closed by obfuscating
+        // numkeys is invalid or larger than the arguments allow: fail closed by obfuscating
         // everything after numkeys.
         return obfuscate_redis_args_from(args, 1);
     };
     for i in (2..pairs_end).step_by(2) {
         args[i] = "?";
     }
+    // Tracers join arguments with unquoted spaces, so a numkeys lower than the real number of
+    // pairs leaves values after the pairs. Anything there that isn't a known flag means
+    // numkeys is wrong: fail closed by obfuscating everything after the pairs.
+    if skip_redis_msetex_flags(&args, pairs_end) < args.len() {
+        return obfuscate_redis_args_from(args, pairs_end);
+    }
     args
+}
+
+/// Returns the index of the first argument from `i` that isn't an `MSETEX` condition or
+/// expiration flag (with its value), or `args.len()` if there is none.
+fn skip_redis_msetex_flags(args: &[&str], mut i: usize) -> usize {
+    while let Some(arg) = args.get(i) {
+        if ["NX", "XX", "KEEPTTL"]
+            .iter()
+            .any(|flag| arg.eq_ignore_ascii_case(flag))
+        {
+            i += 1;
+        } else if ["EX", "PX", "EXAT", "PXAT"]
+            .iter()
+            .any(|flag| arg.eq_ignore_ascii_case(flag))
+        {
+            i += 2; // seconds|milliseconds|unix-time
+        } else {
+            return i;
+        }
+    }
+    args.len()
 }
 
 /// Collapses the members following the first `MEMBERS nummembers` found from `start` into a
@@ -978,6 +1007,11 @@ SET k ?"];
     [test_obfuscate_redis_string_msetex_zero_numkeys] ["MSETEX 0 k1 v1"] ["MSETEX 0 ?"];
     [test_obfuscate_redis_string_msetex_zero_numkeys_only] ["MSETEX 0"] ["MSETEX 0"];
     [test_obfuscate_redis_string_msetex_too_few_pairs] ["MSETEX 3 k1 v1 k2 v2"] ["MSETEX 3 ?"];
+    [test_obfuscate_redis_string_msetex_too_many_pairs] ["MSETEX 1 k1 v1 k2 v2"] ["MSETEX 1 k1 ? ?"];
+    [test_obfuscate_redis_string_msetex_extra_value] ["MSETEX 1 session hello secret"] ["MSETEX 1 session ? ?"];
+    [test_obfuscate_redis_string_msetex_flags] ["msetex 1 k v px 100 keepttl"] ["msetex 1 k ? px 100 keepttl"];
+    [test_obfuscate_redis_string_msetex_unknown_after_flag] ["MSETEX 1 k v NX secret"] ["MSETEX 1 k ? ?"];
+    [test_obfuscate_redis_string_msetex_dangling_expiration] ["MSETEX 1 k v EX"] ["MSETEX 1 k ? EX"];
     [test_obfuscate_redis_string_msetex_invalid_numkeys] ["MSETEX notanumber k1 v1"] ["MSETEX notanumber ?"];
     [test_obfuscate_redis_string_msetex_overflowing_numkeys] ["MSETEX 18446744073709551615 k1 v1"] ["MSETEX 18446744073709551615 ?"];
     [test_obfuscate_redis_string_saddex] ["SADDEX key MNX EX 60 MEMBERS 2 m1 m2"] ["SADDEX key MNX EX 60 MEMBERS 2 ?"];
