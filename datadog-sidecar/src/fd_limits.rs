@@ -12,6 +12,13 @@ use tracing::error;
 #[cfg(unix)]
 use tracing::{info, warn};
 
+/// The soft limit a sidecar out of descriptors raises itself to at most, so that a leak fills its
+/// table and shows rather than growing to the hard limit: 4096 clients x 3 descriptors (IPC
+/// connection, liveness pipe, remote config publication) + 1024 shared, doubled, is 26624,
+/// rounded up to a power of two.
+#[cfg(unix)]
+const DESCRIPTOR_CEILING: libc::rlim_t = 32_768;
+
 #[cfg(unix)]
 fn open_files_limit() -> io::Result<libc::rlimit> {
     let mut limit = libc::rlimit {
@@ -100,10 +107,11 @@ fn raised_soft_limit(limit: &libc::rlimit, cap: libc::rlim_t) -> Option<libc::rl
     (target > limit.rlim_cur).then_some(target)
 }
 
-/// What the soft limit may reach besides the hard limit: macOS refuses a soft limit above
-/// OPEN_MAX, from <sys/syslimits.h>, and its kernel caps it at kern.maxfilesperproc.
+/// What the soft limit may reach besides the hard limit: [`DESCRIPTOR_CEILING`], and on macOS no
+/// more than OPEN_MAX, from <sys/syslimits.h>, nor kern.maxfilesperproc, which refuses higher
+/// values.
 #[cfg(target_os = "macos")]
-fn platform_cap() -> libc::rlim_t {
+fn soft_limit_cap() -> libc::rlim_t {
     const OPEN_MAX: libc::rlim_t = 10240;
     let mut per_process: libc::c_int = 0;
     let mut len = size_of::<libc::c_int>();
@@ -117,25 +125,48 @@ fn platform_cap() -> libc::rlim_t {
             0,
         )
     } == 0;
-    match libc::rlim_t::try_from(per_process) {
+    let macos_cap = match libc::rlim_t::try_from(per_process) {
         Ok(per_process) if read => per_process.min(OPEN_MAX),
         _ => OPEN_MAX,
-    }
+    };
+    macos_cap.min(DESCRIPTOR_CEILING)
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn platform_cap() -> libc::rlim_t {
-    libc::RLIM_INFINITY
+fn soft_limit_cap() -> libc::rlim_t {
+    DESCRIPTOR_CEILING
+}
+
+/// What [`raise_soft_limit`] did, or which limit stops a further raise.
+#[cfg(unix)]
+pub(crate) enum SoftLimitRaise {
+    /// Raised the soft limit from the first value to the second.
+    Raised(libc::rlim_t, libc::rlim_t),
+    /// The hard limit stops a further raise.
+    AtHardLimit,
+    /// The sidecar's ceiling stops a further raise.
+    AtCeiling(libc::rlim_t),
+}
+
+/// Which limit stops a further raise: `cap` when the hard limit is higher, else the hard limit.
+#[cfg(unix)]
+fn soft_limit_stop(limit: &libc::rlimit, cap: libc::rlim_t) -> SoftLimitRaise {
+    if limit.rlim_cur < limit.rlim_max && limit.rlim_cur >= cap {
+        SoftLimitRaise::AtCeiling(cap)
+    } else {
+        SoftLimitRaise::AtHardLimit
+    }
 }
 
 /// Raises the soft limit of a sidecar out of descriptors as [`raised_soft_limit`] says, returning
-/// it before and after, or `None` if it already is as high as it goes.
+/// it before and after, or which limit already stops it.
 #[cfg(unix)]
-pub(crate) fn raise_soft_limit() -> io::Result<Option<(libc::rlim_t, libc::rlim_t)>> {
+pub(crate) fn raise_soft_limit() -> io::Result<SoftLimitRaise> {
     let mut limit = open_files_limit()?;
     let soft = limit.rlim_cur;
-    let Some(target) = raised_soft_limit(&limit, platform_cap()) else {
-        return Ok(None);
+    let cap = soft_limit_cap();
+    let Some(target) = raised_soft_limit(&limit, cap) else {
+        return Ok(soft_limit_stop(&limit, cap));
     };
     limit.rlim_cur = target;
     // SAFETY: setrlimit only reads `limit`.
@@ -146,7 +177,7 @@ pub(crate) fn raise_soft_limit() -> io::Result<Option<(libc::rlim_t, libc::rlim_
             format!("from {soft} to {target}: {e}"),
         ));
     }
-    Ok(Some((soft, target)))
+    Ok(SoftLimitRaise::Raised(soft, target))
 }
 
 /// Logs `cause` at error level, with the limits and what fills the descriptor table.
@@ -313,6 +344,52 @@ mod tests {
         // Above the cap already, as a soft limit inherited may be.
         assert_eq!(raised(20_000, 1_048_576, 10_240), None);
         assert_eq!(raised(unlimited, unlimited, unlimited), None);
+    }
+
+    #[test]
+    fn linux_uses_the_realistic_descriptor_ceiling() {
+        assert_eq!(soft_limit_cap(), DESCRIPTOR_CEILING);
+    }
+
+    #[test]
+    fn soft_limit_raises_stop_at_the_linux_descriptor_ceiling() {
+        let limit = |soft| libc::rlimit {
+            rlim_cur: soft,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        assert_eq!(
+            raised_soft_limit(&limit(DESCRIPTOR_CEILING / 2), soft_limit_cap()),
+            Some(DESCRIPTOR_CEILING)
+        );
+        assert_eq!(
+            raised_soft_limit(&limit(DESCRIPTOR_CEILING), soft_limit_cap()),
+            None
+        );
+    }
+
+    #[test]
+    fn inherited_soft_limit_above_the_linux_descriptor_ceiling_is_not_lowered() {
+        let inherited = libc::rlimit {
+            rlim_cur: DESCRIPTOR_CEILING * 2,
+            rlim_max: libc::RLIM_INFINITY,
+        };
+        assert_eq!(raised_soft_limit(&inherited, soft_limit_cap()), None);
+        assert!(matches!(
+            soft_limit_stop(&inherited, soft_limit_cap()),
+            SoftLimitRaise::AtCeiling(DESCRIPTOR_CEILING)
+        ));
+    }
+
+    #[test]
+    fn inherited_hard_limit_above_the_ceiling_is_reported_as_the_hard_limit() {
+        let inherited = libc::rlimit {
+            rlim_cur: DESCRIPTOR_CEILING * 2,
+            rlim_max: DESCRIPTOR_CEILING * 2,
+        };
+        assert!(matches!(
+            soft_limit_stop(&inherited, soft_limit_cap()),
+            SoftLimitRaise::AtHardLimit
+        ));
     }
 
     /// Probing goes through every number below the soft limit, which may have been raised far: it

@@ -211,7 +211,7 @@ async fn accept_socket_loop(
                                 let mut not_raised = Cow::Borrowed("");
                                 if e.raw_os_error() == Some(libc::EMFILE) {
                                     match crate::fd_limits::raise_soft_limit() {
-                                        Ok(Some((from, to))) => {
+                                        Ok(crate::fd_limits::SoftLimitRaise::Raised(from, to)) => {
                                             if raise_reported.is_none_or(|at| {
                                                 at.elapsed() >= ACCEPT_FAILURE_REPORT_INTERVAL
                                             }) {
@@ -236,11 +236,18 @@ async fn accept_socket_loop(
                                             }
                                             continue;
                                         }
-                                        Ok(None) => {
+                                        Ok(crate::fd_limits::SoftLimitRaise::AtHardLimit) => {
                                             not_raised = Cow::Borrowed(
                                                 "; the soft limit is as high as it goes: the hard \
                                                  limit is too low for the clients of this sidecar",
                                             );
+                                        }
+                                        Ok(crate::fd_limits::SoftLimitRaise::AtCeiling(cap)) => {
+                                            not_raised = Cow::Owned(format!(
+                                                "; the soft limit is at or above {cap}, as high as \
+                                                 this sidecar raises it: start it with a higher \
+                                                 one if its clients need more"
+                                            ));
                                         }
                                         Err(raise) => {
                                             not_raised = Cow::Owned(format!(
