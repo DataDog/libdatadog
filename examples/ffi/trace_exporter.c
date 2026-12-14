@@ -255,7 +255,7 @@ int verify_v1_trace_chunks(void) {
         .span_capacity = 1,
     };
     ddog_TracerSpanV1 *span = NULL;
-    ddog_TracerSpanEvent *event = NULL;
+    ddog_TracerSpanEventV1 *event = NULL;
     ddog_TracerSpanLinkAttribute link_attrs[] = {
         {.key = DDOG_CHARSLICE_C("link.kind"), .value = DDOG_CHARSLICE_C("follows_from")},
     };
@@ -304,8 +304,9 @@ int verify_v1_trace_chunks(void) {
                          span, DDOG_CHARSLICE_C("k"),
                          (ddog_CharSlice){.ptr = bad_utf8, .len = sizeof(bad_utf8)}),
                      DDOG_TRACE_EXPORTER_ERROR_CODE_INVALID_INPUT, "invalid UTF-8") ||
-        // Events are built with the same API as for v0.4 spans.
-        failed(ddog_tracer_span_event_new(&event, DDOG_CHARSLICE_C("exception"), 1)) ||
+        failed(ddog_tracer_span_event_v1_new(&event, DDOG_CHARSLICE_C("exception"), 1)) ||
+        failed(ddog_tracer_span_event_v1_set_string(event, DDOG_CHARSLICE_C("exception.type"),
+                                                    DDOG_CHARSLICE_C("RuntimeError"))) ||
         failed(ddog_tracer_span_v1_add_event(span, event))) { // consumes `event`
         ddog_tracer_span_v1_free(span);
         ddog_tracer_trace_chunks_v1_free(chunks);

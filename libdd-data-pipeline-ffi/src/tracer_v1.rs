@@ -14,16 +14,13 @@ use crate::ffi_utils::{TokioCancellationToken, charslice_to_bytesstring, slice_t
 use crate::response::ExporterResponse;
 use crate::structured_value::{TracerValueToken, encode_value};
 use crate::trace_exporter::TraceExporter;
-use crate::tracer::{TracerSpanEvent, TracerSpanLink};
+use crate::tracer::TracerSpanLink;
 use crate::{catch_panic, gen_error};
 use libdd_tinybytes::{Bytes, BytesString};
 use libdd_trace_utils::span::BytesData;
 use libdd_trace_utils::span::v1::span_pool::PooledTraceChunks;
 use libdd_trace_utils::span::v1::{
     AttributeValueBytes, SpanBytes, SpanEventBytes, SpanKind, SpanLinkBytes, TraceChunkBytes,
-};
-use libdd_trace_utils::span::v04::{
-    AttributeAnyValueBytes, AttributeArrayValueBytes, SpanEventBytes as SpanEventV04Bytes,
 };
 use libdd_trace_utils::span::vec_map::VecMap;
 use libdd_types_ffi::CharSlice;
@@ -285,7 +282,7 @@ pub unsafe extern "C" fn ddog_tracer_span_v1_set_attr_structured(
 }
 
 // ---------------------------------------------------------------------------
-// Links and events
+// Links
 // ---------------------------------------------------------------------------
 
 fn convert_link(link: &TracerSpanLink) -> FfiResult<SpanLinkBytes> {
@@ -339,38 +336,237 @@ pub unsafe extern "C" fn ddog_tracer_span_v1_set_links(
     )
 }
 
-fn convert_scalar(value: AttributeArrayValueBytes) -> AttributeValueBytes {
-    match value {
-        AttributeArrayValueBytes::String(s) => AttributeValueBytes::String(s),
-        AttributeArrayValueBytes::Boolean(b) => AttributeValueBytes::Bool(b),
-        AttributeArrayValueBytes::Integer(i) => AttributeValueBytes::Int(i),
-        AttributeArrayValueBytes::Double(d) => AttributeValueBytes::Float(d),
-    }
+// ---------------------------------------------------------------------------
+// Span events
+// ---------------------------------------------------------------------------
+
+/// Opaque, owned V1 span event under construction. Attach it to a span with
+/// [`ddog_tracer_span_v1_add_event`].
+pub struct TracerSpanEventV1(pub(crate) SpanEventBytes);
+
+/// Create a detached V1 span event. The name is copied.
+///
+/// Returns an error if `name` is not valid UTF-8 or is malformed.
+///
+/// # Safety
+///
+/// `out_handle` must point to valid, writable memory for a `Box<TracerSpanEventV1>`. `name` must
+/// point to valid memory for its stated length.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_new(
+    out_handle: NonNull<Box<TracerSpanEventV1>>,
+    name: CharSlice,
+    time_unix_nano: u64,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        match charslice_to_bytesstring(name) {
+            Ok(name) => {
+                let event = SpanEventBytes {
+                    time_unix_nano,
+                    name,
+                    attributes: VecMap::new(),
+                };
+                // SAFETY: the caller guarantees `out_handle` is valid and writable.
+                unsafe {
+                    out_handle
+                        .as_ptr()
+                        .write(Box::new(TracerSpanEventV1(event)))
+                };
+                None
+            }
+            Err(e) => e,
+        },
+        gen_error!(ErrorCode::Panic)
+    )
 }
 
-fn convert_event(event: SpanEventV04Bytes) -> SpanEventBytes {
-    let mut attributes = VecMap::with_capacity(event.attributes.len());
-    for (key, value) in event.attributes {
-        let value = match value {
-            AttributeAnyValueBytes::SingleValue(v) => convert_scalar(v),
-            AttributeAnyValueBytes::Array(values) => {
-                AttributeValueBytes::Array(values.into_iter().map(convert_scalar).collect())
-            }
-        };
-        attributes.insert(key, value);
-    }
-    SpanEventBytes {
-        time_unix_nano: event.time_unix_nano,
-        name: event.name,
-        attributes,
-    }
+/// Free a detached V1 span event. Only needed for an event that is never attached to a span.
+///
+/// # Safety
+///
+/// `handle` must have been created by [`ddog_tracer_span_event_v1_new`] and must not be used
+/// after this call.
+// allow(ffi-panic-boundary): only drops owned event data (strings, maps, vecs), which cannot panic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_free(handle: Option<Box<TracerSpanEventV1>>) {
+    drop(handle);
+}
+
+fn event_attributes(event: Option<&mut TracerSpanEventV1>) -> Option<&mut AttributeMap> {
+    event.map(|e| &mut e.0.attributes)
+}
+
+fn array_value<T: Copy>(
+    values: Slice<T>,
+    to_value: fn(T) -> AttributeValueBytes,
+) -> FfiResult<AttributeValueBytes> {
+    let values = slice_to_rust_slice(values)?;
+    Ok(AttributeValueBytes::Array(
+        values.iter().copied().map(to_value).collect(),
+    ))
+}
+
+/// Add or overwrite a string event attribute. The key and value are copied.
+///
+/// # Safety
+///
+/// `event` must be a valid `TracerSpanEventV1` or null. Slices must point to valid memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_set_string(
+    event: Option<&mut TracerSpanEventV1>,
+    key: CharSlice,
+    value: CharSlice,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        insert_attribute(event_attributes(event), key, || string_value(value)),
+        gen_error!(ErrorCode::Panic)
+    )
+}
+
+/// Add or overwrite a boolean event attribute.
+///
+/// # Safety
+///
+/// `event` must be a valid `TracerSpanEventV1` or null. `key` must point to valid memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_set_bool(
+    event: Option<&mut TracerSpanEventV1>,
+    key: CharSlice,
+    value: bool,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        insert_attribute(event_attributes(event), key, || Ok(
+            AttributeValueBytes::Bool(value)
+        )),
+        gen_error!(ErrorCode::Panic)
+    )
+}
+
+/// Add or overwrite a signed integer event attribute.
+///
+/// # Safety
+///
+/// `event` must be a valid `TracerSpanEventV1` or null. `key` must point to valid memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_set_int(
+    event: Option<&mut TracerSpanEventV1>,
+    key: CharSlice,
+    value: i64,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        insert_attribute(event_attributes(event), key, || Ok(
+            AttributeValueBytes::Int(value)
+        )),
+        gen_error!(ErrorCode::Panic)
+    )
+}
+
+/// Add or overwrite a floating-point event attribute.
+///
+/// # Safety
+///
+/// `event` must be a valid `TracerSpanEventV1` or null. `key` must point to valid memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_set_double(
+    event: Option<&mut TracerSpanEventV1>,
+    key: CharSlice,
+    value: f64,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        insert_attribute(event_attributes(event), key, || Ok(
+            AttributeValueBytes::Float(value)
+        )),
+        gen_error!(ErrorCode::Panic)
+    )
+}
+
+/// Add or overwrite a string array event attribute. The key and values are copied; the event is
+/// unchanged if any value is invalid.
+///
+/// # Safety
+///
+/// `event` must be a valid `TracerSpanEventV1` or null. Slices must point to valid memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_set_string_array(
+    event: Option<&mut TracerSpanEventV1>,
+    key: CharSlice,
+    values: Slice<CharSlice>,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        insert_attribute(event_attributes(event), key, || {
+            slice_to_rust_slice(values)?
+                .iter()
+                .map(|v| string_value(*v))
+                .collect::<FfiResult<_>>()
+                .map(AttributeValueBytes::Array)
+        }),
+        gen_error!(ErrorCode::Panic)
+    )
+}
+
+/// Add or overwrite a boolean array event attribute.
+///
+/// # Safety
+///
+/// `event` must be a valid `TracerSpanEventV1` or null. Slices must point to valid memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_set_bool_array(
+    event: Option<&mut TracerSpanEventV1>,
+    key: CharSlice,
+    values: Slice<bool>,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        insert_attribute(event_attributes(event), key, || array_value(
+            values,
+            AttributeValueBytes::Bool
+        )),
+        gen_error!(ErrorCode::Panic)
+    )
+}
+
+/// Add or overwrite a signed integer array event attribute.
+///
+/// # Safety
+///
+/// `event` must be a valid `TracerSpanEventV1` or null. Slices must point to valid memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_set_int_array(
+    event: Option<&mut TracerSpanEventV1>,
+    key: CharSlice,
+    values: Slice<i64>,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        insert_attribute(event_attributes(event), key, || array_value(
+            values,
+            AttributeValueBytes::Int
+        )),
+        gen_error!(ErrorCode::Panic)
+    )
+}
+
+/// Add or overwrite a floating-point array event attribute.
+///
+/// # Safety
+///
+/// `event` must be a valid `TracerSpanEventV1` or null. Slices must point to valid memory.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_tracer_span_event_v1_set_double_array(
+    event: Option<&mut TracerSpanEventV1>,
+    key: CharSlice,
+    values: Slice<f64>,
+) -> Option<Box<ExporterError>> {
+    catch_panic!(
+        insert_attribute(event_attributes(event), key, || array_value(
+            values,
+            AttributeValueBytes::Float
+        )),
+        gen_error!(ErrorCode::Panic)
+    )
 }
 
 /// Attach a completed event to a V1 span, consuming the event.
 ///
-/// Events are built with the same functions as for v0.4 spans (`ddog_tracer_span_event_new` and
-/// the `ddog_tracer_span_event_set_*` setters). A non-null `event` is always consumed, including
-/// on error; the span is unchanged on error.
+/// A non-null `event` is always consumed, including on error; the span is unchanged on error.
 ///
 /// # Safety
 ///
@@ -378,12 +574,12 @@ fn convert_event(event: SpanEventV04Bytes) -> SpanEventBytes {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ddog_tracer_span_v1_add_event(
     span: Option<&mut TracerSpanV1>,
-    event: Option<Box<TracerSpanEvent>>,
+    event: Option<Box<TracerSpanEventV1>>,
 ) -> Option<Box<ExporterError>> {
     catch_panic!(
         match (span, event) {
             (Some(span), Some(event)) => {
-                span.0.span_events.push(convert_event(event.0));
+                span.0.span_events.push(event.0);
                 None
             }
             _ => gen_error!(ErrorCode::InvalidArgument),
@@ -631,11 +827,7 @@ pub unsafe extern "C" fn ddog_trace_exporter_send_trace_chunks_v1(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tracer::{
-        TracerSpanLinkAttribute, ddog_tracer_span_event_new, ddog_tracer_span_event_set_bool,
-        ddog_tracer_span_event_set_double, ddog_tracer_span_event_set_double_array,
-        ddog_tracer_span_event_set_int, ddog_tracer_span_event_set_string_array,
-    };
+    use crate::tracer::TracerSpanLinkAttribute;
     use std::mem::MaybeUninit;
 
     fn cs(s: &str) -> CharSlice<'_> {
@@ -723,15 +915,32 @@ mod tests {
             assert!(chunks.0.is_empty());
 
             // add_event rejects a null span (still consuming the event) and a null event.
-            let mut event = MaybeUninit::<Box<TracerSpanEvent>>::uninit();
+            let mut event = MaybeUninit::<Box<TracerSpanEventV1>>::uninit();
             let out = NonNull::new(event.as_mut_ptr()).unwrap();
-            assert!(ddog_tracer_span_event_new(out, cs("e"), 1).is_none());
+            assert!(ddog_tracer_span_event_v1_new(out, cs("e"), 1).is_none());
             let err = ddog_tracer_span_v1_add_event(None, Some(event.assume_init())).unwrap();
             assert_eq!(err.code, ErrorCode::InvalidArgument);
             let mut span = new_span(&fields());
             let err = ddog_tracer_span_v1_add_event(Some(&mut span), None).unwrap();
             assert_eq!(err.code, ErrorCode::InvalidArgument);
             assert!(span.0.span_events.is_empty());
+
+            // Event name and string array values are validated; the event is unchanged on error.
+            let mut event = MaybeUninit::<Box<TracerSpanEventV1>>::uninit();
+            let out = NonNull::new(event.as_mut_ptr()).unwrap();
+            let err = ddog_tracer_span_event_v1_new(out, CharSlice::from_bytes(&bad), 1).unwrap();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(ddog_tracer_span_event_v1_new(out, cs("e"), 1).is_none());
+            let mut event = event.assume_init();
+            let values = [cs("ok"), CharSlice::from_bytes(&bad)];
+            let err = ddog_tracer_span_event_v1_set_string_array(
+                Some(&mut event),
+                cs("arr"),
+                Slice::from(&values[..]),
+            )
+            .unwrap();
+            assert_eq!(err.code, ErrorCode::InvalidInput);
+            assert!(event.0.attributes.is_empty());
 
             // A structured value that fails to encode leaves the span unchanged.
             let invalid = [TracerValueToken {
@@ -1092,14 +1301,14 @@ mod tests {
             let r = Some(&mut *root);
             assert!(ddog_tracer_span_v1_set_links(r, Slice::from(&links[..])).is_none());
 
-            let mut event = MaybeUninit::<Box<TracerSpanEvent>>::uninit();
+            let mut event = MaybeUninit::<Box<TracerSpanEventV1>>::uninit();
             let out = NonNull::new(event.as_mut_ptr()).unwrap();
-            assert!(ddog_tracer_span_event_new(out, cs("exception"), 77).is_none());
+            assert!(ddog_tracer_span_event_v1_new(out, cs("exception"), 77).is_none());
             let mut event = event.assume_init();
-            assert!(ddog_tracer_span_event_set_int(Some(&mut event), cs("n"), 3).is_none());
+            assert!(ddog_tracer_span_event_v1_set_int(Some(&mut event), cs("n"), 3).is_none());
             let values = [cs("a"), cs("b")];
             assert!(
-                ddog_tracer_span_event_set_string_array(
+                ddog_tracer_span_event_v1_set_string_array(
                     Some(&mut event),
                     cs("arr"),
                     Slice::from(&values[..])
@@ -1107,18 +1316,31 @@ mod tests {
                 .is_none()
             );
             let e = Some(&mut *event);
-            assert!(ddog_tracer_span_event_set_bool(e, cs("handled"), true).is_none());
+            assert!(ddog_tracer_span_event_v1_set_bool(e, cs("handled"), true).is_none());
             let e = Some(&mut *event);
-            assert!(ddog_tracer_span_event_set_double(e, cs("ratio"), 0.5).is_none());
+            assert!(ddog_tracer_span_event_v1_set_double(e, cs("ratio"), 0.5).is_none());
             let doubles = [1.5, 2.5];
             let e = Some(&mut *event);
             assert!(
-                ddog_tracer_span_event_set_double_array(
+                ddog_tracer_span_event_v1_set_double_array(
                     e,
                     cs("doubles"),
                     Slice::from(&doubles[..])
                 )
                 .is_none()
+            );
+            let e = Some(&mut *event);
+            assert!(ddog_tracer_span_event_v1_set_string(e, cs("message"), cs("boom")).is_none());
+            let (ints, bools) = ([1i64, 2], [true, false]);
+            let e = Some(&mut *event);
+            assert!(
+                ddog_tracer_span_event_v1_set_int_array(e, cs("ints"), Slice::from(&ints[..]))
+                    .is_none()
+            );
+            let e = Some(&mut *event);
+            assert!(
+                ddog_tracer_span_event_v1_set_bool_array(e, cs("bools"), Slice::from(&bools[..]))
+                    .is_none()
             );
             assert!(ddog_tracer_span_v1_add_event(Some(&mut root), Some(event)).is_none());
 
@@ -1300,6 +1522,21 @@ mod tests {
             Some(&AttributeValueBytes::Array(vec![
                 AttributeValueBytes::Float(1.5),
                 AttributeValueBytes::Float(2.5),
+            ]))
+        );
+        assert_eq!(ev("message"), Some(&string("boom")));
+        assert_eq!(
+            ev("ints"),
+            Some(&AttributeValueBytes::Array(vec![
+                AttributeValueBytes::Int(1),
+                AttributeValueBytes::Int(2),
+            ]))
+        );
+        assert_eq!(
+            ev("bools"),
+            Some(&AttributeValueBytes::Array(vec![
+                AttributeValueBytes::Bool(true),
+                AttributeValueBytes::Bool(false),
             ]))
         );
     }
