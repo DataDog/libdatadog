@@ -123,7 +123,7 @@ mod tests {
     use std::time::SystemTime;
 
     fn new_test_span() -> pb::Span {
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
 
         pb::Span {
             duration: 10000000,
@@ -131,7 +131,7 @@ mod tests {
             resource: "GET /some/raclette".to_string(),
             service: "django".to_string(),
             name: "django.controller".to_string(),
-            span_id: rng.r#gen(),
+            span_id: rng.random(),
             start: 1448466874000000000,
             trace_id: 424242,
             meta: HashMap::from([
