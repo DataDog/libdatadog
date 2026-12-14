@@ -405,7 +405,10 @@ jobs:
       - name: "[${{ steps.rust-version.outputs.version}}] cargo build (crashtracker cdylib)"
         if: runner.os == 'Windows'
         shell: bash
-        run: cargo build -p libdd-crashtracker-ffi --all-features --verbose
+        run: |
+          if [[ -z "$PACKAGES" ]] || echo "$PACKAGES" | grep -qw -- "-p libdd-crashtracker-ffi"; then
+            cargo build -p libdd-crashtracker-ffi --all-features --verbose
+          fi
       - name: "[${{ steps.rust-version.outputs.version}}] cargo nextest run --all-features"
         shell: bash
         run: |
