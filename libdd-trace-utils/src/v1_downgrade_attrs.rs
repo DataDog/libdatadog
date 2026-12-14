@@ -20,6 +20,15 @@ use std::borrow::{Borrow, Cow};
 /// Fits typical scalar and nested spans without spilling while remaining tiny per payload.
 const SCRATCH_SLAB_BYTES: usize = 8192;
 
+/// Upfront per-span capacity bounds for metrics and meta in [`FlattenedAttrs`].
+///
+/// Together, the maximum upfront reservation is `32 * 48 B + 16 * 32 B = 2 KiB` (25% of
+/// [`SCRATCH_SLAB_BYTES`] on 64-bit), leaving the rest of the slab for dotted keys, `meta_struct`
+/// buffers, and dedup sets.
+const MAX_INITIAL_META_CAP: usize = 32;
+const MIN_INITIAL_METRICS_CAP: usize = 4;
+const MAX_INITIAL_METRICS_CAP: usize = 16;
+
 /// Payload-scoped reusable scratch state for V1 → v0.4 attribute lowering.
 ///
 /// Created once per payload and rewound via [`Self::reset`] between spans. Splitting into
@@ -75,15 +84,36 @@ where
     'a: 's,
 {
     /// Creates a new per-span accumulator backed by `scratch`, pre-sizing `meta` and `metrics`
-    /// inside `scratch.bump` (capped to avoid over-reserving on unusually wide spans).
+    /// inside `scratch.bump`.
+    ///
+    /// # Presizing
+    ///
+    /// We prefery to slightly over-commit memory, since we use a scratch bump-allocator: growing a
+    /// vec that is not at the end of the allocation will leave holes that will be lost forever and
+    /// the memory is reclaimed cheaply after processing this span. So in general, overcommitting is
+    /// cheaper than growing.
+    ///
+    /// In typical APM spans, most attributes are string/bool (`meta`), while numeric attributes
+    /// (`metrics`) are a small fraction (from a few percents usually to a couple dozen percents in
+    /// "worst cases"). Taking that into consideration:
+    ///
+    /// - `meta` reserves `total_attrs` capped at [`MAX_INITIAL_META_CAP`], covering typical spans
+    ///   without reallocating while preventing wide spans from immediately overflowing the slab.
+    /// - `metrics` reserves `total_attrs / 4` clamped to `[MIN_INITIAL_METRICS_CAP,
+    ///   MAX_INITIAL_METRICS_CAP]`, avoiding reallocations on small spans with a few numeric
+    ///   attributes while keeping reservation proportional to the string-heavy skew.
     pub(crate) fn new(scratch: &'s mut V1DowngradeScratch, total_attrs: usize) -> Self {
         let V1DowngradeScratch { bump, key_buf } = scratch;
+        let meta_cap = total_attrs.min(MAX_INITIAL_META_CAP);
+        let metrics_cap = (total_attrs / 4)
+            .clamp(MIN_INITIAL_METRICS_CAP, MAX_INITIAL_METRICS_CAP)
+            .min(total_attrs);
 
         Self {
             bump,
             key_buf,
-            meta: AllocVec::with_capacity_in(total_attrs.min(32), bump),
-            metrics: AllocVec::with_capacity_in((total_attrs / 2).min(16), bump),
+            meta: AllocVec::with_capacity_in(meta_cap, bump),
+            metrics: AllocVec::with_capacity_in(metrics_cap, bump),
             had_nested: false,
         }
     }
