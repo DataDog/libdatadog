@@ -3,9 +3,10 @@ name: Rustfmt Auto
 # The job is deliberately splitted in two in order to avoid executing third-party with
 # elevated permissions:
 # 1.`rustfmt` checks out the pull request and runs cargo fmt in order to generate a patch.
-# 2. `rustfmt-commit` only applies the resulting patch and pushes it only using verified tools
-# from the image, in this case 'git'. Not using third-party tools in this job is deliberate as
-# it prevents using uncontrolled code with elevated permissions.
+# 2. `rustfmt-commit` only applies the resulting patch and pushes it only using verified tools:
+# 'git' from the image and DataDog's pinned commit-headless action, which creates the commit
+# through the GitHub API so it is signed. Not using third-party tools in this job is deliberate
+# as it prevents using uncontrolled code with elevated permissions.
 on:
   pull_request_target:
     types: [opened, reopened, labeled]
@@ -103,6 +104,7 @@ jobs:
           name: rustfmt-patch
           path: ${{ runner.temp }}/rustfmt-patch
       - name: Apply formatting patch
+        id: apply
         run: |
           set -euo pipefail
           git apply --whitespace=nowarn -- "$RUNNER_TEMP/rustfmt-patch/rustfmt.patch"
@@ -114,25 +116,27 @@ jobs:
             echo "$unexpected"
             exit 1
           fi
+          echo "files=$(git diff --name-only | tr '\n' ' ')" >> "$GITHUB_OUTPUT"
       - name: Get GitHub App token
         uses: DataDog/dd-octo-sts-action@acaa02eee7e3bb0839e4272dacb37b8f3b58ba80 # v1.0.3
         id: octo-sts
         with:
           scope: DataDog/libdatadog
           policy: self.write.rustfmt
-      - name: Commit and push
+      - name: Commit and push (signed)
+        id: push
+        uses: DataDog/commit-headless@05d7b7ee023e2c7d01c47832d420c2503cd416f3 # action/v2.0.3
+        with:
+          token: ${{ steps.octo-sts.outputs.token }}
+          branch: ${{ github.event.pull_request.head.ref }}
+          # Fails if the branch has moved past the revision that was formatted.
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          command: commit
+          files: ${{ steps.apply.outputs.files }}
+          message: 'style: apply rustfmt'
+      - name: Explain push failure
+        if: failure() && steps.push.outcome == 'failure'
         env:
-          GH_TOKEN: ${{ steps.octo-sts.outputs.token }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          git -c user.name='github-actions[bot]' \
-              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit --all --message 'style: apply rustfmt'
-          if ! git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-                 "HEAD:refs/heads/${HEAD_REF}" \
-                 --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}"; then
-            echo "::error::could not push the formatting commit; ${HEAD_REF} has moved past ${HEAD_SHA}. Remove and re-add the commit-rustfmt-changes label to retry."
-            exit 1
-          fi
+        run: echo "::error::could not push the formatting commit; ${HEAD_REF} may have moved past ${HEAD_SHA}. Remove and re-add the commit-rustfmt-changes label to retry."
