@@ -1245,6 +1245,8 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>
     }
 
     /// Schedule a deferred `CancellationToken::cancel()` to fire after `deadline`.
+    ///
+    /// Logs an error and does nothing when the worker runs on a `SharedRuntime`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn cancel_requests_with_deadline(&self, deadline: time::Instant) {
         let token = self.cancellation_token.clone();
@@ -1259,6 +1261,8 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>
 
     /// Sync wrapper: schedule a cancellation deadline and block the current
     /// thread until shutdown finishes.
+    ///
+    /// Logs an error and returns without blocking when the worker runs on a `SharedRuntime`.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_for_shutdown_deadline(&self, deadline: time::Instant) {
         self.cancel_requests_with_deadline(deadline);
@@ -1368,8 +1372,19 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>
         self.metric_ring.try_push(value, *context, extra_tags)
     }
 
+    /// Block the current thread until the worker shuts down.
+    ///
+    /// Logs an error and returns without blocking when the worker runs on a `SharedRuntime`,
+    /// since it would never be notified.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn wait_for_shutdown(&self) {
+        if self.runtime.is_none() {
+            tracing::error!(
+                "Cannot wait for telemetry worker shutdown: it runs on a shared runtime, stop it \
+                 through its worker handle"
+            );
+            return;
+        }
         self.shutdown.wait_for_shutdown();
     }
 
@@ -1473,7 +1488,6 @@ impl TelemetryWorkerBuilder {
     /// Build the corresponding worker and its handle.
     pub fn build_worker<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>(
         self,
-        #[cfg(not(target_arch = "wasm32"))] tokio_runtime: Option<runtime::Handle>,
     ) -> (TelemetryWorkerHandle<C>, TelemetryWorker<C>) {
         let (tx, mailbox) = mpsc::channel(5000);
         #[cfg(not(target_arch = "wasm32"))]
@@ -1545,7 +1559,7 @@ impl TelemetryWorkerBuilder {
                 shutdown,
                 cancellation_token: token,
                 #[cfg(not(target_arch = "wasm32"))]
-                runtime: tokio_runtime,
+                runtime: None,
                 contexts,
                 metric_ring,
                 _phantom: PhantomData,
@@ -1561,7 +1575,9 @@ impl TelemetryWorkerBuilder {
     ) -> (TelemetryWorkerHandle<C>, JoinHandle<()>) {
         let tokio_runtime = tokio::runtime::Handle::current();
 
-        let (worker_handle, worker) = self.build_worker::<C>(Some(tokio_runtime.clone()));
+        let (mut worker_handle, worker) = self.build_worker::<C>();
+        // Attach the runtime so the handle can schedule cancellation deadlines.
+        worker_handle.runtime = Some(tokio_runtime.clone());
 
         let join_handle = tokio_runtime.spawn(async move { worker.run_loop().await });
 
@@ -1576,7 +1592,9 @@ impl TelemetryWorkerBuilder {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        let (handle, worker) = self.build_worker::<C>(Some(runtime.handle().clone()));
+        let (mut handle, worker) = self.build_worker::<C>();
+        // Attach the runtime so the handle can schedule cancellation deadlines.
+        handle.runtime = Some(runtime.handle().clone());
         let notify_shutdown = handle.shutdown.clone();
         std::thread::spawn(move || {
             runtime.block_on(worker.run_loop());
@@ -1601,7 +1619,6 @@ mod tests {
     };
     use libdd_capabilities_impl::NativeCapabilities;
     use libdd_types::mutable_metadata::MutableMetadataHandle;
-    use tokio::runtime::Runtime;
 
     fn is_send<T: Send>(_: T) {}
     fn is_sync<T: Sync>(_: T) {}
@@ -1637,9 +1654,7 @@ mod tests {
         b.config.session_id = session_id;
         b.config.parent_session_id = parent_session_id;
         b.config.root_session_id = root_session_id;
-        let rt = Runtime::new().unwrap();
-        b.build_worker::<NativeCapabilities>(Some(rt.handle().clone()))
-            .1
+        b.build_worker::<NativeCapabilities>().1
     }
 
     #[cfg_attr(miri, ignore)] // reqwest in build_worker
@@ -1663,8 +1678,7 @@ mod tests {
             .unwrap();
         builder.runtime_id = Some("ignored".into());
         builder.mutable_metadata = Some(metadata.clone());
-        let rt = Runtime::new().unwrap();
-        let (_, worker) = builder.build_worker::<NativeCapabilities>(Some(rt.handle().clone()));
+        let (_, worker) = builder.build_worker::<NativeCapabilities>();
         let first = worker.build_request(&Payload::AppHeartbeat(())).unwrap();
         let first: serde_json::Value = serde_json::from_slice(first.body()).unwrap();
         assert_eq!(first["runtime_id"], "initial");
@@ -1846,8 +1860,7 @@ mod tests {
             .unwrap();
         b.runtime_id = Some("rid".into());
         b.flavor = flavor;
-        b.build_worker::<NativeCapabilities>(Some(tokio::runtime::Handle::current()))
-            .1
+        b.build_worker::<NativeCapabilities>().1
     }
 
     /// `endpoints_message_limit` caps one payload, it does not discard the rest: the overflow has
@@ -1982,6 +1995,26 @@ mod tests {
         );
     }
 
+    // A worker built for a SharedRuntime has no runtime on its handle: the shutdown helpers
+    // must return instead of blocking forever.
+    #[cfg_attr(miri, ignore)] // reqwest in build_worker
+    #[test]
+    fn shutdown_helpers_return_without_runtime() {
+        let (handle, _worker) = TelemetryWorkerBuilder::new(
+            "h".into(),
+            "svc".into(),
+            "lang".into(),
+            "1".into(),
+            "tv".into(),
+        )
+        .build_worker::<NativeCapabilities>();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(10);
+
+        handle.cancel_requests_with_deadline(deadline);
+        handle.wait_for_shutdown_deadline(deadline);
+        handle.wait_for_shutdown();
+    }
+
     #[cfg_attr(miri, ignore)]
     #[tokio::test]
     async fn builder_products_are_reported_in_app_started() {
@@ -2008,9 +2041,7 @@ mod tests {
             }),
         };
         let _ = b.products.insert("profiler".into(), profiler.clone());
-        let mut worker = b
-            .build_worker::<NativeCapabilities>(Some(tokio::runtime::Handle::current()))
-            .1;
+        let mut worker = b.build_worker::<NativeCapabilities>().1;
 
         let app_started = worker.build_app_started();
         assert_eq!(app_started.products.get("profiler"), Some(&profiler));
@@ -2142,8 +2173,7 @@ mod tests {
                 "1.0.0".to_string(),
                 "1.0.0".to_string(),
             );
-            // build_worker requires a tokio Handle; tests using this must be #[tokio::test]
-            builder.build_worker::<NativeCapabilities>(Some(tokio::runtime::Handle::current()))
+            builder.build_worker::<NativeCapabilities>()
         }
 
         fn make_log(id: u64, message: &str) -> (LogIdentifier, Log) {
@@ -2196,7 +2226,7 @@ mod tests {
                     ..Default::default()
                 })
                 .unwrap();
-            let (handle, worker) = builder.build_worker::<NativeCapabilities>(None);
+            let (handle, worker) = builder.build_worker::<NativeCapabilities>();
             let _worker = runtime.spawn_worker(worker, true).unwrap();
             handle.send_start().unwrap();
 
@@ -2539,7 +2569,7 @@ mod tests {
     #[test]
     fn test_channel_close_flushes_and_parks_via_shared_runtime() {
         use httpmock::prelude::*;
-        use libdd_shared_runtime::{BlockingRuntime, ForkSafeRuntime, SharedRuntime};
+        use libdd_shared_runtime::{ForkSafeRuntime, SharedRuntime};
         use std::time::Duration;
 
         const TELEMETRY_PATH: &str = "/telemetry/proxy/api/v2/apmtelemetry";
@@ -2567,11 +2597,7 @@ mod tests {
         builder.runtime_id = Some("rid".into());
 
         let shared_runtime = ForkSafeRuntime::new().expect("ForkSafeRuntime::new");
-        let runtime_handle = shared_runtime
-            .block_on(async { tokio::runtime::Handle::current() })
-            .expect("runtime handle");
-        let (telemetry_handle, worker) =
-            builder.build_worker::<NativeCapabilities>(Some(runtime_handle));
+        let (telemetry_handle, worker) = builder.build_worker::<NativeCapabilities>();
 
         let _worker_handle = shared_runtime
             .spawn_worker(worker, false)
@@ -2661,8 +2687,7 @@ mod tests {
             })
             .unwrap();
         builder.runtime_id = Some("rid".into());
-        let (handle, mut worker) =
-            builder.build_worker::<NativeCapabilities>(Some(tokio::runtime::Handle::current()));
+        let (handle, mut worker) = builder.build_worker::<NativeCapabilities>();
 
         let context = handle.register_metric_context(
             METRIC_NAME.into(),
@@ -2761,7 +2786,7 @@ mod tests {
                         ..Default::default()
                     })
                     .unwrap();
-                let (handle, worker) = builder.build_worker::<NativeCapabilities>(None);
+                let (handle, worker) = builder.build_worker::<NativeCapabilities>();
                 let _worker = runtime.spawn_worker(worker, true).unwrap();
                 Fixture {
                     server,
@@ -2940,7 +2965,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap();
-        let (handle, mut worker) = builder.build_worker::<NativeCapabilities>(None);
+        let (handle, mut worker) = builder.build_worker::<NativeCapabilities>();
         let context = handle.register_metric_context(
             "regression.full_metric_buffer".into(),
             Vec::new(),

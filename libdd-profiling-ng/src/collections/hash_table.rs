@@ -5,8 +5,8 @@
 //! bytes.
 //!
 //! The table never allocates, never resizes, and never deletes. It only
-//! indexes: it stores small plain-data buckets (typically IDs, or an arena
-//! offset plus an ID), and the caller supplies the hash and the equality test,
+//! indexes: it stores small plain-data buckets (typically indices, or an arena
+//! offset plus an index), and the caller supplies the hash and the equality test,
 //! like `hashbrown::HashTable`. Growth is the caller's job: when a table is
 //! full, the caller moves on to a new table in other bytes.
 //!

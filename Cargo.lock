@@ -2986,6 +2986,7 @@ dependencies = [
  "libdd-regex",
  "libdd-tinybytes",
  "libdd-trace-obfuscation",
+ "libdd-trace-semantics",
  "libdd-trace-stats",
  "libdd-trace-utils",
  "libdd-types",
@@ -3491,6 +3492,7 @@ dependencies = [
  "criterion",
  "libc",
  "libdd-profiling-heap-sampler",
+ "tools",
 ]
 
 [[package]]
@@ -3529,6 +3531,10 @@ dependencies = [
 [[package]]
 name = "libdd-profiling-ng"
 version = "1.0.0"
+dependencies = [
+ "equivalent",
+ "foldhash 0.2.0",
+]
 
 [[package]]
 name = "libdd-profiling-protobuf"
@@ -3649,7 +3655,6 @@ dependencies = [
  "libdd-capabilities",
  "libdd-capabilities-impl",
  "libdd-ddsketch",
- "libdd-env",
  "libdd-host-identity",
  "libdd-networking",
  "libdd-shared-runtime",
@@ -3664,7 +3669,6 @@ dependencies = [
  "thiserror 2.0.17",
  "tokio",
  "tokio-util",
- "tools",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -3680,6 +3684,8 @@ dependencies = [
  "function_name",
  "libdd-capabilities-impl",
  "libdd-regex",
+ "libdd-shared-runtime",
+ "libdd-shared-runtime-ffi",
  "libdd-telemetry",
  "libdd-types",
  "libdd-types-ffi",

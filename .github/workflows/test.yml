@@ -110,7 +110,7 @@ jobs:
         # On Windows run happens in a PowerShell, so start bash explicitly.
         run: bash -c 'echo "version=$(rustc --version | cut -d" " -f2)" >> $GITHUB_OUTPUT'
       - name: Install cargo nextest
-        uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # 2.90.17
         with:
           tool: nextest@0.9.96
       - name: Install Go (macOS and Linux)
@@ -553,7 +553,7 @@ jobs:
       - name: Install wasm-bindgen test runner
         # Prebuilt binary: `cargo install` recompiles ~100 crates every run,
         # and the final link is never sccache-cacheable.
-        uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # 2.90.17
         with:
           tool: wasm-bindgen-cli@0.2.100
       - name: "cargo check -p libdd-data-pipeline --target wasm32-unknown-unknown --no-default-features"

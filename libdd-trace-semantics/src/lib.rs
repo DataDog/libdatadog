@@ -118,6 +118,16 @@ pub const fn concepts() -> &'static [Concept] {
     &CONCEPTS
 }
 
+/// The default peer tag keys: every attribute name of `_dd.base_service` and of each `peer.*`
+/// concept, sorted and deduplicated, like the Agent's defaults.
+///
+/// Because this list is derived from the `peer.*` prefix, a new `peer.*` concept appears here
+/// before the Agent's hard-coded list is updated.
+#[must_use]
+pub const fn default_peer_tag_keys() -> &'static [&'static str] {
+    &DEFAULT_PEER_TAG_KEYS
+}
+
 /// The registry version, as published by Semantic Core.
 #[must_use]
 pub const fn version() -> &'static str {

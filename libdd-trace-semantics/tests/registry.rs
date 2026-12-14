@@ -5,7 +5,8 @@
 
 use libdd_trace_model::{PROMOTED_CHUNK_TAGS, PROMOTED_SPAN_TAGS};
 use libdd_trace_semantics::{
-    Concept, Predicate, Provider, ValueType, concept, concepts, content_hash, version,
+    Concept, Predicate, Provider, ValueType, concept, concepts, content_hash,
+    default_peer_tag_keys, version,
 };
 use serde_json::Value;
 
@@ -150,4 +151,22 @@ fn promoted_tags_have_no_other_names() {
             }
         }
     }
+}
+
+#[test]
+fn default_peer_tag_keys_are_the_peer_concept_entries() {
+    let keys = default_peer_tag_keys();
+    assert!(
+        keys.windows(2).all(|w| w[0] < w[1]),
+        "default_peer_tag_keys() must be strictly sorted and deduplicated"
+    );
+
+    let mut expected: Vec<&str> = concepts()
+        .iter()
+        .filter(|c| c.name() == "_dd.base_service" || c.name().starts_with("peer."))
+        .flat_map(|c| c.entries().iter().map(|e| e.name))
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(keys, expected.as_slice());
 }
