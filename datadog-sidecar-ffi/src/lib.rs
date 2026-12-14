@@ -394,6 +394,20 @@ pub extern "C" fn ddog_sidecar_is_master_listener_active() -> bool {
     MasterListener::is_active()
 }
 
+/// Call in the parent right before `fork()`. The parent-side counterpart of
+/// `ddog_sidecar_clear_inherited_listener`.
+///
+/// If this process runs the master listener, initializes now the process-wide state its thread
+/// otherwise builds lazily while serving a request (such as the HTTP connector and its root
+/// certificates), waiting for any initialization that thread already started. Otherwise a fork
+/// landing mid-initialization leaves the child blocked forever the first time it needs that
+/// state, e.g. once it promotes itself to master. The first call may take a few milliseconds;
+/// later ones return almost immediately. A no-op when this process runs no master listener.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddog_sidecar_before_fork() {
+    MasterListener::before_fork();
+}
+
 /// # Safety
 /// On Unix, call in the child after fork, before starting threads. Inherited sidecar
 /// tasks and references to their state must not be used afterward.

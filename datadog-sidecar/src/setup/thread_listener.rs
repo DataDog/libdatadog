@@ -288,6 +288,24 @@ impl MasterListener {
         }
     }
 
+    /// Prepare this process for `fork()`; the parent-side counterpart of
+    /// [`Self::clear_inherited_state`].
+    ///
+    /// The listener thread builds some process-wide state lazily, the first time a request needs
+    /// it, e.g. the HTTP connector, which loads the root certificates. A fork that lands while
+    /// such an initializer runs leaves the child holding its `Once` in a running state, with no
+    /// thread to finish it, so a child that later promotes itself to master blocks on it forever.
+    /// This forces that state now, waiting for any initialization the listener thread already
+    /// started, so the child inherits it complete.
+    ///
+    /// A no-op unless this process runs the master listener: without the listener thread, no
+    /// other thread is building this state.
+    pub fn before_fork() {
+        if Self::is_active() {
+            libdd_networking::prepare_for_fork();
+        }
+    }
+
     /// Clear inherited sidecar state after fork.
     ///
     /// # Safety

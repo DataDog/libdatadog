@@ -61,6 +61,25 @@ pub enum Connector {
 #[cfg(feature = "http-client")]
 static DEFAULT_CONNECTOR: LazyLock<Connector> = LazyLock::new(Connector::new);
 
+/// Forces every lazily initialized, process-wide static of this module. See
+/// [`crate::prepare_for_fork`].
+pub(crate) fn force_lazy_statics() {
+    // Also covers the one-time crypto provider installation: building the connector builds the
+    // TLS configuration.
+    #[cfg(feature = "http-client")]
+    LazyLock::force(&DEFAULT_CONNECTOR);
+
+    // Building the connector already forces the proxy matcher, but don't depend on that.
+    #[cfg(feature = "hyper-proxy")]
+    proxy::force_lazy_statics();
+    // Otherwise only forced by the first certificate verification, i.e. mid-request.
+    #[cfg(any(
+        all(feature = "tls-core", not(feature = "use_webpki_roots")),
+        feature = "tls-distrust"
+    ))]
+    certificate_distrust::force_lazy_statics();
+}
+
 #[cfg(feature = "http-client")]
 impl Default for Connector {
     fn default() -> Self {

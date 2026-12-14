@@ -17,6 +17,11 @@ use super::https;
 // Read getenv only once at init to avoid concurrency issues with the environment.
 static PROXY_MATCHER: LazyLock<Matcher> = LazyLock::new(Matcher::from_env);
 
+/// Forces [`PROXY_MATCHER`]. See [`crate::prepare_for_fork`].
+pub(super) fn force_lazy_statics() {
+    LazyLock::force(&PROXY_MATCHER);
+}
+
 /// Wraps a direct `Connector` to additionally honor the `HTTP(S)_PROXY`/`http(s)_proxy`
 /// and `NO_PROXY`/`no_proxy` environment variables.
 #[derive(Clone)]

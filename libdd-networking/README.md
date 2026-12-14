@@ -23,6 +23,13 @@ depend on this crate.
 - `http_common`: Hyper version migration helpers
 - `dump_server`: Local server that dumps received requests (requires `reqwest`)
 
+## Fork safety
+
+Some process-wide values (the default connector and its root certificates, the proxy configuration,
+the distrusted certificate keys) are built lazily on first use. A process that forks while other
+threads may be using this crate should call `prepare_for_fork()` right before `fork()`, so the child
+never inherits one of them half-initialized.
+
 ## Feature Flags
 
 - `https` (default): Enable HTTPS support with rustls and ring as the crypto provider; implies `http-client`
