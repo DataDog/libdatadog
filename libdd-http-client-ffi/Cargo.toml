@@ -14,7 +14,7 @@ crate-type = ["lib", "staticlib", "cdylib"]
 bench = false
 
 [features]
-default = ["cbindgen", "catch_panic", "hyper-backend", "https"]
+default = ["cbindgen", "catch_panic", "hyper-backend", "hyper-proxy", "https"]
 # Must also be listed in the `catch_panic` feature of `libdd-profiling-ffi`.
 catch_panic = []
 cbindgen = ["build_common/cbindgen", "libdd-types-ffi/cbindgen"]
@@ -22,6 +22,8 @@ regex-lite = ["libdd-types-ffi/regex-lite", "libdd-shared-runtime/regex-lite"]
 # Cargo does not enforce a single backend: build and test each with `--no-default-features`.
 https = ["libdd-http-client/https"]
 hyper-backend = ["libdd-http-client/hyper-backend"]
+# Allows `proxy_url`; without it the hyper backend rejects a proxied client at build time.
+hyper-proxy = ["libdd-http-client/hyper-proxy"]
 reqwest-backend = ["libdd-http-client/reqwest-backend"]
 
 [build-dependencies]
