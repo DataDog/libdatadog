@@ -3600,6 +3600,7 @@ name = "libdd-sampling"
 version = "10.0.0"
 dependencies = [
  "criterion",
+ "libdd-trace-model",
  "libdd-trace-utils",
  "libdd-types",
  "lru",
