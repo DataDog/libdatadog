@@ -3455,9 +3455,6 @@ mod tests {
             )
             .await;
 
-        // send_trace_v1_bytes spawns the actual send, so give it a chance to enqueue before
-        // forcing the flusher to flush and join.
-        sleep(TokioDuration::from_millis(50)).await;
         handler.server.trace_flusher.join().await.unwrap();
 
         v1_mock.assert_async().await;
