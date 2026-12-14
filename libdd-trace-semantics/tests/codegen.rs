@@ -23,12 +23,14 @@ fn rejected(json: &str) -> String {
     }
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn accepts_the_embedded_file() {
     let registry = parse(include_str!("../mappings.json")).expect("valid");
     assert!(!registry.concepts.is_empty());
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn accepts_a_minimal_registry() {
     let registry = parse(&registry(HTTP_METHOD)).expect("valid");
@@ -37,6 +39,7 @@ fn accepts_a_minimal_registry() {
     assert_eq!(registry.concepts[0].variant, "HttpMethod");
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn missing_type_is_a_string() {
     let json = registry(r#""a":{"canonical":"a","fallbacks":[{"name":"a","provider":"datadog"}]}"#);
@@ -47,6 +50,7 @@ fn missing_type_is_a_string() {
     );
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn conditions_become_predicates() {
     let json = registry(
@@ -75,6 +79,7 @@ fn conditions_become_predicates() {
     );
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn unknown_top_level_and_metadata_fields_are_allowed() {
     let json = format!(
@@ -83,6 +88,7 @@ fn unknown_top_level_and_metadata_fields_are_allowed() {
     parse(&json).expect("valid");
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn rejects_invalid_registries() {
     let cases = [
@@ -174,6 +180,7 @@ fn rejects_invalid_registries() {
     }
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn variant_names() {
     for (concept, want) in [
@@ -189,4 +196,51 @@ fn variant_names() {
     for concept in ["", "1a", "_.", "a b", "a/b", "é", "self", "_self"] {
         assert!(variant_name(concept).is_err(), "{concept}");
     }
+}
+
+#[test]
+fn generates_default_peer_tag_keys() {
+    let json = registry(
+        r#"
+        "http.method":{"canonical":"http.method","fallbacks":[{"name":"http.method","provider":"otel"}]},
+        "peer.b":{"canonical":"peer.b","fallbacks":[
+            {"name":"z.tag","provider":"otel","when":[{"attribute":"cond","eq":"v"}]},
+            {"name":"shared.tag","provider":"datadog"}
+        ]},
+        "peer.a":{"canonical":"peer.a","fallbacks":[
+            {"name":"shared.tag","provider":"otel"},
+            {"name":"a.tag","provider":"datadog"}
+        ]},
+        "_dd.base_service":{"canonical":"_dd.base_service","fallbacks":[
+            {"name":"_dd.base_service","provider":"datadog"}
+        ]}
+    "#,
+    );
+    let generated = parse(&json).expect("valid").generate();
+    assert!(
+        generated.contains(
+            r#"static DEFAULT_PEER_TAG_KEYS : [& str ; 4] = ["_dd.base_service" , "a.tag" , "shared.tag" , "z.tag"] ;"#
+        ),
+        "unexpected generated code:\n{generated}"
+    );
+}
+
+#[test]
+fn generates_empty_default_peer_tag_keys() {
+    let generated = parse(&registry(HTTP_METHOD)).expect("valid").generate();
+    assert!(
+        generated.contains("static DEFAULT_PEER_TAG_KEYS : [& str ; 0] = [] ;"),
+        "unexpected generated code:\n{generated}"
+    );
+
+    let empty = codegen::Registry {
+        version: "v1".to_owned(),
+        content_hash: "h".to_owned(),
+        concepts: Vec::new(),
+    };
+    let generated_empty = empty.generate();
+    assert!(
+        generated_empty.contains("static DEFAULT_PEER_TAG_KEYS : [& str ; 0] = [] ;"),
+        "unexpected generated code:\n{generated_empty}"
+    );
 }

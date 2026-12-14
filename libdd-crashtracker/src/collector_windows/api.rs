@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::mem::{MaybeUninit, size_of};
 use core::ptr::{addr_of, read_unaligned};
 use core::{fmt, slice, str};
-use libdd_common::Endpoint;
+use libdd_types::Endpoint;
 use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
@@ -292,8 +292,11 @@ pub fn exception_event_callback(
         .context("Failed to add metadata")?;
     let crash_info = builder.build().context("Failed to build crash info")?;
 
+    let endpoint = error_context
+        .endpoint
+        .unwrap_or_else(crate::crash_info::default_agent_endpoint);
     crash_info
-        .upload_to_endpoint(&error_context.endpoint)
+        .upload_to_endpoint(&endpoint)
         .context("Failed to upload crash info")?;
 
     Ok(true)

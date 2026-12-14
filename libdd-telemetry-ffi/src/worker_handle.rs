@@ -6,8 +6,6 @@ use ffi::MaybeError;
 use ffi::slice::AsBytes;
 use function_name::named;
 use libdd_capabilities_impl::NativeCapabilities;
-use libdd_common::tag::Tag;
-use libdd_common_ffi as ffi;
 use libdd_telemetry::{
     data::{
         Configuration, ConfigurationOrigin, Endpoint, Method,
@@ -16,6 +14,8 @@ use libdd_telemetry::{
     metrics::ContextKey,
     worker::{LifecycleAction, TelemetryActions},
 };
+use libdd_types::tag::Tag;
+use libdd_types_ffi as ffi;
 
 /// FFI-facing alias: the C ABI surface is native-only, so the worker handle is
 /// always pinned to [`NativeCapabilities`].
@@ -34,6 +34,27 @@ pub unsafe extern "C" fn ddog_telemetry_handle_add_dependency(
     MaybeError::None
 }
 
+/// Reports an integration to the telemetry worker. An integration is a component the tracer
+/// instruments, for example a library or framework.
+///
+/// * handle: telemetry worker that receives the integration
+/// * dependency_name: name of the integration
+/// * dependency_version: version of the integration. An empty slice means no version.
+/// * enabled: whether the integration is enabled
+/// * compatible: whether the integration is compatible with the runtime. `None` means the tracer
+///   does not know.
+/// * auto_enabled: whether the tracer enabled the integration automatically. `None` means the
+///   tracer does not know.
+/// * error_message: error message describing why the integration failed to load. An empty slice
+///   means no error message.
+///
+/// # Safety
+///
+/// * `handle` must be a valid, non-null pointer to a live `TelemetryWorkerHandle`, not dropped
+///   during the call.
+/// * Every `CharSlice` must point to `len` readable bytes (the pointer may be null only when `len`
+///   is 0) and must not be mutated during the call. Strings that are not valid UTF-8 return an
+///   error.
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ddog_telemetry_handle_add_integration(
@@ -43,16 +64,18 @@ pub unsafe extern "C" fn ddog_telemetry_handle_add_integration(
     enabled: bool,
     compatible: ffi::Option<bool>,
     auto_enabled: ffi::Option<bool>,
+    error_message: ffi::CharSlice,
 ) -> MaybeError {
     let name = crate::try_c!(dependency_name.try_to_string());
     let version = crate::try_c!(dependency_version.try_to_string_option());
+    let error = crate::try_c!(error_message.try_to_string_option());
     crate::try_c!(handle.add_integration(
         name,
         enabled,
         version,
         compatible.into(),
         auto_enabled.into(),
-        None,
+        error,
     ));
     MaybeError::None
 }
@@ -149,6 +172,7 @@ pub unsafe extern "C" fn ddog_telemetry_handle_add_product_change(
 
 /// * path: an empty slice means no path
 /// * request_body_type, response_body_type, response_code: an empty slice means not set
+/// * type: an empty slice means the endpoint has no type
 ///
 /// # Safety
 ///
@@ -160,6 +184,7 @@ pub unsafe extern "C" fn ddog_telemetry_handle_add_product_change(
 /// * `request_body_type`, `response_body_type` and `response_code` must each point to `len` valid,
 ///   initialized elements (null only when `len` is 0), and each `CharSlice` element follows the
 ///   rules above. None of them may be mutated during the call.
+/// * `type` must point to `len` readable bytes. An empty slice means the endpoint has no type.
 #[unsafe(no_mangle)]
 #[named]
 pub unsafe extern "C" fn ddog_telemetry_handle_add_endpoint(
@@ -171,6 +196,7 @@ pub unsafe extern "C" fn ddog_telemetry_handle_add_endpoint(
     request_body_type: ffi::Slice<ffi::CharSlice>,
     response_body_type: ffi::Slice<ffi::CharSlice>,
     response_code: ffi::Slice<u32>,
+    r#type: ffi::CharSlice,
 ) -> MaybeError {
     catch_panic!({
         fn strings(s: ffi::Slice<ffi::CharSlice>) -> Result<Option<Vec<String>>, String> {
@@ -192,6 +218,7 @@ pub unsafe extern "C" fn ddog_telemetry_handle_add_endpoint(
             request_body_type: crate::try_c!(strings(request_body_type)),
             response_body_type: crate::try_c!(strings(response_body_type)),
             response_code: (!codes.is_empty()).then(|| codes.to_vec()),
+            r#type: crate::try_c!(r#type.try_to_string_option()),
         };
         crate::try_c!(handle.try_send_msg(TelemetryActions::AddEndpoint(endpoint)));
         MaybeError::None
@@ -320,13 +347,21 @@ pub unsafe extern "C" fn ddog_telemetry_handle_add_point_with_tags(
 }
 
 #[unsafe(no_mangle)]
-/// This function takes ownership of the handle. It should not be used after calling it
+/// This function takes ownership of the handle. It should not be used after calling it.
+///
+/// Logs an error and returns without blocking if the worker was built with
+/// `ddog_telemetry_builder_build_worker`: stop it with `ddog_shared_runtime_worker_stop`
+/// instead.
 pub extern "C" fn ddog_telemetry_handle_wait_for_shutdown(handle: Box<TelemetryWorkerHandle>) {
     handle.wait_for_shutdown()
 }
 
 #[unsafe(no_mangle)]
-/// This function takes ownership of the handle. It should not be used after calling it
+/// This function takes ownership of the handle. It should not be used after calling it.
+///
+/// Logs an error and returns without blocking if the worker was built with
+/// `ddog_telemetry_builder_build_worker`: stop it with `ddog_shared_runtime_worker_stop`
+/// instead.
 pub extern "C" fn ddog_telemetry_handle_wait_for_shutdown_ms(
     handle: Box<TelemetryWorkerHandle>,
     wait_for_ms: u64,
@@ -453,6 +488,7 @@ mod tests {
                 ffi::Slice::from(&req[..]),
                 ffi::Slice::empty(),
                 ffi::Slice::from(&codes[..]),
+                ffi::CharSlice::from("REST"),
             )
             .unwrap_none();
             ddog_telemetry_handle_add_config(
@@ -635,6 +671,7 @@ mod tests {
                 true,
                 ffi::Option::<bool>::None,
                 ffi::Option::<bool>::None,
+                ffi::CharSlice::from("incompatible with runtime"),
             )
             .unwrap_none();
 
@@ -645,6 +682,7 @@ mod tests {
                 true,
                 ffi::Option::<bool>::None,
                 ffi::Option::<bool>::None,
+                ffi::CharSlice::from(""),
             )
             .unwrap_none();
 
@@ -673,6 +711,11 @@ mod tests {
                 Some("2.0.0"),
                 "Non-empty version must be preserved through the FFI layer"
             );
+            assert_eq!(
+                versioned["error"].as_str(),
+                Some("incompatible with runtime"),
+                "Non-empty error message must be preserved through the FFI layer"
+            );
 
             let versionless = integrations
                 .iter()
@@ -682,6 +725,11 @@ mod tests {
                 versionless["version"].is_null(),
                 "Empty version string should map to null/None, got {:?}",
                 versionless["version"]
+            );
+            assert!(
+                versionless["error"].is_null(),
+                "Empty error message should map to null/None, got {:?}",
+                versionless["error"]
             );
         }
     }

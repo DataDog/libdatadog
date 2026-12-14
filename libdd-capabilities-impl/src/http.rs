@@ -24,12 +24,12 @@ mod native {
         StreamingBodySender,
     };
     use libdd_capabilities::maybe_send::MaybeSend;
-    use libdd_common::MutexExt;
     use libdd_networking::connector::Connector;
     use libdd_networking::http_common::{
         Body, GenericHttpClient, new_client_periodic, new_client_periodic_with, new_default_client,
         new_default_client_with,
     };
+    use libdd_types::MutexExt;
 
     use http_body_util::{BodyExt, Limited};
 
@@ -108,14 +108,15 @@ mod native {
         uri: &http::Uri,
         body: bytes::Bytes,
     ) -> Result<http::Response<bytes::Bytes>, HttpError> {
-        let path = libdd_common::decode_uri_path_in_authority(uri)
+        let path = libdd_types::decode_uri_path_in_authority(uri)
             .map_err(|e| HttpError::Other(anyhow::anyhow!("invalid file:// URI: {e}")))?;
 
         // Worker endpoints need constrained file opens. Directory mode also creates and renames
         // paths without validation, so disable it when restrictions are enabled.
-        #[cfg(unix)]
+        // Output restriction is not implemented on AIX (see libdd-process-utils).
+        #[cfg(all(unix, not(target_os = "aix")))]
         let restricted = libdd_process_utils::unix_utils::worker_file_outputs_restricted();
-        #[cfg(not(unix))]
+        #[cfg(not(all(unix, not(target_os = "aix"))))]
         let restricted = false;
 
         let is_dir = path.to_string_lossy().ends_with(std::path::MAIN_SEPARATOR) || path.is_dir();
@@ -148,7 +149,7 @@ mod native {
             static WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
             let _guard = WRITE_LOCK.lock_or_panic();
 
-            #[cfg(unix)]
+            #[cfg(all(unix, not(target_os = "aix")))]
             let mut file = if restricted {
                 libdd_process_utils::unix_utils::open_regular_for_append(&path)
                     .map_err(|e| HttpError::Other(anyhow::anyhow!("opening {path:?}: {e}")))?
@@ -159,7 +160,7 @@ mod native {
                     .open(&path)
                     .map_err(|e| HttpError::Other(anyhow::anyhow!("opening {path:?}: {e}")))?
             };
-            #[cfg(not(unix))]
+            #[cfg(not(all(unix, not(target_os = "aix"))))]
             let mut file = OpenOptions::new()
                 .create(true)
                 .append(true)

@@ -63,7 +63,7 @@ case "${CI_COMMIT_BRANCH:-}" in
     if [ "${IMPACTED_STATUS:-}" != "success" ] || [ -z "${AFFECTED_CRATES:-}" ] || [ -z "$all_bench" ]; then
       log "Impacted crates undetermined -> full benchmark suite."
       packages="$all_bench"
-    elif grep -qE '^(benchmark/|\.gitlab/benchmarks\.yml|\.gitlab/impacted-crates\.yml)' changed_files.txt 2>/dev/null; then
+    elif grep -qE '^(benchmark/|\.gitlab/benchmarks\.yml|\.gitlab/benchmarks/|\.gitlab/impacted-crates\.yml)' changed_files.txt 2>/dev/null; then
       log "Benchmark infrastructure changed -> full benchmark suite."
       packages="$all_bench"
     elif grep -qE '^(Cargo\.lock|Cargo\.toml|rust-toolchain\.toml|ci-toolchain\.toml)$' changed_files.txt 2>/dev/null; then

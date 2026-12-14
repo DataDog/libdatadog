@@ -220,6 +220,10 @@ pub enum Method {
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default)]
 pub struct Endpoint {
+    /// Type of the endpoint, such as `"REST"`. Null when unset. The field is always serialized:
+    /// the sidecar IPC encodes this type with bincode, which is positional and cannot skip it.
+    #[serde(default)]
+    pub r#type: Option<String>,
     #[serde(default)]
     pub method: Option<Method>,
     #[serde(default)]

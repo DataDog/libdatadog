@@ -16,12 +16,12 @@
 use crate::service::evp_transport::EvpTransport;
 use crate::service::{FfeFlagEvaluationBatch, FfeTelemetryContext};
 use libdd_capabilities_impl::NativeCapabilities;
-use libdd_common::Endpoint;
 use libdd_ffe::telemetry::flagevaluation::{
     EVP_PAYLOAD_SIZE_LIMIT, FlagEvaluationEvpCoalescer as CommonFlagEvaluationEvpCoalescer,
     FlagEvaluationEvpSendConfig, FlagEvaluationEvpWriterStats, encode_flag_evaluation_payloads,
     flagevaluation_agent_proxy_endpoint, send_flag_evaluation_batch,
 };
+use libdd_types::Endpoint;
 use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Duration;
@@ -231,10 +231,10 @@ mod tests {
     use httpmock::MockServer;
     use libdd_capabilities::HttpClientCapability;
     use libdd_capabilities_impl::NativeCapabilities;
-    use libdd_common::Endpoint;
     use libdd_ffe::telemetry::flagevaluation::{
         EVP_FLAGEVALUATION_PATH, FfeFlagEvaluationEvent, FlagEvalEventContext, FlagKey,
     };
+    use libdd_types::Endpoint;
     use std::collections::BTreeMap;
 
     struct BorrowOnly(&'static str);
@@ -246,10 +246,7 @@ mod tests {
     }
 
     fn endpoint_for(server: &MockServer) -> Endpoint {
-        Endpoint {
-            url: server.url("/").parse().unwrap(),
-            ..Endpoint::default()
-        }
+        Endpoint::from_url(server.url("/").parse().unwrap())
     }
 
     fn context() -> FfeTelemetryContext {
@@ -302,6 +299,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure coalescer and origin derivation; no unsafe in path"
+    )]
     #[test]
     fn enqueue_accepts_borrowed_producer_identity() {
         let coalescer = FlagEvaluationCoalescer::default();
@@ -320,6 +321,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure coalescer and origin derivation; no unsafe in path"
+    )]
     #[test]
     fn self_telemetry_metric_names_describe_evaluation_count_units() {
         assert_eq!(
@@ -336,6 +341,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure coalescer and origin derivation; no unsafe in path"
+    )]
     #[test]
     fn derives_canonical_evp_origin_from_language() {
         for (language, expected) in [

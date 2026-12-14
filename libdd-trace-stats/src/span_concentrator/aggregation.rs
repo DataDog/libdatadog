@@ -10,7 +10,7 @@ use libdd_trace_obfuscation::ip_address::quantize_peer_ip_addresses;
 use libdd_trace_protobuf::pb;
 use std::{
     borrow::{Borrow, Cow},
-    hash::{DefaultHasher, Hash, Hasher as _},
+    hash::{BuildHasher as _, Hash},
     ops::Range,
 };
 use tracing::warn;
@@ -95,7 +95,18 @@ pub(super) struct BorrowedAggregationKey<'a> {
 impl hashbrown::Equivalent<OwnedAggregationKey> for BorrowedAggregationKey<'_> {
     #[inline]
     fn equivalent(&self, other: &OwnedAggregationKey) -> bool {
-        self.fixed.convert::<&str, str, _>(|s| s) == other.fixed.convert(|s| s)
+        self.fixed.http_status_code == other.fixed.http_status_code
+            && self.fixed.is_trace_root == other.fixed.is_trace_root
+            && self.fixed.is_synthetics_request == other.fixed.is_synthetics_request
+            && self.fixed.grpc_status_code == other.fixed.grpc_status_code
+            && self.fixed.resource_name == other.fixed.resource_name
+            && self.fixed.service_name == other.fixed.service_name
+            && self.fixed.operation_name == other.fixed.operation_name
+            && self.fixed.span_type == other.fixed.span_type
+            && self.fixed.span_kind == other.fixed.span_kind
+            && self.fixed.http_method == other.fixed.http_method
+            && self.fixed.http_endpoint == other.fixed.http_endpoint
+            && self.fixed.service_source == other.fixed.service_source
             && self.peer_tags.len() == other.peer_tags.len()
             && self
                 .peer_tags
@@ -452,11 +463,11 @@ impl From<pb::ClientGroupedStats> for OwnedAggregationKey {
 }
 
 /// Return true if we care about peer tags on the span
+#[inline]
 fn should_track_peer_tags(span_kind: &str) -> bool {
-    matches!(
-        span_kind.to_lowercase().as_str(),
-        "client" | "producer" | "consumer"
-    )
+    span_kind.eq_ignore_ascii_case("client")
+        || span_kind.eq_ignore_ascii_case("producer")
+        || span_kind.eq_ignore_ascii_case("consumer")
 }
 
 /// The stats computed from a group of span with the same AggregationKey
@@ -554,6 +565,11 @@ pub(super) struct StatsBucket {
     /// Number of spans collapsed into the overflow bucket due to whole-key cardinality limiting.
     collapsed_count: u64,
     collapsed_fields_metrics: CollapsedFieldsMetrics,
+    /// Tracks whether any per-field cardinality limit has caused a collapse in this bucket.
+    /// While `false`, any key already present in `self.data` is guaranteed to have all four of its
+    /// cardinality-tracked fields already admitted in `distinct_*`, so cache hits can bypass
+    /// per-field hashing and set lookups completely.
+    any_field_collapsed: bool,
     /// Indicates if stats obfuscated in this bucket. This is set once at creation and stays
     /// constant per bucket
     #[cfg(feature = "stats-obfuscation")]
@@ -574,6 +590,7 @@ impl StatsBucket {
             start: start_timestamp,
             cardinality_limits,
             collapsed_count: 0,
+            any_field_collapsed: false,
             #[cfg(feature = "stats-obfuscation")]
             obfuscated: obfuscation_enabled,
             distinct_resources: HashSet::new(),
@@ -606,6 +623,18 @@ impl StatsBucket {
         is_error: bool,
         is_top_level: bool,
     ) {
+        // Fast path: while no field has been collapsed in this bucket, every key already in
+        // `self.data` had all four of its tracked fields admitted when first inserted. A hit here
+        // therefore needs neither per-field hashing nor `distinct_*` lookups.
+        if !self.any_field_collapsed
+            && let Some(group) = self.data.get_mut(&key)
+        {
+            self.collapsed_fields_metrics
+                .increment(CollapsedFieldSet::empty());
+            group.insert(duration, is_error, is_top_level);
+            return;
+        }
+
         // Per field cardinality limiting
         self.collapse_key_fields_cardinality(&mut key);
 
@@ -639,53 +668,52 @@ impl StatsBucket {
     /// Collapse an aggregation key fields following the bucket's `CardinalityLimitConfig`
     fn collapse_key_fields_cardinality(&mut self, key: &mut BorrowedAggregationKey<'_>) {
         use hashbrown::hash_set::Entry;
-        fn hash(input: &impl Hash) -> u64 {
-            let mut hasher = DefaultHasher::new();
-            input.hash(&mut hasher);
-            hasher.finish()
-        }
-
+        let hasher = self.data.hasher();
         let mut collapsed_fields = CollapsedFieldSet::empty();
 
-        let resource_hash = hash(&key.fixed.resource_name);
+        let resource_hash = hasher.hash_one(&key.fixed.resource_name);
         let resources_count = self.distinct_resources.len();
         if let Entry::Vacant(slot) = self.distinct_resources.entry(resource_hash) {
             if resources_count >= self.cardinality_limits.resource_limit {
                 key.fixed.resource_name = Cow::Borrowed(TRACER_BLOCKED_VALUE);
                 collapsed_fields.add(CollapsedFieldSet::RESOURCE_NAME);
+                self.any_field_collapsed = true;
             } else {
                 slot.insert();
             }
         }
 
-        let http_endpoint_hash = hash(&key.fixed.http_endpoint);
+        let http_endpoint_hash = hasher.hash_one(&key.fixed.http_endpoint);
         let http_endpoints_count = self.distinct_http_endpoints.len();
         if let Entry::Vacant(slot) = self.distinct_http_endpoints.entry(http_endpoint_hash) {
             if http_endpoints_count >= self.cardinality_limits.http_endpoint_limit {
                 key.fixed.http_endpoint = Cow::Borrowed(TRACER_BLOCKED_VALUE);
                 collapsed_fields.add(CollapsedFieldSet::HTTP_ENDPOINT);
+                self.any_field_collapsed = true;
             } else {
                 slot.insert();
             }
         }
 
-        let peer_tags_hash = hash(&key.peer_tags);
+        let peer_tags_hash = hasher.hash_one(&key.peer_tags);
         let peer_tags_count = self.distinct_peer_tags.len();
         if let Entry::Vacant(slot) = self.distinct_peer_tags.entry(peer_tags_hash) {
             if peer_tags_count >= self.cardinality_limits.peer_tags_limit {
                 key.peer_tags = vec![(TRACER_BLOCKED_VALUE, Cow::Borrowed(""))];
                 collapsed_fields.add(CollapsedFieldSet::PEER_TAGS);
+                self.any_field_collapsed = true;
             } else {
                 slot.insert();
             }
         }
 
-        let additional_tags_hash = hash(&key.additional_metric_tags);
+        let additional_tags_hash = hasher.hash_one(&key.additional_metric_tags);
         let additional_tags_count = self.distinct_additional_tags.len();
         if let Entry::Vacant(slot) = self.distinct_additional_tags.entry(additional_tags_hash) {
             if additional_tags_count >= self.cardinality_limits.additional_tags_limit {
                 key.additional_metric_tags = vec![(TRACER_BLOCKED_VALUE, "")];
                 collapsed_fields.add(CollapsedFieldSet::ADDITIONAL_TAGS);
+                self.any_field_collapsed = true;
             } else {
                 slot.insert();
             }
@@ -857,6 +885,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_aggregation_key_from_span() {
         let test_cases: Vec<(SpanBytes, OwnedAggregationKey)> = vec![
@@ -1736,6 +1765,7 @@ mod tests {
     /// - spans with an absent, empty, or internal kind and a non-empty _dd.base_service use only
     ///   _dd.base_service;
     /// - server and unknown kinds get no peer tags, even when _dd.base_service is configured.
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_base_service_peer_tag_selection_in_aggregation_key() {
         // (span.kind (None = absent), _dd.base_service (None = absent), configured
@@ -1932,6 +1962,7 @@ mod tests {
     /// V1 counterpart of `test_base_service_peer_tag_selection_in_aggregation_key`, covering what
     /// differs from v0.4: the kind is the dedicated `span_kind` field (`Internal` reads as unset),
     /// and both the kind and `_dd.base_service` fall back to the chunk's attributes.
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_base_service_peer_tag_selection_v1() {
         use libdd_trace_utils::span::v1::{
@@ -2027,6 +2058,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_peer_tag_ip_quantization_in_aggregation_key() {
         let peer_tag_keys = vec!["peer.hostname".to_string(), "db.instance".to_string()];
@@ -2104,6 +2136,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_grpc_status_str_to_int_value() {
         // Numeric strings parse directly
@@ -2185,6 +2218,7 @@ mod tests {
         key_of(&view, &[])
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_http_method_registry_precedence() {
         use libdd_trace_utils::span::v1::AttributeValue;
@@ -2234,6 +2268,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_http_endpoint_precedence() {
         use libdd_trace_utils::span::v1::AttributeValue;
@@ -2292,6 +2327,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_http_status_code_registry_behavior() {
         use libdd_trace_utils::span::v1::AttributeValue;
@@ -2486,6 +2522,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
     #[test]
     fn test_grpc_status_code_registry_behavior() {
         use libdd_trace_utils::span::v1::AttributeValue;

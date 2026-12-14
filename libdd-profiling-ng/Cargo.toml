@@ -1,0 +1,30 @@
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "libdd-profiling-ng"
+version = "1.0.0"
+description = "Continuous profiling library supporting pprof and OTLP formats"
+repository = "https://github.com/DataDog/libdatadog"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+# Not ready for release.
+publish = false
+
+[lib]
+bench = false
+
+[features]
+default = []
+# `collections::alloc::Global`, the allocator backed by the `alloc` crate. The
+# collections themselves take any allocator.
+alloc = []
+
+[dependencies]
+# HashMap's key-lookup trait, the same one hashbrown and indexmap use.
+equivalent = { workspace = true }
+foldhash = { workspace = true }
+
+[lints]
+workspace = true

@@ -74,12 +74,22 @@ add_executable(telemetry_metrics telemetry_metrics.c)
 target_link_libraries(telemetry_metrics PRIVATE Datadog::Profiling)
 set_vcruntime_link_type(telemetry_metrics ${VCRUNTIME_LINK_TYPE})
 
+add_executable(telemetry_shared_runtime telemetry_shared_runtime.c)
+target_link_libraries(telemetry_shared_runtime PRIVATE Datadog::Profiling)
+set_vcruntime_link_type(telemetry_shared_runtime ${VCRUNTIME_LINK_TYPE})
+
 if(NOT WIN32)
   add_executable(crashtracking crashtracking.c)
   target_link_libraries(crashtracking PRIVATE Datadog::Profiling)
 
   add_executable(crashtracking_unhandled_exception crashtracking_unhandled_exception.c)
   target_link_libraries(crashtracking_unhandled_exception PRIVATE Datadog::Profiling)
+
+  add_executable(crashtracking_signal_filter crashtracking_signal_filter.c)
+  target_link_libraries(crashtracking_signal_filter PRIVATE Datadog::Profiling)
+  # Check that the crashtracker header builds as strict C11 (no compiler extensions).
+  set_target_properties(crashtracking_signal_filter PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
 endif()
 
 add_executable(trace_exporter trace_exporter.c)
@@ -117,4 +127,10 @@ endif()
 
 add_executable(ffe_dependencies ffe_dependencies.c)
 target_link_libraries(ffe_dependencies PRIVATE Datadog::Profiling)
+
+# The OTel thread context FFI is Linux-only.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+  add_executable(otel_thread_ctx otel_thread_ctx.c)
+  target_link_libraries(otel_thread_ctx PRIVATE Datadog::Profiling)
+endif()
 set_vcruntime_link_type(ffe_dependencies ${VCRUNTIME_LINK_TYPE})

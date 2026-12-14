@@ -350,14 +350,14 @@ pub fn coalesce_send_data(mut data: Vec<SendData>) -> Vec<SendData> {
     let hashers = [RandomState::new(), RandomState::new()];
     data.sort_by_cached_key(|data| {
         (
-            data.get_target().url.to_string(),
-            data.get_target().test_token.clone(),
+            data.get_target().url().to_string(),
+            data.get_target().test_token().map(str::to_string),
             data.tracer_payloads.v1_group_key(&hashers),
         )
     });
     data.dedup_by(|a, b| {
-        if a.get_target().url == b.get_target().url
-            && a.get_target().test_token == b.get_target().test_token
+        if a.get_target().url() == b.get_target().url()
+            && a.get_target().test_token() == b.get_target().test_token()
         {
             // Size is only an approximation. In practice it won't vary much, but be safe here.
             // We also don't care about the exact maximum size, like two 25 MB or one 50 MB request
@@ -641,7 +641,7 @@ pub fn collect_pb_trace_chunks<T: tracer_payload::TraceChunkProcessor>(
             {
                 // Normalize env tag in case the span it was pulled from was skipped during
                 // normalization
-                libdd_trace_normalization::normalize_utils::normalize_tag(&mut v);
+                libdd_trace_normalization::normalize_utils::normalize_tag_value(&mut v);
                 if !v.is_empty() {
                     tracer_payload_tags.env = v;
                 }
@@ -693,9 +693,9 @@ mod tests {
         test_utils::{create_test_no_alloc_span, create_test_span},
     };
     use http::Request;
-    use libdd_common::Endpoint;
     use libdd_networking::http_common;
     use libdd_tinybytes::BytesString;
+    use libdd_types::Endpoint;
     use serde_json::json;
 
     fn find_index_in_dict(dict: &SharedDictBytes, value: &str) -> Option<u32> {
@@ -703,6 +703,10 @@ mod tests {
         idx.map(|idx| idx.try_into().unwrap())
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "coalesce size logic over prost payloads; no unsafe in path"
+    )]
     #[test]
     fn test_coalescing_does_not_exceed_max_size() {
         fn dummy() -> SendData {
@@ -1413,6 +1417,10 @@ mod tests {
         assert_eq!(res.unwrap().1, expected_output);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure root-span index logic on prost spans; no unsafe in path"
+    )]
     #[test]
     fn test_get_root_span_index_from_complete_trace() {
         let trace = vec![
@@ -1426,6 +1434,10 @@ mod tests {
         assert_eq!(root_span_index.unwrap(), 0);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure root-span index logic on prost spans; no unsafe in path"
+    )]
     #[test]
     fn test_get_root_span_index_from_partial_trace() {
         let trace = vec![
@@ -1440,6 +1452,10 @@ mod tests {
         assert_eq!(root_span_index.unwrap(), 1);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure string tag writes on prost spans; no unsafe in path"
+    )]
     #[test]
     fn test_set_serverless_root_span_tags_azure_function() {
         let mut span = create_test_span(1234, 12342, 12341, 1, false);
@@ -1464,6 +1480,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure string tag writes on prost spans; no unsafe in path"
+    )]
     #[test]
     fn test_set_serverless_root_span_tags_cloud_function() {
         let mut span = create_test_span(1234, 12342, 12341, 1, false);
@@ -1488,6 +1508,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure prost span flag logic; no unsafe in path")]
     #[test]
     fn test_has_top_level() {
         let top_level_span = create_test_span(123, 1234, 12, 1, true);
@@ -1496,6 +1517,7 @@ mod tests {
         assert!(!has_top_level(&not_top_level_span));
     }
 
+    #[cfg_attr(miri, ignore = "pure prost span flag logic; no unsafe in path")]
     #[test]
     fn test_is_measured() {
         let mut measured_span = create_test_span(123, 1234, 12, 1, true);
@@ -1505,6 +1527,7 @@ mod tests {
         assert!(!is_measured(&not_measured_span));
     }
 
+    #[cfg_attr(miri, ignore = "pure prost span flag logic; no unsafe in path")]
     #[test]
     fn test_compute_top_level() {
         let mut span_with_different_service = create_test_span(123, 5, 2, 1, false);
@@ -1612,6 +1635,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "rmp-serde decode into prost types; external crates only, no unsafe in path"
+    )]
     #[test]
     fn test_rmp_serde_deserialize_meta_with_null_values() {
         // Create a JSON representation with null value in meta
@@ -1663,6 +1690,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure string tag enrichment on prost spans; no unsafe in path"
+    )]
     #[test]
     fn test_enrich_span_with_azure_function_metadata_adds_tags_for_non_apim() {
         let mut span = create_test_span(1234, 12342, 12341, 1, false);
@@ -1689,6 +1720,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure string tag enrichment on prost spans; no unsafe in path"
+    )]
     #[test]
     fn test_enrich_span_with_azure_function_metadata_skips_azure_apim() {
         let mut span = create_test_span(1234, 12342, 12341, 1, false);
@@ -1930,6 +1965,7 @@ mod tests {
         assert_eq!(payloads[0].env, "prod");
     }
 
+    #[cfg_attr(miri, ignore = "pure prost span field search; no unsafe in path")]
     #[test]
     fn test_search_trace_for_field_skips_span_with_same_id_as_root() {
         // A span with the same span_id as root is treated as the root and skipped

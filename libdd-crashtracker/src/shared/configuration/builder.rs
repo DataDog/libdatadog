@@ -3,7 +3,7 @@
 use crate::{default_signals, shared::constants, signal_from_signum};
 use alloc::borrow::Cow;
 use core::time::Duration;
-use libdd_common::Endpoint;
+use libdd_types::Endpoint;
 
 use super::{CrashtrackerConfiguration, StacktraceCollection, default_max_threads};
 
@@ -146,21 +146,25 @@ impl CrashtrackerConfigurationBuilder {
                 || self.resolve_frames == StacktraceCollection::EnabledWithSymbolsInReceiver,
             "trim_signal_delivery_frames and name_unresolved_frames require EnabledWithSymbolsInReceiver"
         );
+        anyhow::ensure!(
+            !self.collect_otel_thread_contexts || self.collect_all_threads,
+            "collect_otel_thread_contexts requires collect_all_threads"
+        );
         let timeout = self
             .timeout
             .unwrap_or(constants::DD_CRASHTRACK_DEFAULT_TIMEOUT);
         let endpoint = self
             .endpoint_url
             .map(|url| {
-                Ok::<Endpoint, anyhow::Error>(Endpoint {
-                    url: libdd_common::parse_uri(&url)?,
-                    api_key: self.endpoint_api_key.map(Cow::Owned),
-                    timeout_ms: self
-                        .endpoint_timeout_ms
+                let mut endpoint = Endpoint::from_url(libdd_types::parse_uri(&url)?);
+                endpoint.set_api_key(self.endpoint_api_key.map(Cow::Owned));
+                endpoint.set_timeout_ms(
+                    self.endpoint_timeout_ms
                         .unwrap_or(Endpoint::DEFAULT_TIMEOUT),
-                    test_token: self.endpoint_test_token.map(Cow::Owned),
-                    use_system_resolver: self.endpoint_use_system_resolver,
-                })
+                );
+                endpoint.set_test_token(self.endpoint_test_token.map(Cow::Owned));
+                endpoint.set_use_system_resolver(self.endpoint_use_system_resolver);
+                Ok::<Endpoint, anyhow::Error>(endpoint)
             })
             .transpose()?;
 
@@ -213,6 +217,7 @@ mod tests {
     use crate::{default_signals, shared::constants};
     use core::time::Duration;
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_build_defaults() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder().build()?;
@@ -231,6 +236,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_opt_in_stack_options_are_off_unless_set() -> anyhow::Result<()> {
         // Defaults serialize exactly as before, so older configs and receivers
@@ -264,6 +270,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_create_alt_stack_without_use_fails() {
         let result = CrashtrackerConfiguration::builder()
@@ -273,6 +280,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn stack_post_processing_requires_receiver_symbolization() {
         for mode in [
@@ -305,6 +313,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_create_and_use_alt_stack_succeeds() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
@@ -316,6 +325,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config validation and url parsing; no unsafe")]
     #[test]
     fn test_endpoint_empty_url() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
@@ -325,39 +335,43 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config validation and url parsing; no unsafe")]
     #[test]
     fn test_endpoint_file_url() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
             .endpoint_url("file:///tmp/crashreport.json")
             .build()?;
         let endpoint = config.endpoint().as_ref().expect("endpoint should be set");
-        assert_eq!(endpoint.url.scheme_str(), Some("file"));
+        assert_eq!(endpoint.url().scheme_str(), Some("file"));
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config validation and url parsing; no unsafe")]
     #[test]
     fn test_endpoint_http_url() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
             .endpoint_url("http://localhost:8126/api/v2/profile")
             .build()?;
         let endpoint = config.endpoint().as_ref().expect("endpoint should be set");
-        assert_eq!(endpoint.url.scheme_str(), Some("http"));
-        assert_eq!(endpoint.url.port().unwrap().as_u16(), 8126);
-        assert_eq!(endpoint.url.host(), Some("localhost"));
+        assert_eq!(endpoint.url().scheme_str(), Some("http"));
+        assert_eq!(endpoint.url().port().unwrap().as_u16(), 8126);
+        assert_eq!(endpoint.url().host(), Some("localhost"));
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config validation and url parsing; no unsafe")]
     #[test]
     fn test_endpoint_default_timeout_ms() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
             .endpoint_url("http://localhost:8126")
             .build()?;
         let endpoint = config.endpoint().as_ref().expect("endpoint should be set");
-        assert_eq!(endpoint.url.port().unwrap().as_u16(), 8126);
-        assert_eq!(endpoint.timeout_ms, Endpoint::DEFAULT_TIMEOUT);
+        assert_eq!(endpoint.url().port().unwrap().as_u16(), 8126);
+        assert_eq!(endpoint.timeout_ms(), Endpoint::DEFAULT_TIMEOUT);
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config validation and url parsing; no unsafe")]
     #[test]
     fn test_endpoint_custom_timeout_ms() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
@@ -365,10 +379,11 @@ mod tests {
             .endpoint_timeout_ms(1234)
             .build()?;
         let endpoint = config.endpoint().as_ref().expect("endpoint should be set");
-        assert_eq!(endpoint.timeout_ms, 1234);
+        assert_eq!(endpoint.timeout_ms(), 1234);
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config validation and url parsing; no unsafe")]
     #[test]
     fn test_endpoint_with_api_key() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
@@ -376,10 +391,11 @@ mod tests {
             .endpoint_api_key("my-api-key")
             .build()?;
         let endpoint = config.endpoint().as_ref().expect("endpoint should be set");
-        assert_eq!(endpoint.api_key.as_deref(), Some("my-api-key"));
+        assert_eq!(endpoint.api_key(), Some("my-api-key"));
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config validation and url parsing; no unsafe")]
     #[test]
     fn test_endpoint_with_test_token() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
@@ -387,10 +403,11 @@ mod tests {
             .endpoint_test_token("test-token")
             .build()?;
         let endpoint = config.endpoint().as_ref().expect("endpoint should be set");
-        assert_eq!(endpoint.test_token.as_deref(), Some("test-token"));
+        assert_eq!(endpoint.test_token(), Some("test-token"));
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config validation and url parsing; no unsafe")]
     #[test]
     fn test_endpoint_with_system_resolver() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
@@ -398,10 +415,11 @@ mod tests {
             .endpoint_use_system_resolver(true)
             .build()?;
         let endpoint = config.endpoint().as_ref().expect("endpoint should be set");
-        assert!(endpoint.use_system_resolver);
+        assert!(endpoint.use_system_resolver());
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_signals_default() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder().build()?;
@@ -409,6 +427,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_signals_custom() -> anyhow::Result<()> {
         let signals = vec![libc::SIGSEGV, libc::SIGBUS];
@@ -421,6 +440,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_signals_duplicates_fail() {
         let result = CrashtrackerConfiguration::builder()
@@ -429,6 +449,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_signals_invalid_fail() {
         let result = CrashtrackerConfiguration::builder()
@@ -437,6 +458,7 @@ mod tests {
         assert!(result.is_err());
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_timeout_default() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder().build()?;
@@ -444,6 +466,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_timeout_custom() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
@@ -453,6 +476,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_additional_files() -> anyhow::Result<()> {
         let files = vec!["/tmp/file1.txt".to_string(), "/tmp/file2.txt".to_string()];
@@ -463,6 +487,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_demangle_names() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()
@@ -472,6 +497,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_resolve_frames() -> anyhow::Result<()> {
         for variant in [
@@ -488,6 +514,7 @@ mod tests {
         Ok(())
     }
 
+    #[cfg_attr(miri, ignore = "config struct validation; no unsafe in path")]
     #[test]
     fn test_unix_socket_path() -> anyhow::Result<()> {
         let config = CrashtrackerConfiguration::builder()

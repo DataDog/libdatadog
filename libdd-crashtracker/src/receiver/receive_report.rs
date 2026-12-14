@@ -1,7 +1,6 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(target_os = "linux")]
 use crate::StacktraceCollection;
 #[cfg(target_os = "linux")]
 use crate::ptrace_collector::{crash_site_registers, parse_hex_address};
@@ -110,6 +109,8 @@ pub(crate) enum StdinState {
     /// A single OTel thread context record. The tid comes from the begin
     /// marker; the hex-encoded 640-byte record is on the next line.
     OtelThreadCtx(i32),
+    /// OTel TLS resolution data (DTV walk parameters and/or TP-relative offset).
+    OtelTlsResolution,
 }
 
 /// A state machine that processes data from the crash-tracker collector line by
@@ -376,6 +377,23 @@ fn process_line(
         StdinState::Waiting if line.starts_with(DD_CRASHTRACK_BEGIN_WHOLE_STACKTRACE) => {
             StdinState::WholeStackTrace
         }
+        StdinState::OtelTlsResolution
+            if line.starts_with(DD_CRASHTRACK_END_OTEL_TLS_RESOLUTION) =>
+        {
+            StdinState::Waiting
+        }
+        StdinState::OtelTlsResolution => {
+            #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+            if let Ok(resolution) =
+                serde_json::from_str::<crate::otel_tls_reader::OtelTlsResolution>(line)
+            {
+                builder.otel_tls_resolution = Some(resolution);
+            }
+            StdinState::OtelTlsResolution
+        }
+        StdinState::Waiting if line.starts_with(DD_CRASHTRACK_BEGIN_OTEL_TLS_RESOLUTION) => {
+            StdinState::OtelTlsResolution
+        }
         StdinState::Waiting if line.starts_with(DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX) => {
             // "DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX <tid>"
             let tid = line
@@ -446,10 +464,7 @@ pub(crate) async fn receive_report_from_stream(
     let mut crash_ping_sent = false;
 
     let mut lines = stream.lines();
-    // Start the absolute deadline immediately so a collector that never writes
-    // cannot make the receiver wait forever
-    let absolute_deadline = Instant::now() + timeout;
-    let mut per_report_deadline: Option<Instant> = None;
+    let deadline = Instant::now() + timeout;
 
     //TODO: This assumes that the input is valid UTF-8.
     loop {
@@ -469,11 +484,13 @@ pub(crate) async fn receive_report_from_stream(
                 // Spawn crash ping sending in a separate task
                 let crash_ping = builder.build_crash_ping()?;
 
+                let endpoint = config_clone
+                    .endpoint()
+                    .clone()
+                    .unwrap_or_else(crate::crash_info::default_agent_endpoint);
+
                 tokio::task::spawn(async move {
-                    if let Err(e) = crash_ping
-                        .upload_to_endpoint_async(config_clone.endpoint())
-                        .await
-                    {
+                    if let Err(e) = crash_ping.upload_to_endpoint_async(&endpoint).await {
                         eprintln!("Failed to send crash ping: {e}");
                     }
                 });
@@ -481,16 +498,7 @@ pub(crate) async fn receive_report_from_stream(
                 eprintln!("No config found, skipping crash ping");
             }
         }
-        // Use the tighter of the two deadlines: the absolute deadline (from
-        // connection accept) prevents infinite waits when the collector never
-        // writes; the per-report deadline (from first data) bounds report
-        // processing time.
-        let effective_deadline = match per_report_deadline {
-            Some(d) => d.min(absolute_deadline),
-            None => absolute_deadline,
-        };
-        let remaining_timeout = effective_deadline.saturating_duration_since(Instant::now());
-        let next_line = tokio::time::timeout(remaining_timeout, lines.next_line()).await;
+        let next_line = tokio::time::timeout_at(deadline.into(), lines.next_line()).await;
         let Ok(next_line) = next_line else {
             builder.with_log_message(format!("Timeout: {next_line:?}"), true)?;
             debug_logger.emit(
@@ -544,17 +552,11 @@ pub(crate) async fn receive_report_from_stream(
                 break;
             }
         }
-
-        if per_report_deadline.is_none() {
-            // We've received the first message from the collector. Start the
-            // per-report clock so that slow report processing is also bounded.
-            per_report_deadline = Some(Instant::now() + timeout);
-        }
     }
 
     if !builder.has_data() {
         // Nothing arrived at all, so there is no crash report to build and no
-        // config to upload it with. The env-derived logger is all we have, and
+        // config to upload it with. The default-agent logger is all we have, and
         // this log is the only signal that the receiver ran and got nothing.
         // Waited on rather than spawned: we return right after, and the caller
         // drops the runtime, which would cancel a pending spawned task.
@@ -621,17 +623,18 @@ pub(crate) async fn receive_report_from_stream(
     {
         let parent_pid = proc_info.pid;
         let crashing_tid = proc_info.tid;
-        // If we never received a first line (per_report_deadline is None)
-        // use the absolute deadline; fall back to zero if that also passed.
-        let remaining_budget = per_report_deadline
-            .unwrap_or(absolute_deadline)
-            .saturating_duration_since(Instant::now());
+        // Give thread collection its own fresh deadline based on the
+        // crashtracker timeout rather than the remaining receiver I/O
+        // deadline. The receiver's overall deadline may already be partly
+        // consumed by stdin I/O and report parsing, leaving too little
+        // time for ptrace-based unwinding of many threads.
+        let threads_deadline = Instant::now() + config.timeout();
         if let Err(e) = collect_and_add_thread_contexts(
             &mut builder,
             &config,
             parent_pid,
             crashing_tid,
-            remaining_budget,
+            threads_deadline,
         ) {
             let _ =
                 builder.with_log_message(format!("Failed to collect thread contexts: {e}"), true);
@@ -700,13 +703,46 @@ fn attach_additional_files(
     Ok(())
 }
 
+/// Try to read a single thread's OTel context using the saved thread pointer and
+/// resolution data, via `/proc/<pid>/mem`. Returns `None` on any failure.
+#[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+/// Read an OTel TLS record while the thread is ptrace-stopped.
+/// Reads the thread pointer register directly (requires ptrace-stop).
+fn try_read_otel_context(
+    tid: libc::pid_t,
+    resolution: Option<&crate::otel_tls_reader::OtelTlsResolution>,
+    mem: &mut Option<crate::otel_tls_reader::ProcMemReader>,
+    pid: u32,
+    record_buf: &mut [u8; 640],
+) -> Option<crate::crash_info::OtelThreadContext> {
+    let tp = crate::ptrace_collector::read_thread_pointer(tid).ok()?;
+    let resolution = resolution?;
+    let mem = match mem.as_mut() {
+        Some(m) => m,
+        None => mem.insert(crate::otel_tls_reader::ProcMemReader::open(pid).ok()?),
+    };
+    let slot_addr = if let Some(ref dtv) = resolution.dtv {
+        mem.resolve_tls_addr(tp, dtv.dtv_offset, dtv.modid, dtv.offset)
+            .ok()?
+    } else {
+        let off = resolution.tp_offset?;
+        (tp as i64).wrapping_add(off) as u64
+    };
+    let record_ptr = mem.read_tls_slot(slot_addr).ok()?;
+    if record_ptr == 0 {
+        return None;
+    }
+    let len = mem.read_record(record_ptr, record_buf).ok()??;
+    crate::otel_tls_reader::decode_record(tid, &record_buf[..len])
+}
+
 #[cfg(target_os = "linux")]
 fn collect_and_add_thread_contexts(
     builder: &mut CrashInfoBuilder,
     config: &CrashtrackerConfiguration,
     parent_pid: u32,
     crashing_tid: Option<u32>,
-    budget: Duration,
+    deadline: Instant,
 ) -> anyhow::Result<()> {
     use crate::ptrace_collector::{stream_thread_contexts, thread_data_from_capture};
 
@@ -722,31 +758,106 @@ fn collect_and_add_thread_contexts(
     let mut crashing_stack = None;
     let collector_stack = builder.error.stack.as_ref();
 
-    let incomplete = stream_thread_contexts(
-        parent_pid,
-        crashing_tid,
-        config.max_threads(),
-        budget,
-        crashing_context.as_ref(),
-        |tid, captured| {
-            let used_saved_context = captured.as_ref().is_some_and(|ctx| ctx.used_saved_context);
-            let mut thread =
-                thread_data_from_capture(parent_pid, crashing_tid, crash_site, tid, captured);
-            if thread.crashed
-                && used_saved_context
-                && let Some(collector) = collector_stack
-            {
-                recover_collector_callers(&mut thread.stack, collector);
+    // OTel TLS collection: read each thread's OTel record while it is ptrace-
+    // stopped, via the `while_stopped` callback.  This guarantees the thread
+    // can't update or free its record between reads.
+    #[cfg(feature = "otel-thread-ctx")]
+    let otel_resolution = builder.otel_tls_resolution.as_ref();
+    #[cfg(feature = "otel-thread-ctx")]
+    let mut otel_mem: Option<crate::otel_tls_reader::ProcMemReader> = None;
+    #[cfg(feature = "otel-thread-ctx")]
+    let mut otel_record_buf = [0u8; 640];
+    #[cfg(feature = "otel-thread-ctx")]
+    let mut otel_contexts: Vec<crate::crash_info::OtelThreadContext> = Vec::new();
+    #[cfg(feature = "otel-thread-ctx")]
+    let collect_otel = config.collect_otel_thread_contexts() && otel_resolution.is_some();
+
+    // Called while each thread is ptrace-stopped: read OTel TLS record.
+    let mut while_stopped = |tid: libc::pid_t| {
+        #[cfg(feature = "otel-thread-ctx")]
+        if collect_otel && otel_contexts.last().is_none_or(|ctx| ctx.tid != tid) {
+            let ctx = try_read_otel_context(
+                tid,
+                otel_resolution,
+                &mut otel_mem,
+                parent_pid as u32,
+                &mut otel_record_buf,
+            );
+            if let Some(mut ctx) = ctx {
+                ctx.thread_name = crate::otel_tls_reader::read_thread_name(parent_pid as u32, tid);
+                otel_contexts.push(ctx);
             }
-            if thread.crashed
-                && should_promote_crashing_stack(config, used_saved_context)
-                && !thread.stack.frames.is_empty()
-            {
-                crashing_stack = Some(thread.stack.clone());
-            }
-            threads.push(thread);
-        },
-    )?;
+        }
+        #[cfg(not(feature = "otel-thread-ctx"))]
+        let _ = tid;
+    };
+
+    // Run stream_thread_contexts in a scoped thread so that if a
+    // PtraceError::Stop or PtraceError::Detach bubbles up, the thread exits
+    // and the kernel releases the ptrace attachment.
+    let outcome = std::thread::scope(|scope| {
+        scope
+            .spawn(|| {
+                stream_thread_contexts(
+                    parent_pid,
+                    crashing_tid,
+                    config.max_threads(),
+                    deadline,
+                    crashing_context.as_ref(),
+                    false, // skip_crashing_ptrace: receiver ptraces all threads including crashing
+                    &mut while_stopped,
+                    |tid, captured| {
+                        let used_saved_context =
+                            captured.as_ref().is_some_and(|ctx| ctx.used_saved_context);
+                        let mut thread = thread_data_from_capture(
+                            parent_pid,
+                            crashing_tid,
+                            crash_site,
+                            tid,
+                            captured,
+                        );
+                        if thread.crashed
+                            && used_saved_context
+                            && let Some(collector) = collector_stack
+                        {
+                            recover_collector_callers(&mut thread.stack, collector);
+                        }
+                        if thread.crashed
+                            && should_promote_crashing_stack(config, used_saved_context)
+                            && !thread.stack.frames.is_empty()
+                        {
+                            crashing_stack = Some(thread.stack.clone());
+                        }
+                        threads.push(thread);
+                    },
+                )
+            })
+            .join()
+    });
+
+    let collected_count = threads.len();
+    let incomplete = match outcome {
+        Ok(Ok(incomplete)) => incomplete,
+        Ok(Err(ptrace_err)) => {
+            // A PtraceError::Stop/Detach propagated; the scoped thread exited,
+            // releasing kernel ptrace state. Treat as incomplete.
+            let _ = builder.with_counter("threads_incomplete".to_string(), 1);
+            let _ = builder.with_log_message(
+                format!("ptrace error after collecting {collected_count} threads: {ptrace_err}"),
+                true,
+            );
+            true
+        }
+        Err(_panic) => {
+            // The scoped thread panicked. Treat as incomplete.
+            let _ = builder.with_counter("threads_incomplete".to_string(), 1);
+            let _ = builder.with_log_message(
+                format!("thread collection panicked after collecting {collected_count} threads"),
+                true,
+            );
+            true
+        }
+    };
 
     if incomplete {
         let _ = builder.with_counter("threads_incomplete".to_string(), 1);
@@ -755,6 +866,15 @@ fn collect_and_add_thread_contexts(
         builder.with_stack(stack)?;
     }
     let _ = builder.with_threads(threads);
+
+    #[cfg(feature = "otel-thread-ctx")]
+    if !otel_contexts.is_empty() {
+        builder
+            .otel_thread_contexts
+            .get_or_insert_with(Vec::new)
+            .extend(otel_contexts);
+    }
+
     Ok(())
 }
 
@@ -784,19 +904,27 @@ fn recover_received_stack(
     config: Option<&CrashtrackerConfiguration>,
     stack: &mut StackTrace,
 ) {
-    let saved_context = config.is_some_and(CrashtrackerConfiguration::unwind_from_ucontext)
+    let Some(collector) = builder.error.stack.as_ref() else {
+        return;
+    };
+    // When the received thread stack is empty (e.g. the collector skipped
+    // ptracing the crashing thread), use the collector's local backtrace
+    // as a fallback regardless of unwind_from_ucontext.
+    if stack.frames.is_empty() && !collector.frames.is_empty() {
+        stack.clone_from(collector);
+        stack.incomplete = true;
+        return;
+    }
+    // When unwind_from_ucontext is on and the saved context is available,
+    // append deeper caller frames from the collector's local unwind if the
+    // remote unwind stopped short.
+    let has_saved_context = config.is_some_and(CrashtrackerConfiguration::unwind_from_ucontext)
         && builder
             .ucontext
             .as_ref()
             .and_then(crash_site_registers)
             .is_some();
-    let Some(collector) = builder.error.stack.as_ref().filter(|_| saved_context) else {
-        return;
-    };
-    if stack.frames.is_empty() && !collector.frames.is_empty() {
-        stack.clone_from(collector);
-        stack.incomplete = true;
-    } else {
+    if has_saved_context {
         recover_collector_callers(stack, collector);
     }
 }
@@ -906,6 +1034,7 @@ mod tests {
         )
     }
 
+    #[cfg_attr(miri, ignore = "safe in-memory frame merging; no unsafe in path")]
     #[test]
     #[cfg(target_os = "linux")]
     fn truncated_remote_unwind_retains_collector_callers() {
@@ -939,6 +1068,7 @@ mod tests {
         assert_eq!(unrelated, expected);
     }
 
+    #[cfg_attr(miri, ignore = "safe in-memory frame merging; no unsafe in path")]
     #[test]
     #[cfg(target_os = "linux")]
     fn repeated_instruction_addresses_are_matched_in_order() {
@@ -958,6 +1088,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "safe in-memory frame merging; no unsafe in path")]
     #[test]
     #[cfg(target_os = "linux")]
     fn repeated_instruction_addresses_use_stack_pointers_when_available() {
@@ -990,6 +1121,7 @@ mod tests {
         assert_eq!(unrelated, expected);
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     #[cfg(target_os = "linux")]
     fn collector_emitted_stacks_recover_callers_before_promotion() {
@@ -1046,6 +1178,7 @@ mod tests {
         assert_eq!(threads[1], sleeper);
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     #[cfg(target_os = "linux")]
     fn empty_collector_emitted_crashing_stack_retains_collector_callers() {
@@ -1097,6 +1230,7 @@ mod tests {
 
     const SPANS_BLOCK: &str = r#"{"version":1,"agent_url":"http://agent:8126","traces":[{"trace_id":"00000000000000000000000000000003","spans":[{"span_id":"0000000000000007","service":"s","name":"n","start_unix_ns":5}]}]}"#;
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn spans_to_close_are_kept_per_block() {
         let (builder, state) = parse_test_lines(&[
@@ -1141,6 +1275,7 @@ mod tests {
     }
 
     /// Keep the primary stack and completed threads when the stream stops inside a section.
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn threads_delivered_before_a_truncated_stream_are_kept() {
         let primary = stack_with_frames("0x1000", Some("main"));
@@ -1167,6 +1302,7 @@ mod tests {
     }
 
     /// Thread sections must append, preserving all frame details.
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn threads_block_round_trips() {
         let threads = vec![
@@ -1198,6 +1334,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn a_malformed_threads_entry_is_refused() {
         assert!(parse_test_lines(&[DD_CRASHTRACK_BEGIN_THREADS, "{not json"]).is_err());
@@ -1231,15 +1368,14 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn test_receive_report_no_data_sends_debug_log() {
-        // Stand in for the agent, so the debug log has somewhere to land
-        // without a config block telling the receiver where to send.
+        // Stand in for the agent, so the debug log has somewhere to land.
+        // Telemetry does not read the environment, so the endpoint travels in
+        // the config block.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        unsafe {
-            std::env::set_var(
-                "DD_TRACE_AGENT_URL",
-                format!("http://{}", listener.local_addr().unwrap()),
-            )
-        };
+        let config = CrashtrackerConfiguration::builder()
+            .endpoint_url(&format!("http://{}", listener.local_addr().unwrap()))
+            .build()
+            .unwrap();
         let server = tokio::spawn(async move {
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -1249,11 +1385,12 @@ mod tests {
             .expect("no telemetry request received")
         });
 
-        let (sender, receiver) = tokio::net::UnixStream::pair().unwrap();
-        // Close without sending anything, as a parent that exited normally does.
-        drop(sender);
-
-        let mut stream = tokio::io::BufReader::new(receiver);
+        // The config block is not crash data, so the report is still empty.
+        let input = format!(
+            "{DD_CRASHTRACK_BEGIN_CONFIG}\n{}\n{DD_CRASHTRACK_END_CONFIG}\n",
+            serde_json::to_string(&config).unwrap()
+        );
+        let mut stream = tokio::io::BufReader::new(input.as_bytes());
         let report = receive_report_from_stream(
             Duration::from_secs(1),
             &mut stream,
@@ -1274,6 +1411,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn test_stdin_state_waiting_to_message() {
         let mut builder = CrashInfoBuilder::new();
@@ -1294,6 +1432,7 @@ mod tests {
         assert!(matches!(next_state, StdinState::Message));
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn test_stdin_state_message_content() {
         let mut builder = CrashInfoBuilder::new();
@@ -1319,6 +1458,7 @@ mod tests {
         assert!(builder.has_message());
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn test_stdin_state_message_to_waiting() {
         let mut builder = CrashInfoBuilder::new();
@@ -1339,6 +1479,7 @@ mod tests {
         assert!(matches!(next_state, StdinState::Waiting));
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn test_message_state_with_empty_line() {
         let mut builder = CrashInfoBuilder::new();
@@ -1359,6 +1500,7 @@ mod tests {
         assert!(result.is_ok());
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn test_message_state_with_multiline_content() {
         let mut builder = CrashInfoBuilder::new();
@@ -1381,6 +1523,7 @@ mod tests {
         // This test documents current behavior
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn test_message_state_full_workflow() {
         let mut builder = CrashInfoBuilder::new();
@@ -1424,6 +1567,7 @@ mod tests {
         assert!(matches!(state, StdinState::Waiting));
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn test_stacktrace_empty_workflow() {
         // Test that receiving BEGIN_STACKTRACE followed by END_STACKTRACE
@@ -1475,6 +1619,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn test_stacktrace_with_frames_workflow() {
         let mut builder = CrashInfoBuilder::new();
@@ -1523,6 +1668,7 @@ mod tests {
         assert_eq!(stack.frames[0].ip, Some("0x1234".to_string()));
     }
 
+    #[cfg_attr(miri, ignore = "safe stdin-line/json state machine; no unsafe in path")]
     #[test]
     fn test_message_with_escaped_sentinel_does_not_inject() {
         // Simulates what emit_message produces after sanitize_message_for_wire:
@@ -1623,6 +1769,7 @@ mod crashing_thread_tests {
         )
     }
 
+    #[cfg_attr(miri, ignore = "safe frame trimming; no unsafe in path")]
     #[test]
     fn crash_site_frame_becomes_the_first_frame() {
         let mut stack = parked_in_handler();
@@ -1636,6 +1783,7 @@ mod crashing_thread_tests {
     /// The handler runs on an alternate signal stack, so its frames can sit at
     /// addresses either side of the thread's own stack. Only the exact crash-site
     /// frame may end the prefix.
+    #[cfg_attr(miri, ignore = "safe frame trimming; no unsafe in path")]
     #[test]
     fn alternate_signal_stack_above_thread_stack_is_still_trimmed() {
         let mut stack = StackTrace::from_frames(
@@ -1655,6 +1803,7 @@ mod crashing_thread_tests {
 
     /// The ucontext block zero-pads its registers while unwound frames don't, so the
     /// two must be compared as numbers rather than as strings.
+    #[cfg_attr(miri, ignore = "safe frame trimming; no unsafe in path")]
     #[test]
     fn zero_padded_registers_match_unpadded_frames() {
         let registers = crash_site_registers(&ucontext(
@@ -1669,6 +1818,7 @@ mod crashing_thread_tests {
         assert_eq!(stack.frames.len(), 3);
     }
 
+    #[cfg_attr(miri, ignore = "safe frame trimming; no unsafe in path")]
     #[test]
     fn stack_is_untouched_when_no_frame_matches() {
         let mut stack = parked_in_handler();
@@ -1678,6 +1828,7 @@ mod crashing_thread_tests {
         assert_eq!(stack.frames, before);
     }
 
+    #[cfg_attr(miri, ignore = "safe frame trimming; no unsafe in path")]
     #[test]
     fn stack_is_untouched_when_it_already_starts_at_the_crash_site() {
         let mut stack = StackTrace::from_frames(
@@ -1692,6 +1843,7 @@ mod crashing_thread_tests {
 
     /// A frame sharing only the instruction pointer is a different activation of the
     /// same function, not the crash site.
+    #[cfg_attr(miri, ignore = "safe frame trimming; no unsafe in path")]
     #[test]
     fn matching_ip_alone_does_not_end_the_prefix() {
         let mut stack = StackTrace::from_frames(
@@ -1707,6 +1859,7 @@ mod crashing_thread_tests {
         assert_eq!(stack.frames[0].sp.as_deref(), Some("0x7ffe0040"));
     }
 
+    #[cfg_attr(miri, ignore = "safe hex register parsing; no unsafe in path")]
     #[test]
     fn registers_are_read_per_architecture() {
         assert_eq!(
@@ -1728,6 +1881,7 @@ mod crashing_thread_tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "safe config boolean logic; no unsafe in path")]
     #[test]
     fn promotes_only_symbolizable_stacks_from_saved_crash_registers() -> anyhow::Result<()> {
         let receiver_symbols = CrashtrackerConfiguration::builder()

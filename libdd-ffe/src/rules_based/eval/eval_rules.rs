@@ -56,11 +56,7 @@ impl ConditionCheck {
             ConditionCheck::Membership {
                 expected_membership,
                 values,
-            } => {
-                let s = attribute?.coerce_to_string()?;
-                let s = s.as_ref();
-                values.into_iter().any(|it| it.as_ref() == s) == *expected_membership
-            }
+            } => attribute?.with_coerced_string(|s| values.contains(s))? == *expected_membership,
             ConditionCheck::Null { expected_null } => {
                 let is_present = attribute.is_some_and(|it| !it.is_null());
                 let is_null = !is_present;
@@ -93,13 +89,14 @@ mod tests {
     use std::{collections::HashMap, sync::Arc};
 
     use crate::rules_based::{
-        EvaluationContext,
+        Attribute, EvaluationContext,
         ufc::{
             ComparisonOperator, Condition, ConditionCheck, ExtendedVersion, RuleWire,
             SemverComparisonOperator,
         },
     };
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn matches_regex() {
         let check = ConditionCheck::Regex {
@@ -111,6 +108,7 @@ mod tests {
         assert!(!check.eval(None));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn not_matches_regex() {
         let check = ConditionCheck::Regex {
@@ -122,6 +120,7 @@ mod tests {
         assert!(!check.eval(None));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn one_of() {
         let check = ConditionCheck::Membership {
@@ -133,6 +132,7 @@ mod tests {
         assert!(!check.eval(Some(&"charlie".into())));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn not_one_of() {
         let check = ConditionCheck::Membership {
@@ -147,6 +147,7 @@ mod tests {
         assert!(!check.eval(None));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn one_of_int() {
         assert!(
@@ -158,6 +159,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn one_of_bool() {
         let true_check = ConditionCheck::Membership {
@@ -176,6 +178,7 @@ mod tests {
         assert!(!false_check.eval(None));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn is_null() {
         assert!(
@@ -192,6 +195,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn is_not_null() {
         assert!(
@@ -208,6 +212,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn gte() {
         let check = ConditionCheck::Comparison {
@@ -217,6 +222,7 @@ mod tests {
         assert!(check.eval(Some(&18.0.into())));
         assert!(!check.eval(Some(&17.0.into())));
     }
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn gt() {
         let check = ConditionCheck::Comparison {
@@ -226,6 +232,7 @@ mod tests {
         assert!(check.eval(Some(&19.0.into())));
         assert!(!check.eval(Some(&18.0.into())));
     }
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn lte() {
         let check = ConditionCheck::Comparison {
@@ -235,6 +242,7 @@ mod tests {
         assert!(check.eval(Some(&18.0.into())));
         assert!(!check.eval(Some(&19.0.into())));
     }
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn lt() {
         let check = ConditionCheck::Comparison {
@@ -245,6 +253,7 @@ mod tests {
         assert!(!check.eval(Some(&18.0.into())));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn empty_rule() {
         let rule = RuleWire { conditions: vec![] };
@@ -254,6 +263,7 @@ mod tests {
         )));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn single_condition_rule() {
         let rule = RuleWire {
@@ -271,6 +281,7 @@ mod tests {
         )));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn two_condition_rule() {
         let rule = RuleWire {
@@ -305,6 +316,7 @@ mod tests {
         )));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn missing_attribute() {
         let rule = RuleWire {
@@ -326,6 +338,7 @@ mod tests {
         ExtendedVersion::parse(s).unwrap()
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn semver_eq() {
         let check = ConditionCheck::SemverComparison {
@@ -339,6 +352,7 @@ mod tests {
         assert!(!check.eval(None));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn semver_neq() {
         let check = ConditionCheck::SemverComparison {
@@ -351,6 +365,7 @@ mod tests {
         assert!(!check.eval(None));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn semver_lt() {
         let check = ConditionCheck::SemverComparison {
@@ -362,6 +377,7 @@ mod tests {
         assert!(!check.eval(Some(&"2.0.1".into())));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn semver_lte() {
         let check = ConditionCheck::SemverComparison {
@@ -373,6 +389,7 @@ mod tests {
         assert!(!check.eval(Some(&"2.0.1".into())));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn semver_gt() {
         let check = ConditionCheck::SemverComparison {
@@ -384,6 +401,7 @@ mod tests {
         assert!(!check.eval(Some(&"0.9.9".into())));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn semver_gte() {
         let check = ConditionCheck::SemverComparison {
@@ -395,6 +413,7 @@ mod tests {
         assert!(!check.eval(Some(&"0.9.9".into())));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn semver_prerelease_ordering() {
         let check = ConditionCheck::SemverComparison {
@@ -406,6 +425,7 @@ mod tests {
         assert!(!check.eval(Some(&"1.0.0".into())));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn semver_supports_indefinite_core_version_parts() {
         let equal = ConditionCheck::SemverComparison {
@@ -424,6 +444,7 @@ mod tests {
         assert!(greater.eval(Some(&"18.0.0.0.0.1.0.0.1".into())));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure rule-matching logic")]
     #[test]
     fn semver_malformed_attribute_returns_false() {
         let check = ConditionCheck::SemverComparison {
@@ -434,5 +455,153 @@ mod tests {
         assert!(!check.eval(Some(&"1..2".into())));
         assert!(!check.eval(Some(&"1.02.3".into())));
         assert!(!check.eval(None));
+    }
+
+    /// The scan that `ONE_OF` and `NOT_ONE_OF` ran before the membership index.
+    fn scan_membership(
+        expected_membership: bool,
+        values: &[Box<str>],
+        attribute: Option<&Attribute>,
+    ) -> bool {
+        (|| {
+            let s = attribute?.coerce_to_string()?;
+            let s = s.as_ref();
+            Some(values.iter().any(|it| it.as_ref() == s) == expected_membership)
+        })()
+        .unwrap_or(false)
+    }
+
+    /// Random lists of numeric and other strings against string, number, boolean, null and absent
+    /// attributes: the index answers exactly as the scan.
+    #[cfg_attr(miri, ignore = "pure rule-matching logic; no unsafe in path")]
+    #[test]
+    fn membership_index_matches_scan() {
+        let numbers = [
+            0.0,
+            -0.0,
+            42.0,
+            -42.0,
+            0.1,
+            4.2,
+            1e15,
+            1e16,
+            1e21,
+            1e300,
+            5e-324,
+            f64::MAX,
+            f64::MIN_POSITIVE,
+            9_007_199_254_740_993.0,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ];
+        // Separated by `|`; the first value is the empty string.
+        let mut pool: Vec<String> =
+            "|0|-0|00|042|42|42.0|4.2e1| 42 |+42|-42|0.1|.1|4.2|NaN|nan|inf|\
+            -inf|Infinity|true|false|True|null|1e21|acct-00001|ACCT-00001|é|日本"
+                .split('|')
+                .map(String::from)
+                .collect();
+        pool.extend(numbers.iter().map(|n| n.to_string()));
+
+        let mut rng = fastrand::Rng::with_seed(0x5eed_0f0e);
+        let random_string = |rng: &mut fastrand::Rng| match rng.u8(0..4) {
+            0 => format!("{}", rng.u32(0..2000)),
+            1 => format!("acct-{:05}", rng.u32(0..2000)),
+            2 => format!("{}", rng.f64() * 1000.0),
+            _ => pool[rng.usize(0..pool.len())].clone(),
+        };
+
+        let mut attributes: Vec<Option<Attribute>> = vec![
+            None,
+            Some(Attribute::from(true)),
+            Some(Attribute::from(false)),
+            Some(serde_json::from_str("null").unwrap()),
+        ];
+        attributes.extend(numbers.iter().map(|&n| Some(Attribute::from(n))));
+        // Miri interprets every probe; a few lists still cover the table code under it.
+        let lists = if cfg!(miri) { 5 } else { 4_000 };
+        let mut lookups = 0usize;
+        for _ in 0..lists {
+            let len = match rng.u8(0..4) {
+                0 => rng.usize(0..3),
+                1 | 2 => rng.usize(0..40),
+                _ => rng.usize(0..400),
+            };
+            let values: Box<[Box<str>]> = (0..len)
+                .map(|_| Box::from(random_string(&mut rng).as_str()))
+                .collect();
+            let mut probes = attributes.clone();
+            for _ in 0..16 {
+                probes.push(Some(Attribute::from(random_string(&mut rng))));
+                probes.push(Some(Attribute::from(f64::from(rng.u32(0..2000)))));
+                probes.push(Some(Attribute::from(rng.f64() * 1000.0)));
+            }
+            if let Some(value) = values.first() {
+                probes.push(Some(Attribute::from(value.as_ref())));
+            }
+            if let Some(value) = values.last() {
+                probes.push(Some(Attribute::from(value.as_ref())));
+            }
+            for expected_membership in [true, false] {
+                let check = ConditionCheck::Membership {
+                    expected_membership,
+                    values: values.clone().into(),
+                };
+                for attribute in &probes {
+                    assert_eq!(
+                        check.eval(attribute.as_ref()),
+                        scan_membership(expected_membership, &values, attribute.as_ref()),
+                        "expected_membership={expected_membership} attribute={attribute:?} values={values:?}"
+                    );
+                    lookups += 1;
+                }
+            }
+        }
+        // Each list has at least 69 probes, evaluated with both operators.
+        assert!(lookups >= lists * 138, "{lookups} lookups");
+    }
+
+    #[cfg_attr(miri, ignore = "pure rule-matching logic; no unsafe in path")]
+    #[test]
+    fn membership_parses_into_an_index_and_round_trips() {
+        for (json, indexed) in [
+            (
+                r#"{"attribute":"a","operator":"ONE_OF","value":["x","y"]}"#,
+                true,
+            ),
+            (
+                r#"{"attribute":"a","operator":"NOT_ONE_OF","value":["x","y","x"]}"#,
+                true,
+            ),
+            (
+                r#"{"attribute":"a","operator":"ONE_OF","value":["x"]}"#,
+                false,
+            ),
+            (r#"{"attribute":"a","operator":"ONE_OF","value":[]}"#, false),
+        ] {
+            let condition: Condition = serde_json::from_str(json).unwrap();
+            let ConditionCheck::Membership { values, .. } = &condition.check else {
+                panic!("not a membership condition: {json}");
+            };
+            assert_eq!(values.is_indexed(), indexed, "{json}");
+            let round_trip: serde_json::Value = serde_json::to_value(&condition).unwrap();
+            let original: serde_json::Value = serde_json::from_str(json).unwrap();
+            assert_eq!(round_trip["value"], original["value"], "{json}");
+            assert_eq!(round_trip["operator"], original["operator"], "{json}");
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure rule-matching logic; no unsafe in path")]
+    #[test]
+    fn one_of_number_formats_without_exponent() {
+        let check = ConditionCheck::Membership {
+            expected_membership: true,
+            values: [1e300.to_string().into(), "5e-324".into(), "-0".into()].into(),
+        };
+        assert!(check.eval(Some(&1e300.into())));
+        assert!(!check.eval(Some(&5e-324.into())));
+        assert!(check.eval(Some(&(-0.0).into())));
+        assert!(!check.eval(Some(&0.0.into())));
     }
 }

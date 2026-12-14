@@ -5,7 +5,8 @@
 
 use libdd_trace_model::{PROMOTED_CHUNK_TAGS, PROMOTED_SPAN_TAGS};
 use libdd_trace_semantics::{
-    Concept, Predicate, Provider, ValueType, concept, concepts, content_hash, version,
+    Concept, Predicate, Provider, ValueType, concept, concepts, content_hash,
+    default_peer_tag_keys, version,
 };
 use serde_json::Value;
 
@@ -14,6 +15,7 @@ fn mappings() -> Value {
     serde_json::from_str(include_str!("../mappings.json")).unwrap_or_default()
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn version_and_hash_come_from_the_json() {
     let json = mappings();
@@ -26,6 +28,7 @@ fn version_and_hash_come_from_the_json() {
     );
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn every_concept_is_generated_with_its_entries_in_order() {
     let json = mappings();
@@ -81,6 +84,7 @@ fn every_concept_is_generated_with_its_entries_in_order() {
     }
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn concept_by_name() {
     assert_eq!(concept("http.method"), Some(Concept::HttpMethod));
@@ -94,6 +98,7 @@ fn concept_by_name() {
     assert_eq!(concept(""), None);
 }
 
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn http_method_prefers_otel_name() {
     let names: Vec<_> = Concept::HttpMethod
@@ -106,6 +111,7 @@ fn http_method_prefers_otel_name() {
 
 /// Callers read promoted tags with their trait-model getters (e.g. `Span::span_kind`), not with
 /// lookups, so a registry update that gives one of them another name would be silently missed.
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn promoted_tags_have_no_other_names() {
     for tag in PROMOTED_SPAN_TAGS.into_iter().chain(PROMOTED_CHUNK_TAGS) {
@@ -145,4 +151,22 @@ fn promoted_tags_have_no_other_names() {
             }
         }
     }
+}
+
+#[test]
+fn default_peer_tag_keys_are_the_peer_concept_entries() {
+    let keys = default_peer_tag_keys();
+    assert!(
+        keys.windows(2).all(|w| w[0] < w[1]),
+        "default_peer_tag_keys() must be strictly sorted and deduplicated"
+    );
+
+    let mut expected: Vec<&str> = concepts()
+        .iter()
+        .filter(|c| c.name() == "_dd.base_service" || c.name().starts_with("peer."))
+        .flat_map(|c| c.entries().iter().map(|e| e.name))
+        .collect();
+    expected.sort_unstable();
+    expected.dedup();
+    assert_eq!(keys, expected.as_slice());
 }

@@ -75,6 +75,10 @@ impl<S: SpanWithTraceId> Attributes for RootSpanChunk<'_, S> {
     fn attribute_f64(&self, _key: &str) -> Option<f64> {
         None
     }
+
+    fn attribute(&self, _key: &str) -> Option<AttributeRef<'_, S::Values>> {
+        None
+    }
 }
 
 impl<S: SpanWithTraceId> AttributesIter for RootSpanChunk<'_, S> {
@@ -178,6 +182,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure prost span root detection; no unsafe in path")]
     #[test]
     fn single_protobuf_span_is_its_own_root() {
         let span = pb::Span {

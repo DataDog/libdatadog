@@ -13,7 +13,7 @@ pub struct Test;
 
 fn worker_fn(i: usize) {
     std::hint::black_box(i);
-    std::thread::sleep(std::time::Duration::from_millis(1000))
+    std::thread::park();
 }
 
 const THREAD_COUNT: usize = default_max_threads();

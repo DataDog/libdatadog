@@ -10,10 +10,13 @@ use super::saguard::{SaGuard, SuppressionMode};
 use super::signal_handler_manager::chain_signal_handler;
 use crate::StackTrace;
 use crate::crash_info::Metadata;
+use crate::runtime_callback::{
+    SignalFilterAction, SignalFilterCallback, get_signal_filter_callback,
+};
 use crate::shared::configuration::CrashtrackerConfiguration;
 use core::ptr;
 use core::sync::atomic::Ordering::{Acquire, Relaxed, SeqCst};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU64, AtomicUsize};
 use errno::{errno, set_errno};
 use libc::{c_void, pid_t, siginfo_t, ucontext_t};
 use libdd_process_utils::timeout::TimeoutManager;
@@ -222,6 +225,27 @@ pub(crate) extern "C" fn handle_posix_sigaction(
     // Save errno
     let errno = errno();
 
+    // Run the signal filter first, before any one-shot state is touched, so that a recovered
+    // signal leaves the crashtracker armed.
+    if ENABLED.load(SeqCst)
+        && let Some(callback) = get_signal_filter_callback()
+    {
+        match run_signal_filter(callback, signum, sig_info, ucontext) {
+            SignalFilterAction::SkipAndChain => {
+                set_errno(errno);
+                // SAFETY: `signum`, `sig_info` and `ucontext` are the values this handler received
+                // from the kernel, as the previous handler expects.
+                unsafe { chain_signal_handler(signum, sig_info, ucontext) };
+                return;
+            }
+            SignalFilterAction::HandledReturnImmediately => {
+                set_errno(errno);
+                return;
+            }
+            SignalFilterAction::ReportCrash => {}
+        }
+    }
+
     // Handle the signal.  Note this has a guard to ensure that we only generate
     // one crash report per process.
     let _ = handle_posix_signal_impl(sig_info, ucontext as *mut ucontext_t);
@@ -231,6 +255,45 @@ pub(crate) extern "C" fn handle_posix_sigaction(
     // SAFETY: No preconditions.
 
     unsafe { chain_signal_handler(signum, sig_info, ucontext) };
+}
+
+const MAX_SIGNAL_FILTER_THREADS: usize = 64;
+
+/// Threads currently running the signal filter callback (0 = free slot).
+/// The handler uses `SA_NODEFER`, so a fault inside the callback re-enters it on the same thread.
+static IN_SIGNAL_FILTER: [AtomicUsize; MAX_SIGNAL_FILTER_THREADS] =
+    [const { AtomicUsize::new(0) }; MAX_SIGNAL_FILTER_THREADS];
+
+/// Calls the signal filter callback, unless this thread is already inside it: then the nested
+/// signal is reported as a crash.
+fn run_signal_filter(
+    callback: SignalFilterCallback,
+    signum: i32,
+    sig_info: *mut siginfo_t,
+    ucontext: *mut c_void,
+) -> SignalFilterAction {
+    // `pthread_t` is an integer or a pointer, depending on the platform: `as usize` keeps it as an
+    // opaque identifier. 0 marks a free slot, so store `id + 1`. This is injective, and it is 0
+    // only for `usize::MAX`, which is not a valid `pthread_t`: on glibc, musl and macOS it is the
+    // address of the thread's (aligned) descriptor.
+    // SAFETY: pthread_self has no preconditions.
+    let thread_id = (unsafe { libc::pthread_self() } as usize).wrapping_add(1);
+    if IN_SIGNAL_FILTER
+        .iter()
+        .any(|slot| slot.load(SeqCst) == thread_id)
+    {
+        return SignalFilterAction::ReportCrash;
+    }
+    // If all slots are taken, still call the callback, without re-entrancy protection.
+    let slot = IN_SIGNAL_FILTER
+        .iter()
+        .find(|slot| slot.compare_exchange(0, thread_id, SeqCst, SeqCst).is_ok());
+    // SAFETY: the callback was registered for this purpose and must be async-signal-safe.
+    let action = unsafe { callback(signum, sig_info, ucontext) };
+    if let Some(slot) = slot {
+        slot.store(0, SeqCst);
+    }
+    action
 }
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -343,14 +406,21 @@ fn handle_posix_signal_impl(
 
     let receiver = Receiver::from_crashtracker_config(config)?;
 
-    // Enable ptrace permissions for receiver if multi-thread collection is enabled.
-    // For fork/exec receivers, we have the child PID directly (trusted: we spawned it).
-    // For socket-based receivers (PHP sidecar), verify the peer PID matches the
-    // expected receiver PID that was registered during trusted initialization
+    // Socket-based receivers (pid=None, e.g. sidecar): the collector child does thread collection.
+    // Fork-exec receivers (pid=Some): the receiver does it.
     #[cfg(target_os = "linux")]
-    if config.collect_all_threads() {
+    let collector_threads = receiver.handle.pid.is_none() && config.collect_all_threads();
+
+    // Grant ptrace permission to the receiver when it will handle thread
+    // collection (fork-exec path). The collector child gets its own grant via
+    // the ptrace gate inside Collector::spawn.
+    #[cfg(target_os = "linux")]
+    if !collector_threads && config.collect_all_threads() && receiver.handle.pid.is_some() {
         grant_ptracer_permission(&receiver);
     }
+
+    #[cfg(not(target_os = "linux"))]
+    let collector_threads = false;
 
     collect_and_finish(
         receiver,
@@ -360,9 +430,11 @@ fn handle_posix_signal_impl(
         message,
         CrashKindData::UnixSignal { sig_info, ucontext },
         &timeout_manager,
+        collector_threads,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_and_finish(
     receiver: Receiver,
     config: &CrashtrackerConfiguration,
@@ -371,6 +443,7 @@ fn collect_and_finish(
     message: Option<&str>,
     crash: CrashKindData,
     timeout_manager: &TimeoutManager,
+    collector_threads: bool,
 ) -> Result<(), CrashHandlerError> {
     let collector = Collector::spawn(
         &receiver,
@@ -380,9 +453,11 @@ fn collect_and_finish(
         message,
         crash,
         std::time::Instant::now() + timeout_manager.remaining(),
+        collector_threads,
     )?;
     collector.finish(timeout_manager);
     receiver.finish(timeout_manager);
+
     Ok(())
 }
 
@@ -510,9 +585,15 @@ pub fn report_unhandled_exception(
     let receiver = Receiver::from_crashtracker_config(&config)?;
 
     #[cfg(target_os = "linux")]
-    if config.collect_all_threads() {
+    let collector_threads = receiver.handle.pid.is_none() && config.collect_all_threads();
+
+    #[cfg(target_os = "linux")]
+    if !collector_threads && config.collect_all_threads() && receiver.handle.pid.is_some() {
         grant_ptracer_permission(&receiver);
     }
+
+    #[cfg(not(target_os = "linux"))]
+    let collector_threads = false;
 
     let timeout_manager = TimeoutManager::new(config.timeout());
 
@@ -544,6 +625,7 @@ pub fn report_unhandled_exception(
         Some(message.as_str()),
         CrashKindData::UnhandledException { stacktrace },
         &timeout_manager,
+        collector_threads,
     )
 }
 #[cfg(test)]
@@ -671,6 +753,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "pure string formatting; no unsafe in path")]
     #[test]
     fn test_format_message_with_message_and_location() {
         let location = panic::Location::caller();
@@ -682,12 +765,14 @@ mod tests {
         assert!(result.ends_with(&format!("{})", location.column())));
     }
 
+    #[cfg_attr(miri, ignore = "pure string formatting; no unsafe in path")]
     #[test]
     fn test_format_message_with_message_no_location() {
         let result = format_message("message", "test panic", None);
         assert_eq!(result, "Process panicked with message \"test panic\"");
     }
 
+    #[cfg_attr(miri, ignore = "pure string formatting; no unsafe in path")]
     #[test]
     fn test_format_message_empty_message_with_location() {
         let location = panic::Location::caller();
@@ -698,12 +783,14 @@ mod tests {
         assert!(result.ends_with(&format!("{})", location.column())));
     }
 
+    #[cfg_attr(miri, ignore = "pure string formatting; no unsafe in path")]
     #[test]
     fn test_format_message_empty_message_no_location() {
         let result = format_message("unknown type", "", None);
         assert_eq!(result, "Process panicked with unknown type");
     }
 
+    #[cfg_attr(miri, ignore = "pure string formatting; no unsafe in path")]
     #[test]
     fn test_format_message_different_categories() {
         let result1 = format_message("message", "test", None);
@@ -716,6 +803,7 @@ mod tests {
         assert_eq!(result3, "Process panicked with custom category \"content\"");
     }
 
+    #[cfg_attr(miri, ignore = "pure string formatting; no unsafe in path")]
     #[test]
     fn test_format_message_with_special_characters() {
         let result = format_message("message", "test \"quoted\" 'text'", None);
