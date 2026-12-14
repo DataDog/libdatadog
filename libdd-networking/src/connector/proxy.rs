@@ -113,7 +113,10 @@ impl HttpProxyConnector {
             return ConnStream::from_tunnel_with_uri(&mut tunnel, uri).boxed();
         }
 
-        tower_service::Service::call(&mut self.direct, uri)
+        futures::future::ready(Err(
+            super::errors::Error::CannotEstablishTlsConnection.into()
+        ))
+        .boxed()
     }
 }
 
@@ -261,5 +264,31 @@ mod tests {
             .parse()
             .unwrap();
         assert!(connector.build_conn_stream(uri, false).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn undialable_proxy_fails_instead_of_connecting_directly() {
+        let origin = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let Connector::Proxy(mut connector) =
+            Connector::with_proxy(Matcher::builder().all("https://127.0.0.1:1").build())
+        else {
+            panic!("with_proxy should construct a proxy connector");
+        };
+        #[cfg(feature = "tls-core")]
+        {
+            connector.tls_config = None;
+            connector.proxy_dialer = None;
+        }
+        let uri = format!("http://{}/config", origin.local_addr().unwrap())
+            .parse()
+            .unwrap();
+        let error = match connector.build_conn_stream(uri, false).await {
+            Ok(_) => panic!("an https proxy without TLS must not connect directly"),
+            Err(error) => error,
+        };
+        assert_eq!(
+            error.downcast_ref::<super::super::errors::Error>(),
+            Some(&super::super::errors::Error::CannotEstablishTlsConnection)
+        );
     }
 }

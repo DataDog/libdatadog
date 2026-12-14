@@ -40,13 +40,13 @@ impl super::Backend for ReqwestBackend {
         } else {
             let no_proxy = reqwest::NoProxy::from_string(&proxy_config.no_proxy_joined());
             if let Some(url) = proxy_config.all_proxy() {
-                builder = add_proxy(builder, reqwest::Proxy::all(url), &no_proxy)?;
+                builder = add_proxy(builder, url, |url| reqwest::Proxy::all(url), &no_proxy)?;
             }
             if let Some(url) = proxy_config.http_proxy() {
-                builder = add_proxy(builder, reqwest::Proxy::http(url), &no_proxy)?;
+                builder = add_proxy(builder, url, |url| reqwest::Proxy::http(url), &no_proxy)?;
             }
             if let Some(url) = proxy_config.https_proxy() {
-                builder = add_proxy(builder, reqwest::Proxy::https(url), &no_proxy)?;
+                builder = add_proxy(builder, url, |url| reqwest::Proxy::https(url), &no_proxy)?;
             }
         }
 
@@ -193,15 +193,35 @@ impl super::Backend for ReqwestBackend {
     }
 }
 
-/// Adds `result`'s proxy to `builder`, honoring the `no_proxy` bypass entries.
+/// Adds the proxy at `url` to `builder`, honoring the `no_proxy` bypass entries.
+/// The error never echoes the URL, which may carry credentials.
 fn add_proxy(
     builder: reqwest::ClientBuilder,
-    result: reqwest::Result<reqwest::Proxy>,
+    url: &str,
+    proxy: impl FnOnce(&str) -> reqwest::Result<reqwest::Proxy>,
     no_proxy: &Option<reqwest::NoProxy>,
 ) -> Result<reqwest::ClientBuilder, HttpClientError> {
-    let mut proxy = result.map_err(|e| HttpClientError::InvalidConfig(error_chain(&e)))?;
-    proxy = proxy.no_proxy(no_proxy.clone());
+    if !proxy_url_routable(url) {
+        return Err(HttpClientError::InvalidConfig(
+            "invalid proxy URL: the transport cannot route through it".to_owned(),
+        ));
+    }
+    let proxy = proxy(url)
+        .map_err(|e| HttpClientError::InvalidConfig(error_chain(&e)))?
+        .no_proxy(no_proxy.clone());
     Ok(builder.proxy(proxy))
+}
+
+/// Whether reqwest actually routes through the proxy at `url`. reqwest hands
+/// the normalized URL (`user:@` becomes `user@`) to hyper-util's matcher,
+/// which drops userinfo without a `:`, so a username without a password
+/// silently connects directly.
+fn proxy_url_routable(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && (url.username().is_empty() || url.password().is_some())
+    })
 }
 
 /// Convert our `MultipartPart` list into a `reqwest::multipart::Form`.
@@ -290,6 +310,37 @@ mod tests {
             matches!(error, HttpClientError::InvalidConfig(ref message) if message.contains("scheme")),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn proxy_urls_reqwest_cannot_route_through_are_rejected() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let build = |url: &str| {
+            crate::HttpClient::builder()
+                .base_url("http://localhost:8126".to_owned())
+                .timeout(Duration::from_secs(5))
+                .proxy(crate::ProxyConfig::all(url))
+                .build()
+        };
+        for url in [
+            "http://user@127.0.0.1:1",
+            "http://user:@127.0.0.1:1",
+            "socks5://127.0.0.1:1080",
+            "not a url",
+        ] {
+            assert!(
+                matches!(build(url), Err(HttpClientError::InvalidConfig(ref message)) if !message.contains(url)),
+                "expected non-disclosing InvalidConfig for {url}"
+            );
+        }
+        for url in [
+            "http://user:pass@127.0.0.1:1",
+            "http://:pass@127.0.0.1:1",
+            "http://127.0.0.1:1",
+        ] {
+            assert!(build(url).is_ok(), "rejected {url}");
+        }
     }
 
     #[tokio::test]

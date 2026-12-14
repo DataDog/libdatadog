@@ -155,9 +155,8 @@ fn invalid_proxy_url_is_rejected_at_build_time() {
     );
 }
 
-// reqwest can route through the URLs this test rejects (it handles userinfo
-// auth and socks natively), so the hyper-matcher contract only holds when
-// hyper is the selected backend — under `--all-features` reqwest wins.
+// reqwest normalizes proxy URLs before matching, so its rejected set differs
+// (see the reqwest backend's tests); reqwest wins when both backends are on.
 #[cfg(all(feature = "hyper-backend", not(feature = "reqwest-backend")))]
 #[cfg_attr(miri, ignore)]
 #[test]
