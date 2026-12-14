@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Build-time code generation: checks `mappings.json` and generates the registry's Rust code (the
-//! `Concept` enum and its lookup tables), which `src/lib.rs` includes.
+//! `Concept` type and its lookup tables), which `src/lib.rs` includes.
 //!
 //! Shared by `build.rs` and the `codegen` integration test, so the validation rules are tested
 //! without going through a build. It only depends on `serde`, `serde_json`, `quote` and
@@ -143,7 +143,7 @@ pub struct Registry {
 pub struct Concept {
     /// The canonical name, e.g. `http.method`
     pub name: String,
-    /// The Rust enum variant, e.g. `HttpMethod`
+    /// The Rust name of the `Concept` constant, e.g. `HttpMethod`
     pub variant: String,
     pub entries: Vec<Entry>,
 }
@@ -356,19 +356,27 @@ impl Registry {
         quote! {
             /// A semantic concept, such as the HTTP method, that one or more attributes can hold.
             ///
-            /// Generated from `mappings.json`. New concepts may be added in any release.
+            /// Generated from `mappings.json`. Concepts are opaque: they have no stable numeric value
+            /// or order, and new concepts may be added in any release, so a `match` on the
+            /// constants needs a `_` arm.
+            #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+            pub struct Concept(ConceptId);
+
             #[non_exhaustive]
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-            pub enum Concept {
-                #(#[doc = #docs] #variants,)*
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            enum ConceptId {
+                #(#variants,)*
             }
 
+            #[allow(non_upper_case_globals)]
             impl Concept {
+                #(#[doc = #docs] pub const #variants: Self = Self(ConceptId::#variants);)*
+
                 /// The canonical name of the concept, e.g. `http.method`.
                 #[must_use]
                 pub const fn name(self) -> &'static str {
-                    match self {
-                        #(Self::#variants => #names,)*
+                    match self.0 {
+                        #(ConceptId::#variants => #names,)*
                     }
                 }
 
@@ -376,9 +384,15 @@ impl Registry {
                 #[must_use]
                 #[allow(clippy::match_same_arms)]
                 pub const fn entries(self) -> &'static [Entry] {
-                    match self {
-                        #(Self::#variants => #entries,)*
+                    match self.0 {
+                        #(ConceptId::#variants => #entries,)*
                     }
+                }
+            }
+
+            impl core::fmt::Debug for Concept {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    write!(f, "Concept::{:?}", self.0)
                 }
             }
 

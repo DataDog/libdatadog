@@ -98,6 +98,34 @@ fn concept_by_name() {
     assert_eq!(concept(""), None);
 }
 
+// `Concept` is opaque, so outside the crate a `match` on its constants needs a `_` arm.
+const fn kind(concept: Concept) -> &'static str {
+    match concept {
+        Concept::HttpMethod => "http",
+        Concept::DdTopLevel => "dd",
+        _ => "other",
+    }
+}
+
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
+#[test]
+fn match_on_concept_constants() {
+    const HTTP_METHOD_KIND: &str = kind(Concept::HttpMethod);
+    assert_eq!(HTTP_METHOD_KIND, "http");
+    assert_eq!(kind(Concept::DdTopLevel), "dd");
+    for &c in concepts() {
+        if c != Concept::HttpMethod && c != Concept::DdTopLevel {
+            assert_eq!(kind(c), "other", "{}", c.name());
+        }
+    }
+}
+
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
+#[test]
+fn concept_debug_names_the_constant() {
+    assert_eq!(format!("{:?}", Concept::HttpMethod), "Concept::HttpMethod");
+}
+
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn http_method_prefers_otel_name() {

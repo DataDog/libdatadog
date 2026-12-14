@@ -24,6 +24,9 @@
 //!
 //! Promoted tags (e.g. `span.kind` or `_dd.origin`) live in dedicated fields, so these lookups
 //! can't read them. Use the `Span` and `TraceChunk` getters instead.
+//!
+//! A [`Concept`] is opaque: it has no stable numeric value or order, and new concepts may appear
+//! in any release, so a `match` on the `Concept` constants needs a `_` arm.
 
 #![cfg_attr(not(test), deny(clippy::panic))]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]

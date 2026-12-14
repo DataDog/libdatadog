@@ -244,3 +244,18 @@ fn generates_empty_default_peer_tag_keys() {
         "unexpected generated code:\n{generated_empty}"
     );
 }
+
+#[test]
+fn generates_an_opaque_concept() {
+    let generated = parse(&registry(HTTP_METHOD)).expect("valid").generate();
+    for want in [
+        "pub struct Concept (ConceptId) ;",
+        "# [non_exhaustive] # [derive (Clone , Copy , Debug , PartialEq , Eq , Hash)] enum ConceptId { HttpMethod , }",
+        "pub const HttpMethod : Self = Self (ConceptId :: HttpMethod) ;",
+    ] {
+        assert!(
+            generated.contains(want),
+            "missing `{want}` in generated code:\n{generated}"
+        );
+    }
+}
