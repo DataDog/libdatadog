@@ -16,11 +16,9 @@ fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider();
 }
 
-/// A minimal HTTP CONNECT proxy stand-in: accepts one connection, verifies
-/// it received a CONNECT request, replies with a successful tunnel
-/// establishment, then closes. This is enough to prove the client routed
-/// the request through the configured proxy rather than dialing the
-/// destination directly.
+/// A minimal proxy stand-in: accepts one connection, records it whatever the
+/// request (CONNECT, or an absolute-form request for `http://` destinations),
+/// replies with a successful tunnel establishment, then closes.
 async fn spawn_fake_connect_proxy() -> (std::net::SocketAddr, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -31,6 +29,7 @@ async fn spawn_fake_connect_proxy() -> (std::net::SocketAddr, Arc<AtomicBool>) {
         let Ok((mut socket, _)) = listener.accept().await else {
             return;
         };
+        hit_clone.store(true, Ordering::SeqCst);
 
         let mut buf = [0u8; 1024];
         let mut received = Vec::new();
@@ -43,10 +42,6 @@ async fn spawn_fake_connect_proxy() -> (std::net::SocketAddr, Arc<AtomicBool>) {
             if received.windows(4).any(|w| w == b"\r\n\r\n") {
                 break;
             }
-        }
-
-        if received.starts_with(b"CONNECT ") {
-            hit_clone.store(true, Ordering::SeqCst);
         }
 
         let _ = socket
