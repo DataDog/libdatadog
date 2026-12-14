@@ -1,0 +1,54 @@
+name: workflow-watchdog
+on:
+  pull_request:
+    types: ['opened', 'edited', 'reopened', 'synchronize']
+    branches-ignore:
+      - "v[0-9]+.[0-9]+.[0-9]+.[0-9]+"
+      - release
+  push:
+    branches:
+      - main
+      - mq-working-branch-*
+  workflow_dispatch:
+permissions:
+  actions: read
+jobs:
+  workflow-watchdog:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Fail if any workflow failed to start on this commit
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+          # Sibling runs are created within seconds of the push and a
+          # startup failure is recorded at creation time
+          sleep 20
+          SHA="$GITHUB_SHA"
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            SHA="$PR_HEAD_SHA"
+          fi
+          ok=0
+          for attempt in 1 2 3; do
+            if dead=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" --paginate \
+              --jq '.workflow_runs[]
+                    | select(.conclusion == "startup_failure")
+                    | "\(.name) — \(.html_url)"'); then
+              ok=1
+              break
+            fi
+            echo "run-list query failed (attempt $attempt), retrying in 10s"
+            sleep 10
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::Could not list workflow runs for $SHA after 3 attempts"
+            exit 1
+          fi
+          if [ -n "$dead" ]; then
+            echo "::error::Workflow(s) failed to start on $SHA:"
+            echo "$dead"
+            exit 1
+          fi
