@@ -43,11 +43,14 @@ const REJECTION_LOG_INTERVAL: Duration = Duration::from_secs(10);
 /// The room a payload takes in the budget of [`TraceFlusher::reserve`], until it was sent.
 pub(crate) type PayloadPermit = OwnedSemaphorePermit;
 
-/// Decodes and enqueues a received payload on the intake task, with the room it was given.
-type Decode = (Box<dyn FnOnce(PayloadPermit) + Send>, PayloadPermit);
+/// Work processed in order by the intake task shared by all connections.
+enum IntakeMessage {
+    Payload(Box<dyn FnOnce(PayloadPermit) + Send>, PayloadPermit),
+    Barrier(oneshot::Sender<()>),
+}
 
 /// The channel to the task decoding the received payloads, and that task.
-type Intake = (mpsc::Sender<Decode>, JoinHandle<()>);
+type Intake = (mpsc::Sender<IntakeMessage>, JoinHandle<()>);
 
 /// `TraceFlusherStats` holds stats of the trace flusher like the count of allocated shared memory
 /// for agent config, agent config writers, last used entries in agent configs, and the size of send
@@ -230,15 +233,20 @@ impl TraceFlusher {
         let (sender, _) = intake.get_or_insert_with(|| {
             // Each queued payload holds a permit: mapped ones cannot fill it, only smaller ones.
             // A u32 fits in a usize on every supported target.
-            let (sender, mut receiver) = mpsc::channel::<Decode>(MAX_PAYLOADS as usize);
+            let (sender, mut receiver) = mpsc::channel(MAX_PAYLOADS as usize);
             let task = tokio::spawn(async move {
-                while let Some((decode, permit)) = receiver.recv().await {
-                    decode(permit);
+                while let Some(message) = receiver.recv().await {
+                    match message {
+                        IntakeMessage::Payload(decode, permit) => decode(permit),
+                        IntakeMessage::Barrier(done) => {
+                            let _ = done.send(());
+                        }
+                    }
                 }
             });
             (sender, task)
         });
-        match sender.try_send((Box::new(decode), permit)) {
+        match sender.try_send(IntakeMessage::Payload(Box::new(decode), permit)) {
             Ok(()) => {}
             // The task still runs, and `join` must wait for what it queued.
             Err(TrySendError::Full(_)) => self.reject(format_args!(
@@ -527,8 +535,20 @@ impl TraceFlusher {
         })
     }
 
-    /// Flushes immediately without delay.
+    /// Flushes immediately, including all payloads submitted before this call.
     pub async fn flush(&self) {
+        let intake = self
+            .intake
+            .lock_or_panic()
+            .as_ref()
+            .map(|(sender, _)| sender.clone());
+        if let Some(intake) = intake {
+            let (barrier, done) = oneshot::channel();
+            if intake.send(IntakeMessage::Barrier(barrier)).await.is_ok() {
+                let _ = done.await;
+            }
+            // Even if the intake task ended, flush everything it managed to enqueue.
+        }
         let flush_done = self.inner.lock_or_panic().traces.await_flush();
         flush_done.await
     }
@@ -805,6 +825,34 @@ mod tests {
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
         assert_eq!(decoded.load(Ordering::Relaxed), decoded_by_join);
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
+    async fn test_flush_waits_for_submitted_payloads() {
+        let trace_flusher = Arc::new(TraceFlusher::default());
+        let server = MockServer::start();
+        let mock = server
+            .mock_async(|_when, then| {
+                then.status(202)
+                    .header("content-type", "application/json")
+                    .body(r#"{"status":"ok"}"#);
+            })
+            .await;
+        let target_endpoint =
+            Endpoint::from_url(server.url("").to_owned().parse().unwrap()).with_api_key("test-key");
+        let send_data = create_send_data(100, &target_endpoint);
+        let permit = trace_flusher
+            .reserve_bytes(send_data.len(), "trace")
+            .unwrap();
+        let decode_flusher = trace_flusher.clone();
+
+        trace_flusher.submit(permit, move |permit| {
+            decode_flusher.enqueue(send_data, Duration::MAX, None, permit);
+        });
+        trace_flusher.flush().await;
+
+        mock.assert_async().await;
     }
 
     #[test]
