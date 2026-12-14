@@ -38,15 +38,17 @@ impl super::Backend for ReqwestBackend {
         if proxy_config.is_empty() {
             builder = builder.no_proxy();
         } else {
+            // reqwest uses the first matching proxy, so scheme-specific ones go
+            // before `all` to take precedence over it.
             let no_proxy = reqwest::NoProxy::from_string(&proxy_config.no_proxy_joined());
-            if let Some(url) = proxy_config.all_proxy() {
-                builder = add_proxy(builder, url, |url| reqwest::Proxy::all(url), &no_proxy)?;
-            }
             if let Some(url) = proxy_config.http_proxy() {
                 builder = add_proxy(builder, url, |url| reqwest::Proxy::http(url), &no_proxy)?;
             }
             if let Some(url) = proxy_config.https_proxy() {
                 builder = add_proxy(builder, url, |url| reqwest::Proxy::https(url), &no_proxy)?;
+            }
+            if let Some(url) = proxy_config.all_proxy() {
+                builder = add_proxy(builder, url, |url| reqwest::Proxy::all(url), &no_proxy)?;
             }
         }
 

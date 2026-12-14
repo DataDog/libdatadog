@@ -29,26 +29,38 @@ pub struct ProxyConfig {
 impl ProxyConfig {
     /// Route every destination through the proxy at `url`.
     pub fn all(url: impl Into<String>) -> Self {
-        Self {
-            all: Some(url.into()),
-            ..Self::default()
-        }
+        Self::default().with_all(url)
     }
 
     /// Route `http` destinations through the proxy at `url`.
     pub fn http(url: impl Into<String>) -> Self {
-        Self {
-            http: Some(url.into()),
-            ..Self::default()
-        }
+        Self::default().with_http(url)
     }
 
     /// Route `https` destinations through the proxy at `url`.
     pub fn https(url: impl Into<String>) -> Self {
-        Self {
-            https: Some(url.into()),
-            ..Self::default()
-        }
+        Self::default().with_https(url)
+    }
+
+    /// Route every destination without a scheme-specific proxy through the
+    /// proxy at `url`.
+    pub fn with_all(mut self, url: impl Into<String>) -> Self {
+        self.all = Some(url.into());
+        self
+    }
+
+    /// Route `http` destinations through the proxy at `url`, taking precedence
+    /// over [`Self::with_all`].
+    pub fn with_http(mut self, url: impl Into<String>) -> Self {
+        self.http = Some(url.into());
+        self
+    }
+
+    /// Route `https` destinations through the proxy at `url`, taking precedence
+    /// over [`Self::with_all`].
+    pub fn with_https(mut self, url: impl Into<String>) -> Self {
+        self.https = Some(url.into());
+        self
     }
 
     /// Add entries that bypass the proxy (same syntax as `NO_PROXY`).
