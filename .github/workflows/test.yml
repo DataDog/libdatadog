@@ -402,6 +402,10 @@ jobs:
       - name: Configure git long paths (Windows)
         if: runner.os == 'Windows'
         run: git config --global core.longpaths true
+      - name: "[${{ steps.rust-version.outputs.version}}] cargo build (crashtracker cdylib)"
+        if: runner.os == 'Windows'
+        shell: bash
+        run: cargo build -p libdd-crashtracker-ffi --all-features --verbose
       - name: "[${{ steps.rust-version.outputs.version}}] cargo nextest run --all-features"
         shell: bash
         run: |
