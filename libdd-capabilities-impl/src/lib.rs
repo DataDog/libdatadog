@@ -61,9 +61,7 @@ impl NativeCapabilities {
         }
     }
 
-    /// A bundle whose HTTP client uses `http` instead of the default one, for
-    /// callers that configure their transport explicitly (e.g. the crash
-    /// receiver's proxy-aware uploads).
+    /// A bundle whose HTTP client is `http` instead of the default one.
     pub fn with_http(http: NativeHttpClient) -> Self {
         Self {
             http,

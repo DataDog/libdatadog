@@ -36,12 +36,11 @@ Enable `cdn,https` to fetch managed or custom CDN configuration on an existing
 Tokio runtime using ring. For FIPS builds, disable default features and select
 `cdn,fips` instead; initialize the FIPS crypto provider before constructing the
 fetcher, as required by `libdd-common`. `cdn` itself does not select a TLS
-provider. The fetcher never reads proxy environment variables: pass
-`CdnProxy` in `CdnConfig.proxy` and read those variables yourself if you
-want environment-derived routing. Implement `ConfigurationSink` to publish
-accepted configuration; return `ApplyError` if publication fails so the ETag
-stays at the last accepted version. `failed` and `confirmed` report stale and
-recovered delivery without deleting the last good configuration.
+provider. Set `CdnConfig.proxy` to route requests through a proxy. Implement
+`ConfigurationSink` to publish accepted configuration; return `ApplyError` if
+publication fails so the ETag stays at the last accepted version. `failed` and
+`confirmed` report stale and recovered delivery without deleting the last good
+configuration.
 
 ```rust,ignore
 use libdd_ffe::cdn::{CdnConfig, CdnEndpoint, CdnFetcher};

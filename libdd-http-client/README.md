@@ -126,7 +126,7 @@ Setting both multipart parts and a body on the same request returns an error.
 | `https` | yes | HTTPS via rustls with ring, which both backends install themselves if the process has no provider |
 | `hyper-backend` | yes | hyper-based backend via libdd-common, resolving names with the system resolver |
 | `reqwest-backend` | no | reqwest-based backend, resolving names with the in-process hickory-dns resolver |
-| `hyper-proxy` | no | Honor `HTTPS_PROXY`/`NO_PROXY` in the hyper backend |
+| `hyper-proxy` | no | Proxy support (`HttpClientBuilder::proxy`) in the hyper backend |
 | `fips` | no | FIPS-compliant TLS via rustls without default crypto provider |
 
 Enable exactly one of `hyper-backend` or `reqwest-backend`. To use reqwest:

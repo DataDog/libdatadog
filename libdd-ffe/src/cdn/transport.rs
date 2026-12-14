@@ -69,8 +69,6 @@ impl HyperTransport {
         service: Option<String>,
         proxy: CdnProxy,
     ) -> Self {
-        // Proxying is explicit: the subscription's proxy configuration or
-        // none at all. The environment is never consulted.
         let connector = match proxy.url {
             Some(proxy_url) => {
                 let mut matcher =
@@ -627,8 +625,7 @@ mod tests {
                 }
             }
             received.send(request).unwrap();
-            // Never complete the tunnel: the client's request is expected to
-            // fail, which is fine — we only care that it came through us.
+            // Never complete the tunnel: only the CONNECT matters.
             std::future::pending::<()>().await
         });
         let transport = HyperTransport::new(

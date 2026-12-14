@@ -7,12 +7,10 @@ use std::time::Duration;
 
 use crate::retry::RetryConfig;
 
-/// Explicit proxy configuration for an [`crate::HttpClient`].
+/// Proxy configuration for an [`crate::HttpClient`].
 ///
-/// Proxies are never derived from the environment: callers that want
-/// environment-derived configuration must read it themselves and populate this
-/// type. Proxy URLs use the `http://` or `https://` scheme and may embed basic
-/// auth credentials (`http://user:pass@proxy:8080`).
+/// Proxy URLs use the `http://` or `https://` scheme and may embed basic auth
+/// credentials (`http://user:pass@proxy:8080`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProxyConfig {
     /// Proxy URL applied to every destination.
@@ -95,8 +93,7 @@ impl ProxyConfig {
         &self.no_proxy
     }
 
-    /// The `no_proxy` entries joined as a comma-separated list, the format
-    /// both backends consume natively.
+    /// The `no_proxy` entries as a comma-separated list.
     #[cfg(any(feature = "reqwest-backend", feature = "hyper-proxy"))]
     pub(crate) fn no_proxy_joined(&self) -> String {
         self.no_proxy.join(",")
@@ -144,7 +141,7 @@ pub struct HttpClientConfig {
     /// [`HttpClientBuilder::periodic`].
     periodic: bool,
     follow_redirects: bool,
-    /// Explicit proxy configuration. Empty by default; never env-derived.
+    /// Proxy configuration; none by default.
     proxy: ProxyConfig,
 }
 
@@ -193,7 +190,7 @@ impl HttpClientConfig {
         self.follow_redirects
     }
 
-    /// The explicit proxy configuration for this client.
+    /// The proxy configuration for this client.
     pub fn proxy(&self) -> &ProxyConfig {
         &self.proxy
     }
@@ -316,12 +313,10 @@ impl HttpClientBuilder {
         self
     }
 
-    /// Route connections through the given explicit proxy configuration.
+    /// Route connections through the given proxy configuration.
     ///
-    /// The default is no proxy at all: proxy environment variables are never
-    /// honored implicitly. Building a client with a non-empty
-    /// [`ProxyConfig`] on the hyper backend requires the `hyper-proxy`
-    /// feature.
+    /// On the hyper backend, building a client with a non-empty [`ProxyConfig`]
+    /// requires the `hyper-proxy` feature.
     pub fn proxy(mut self, config: ProxyConfig) -> Self {
         self.proxy = config;
         self

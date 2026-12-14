@@ -9,8 +9,7 @@ use http_body_util::BodyExt;
 use libdd_networking::connector::Connector;
 use libdd_networking::http_common::{self, Body};
 
-/// Build the connector for a client: direct unless an explicit proxy is
-/// configured. Proxy configuration is never derived from the environment.
+/// Build the connector for a client: direct unless a proxy is configured.
 fn build_connector(config: &HttpClientConfig) -> Result<Connector, HttpClientError> {
     let proxy = config.proxy();
     if proxy.is_empty() {
@@ -19,20 +18,17 @@ fn build_connector(config: &HttpClientConfig) -> Result<Connector, HttpClientErr
 
     #[cfg(not(feature = "hyper-proxy"))]
     {
-        let _ = proxy;
-        return Err(HttpClientError::InvalidConfig(
+        Err(HttpClientError::InvalidConfig(
             "proxy configuration requires the `hyper-proxy` feature on libdd-http-client"
                 .to_owned(),
-        ));
+        ))
     }
 
     #[cfg(feature = "hyper-proxy")]
     {
         use libdd_networking::connector::{Matcher, proxy_url_routable};
 
-        // URLs the matcher would silently drop would connect directly instead
-        // of through the proxy. The error never echoes the URL, which may
-        // carry credentials.
+        // The error never echoes the URL, which may carry credentials.
         let validate = |url: Option<&str>| -> Result<(), HttpClientError> {
             let Some(url) = url else { return Ok(()) };
             if !proxy_url_routable(url) {

@@ -1,18 +1,11 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! Regression tests: proxy environment variables must never influence a
-//! client that was not explicitly configured with a proxy. This is the
-//! behavior change that routed dd-trace-py agent traffic through customer
-//! proxies (ESC APMS-21059).
+//! Proxy environment variables must not affect clients without an explicit
+//! proxy configuration.
 //!
-//! The environment is mutated here, so these tests must run in a dedicated
-//! process — `cargo nextest` does this per test; plain `cargo test` does not.
-//!
-//! The tests are backend-agnostic and run under every backend feature
-//! combination CI exercises (see `.github/workflows/test.yml`); the
-//! reqwest-backend run is the meaningful one, since hyper itself has no
-//! environment proxy support to regress.
+//! These tests mutate the environment, so they rely on nextest running each
+//! test in its own process.
 use httpmock::prelude::*;
 use libdd_http_client::{HttpClient, HttpMethod, HttpRequest};
 use std::time::Duration;
@@ -21,9 +14,8 @@ fn ensure_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-/// With HTTP_PROXY pointing at an unreachable address, a default (unproxied)
-/// client must still reach the mock server directly. A client honoring the
-/// environment would fail connecting to the dead proxy instead.
+/// With HTTP_PROXY pointing at an unreachable address, a default client must
+/// still reach the mock server directly.
 #[cfg_attr(miri, ignore)]
 #[tokio::test]
 async fn default_client_ignores_http_proxy_env() {

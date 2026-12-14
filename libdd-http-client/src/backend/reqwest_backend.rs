@@ -29,17 +29,13 @@ impl super::Backend for ReqwestBackend {
         }
         let base_url_is_https = is_https_url(client_config.base_url());
 
-        // Proxying is explicit only. `no_proxy()` also disables reqwest's
-        // implicit environment/system proxy detection, which reads `getenv`
-        // behind the caller's back (and can crash under php-fpm's mutating env
-        // configuration; see the matching comment in libdd-networking's
-        // `to_reqwest_client_builder`).
+        // Without `no_proxy()`, reqwest reads the proxy environment variables
+        // and system proxy settings.
         let proxy_config = client_config.proxy();
         if proxy_config.is_empty() {
             builder = builder.no_proxy();
         } else {
-            // reqwest uses the first matching proxy, so scheme-specific ones go
-            // before `all` to take precedence over it.
+            // reqwest uses the first matching proxy: scheme-specific ones go first.
             let no_proxy = reqwest::NoProxy::from_string(&proxy_config.no_proxy_joined());
             if let Some(url) = proxy_config.http_proxy() {
                 builder = add_proxy(builder, url, |url| reqwest::Proxy::http(url), &no_proxy)?;

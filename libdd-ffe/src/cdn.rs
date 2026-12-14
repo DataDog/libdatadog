@@ -4,8 +4,8 @@
 //! CDN configuration fetching, independent of a tracer or sidecar lifecycle.
 //!
 //! Run the fetcher on the caller's Tokio runtime and cancel it before disposing
-//! of its sink. CDN requests are proxied only when the subscription explicitly
-//! configures one (see [`CdnProxy`]).
+//! of its sink. Select `cdn,https` for ring or `cdn,fips` for FIPS HTTPS via
+//! `libdd-networking`.
 
 mod endpoint;
 mod poller;
@@ -18,7 +18,7 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use transport::HyperTransport;
 
-/// Explicit proxy routing for CDN requests.
+/// Proxy routing for CDN requests.
 ///
 /// Debug redacts the URL, which may carry credentials.
 #[derive(Clone, Default, Eq, PartialEq, Hash, serde::Serialize, serde::Deserialize)]
@@ -59,7 +59,7 @@ pub struct CdnConfig {
     /// This is not a validation error, so flag fetching continues.
     #[serde(default)]
     pub service: Option<String>,
-    /// Explicit proxy routing for CDN requests; direct when unset.
+    /// Proxy routing for CDN requests; direct when unset.
     #[serde(default)]
     pub proxy: CdnProxy,
 }
@@ -136,9 +136,6 @@ pub struct CdnFetcher<S: ConfigurationSink> {
 }
 
 impl<S: ConfigurationSink> CdnFetcher<S> {
-    /// The fetcher never reads the environment for proxy settings: the caller
-    /// decides how to source the routing — including from proxy environment
-    /// variables — and passes it explicitly in the subscription.
     pub fn new(config: CdnConfig, sink: S) -> Result<Self, InvalidConfig> {
         config.validate()?;
         Ok(Self {
@@ -202,7 +199,6 @@ mod tests {
         other = config.clone();
         other.service = Some("billing".into());
         assert_ne!(other, config);
-        // Each proxy routing has its own fetcher.
         other = config.clone();
         other.proxy.url = Some("http://proxy.example:3128".into());
         assert_ne!(other, config);

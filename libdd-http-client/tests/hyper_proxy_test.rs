@@ -1,8 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! Explicitly configured proxying in the hyper backend. Proxy configuration
-//! is per client and never derived from the environment.
+//! Routing of clients with an explicit proxy configuration.
 #![cfg(feature = "hyper-proxy")]
 
 use libdd_http_client::{HttpClient, HttpMethod, HttpRequest, ProxyConfig};
@@ -12,13 +11,8 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider();
-}
-
-/// A minimal proxy stand-in: accepts one connection, records it whatever the
-/// request (CONNECT, or an absolute-form request for `http://` destinations),
-/// replies with a successful tunnel establishment, then closes.
+/// A proxy stand-in recording the first connection it accepts, whatever the
+/// request, then replying with a successful tunnel establishment.
 async fn spawn_fake_connect_proxy() -> (std::net::SocketAddr, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -58,8 +52,6 @@ async fn spawn_fake_connect_proxy() -> (std::net::SocketAddr, Arc<AtomicBool>) {
 #[cfg_attr(miri, ignore)]
 #[tokio::test]
 async fn https_request_is_routed_through_explicitly_configured_proxy() {
-    ensure_crypto_provider();
-
     let (proxy_addr, proxy_hit) = spawn_fake_connect_proxy().await;
 
     let client = HttpClient::builder()
@@ -85,8 +77,6 @@ async fn https_request_is_routed_through_explicitly_configured_proxy() {
 #[cfg_attr(miri, ignore)]
 #[tokio::test]
 async fn no_proxy_entries_bypass_the_explicitly_configured_proxy() {
-    ensure_crypto_provider();
-
     let (proxy_addr, proxy_hit) = spawn_fake_connect_proxy().await;
     let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let server_addr = server.local_addr().unwrap();
@@ -123,7 +113,6 @@ async fn no_proxy_entries_bypass_the_explicitly_configured_proxy() {
         .unwrap();
     let req = HttpRequest::new(HttpMethod::Get, format!("http://{server_addr}/get"));
 
-    // The request succeeds against the local server and never touches the proxy.
     let response = client.send(req).await.unwrap();
     assert_eq!(response.status_code(), 200);
     assert!(
@@ -135,8 +124,6 @@ async fn no_proxy_entries_bypass_the_explicitly_configured_proxy() {
 #[cfg_attr(miri, ignore)]
 #[test]
 fn invalid_proxy_url_is_rejected_at_build_time() {
-    ensure_crypto_provider();
-
     let client = HttpClient::builder()
         .base_url("https://example.invalid/".to_owned())
         .timeout(Duration::from_secs(5))
@@ -150,16 +137,11 @@ fn invalid_proxy_url_is_rejected_at_build_time() {
     );
 }
 
-// reqwest normalizes proxy URLs before matching, so its rejected set differs
-// (see the reqwest backend's tests); reqwest wins when both backends are on.
+// reqwest rejects a different set, see its backend tests.
 #[cfg(all(feature = "hyper-backend", not(feature = "reqwest-backend")))]
 #[cfg_attr(miri, ignore)]
 #[test]
 fn proxy_urls_the_transport_cannot_route_through_are_rejected() {
-    ensure_crypto_provider();
-
-    // `http::Uri` accepts these, but the matcher silently drops them,
-    // which would connect directly instead of through the proxy.
     for url in [
         "http://user@127.0.0.1:1",
         "http://@127.0.0.1:1",

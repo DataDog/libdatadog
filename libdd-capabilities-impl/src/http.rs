@@ -39,9 +39,7 @@ mod native {
         /// If this client is setup for periodic flushes. This mostly affects connection pooling,
         /// see [`HttpClientCapability::new_periodic`].
         periodic: bool,
-        /// Connector overriding the process-wide default, for callers that
-        /// configure their transport explicitly (e.g. the crash receiver's
-        /// proxy-aware uploads).
+        /// Overrides the process-wide default connector.
         connector: Option<Connector>,
     }
 
@@ -75,8 +73,7 @@ mod native {
         }
 
         /// A client whose connections use `connector` instead of the
-        /// process-wide default connector, so callers can install an
-        /// explicitly configured transport (e.g. a proxy-aware connector).
+        /// process-wide default connector.
         /// `periodic` mirrors [`NativeHttpClient::new_periodic`].
         pub fn with_connector(connector: Connector, periodic: bool) -> Self {
             Self {

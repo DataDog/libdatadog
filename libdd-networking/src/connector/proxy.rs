@@ -27,7 +27,6 @@ pub fn proxy_url_routable(url: &str) -> bool {
         return false;
     }
 
-    // `NO_PROXY` is the caller's concern, not part of routability.
     let probe = http::Uri::from_static("http://proxy-validation.invalid/");
     Matcher::builder()
         .all(url)
@@ -37,7 +36,7 @@ pub fn proxy_url_routable(url: &str) -> bool {
 }
 
 /// Wraps a direct `Connector` to route its connections through the proxies
-/// selected by an explicitly provided `Matcher`.
+/// selected by a `Matcher`.
 #[derive(Clone)]
 pub(super) struct HttpProxyConnector {
     matcher: Arc<Matcher>,
@@ -139,8 +138,6 @@ mod tests {
 
     #[test]
     fn proxy_url_routable_pins_the_matcher_quirks() {
-        // `http::Uri` accepts these, but the matcher silently drops or
-        // mis-dials them, which would connect directly.
         for url in [
             "http://user@proxy:8080",
             "http://@proxy:8080",

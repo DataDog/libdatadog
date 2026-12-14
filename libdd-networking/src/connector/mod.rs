@@ -41,8 +41,6 @@ pub use certificate_distrust::platform_verifier_with_distrust;
 #[cfg(feature = "hyper-proxy")]
 mod proxy;
 
-// Re-exported so `Connector::with_proxy` callers can build matchers without
-// depending on hyper-util themselves.
 #[cfg(feature = "hyper-proxy")]
 pub use hyper_util::client::proxy::matcher::Matcher;
 
@@ -91,10 +89,6 @@ impl Connector {
     }
 
     /// A connector routing connections through the proxies selected by `matcher`.
-    ///
-    /// The default connector is always direct; proxying is opt-in per connector and the
-    /// environment is never consulted implicitly. Callers wanting environment-derived
-    /// configuration must read it themselves and build the `Matcher` explicitly.
     #[cfg(feature = "hyper-proxy")]
     pub fn with_proxy(matcher: Matcher) -> Self {
         #[cfg(feature = "tls-core")]
@@ -333,8 +327,7 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     #[cfg(feature = "tls-core")]
-    /// Verify that building the connector loads the root certificates only once, including for
-    /// the proxy connector, which reuses the same configuration for its direct dialer.
+    /// Verify that building the connector loads the root certificates only once.
     fn test_new_builds_tls_config_once() {
         let built = || super::https::TLS_CONFIGS_BUILT.with(|built| built.get());
         let before = built();
