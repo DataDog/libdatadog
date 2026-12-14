@@ -3537,7 +3537,9 @@ fn test_crash_tracking_sidecar_otel_with_ucontext() {
 #[cfg(target_os = "linux")]
 fn test_crash_tracking_otel_process_ctx() {
     use bin_tests::modes::unix::test_027_otel_process_ctx::{
-        EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
+        ARRAY_ATTR_KEY, ARRAY_ATTR_VALUE, BOOL_ATTR_KEY, BOOL_ATTR_VALUE, DOUBLE_ATTR_KEY,
+        DOUBLE_ATTR_VALUE, EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, INT_ATTR_KEY, INT_ATTR_VALUE,
+        SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
     };
 
     let config = CrashTestConfig::new(
@@ -3555,7 +3557,6 @@ fn test_crash_tracking_otel_process_ctx() {
             "experimental.otel_process_context should be present"
         );
 
-        // Validate resource attributes.
         let resource_attrs = proc_ctx["resource_attributes"]
             .as_array()
             .expect("resource_attributes should be an array");
@@ -3567,30 +3568,57 @@ fn test_crash_tracking_otel_process_ctx() {
                 .map(|a| a["value"].clone())
         };
 
+        // String values
         assert_eq!(
             find_attr(resource_attrs, "service.name"),
             Some(Value::String(SERVICE_NAME.to_string())),
-            "service.name mismatch"
         );
         assert_eq!(
             find_attr(resource_attrs, "telemetry.sdk.language"),
             Some(Value::String(SDK_LANGUAGE.to_string())),
-            "telemetry.sdk.language mismatch"
         );
         assert_eq!(
             find_attr(resource_attrs, "telemetry.sdk.version"),
             Some(Value::String(SDK_VERSION.to_string())),
-            "telemetry.sdk.version mismatch"
         );
 
-        // Validate extra attributes.
+        // Int value
+        assert_eq!(
+            find_attr(resource_attrs, INT_ATTR_KEY),
+            Some(Value::Number(INT_ATTR_VALUE.into())),
+        );
+
+        // Double value
+        assert_eq!(
+            find_attr(resource_attrs, DOUBLE_ATTR_KEY),
+            Some(Value::Number(
+                serde_json::Number::from_f64(DOUBLE_ATTR_VALUE).unwrap()
+            )),
+        );
+
+        // Bool value
+        assert_eq!(
+            find_attr(resource_attrs, BOOL_ATTR_KEY),
+            Some(Value::Bool(BOOL_ATTR_VALUE)),
+        );
+
+        // Array value
+        let expected_array: Vec<Value> = ARRAY_ATTR_VALUE
+            .iter()
+            .map(|s| Value::String(s.to_string()))
+            .collect();
+        assert_eq!(
+            find_attr(resource_attrs, ARRAY_ATTR_KEY),
+            Some(Value::Array(expected_array)),
+        );
+
+        // Extra attributes (string)
         let extra_attrs = proc_ctx["extra_attributes"]
             .as_array()
             .expect("extra_attributes should be an array");
         assert_eq!(
             find_attr(extra_attrs, EXTRA_ATTR_KEY),
             Some(Value::String(EXTRA_ATTR_VALUE.to_string())),
-            "extra attribute mismatch"
         );
 
         Ok(())
@@ -3609,7 +3637,9 @@ fn test_crash_tracking_otel_process_ctx() {
 #[cfg_attr(miri, ignore)]
 fn test_crash_tracking_sidecar_otel_process_ctx() {
     use bin_tests::modes::unix::test_028_sidecar_otel_process_ctx::{
-        EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
+        ARRAY_ATTR_KEY, ARRAY_ATTR_VALUE, BOOL_ATTR_KEY, BOOL_ATTR_VALUE, DOUBLE_ATTR_KEY,
+        DOUBLE_ATTR_VALUE, EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, INT_ATTR_KEY, INT_ATTR_VALUE,
+        SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
     };
 
     const RECEIVER_TIMEOUT_MS: &str = "15000";
@@ -3695,6 +3725,28 @@ fn test_crash_tracking_sidecar_otel_process_ctx() {
     assert_eq!(
         find_attr(resource_attrs, "telemetry.sdk.version"),
         Some(Value::String(SDK_VERSION.to_string())),
+    );
+    assert_eq!(
+        find_attr(resource_attrs, INT_ATTR_KEY),
+        Some(Value::Number(INT_ATTR_VALUE.into())),
+    );
+    assert_eq!(
+        find_attr(resource_attrs, DOUBLE_ATTR_KEY),
+        Some(Value::Number(
+            serde_json::Number::from_f64(DOUBLE_ATTR_VALUE).unwrap()
+        )),
+    );
+    assert_eq!(
+        find_attr(resource_attrs, BOOL_ATTR_KEY),
+        Some(Value::Bool(BOOL_ATTR_VALUE)),
+    );
+    let expected_array: Vec<Value> = ARRAY_ATTR_VALUE
+        .iter()
+        .map(|s| Value::String(s.to_string()))
+        .collect();
+    assert_eq!(
+        find_attr(resource_attrs, ARRAY_ATTR_KEY),
+        Some(Value::Array(expected_array)),
     );
 
     let extra_attrs = proc_ctx["extra_attributes"]

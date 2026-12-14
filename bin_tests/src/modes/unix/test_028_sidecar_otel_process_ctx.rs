@@ -12,7 +12,9 @@ use libdd_crashtracker::CrashtrackerConfiguration;
 use std::path::Path;
 
 pub use super::test_027_otel_process_ctx::{
-    EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
+    ARRAY_ATTR_KEY, ARRAY_ATTR_VALUE, BOOL_ATTR_KEY, BOOL_ATTR_VALUE, DOUBLE_ATTR_KEY,
+    DOUBLE_ATTR_VALUE, EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, INT_ATTR_KEY, INT_ATTR_VALUE,
+    SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
 };
 
 pub struct Test;
