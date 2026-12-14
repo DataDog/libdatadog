@@ -57,11 +57,17 @@ pub(crate) type MetricsLeaves<'s> = AllocVec<(Cow<'s, str>, f64), &'s ScratchBum
 /// - `'a`: lifetime of the input (span/chunk/payload) from which data is borrowed.
 /// - `'s`: lifetime of the reusable scratch memory: the slab bump-allocator and the key buffer.
 pub(crate) struct FlattenedAttrs<'a, 's> {
+    /// The scratch allocator used for temporary structures (vectors, hashsets, etc.)
     pub(crate) bump: &'s ScratchBump,
-    pub(crate) key_buf: &'s mut String,
+    /// A scratch buffer to accumulate nested attributes into a flat dotted key.
+    key_buf: &'s mut String,
+    /// Flattened meta leaves.
     pub(crate) meta: MetaLeaves<'a, 's>,
+    /// Flattened metrics leaves.
     pub(crate) metrics: MetricsLeaves<'s>,
-    pub(crate) had_nested: bool,
+    /// If we've seend actually nested attributes (arrays or key value lists) so far. If not, we've
+    /// seen only scalars and we can avoid unneeded work, typically deduplication.
+    had_nested: bool,
 }
 
 impl<'a, 's> FlattenedAttrs<'a, 's>
@@ -82,20 +88,14 @@ where
         }
     }
 
-    /// Recursively flattens a composite attribute (array or key-value list) into leaf
-    /// entries with a single dot-separated key in `self.meta` and `self.metrics`.
+    /// Recursively flattens a composite attribute (array or key-value list) under `key` into leaf
+    /// entries with a single dot-separated key in `self.meta` and `self.metrics`, and marks
+    /// `self.had_nested = true`.
     ///
     /// - [AttributeValue::Array] elements become `<key>.0`, `<key>.1`, ...
     /// - [AttributeValue::KeyValueList] members become `<key>.<member>` (recursively for nested
     ///   composites).
-    /// - Scalars are leaves in their own right and emit a single entry under the current key.
-    ///
-    /// # Preconditions and `key_buf` reuse
-    ///
-    /// The caller must seed `self.key_buf` with the root attribute key before calling (and set
-    /// `self.had_nested = true` so [`Self::dedup_if_needed`] runs afterwards). `self.key_buf` is
-    /// pushed to on the way down and truncated back on the way up, so its content is unchanged
-    /// when this call returns.
+    /// - Scalars are leaves in their own right and emit a single entry under `key`.
     ///
     /// # `on_bytes`
     ///
@@ -112,16 +112,48 @@ where
     /// # Examples
     ///
     /// ```text
-    /// key_buf="a",    v=KeyValueList{b: "v"}        =>  meta    += ("a.b", "v")
+    /// key="a",    v=KeyValueList{b: "v"}        =>  meta    += ("a.b", "v")
     ///
-    /// key_buf="list", v=Array[String("x"), Int(2)]  =>  meta    += ("list.0", "x")
-    ///                                                   metrics += ("list.1", 2.0)
+    /// key="list", v=Array[String("x"), Int(2)]  =>  meta    += ("list.0", "x")
+    ///                                               metrics += ("list.1", 2.0)
     /// ```
     pub(crate) fn flatten_attr<T: TraceData>(
         &mut self,
+        key: &str,
         v: &'a AttributeValue<T>,
         on_bytes: &mut impl FnMut(Cow<'s, str>, &'a [u8], &mut MetaLeaves<'a, 's>),
     ) {
+        self.had_nested = true;
+
+        self.key_buf.clear();
+        self.key_buf.push_str(key);
+
+        flatten_attr_into(
+            self.key_buf,
+            v,
+            self.bump,
+            &mut self.meta,
+            &mut self.metrics,
+            on_bytes,
+        );
+    }
+
+    /// Like [`Self::flatten_attr`], but seeds the root key as `<parent>.<member>` in `key_buf`
+    /// without allocating a temporary `String`.
+    pub(crate) fn flatten_member_attr<T: TraceData>(
+        &mut self,
+        parent: &str,
+        member: &str,
+        v: &'a AttributeValue<T>,
+        on_bytes: &mut impl FnMut(Cow<'s, str>, &'a [u8], &mut MetaLeaves<'a, 's>),
+    ) {
+        self.had_nested = true;
+
+        self.key_buf.clear();
+        self.key_buf.push_str(parent);
+        self.key_buf.push('.');
+        self.key_buf.push_str(member);
+
         flatten_attr_into(
             self.key_buf,
             v,
@@ -145,6 +177,13 @@ where
     /// Consumes the accumulator and returns the lowered `(meta, metrics)` leaf vectors.
     pub(crate) fn into_leaves(self) -> (MetaLeaves<'a, 's>, MetricsLeaves<'s>) {
         (self.meta, self.metrics)
+    }
+
+    /// If we've processed nested attributes (arrays or key-value lists) so far. Some encoders might
+    /// use this knowledge to avoid unneeded work on their side (besides what [FlattenedAttrs] does
+    /// already).
+    pub(crate) fn had_nested(&self) -> bool {
+        self.had_nested
     }
 }
 

@@ -463,11 +463,8 @@ where
                     // emitted for v0.4 — see `super::span::LogSpan`'s doc comment).
                 }
                 AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
-                    attrs.had_nested = true;
-                    attrs.key_buf.clear();
-                    attrs.key_buf.push_str(key);
                     // Nested `Bytes` have no JSON log representation either, so ignore them.
-                    attrs.flatten_attr(v, &mut |_, _, _| {});
+                    attrs.flatten_attr(key, v, &mut |_, _, _| {});
                 }
             }
         }

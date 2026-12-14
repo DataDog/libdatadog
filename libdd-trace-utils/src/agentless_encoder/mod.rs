@@ -564,11 +564,7 @@ where
                 bytes_leaves.push((Cow::Borrowed(k.borrow()), b.borrow()))
             }
             v1::AttributeValue::Array(_) | v1::AttributeValue::KeyValueList(_) => {
-                attrs.had_nested = true;
-                attrs.key_buf.clear();
-                attrs.key_buf.push_str(k.borrow());
-
-                attrs.flatten_attr(v, &mut |key, bytes, _| {
+                attrs.flatten_attr(k.borrow(), v, &mut |key, bytes, _| {
                     bytes_leaves.push((key, bytes));
                 });
             }
@@ -577,7 +573,7 @@ where
 
     // Only nested attributes can flatten into a promoted name (e.g. `span = {kind: "client"}` ->
     // `span.kind`) or collide with an existing key; scalar-only spans are already clean.
-    if attrs.had_nested {
+    if attrs.had_nested() {
         attrs
             .meta
             .retain(|(k, _)| !PROMOTED_ATTR_KEYS_V1.contains(&k.as_ref()));

@@ -214,14 +214,7 @@ where
             let mut rest = AllocVec::with_capacity_in(map.len(), bump);
             for (member, v) in map.iter() {
                 if is_meta_subtree_member(key, member.borrow()) {
-                    attrs.had_nested = true;
-
-                    attrs.key_buf.clear();
-                    attrs.key_buf.push_str(key);
-                    attrs.key_buf.push('.');
-                    attrs.key_buf.push_str(member.borrow());
-
-                    attrs.flatten_attr(v, &mut |k, bytes, meta| {
+                    attrs.flatten_member_attr(key, member.borrow(), v, &mut |k, bytes, meta| {
                         meta.push((k, Cow::Owned(BASE64_STANDARD.encode(bytes))));
                     });
                 } else {
@@ -486,10 +479,7 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
                 }
             }
             AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
-                attrs.had_nested = true;
-                attrs.key_buf.clear();
-                attrs.key_buf.push_str(key);
-                attrs.flatten_attr(v, &mut |k, bytes, meta| {
+                attrs.flatten_attr(key, v, &mut |k, bytes, meta| {
                     meta.push((k, Cow::Owned(BASE64_STANDARD.encode(bytes))));
                 });
             }
