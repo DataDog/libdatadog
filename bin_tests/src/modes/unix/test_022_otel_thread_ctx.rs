@@ -25,7 +25,8 @@ impl Behavior for Test {
         config: &mut CrashtrackerConfiguration,
     ) -> anyhow::Result<()> {
         config.set_collect_all_threads(true);
-        config.set_collect_otel_contexts(true);
+        config.set_collect_otel_thread_contexts(true);
+        config.set_collect_otel_process_context(true);
         Ok(())
     }
 

@@ -157,7 +157,7 @@ pub(crate) fn emit_crashreport(
     // can resolve OTel contexts from thread pointers captured during the single
     // ptrace pass (no second ptrace needed).
     #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
-    if config.collect_otel_contexts() {
+    if config.collect_otel_thread_contexts() {
         let _ = emit_otel_tls_resolution(pipe);
     }
 
@@ -165,13 +165,17 @@ pub(crate) fn emit_crashreport(
     // thread collection (single-pass: TP is captured alongside the stack).
     // When collector_threads is false, the receiver will handle otel collection.
     #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
-    if collector_threads && config.collect_otel_contexts() {
+    if collector_threads
+        && (config.collect_otel_thread_contexts() || config.collect_otel_process_context())
+    {
         emit_otel_thread_contexts(
             pipe,
             ppid,
             crashing_tid,
             config.max_threads(),
             threads_deadline,
+            config.collect_otel_thread_contexts(),
+            config.collect_otel_process_context(),
         )?;
     }
 
@@ -1072,6 +1076,8 @@ fn emit_otel_thread_contexts(
     crashing_tid: libc::pid_t,
     max_threads: usize,
     deadline: Instant,
+    collect_thread_ctx: bool,
+    collect_process_ctx: bool,
 ) -> Result<(), EmitterError> {
     use crate::otel_tls_reader::ProcMemReader;
     use crate::ptrace_collector::{
@@ -1082,147 +1088,136 @@ fn emit_otel_thread_contexts(
         return Ok(());
     }
 
-    let slot_addr = libdd_otel_thread_ctx::linux::tls_slot_address();
-    if slot_addr == 0 {
-        return Ok(()); // Symbol not linked.
-    }
-
-    let stop_timeout = core::time::Duration::from_millis(100);
-
-    let cached = crate::otel_tls_reader::cached_otel_tls_resolution();
-    let dtv_resolution =
-        cached.and_then(|r| r.dtv.as_ref().map(|d| (d.modid, d.offset, d.dtv_offset)));
-
-    // Fallback: single TP-relative offset.  Use cached value if available;
-    // otherwise compute from the collector's own TP (which equals the crashing
-    // thread's TP since the collector is a fork).  No ptrace needed.
-    let tp_offset = if dtv_resolution.is_none() {
-        if let Some(off) = cached.and_then(|r| r.tp_offset) {
-            Some(off)
-        } else {
-            #[cfg(target_arch = "x86_64")]
-            let own_tp: u64 = unsafe {
-                let tp: u64;
-                core::arch::asm!("movq %fs:0, {}", out(reg) tp, options(att_syntax, nomem, nostack));
-                tp
-            };
-            #[cfg(target_arch = "aarch64")]
-            let own_tp: u64 = unsafe {
-                let tp: u64;
-                core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack));
-                tp
-            };
-            Some(slot_addr as i64 - own_tp as i64)
-        }
-    } else {
-        None
-    };
-
-    let Ok(tids) = enumerate_threads(ppid) else {
-        return Ok(());
-    };
-
     let pid = ppid as u32;
 
-    // Read the crashing thread's OTel record directly from the collector's own
-    // TLS instead of ptracing it
-    if crashing_tid != 0 && tids.contains(&crashing_tid) {
-        let record_ptr = unsafe { *(slot_addr as *const u64) };
-        if record_ptr != 0 {
-            let mut local_buf = [0u8; 640];
-            if let Some(len) = read_local_record(record_ptr as *const u8, &mut local_buf) {
-                writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {crashing_tid}")?;
-                for byte in &local_buf[..len] {
-                    write!(w, "{byte:02x}")?;
-                }
-                writeln!(w)?;
-                writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
-                w.flush()?;
-            }
-        }
-    }
-
-    // Stack workspace reused across threads; only the first `record_len` bytes
-    // are valid after each read.
-    let mut record_buf = [0u8; 640];
     // Opened lazily after the first ptrace attach, since some kernels require an
     // active ptrace relationship before allowing /proc/<pid>/mem access.
     let mut mem: Option<ProcMemReader> = None;
-    let mut processed = 0;
 
-    // attach, resolve TLS, read record, detach, emit.
-    let mut try_emit_otel = |tid: libc::pid_t| -> Result<bool, EmitterError> {
-        let stop_deadline = (Instant::now() + stop_timeout).min(deadline);
-        match attach_thread(tid, stop_deadline) {
-            Ok(()) => {}
-            // Thread gone — skip it.
-            Err(crate::ptrace_collector::PtraceError::Attach(..)) => return Ok(false),
-            // Seized but not stopped — exit so the kernel releases the attachment.
-            Err(e) => return Err(e.into()),
-        }
+    // --- Thread context collection ---
+    if collect_thread_ctx {
+        let slot_addr = libdd_otel_thread_ctx::linux::tls_slot_address();
+        if slot_addr != 0 {
+            let stop_timeout = core::time::Duration::from_millis(100);
 
-        // Read while stopped; detach before writing to the pipe.
-        let record_len = (|| -> Option<usize> {
-            let mem = match mem.as_mut() {
-                Some(m) => m,
-                None => mem.insert(ProcMemReader::open(pid).ok()?),
-            };
-            let tp = read_thread_pointer(tid).ok()?;
-            let slot_addr = if let Some((modid, offset, dtv_off)) = dtv_resolution {
-                mem.resolve_tls_addr(tp, dtv_off, modid, offset).ok()?
-            } else {
-                let off = tp_offset?;
-                (tp as i64).wrapping_add(off) as u64
-            };
-            let record_ptr = match mem.read_tls_slot(slot_addr) {
-                Ok(ptr) if ptr != 0 => ptr,
-                _ => return None,
-            };
-            mem.read_record(record_ptr, &mut record_buf).ok()?
-        })();
+            let cached = crate::otel_tls_reader::cached_otel_tls_resolution();
+            let dtv_resolution =
+                cached.and_then(|r| r.dtv.as_ref().map(|d| (d.modid, d.offset, d.dtv_offset)));
 
-        // Detach before writing to the pipe — only the TLS read needs the
-        // thread stopped; keeping it frozen during I/O wastes its time budget.
-        // Propagate detach failure so the caller can exit the tracer thread.
-        detach_thread(tid)?;
-
-        match record_len {
-            Some(len) => {
-                writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {tid}")?;
-                for byte in &record_buf[..len] {
-                    write!(w, "{byte:02x}")?;
+            let tp_offset = if dtv_resolution.is_none() {
+                if let Some(off) = cached.and_then(|r| r.tp_offset) {
+                    Some(off)
+                } else {
+                    #[cfg(target_arch = "x86_64")]
+                    let own_tp: u64 = unsafe {
+                        let tp: u64;
+                        core::arch::asm!("movq %fs:0, {}", out(reg) tp, options(att_syntax, nomem, nostack));
+                        tp
+                    };
+                    #[cfg(target_arch = "aarch64")]
+                    let own_tp: u64 = unsafe {
+                        let tp: u64;
+                        core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack));
+                        tp
+                    };
+                    Some(slot_addr as i64 - own_tp as i64)
                 }
-                writeln!(w)?;
-                writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
-                w.flush()?;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
-    };
+            } else {
+                None
+            };
 
-    for tid in tids {
-        if tid == crashing_tid {
-            continue;
-        }
-        if Instant::now() >= deadline || processed >= max_threads {
-            break;
-        }
-        if matches!(try_emit_otel(tid), Ok(true)) {
-            processed += 1;
+            let Ok(tids) = enumerate_threads(ppid) else {
+                // Can't enumerate threads — fall through to process ctx.
+                if collect_process_ctx && let Ok(mut m) = ProcMemReader::open(pid) {
+                    let _ = emit_otel_process_context(w, &mut m, ppid);
+                }
+                return Ok(());
+            };
+
+            // Read the crashing thread's OTel record directly from the collector's own
+            // TLS instead of ptracing it.
+            if crashing_tid != 0 && tids.contains(&crashing_tid) {
+                let record_ptr = unsafe { *(slot_addr as *const u64) };
+                if record_ptr != 0 {
+                    let mut local_buf = [0u8; 640];
+                    if let Some(len) = read_local_record(record_ptr as *const u8, &mut local_buf) {
+                        writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {crashing_tid}")?;
+                        for byte in &local_buf[..len] {
+                            write!(w, "{byte:02x}")?;
+                        }
+                        writeln!(w)?;
+                        writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
+                        w.flush()?;
+                    }
+                }
+            }
+
+            let mut record_buf = [0u8; 640];
+            let mut processed = 0;
+
+            let mut try_emit_otel = |tid: libc::pid_t| -> Result<bool, EmitterError> {
+                let stop_deadline = (Instant::now() + stop_timeout).min(deadline);
+                match attach_thread(tid, stop_deadline) {
+                    Ok(()) => {}
+                    Err(crate::ptrace_collector::PtraceError::Attach(..)) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                }
+
+                let record_len = (|| -> Option<usize> {
+                    let mem = match mem.as_mut() {
+                        Some(m) => m,
+                        None => mem.insert(ProcMemReader::open(pid).ok()?),
+                    };
+                    let tp = read_thread_pointer(tid).ok()?;
+                    let slot_addr = if let Some((modid, offset, dtv_off)) = dtv_resolution {
+                        mem.resolve_tls_addr(tp, dtv_off, modid, offset).ok()?
+                    } else {
+                        let off = tp_offset?;
+                        (tp as i64).wrapping_add(off) as u64
+                    };
+                    let record_ptr = match mem.read_tls_slot(slot_addr) {
+                        Ok(ptr) if ptr != 0 => ptr,
+                        _ => return None,
+                    };
+                    mem.read_record(record_ptr, &mut record_buf).ok()?
+                })();
+
+                detach_thread(tid)?;
+
+                match record_len {
+                    Some(len) => {
+                        writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {tid}")?;
+                        for byte in &record_buf[..len] {
+                            write!(w, "{byte:02x}")?;
+                        }
+                        writeln!(w)?;
+                        writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
+                        w.flush()?;
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            };
+
+            for tid in tids {
+                if tid == crashing_tid {
+                    continue;
+                }
+                if Instant::now() >= deadline || processed >= max_threads {
+                    break;
+                }
+                if matches!(try_emit_otel(tid), Ok(true)) {
+                    processed += 1;
+                }
+            }
         }
     }
 
-    // Emit the process context using the ProcMemReader that was opened during
-    // thread collection. If no thread was ptrace'd (mem is None), open it now
-    // by briefly attaching to any live thread.
-    if let Some(mem) = mem.as_mut() {
-        let _ = emit_otel_process_context(w, mem, ppid);
-    } else {
-        // No threads were ptrace'd, so mem was never opened. Try opening it
-        // directly — this may fail if Yama ptrace_scope blocks it, but we
-        // still attempt because it succeeds on many configurations.
-        if let Ok(mut m) = ProcMemReader::open(pid) {
+    // --- Process context collection ---
+    if collect_process_ctx {
+        if let Some(mem) = mem.as_mut() {
+            let _ = emit_otel_process_context(w, mem, ppid);
+        } else if let Ok(mut m) = ProcMemReader::open(pid) {
             let _ = emit_otel_process_context(w, &mut m, ppid);
         }
     }

@@ -784,7 +784,8 @@ fn collect_and_add_thread_contexts(
     #[cfg(feature = "otel-ctx")]
     let mut otel_thread_contexts: Vec<crate::crash_info::OtelThreadContext> = Vec::new();
     #[cfg(feature = "otel-ctx")]
-    let collect_otel_thread_ctx = config.collect_otel_contexts() && otel_tls_resolution.is_some();
+    let collect_otel_thread_ctx =
+        config.collect_otel_thread_contexts() && otel_tls_resolution.is_some();
 
     // Called while each thread is ptrace-stopped: read OTel TLS record.
     let mut while_stopped = |tid: libc::pid_t| {
@@ -893,15 +894,9 @@ fn collect_and_add_thread_contexts(
     // collection. If otel_thread_mem is None (no threads were ptrace'd or otel was
     // disabled), try opening it directly.
     #[cfg(feature = "otel-ctx")]
-    if config.collect_otel_contexts() && builder.otel_process_context.is_none() {
-        let mut mem_holder;
-        let mem = match otel_thread_mem.as_mut() {
-            Some(m) => Some(m),
-            None => {
-                mem_holder = crate::otel_tls_reader::ProcMemReader::open(parent_pid as u32).ok();
-                mem_holder.as_mut()
-            }
-        };
+    if config.collect_otel_process_context() && builder.otel_process_context.is_none() {
+        let mut mem_fallback = crate::otel_tls_reader::ProcMemReader::open(parent_pid as u32).ok();
+        let mem = otel_thread_mem.as_mut().or(mem_fallback.as_mut());
         if let Some(mem) = mem
             && let Ok(mapping_addr) = crate::otel_process_ctx_reader::find_otel_mapping(parent_pid)
         {

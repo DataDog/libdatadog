@@ -36,6 +36,8 @@ pub(crate) const HEADER_SIZE: usize = 32;
 pub(crate) fn find_otel_mapping(pid: i32) -> io::Result<u64> {
     let path = format!("/proc/{pid}/maps");
     let file = File::open(&path)?;
+    // BufReader is used here for its `lines()` iterator; the underlying reads
+    // are from procfs (kernel-generated, not disk I/O).
     let reader = BufReader::new(file);
 
     for line in reader.lines() {
@@ -155,30 +157,33 @@ pub(crate) fn stream_process_context_hex(
     Ok(())
 }
 
-/// Snapshot of the 32-byte mapping header. The timestamp field is read
-/// separately for seqlock validation, so only the fields needed for the
-/// payload read are kept here.
+/// The 32-byte mapping header layout, matching the OTel process context spec.
+///
+/// Field offsets and total size are verified at compile time. The struct is read
+/// from `/proc/<pid>/mem` via `ptr::read_unaligned`.
+#[repr(C)]
 struct MappingHeader {
     signature: [u8; 8],
     version: u32,
     payload_size: u32,
-    // monotonic_published_at_ns at offset 16 is read separately for the seqlock.
+    monotonic_published_at_ns: u64,
     payload_ptr: u64,
 }
 
+const _: () = {
+    assert!(core::mem::size_of::<MappingHeader>() == HEADER_SIZE);
+    assert!(core::mem::offset_of!(MappingHeader, signature) == 0);
+    assert!(core::mem::offset_of!(MappingHeader, version) == 8);
+    assert!(core::mem::offset_of!(MappingHeader, payload_size) == 12);
+    assert!(core::mem::offset_of!(MappingHeader, monotonic_published_at_ns) == 16);
+    assert!(core::mem::offset_of!(MappingHeader, payload_ptr) == 24);
+};
+
 impl MappingHeader {
     fn from_bytes(bytes: &[u8; HEADER_SIZE]) -> Self {
-        let mut signature = [0u8; 8];
-        signature.copy_from_slice(&bytes[0..8]);
-        Self {
-            signature,
-            version: u32::from_ne_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]),
-            payload_size: u32::from_ne_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]),
-            payload_ptr: u64::from_ne_bytes([
-                bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30],
-                bytes[31],
-            ]),
-        }
+        // SAFETY: MappingHeader is repr(C) with no padding, and the byte array
+        // has the correct size. read_unaligned handles any alignment.
+        unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast()) }
     }
 }
 
