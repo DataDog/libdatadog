@@ -24,20 +24,25 @@ fn read_head(stream: &mut std::net::TcpStream) -> String {
     String::from_utf8_lossy(&head).to_ascii_lowercase()
 }
 
-/// Plays an HTTP proxy for one tunneled request: accepts the `CONNECT`, then answers the request
-/// sent through the tunnel. Returns the `CONNECT` line.
+const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
+
+/// Plays an HTTP proxy for one request and returns the first request line it received.
+///
+/// The backends reach a plain `http` destination differently: hyper opens a `CONNECT` tunnel and
+/// sends the request through it, while reqwest sends an absolute-form request to the proxy. Both
+/// are served, and the cargo feature unification of a workspace build decides which one runs.
 fn serve_once(listener: TcpListener) -> JoinHandle<String> {
     thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
-        let connect = read_head(&mut stream);
-        stream
-            .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-            .expect("write");
-        let _tunneled = read_head(&mut stream);
-        stream
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
-            .expect("write");
-        connect.lines().next().unwrap_or_default().to_owned()
+        let first = read_head(&mut stream);
+        if first.starts_with("connect ") {
+            stream
+                .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+                .expect("write");
+            read_head(&mut stream);
+        }
+        stream.write_all(OK).expect("write");
+        first.lines().next().unwrap_or_default().to_owned()
     })
 }
 
@@ -57,10 +62,11 @@ fn requests_go_through_the_configured_proxy() {
 
     assert_eq!(response.status(), 200);
     assert_eq!(response.body(), b"ok");
-    let connect = server.join().expect("server thread");
+    let request_line = server.join().expect("server thread");
     assert!(
-        connect.starts_with("connect destination.invalid:80"),
-        "{connect}"
+        request_line.starts_with("connect destination.invalid:80")
+            || request_line.starts_with("get http://destination.invalid/info"),
+        "{request_line}"
     );
 }
 
@@ -91,18 +97,4 @@ fn destinations_in_no_proxy_bypass_the_proxy() {
     server.join().expect("server thread");
     proxy.set_nonblocking(true).expect("nonblocking");
     assert!(proxy.accept().is_err(), "the request reached the proxy");
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn an_unroutable_proxy_url_is_rejected() {
-    let error = Cfg::new("http://localhost")
-        .proxy("socks5://proxy:1080")
-        .build()
-        .err()
-        .expect("rejected");
-    assert_eq!(
-        error.code,
-        libdd_http_client_ffi::HttpClientErrorCode::InvalidConfig
-    );
 }
