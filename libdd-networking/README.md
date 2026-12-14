@@ -12,7 +12,7 @@ depend on this crate.
 ## Features
 
 - **HTTP/HTTPS Client**: Async HTTP client built on hyper with rustls support
-- **Endpoint extensions**: `EndpointExt` holds the request handling for a `libdd_common::Endpoint`: standard headers, request builders, and a reqwest client builder (requires `reqwest`). Entity headers are not part of the standard set; callers that want them opt in via `libdd-host-identity`'s `EntityHeadersExt`.
+- **Endpoint extensions**: `EndpointExt` holds the request handling for a `libdd_types::Endpoint`: standard headers, request builders, and a reqwest client builder (requires `reqwest`). Entity headers are not part of the standard set; callers that want them opt in via `libdd-host-identity`'s `EntityHeadersExt`.
 - **URI Parsing**: Special handling for Unix sockets, Windows named pipes, and file URIs
 - **Connectors**: HTTP/HTTPS, Unix domain socket, and Windows named pipe connectors
 

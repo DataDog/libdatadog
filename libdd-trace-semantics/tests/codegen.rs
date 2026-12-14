@@ -197,3 +197,50 @@ fn variant_names() {
         assert!(variant_name(concept).is_err(), "{concept}");
     }
 }
+
+#[test]
+fn generates_default_peer_tag_keys() {
+    let json = registry(
+        r#"
+        "http.method":{"canonical":"http.method","fallbacks":[{"name":"http.method","provider":"otel"}]},
+        "peer.b":{"canonical":"peer.b","fallbacks":[
+            {"name":"z.tag","provider":"otel","when":[{"attribute":"cond","eq":"v"}]},
+            {"name":"shared.tag","provider":"datadog"}
+        ]},
+        "peer.a":{"canonical":"peer.a","fallbacks":[
+            {"name":"shared.tag","provider":"otel"},
+            {"name":"a.tag","provider":"datadog"}
+        ]},
+        "_dd.base_service":{"canonical":"_dd.base_service","fallbacks":[
+            {"name":"_dd.base_service","provider":"datadog"}
+        ]}
+    "#,
+    );
+    let generated = parse(&json).expect("valid").generate();
+    assert!(
+        generated.contains(
+            r#"static DEFAULT_PEER_TAG_KEYS : [& str ; 4] = ["_dd.base_service" , "a.tag" , "shared.tag" , "z.tag"] ;"#
+        ),
+        "unexpected generated code:\n{generated}"
+    );
+}
+
+#[test]
+fn generates_empty_default_peer_tag_keys() {
+    let generated = parse(&registry(HTTP_METHOD)).expect("valid").generate();
+    assert!(
+        generated.contains("static DEFAULT_PEER_TAG_KEYS : [& str ; 0] = [] ;"),
+        "unexpected generated code:\n{generated}"
+    );
+
+    let empty = codegen::Registry {
+        version: "v1".to_owned(),
+        content_hash: "h".to_owned(),
+        concepts: Vec::new(),
+    };
+    let generated_empty = empty.generate();
+    assert!(
+        generated_empty.contains("static DEFAULT_PEER_TAG_KEYS : [& str ; 0] = [] ;"),
+        "unexpected generated code:\n{generated_empty}"
+    );
+}

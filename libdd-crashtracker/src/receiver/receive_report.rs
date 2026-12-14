@@ -1,7 +1,6 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(target_os = "linux")]
 use crate::StacktraceCollection;
 #[cfg(target_os = "linux")]
 use crate::ptrace_collector::{crash_site_registers, parse_hex_address};
@@ -485,11 +484,13 @@ pub(crate) async fn receive_report_from_stream(
                 // Spawn crash ping sending in a separate task
                 let crash_ping = builder.build_crash_ping()?;
 
+                let endpoint = config_clone
+                    .endpoint()
+                    .clone()
+                    .unwrap_or_else(crate::crash_info::default_agent_endpoint);
+
                 tokio::task::spawn(async move {
-                    if let Err(e) = crash_ping
-                        .upload_to_endpoint_async(config_clone.endpoint())
-                        .await
-                    {
+                    if let Err(e) = crash_ping.upload_to_endpoint_async(&endpoint).await {
                         eprintln!("Failed to send crash ping: {e}");
                     }
                 });
@@ -555,7 +556,7 @@ pub(crate) async fn receive_report_from_stream(
 
     if !builder.has_data() {
         // Nothing arrived at all, so there is no crash report to build and no
-        // config to upload it with. The env-derived logger is all we have, and
+        // config to upload it with. The default-agent logger is all we have, and
         // this log is the only signal that the receiver ran and got nothing.
         // Waited on rather than spawned: we return right after, and the caller
         // drops the runtime, which would cancel a pending spawned task.
@@ -1367,15 +1368,14 @@ mod tests {
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn test_receive_report_no_data_sends_debug_log() {
-        // Stand in for the agent, so the debug log has somewhere to land
-        // without a config block telling the receiver where to send.
+        // Stand in for the agent, so the debug log has somewhere to land.
+        // Telemetry does not read the environment, so the endpoint travels in
+        // the config block.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        unsafe {
-            std::env::set_var(
-                "DD_TRACE_AGENT_URL",
-                format!("http://{}", listener.local_addr().unwrap()),
-            )
-        };
+        let config = CrashtrackerConfiguration::builder()
+            .endpoint_url(&format!("http://{}", listener.local_addr().unwrap()))
+            .build()
+            .unwrap();
         let server = tokio::spawn(async move {
             tokio::time::timeout(
                 Duration::from_secs(5),
@@ -1385,11 +1385,12 @@ mod tests {
             .expect("no telemetry request received")
         });
 
-        let (sender, receiver) = tokio::net::UnixStream::pair().unwrap();
-        // Close without sending anything, as a parent that exited normally does.
-        drop(sender);
-
-        let mut stream = tokio::io::BufReader::new(receiver);
+        // The config block is not crash data, so the report is still empty.
+        let input = format!(
+            "{DD_CRASHTRACK_BEGIN_CONFIG}\n{}\n{DD_CRASHTRACK_END_CONFIG}\n",
+            serde_json::to_string(&config).unwrap()
+        );
+        let mut stream = tokio::io::BufReader::new(input.as_bytes());
         let report = receive_report_from_stream(
             Duration::from_secs(1),
             &mut stream,

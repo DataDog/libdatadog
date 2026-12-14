@@ -1243,6 +1243,7 @@ mod tests {
             response_code: None,
             request_body_type: None,
             response_body_type: None,
+            r#type: None,
         }))
     }
 
