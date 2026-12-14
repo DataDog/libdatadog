@@ -68,8 +68,11 @@ impl<'a, 's> FlattenedAttrs<'a, 's>
 where
     'a: 's,
 {
+    /// Creates a new per-span accumulator backed by `scratch`, pre-sizing `meta` and `metrics`
+    /// inside `scratch.bump` (capped to avoid over-reserving on unusually wide spans).
     pub(crate) fn new(scratch: &'s mut V1DowngradeScratch, total_attrs: usize) -> Self {
         let V1DowngradeScratch { bump, key_buf } = scratch;
+
         Self {
             bump,
             key_buf,
@@ -79,6 +82,41 @@ where
         }
     }
 
+    /// Recursively flattens a composite attribute (array or key-value list) into leaf
+    /// entries with a single dot-separated key in `self.meta` and `self.metrics`.
+    ///
+    /// - [AttributeValue::Array] elements become `<key>.0`, `<key>.1`, ...
+    /// - [AttributeValue::KeyValueList] members become `<key>.<member>` (recursively for nested
+    ///   composites).
+    /// - Scalars are leaves in their own right and emit a single entry under the current key.
+    ///
+    /// # Preconditions and `key_buf` reuse
+    ///
+    /// The caller must seed `self.key_buf` with the root attribute key before calling (and set
+    /// `self.had_nested = true` so [`Self::dedup_if_needed`] runs afterwards). `self.key_buf` is
+    /// pushed to on the way down and truncated back on the way up, so its content is unchanged
+    /// when this call returns.
+    ///
+    /// # `on_bytes`
+    ///
+    /// The `on_bytes` closure is invoked whenever recursion reaches a nested
+    /// `AttributeValue::Bytes` leaf. Arguments:
+    ///
+    /// - `key: Cow<'s, str>` is the flattened dotted key.
+    /// - `bytes: &'a [u8]` is the raw byte slice borrowed from the source attribute.
+    /// - `meta: &mut MetaLeaves<'a, 's>` is a mutable reference to `self.meta`.
+    ///
+    /// Each downgrade encoder handles nested bytes differently. `on_bytes` still lets us share
+    /// [Self::flatten_attr].
+    ///
+    /// # Examples
+    ///
+    /// ```text
+    /// key_buf="a",    v=KeyValueList{b: "v"}        =>  meta    += ("a.b", "v")
+    ///
+    /// key_buf="list", v=Array[String("x"), Int(2)]  =>  meta    += ("list.0", "x")
+    ///                                                   metrics += ("list.1", 2.0)
+    /// ```
     pub(crate) fn flatten_attr<T: TraceData>(
         &mut self,
         v: &'a AttributeValue<T>,
@@ -94,6 +132,9 @@ where
         );
     }
 
+    /// Deduplicates [Self::meta] and [Self::metrics] in place (first-seen key wins) via
+    /// [`dedup_first_wins_in`] when at least one nested attribute was flattened
+    /// ([`Self::had_nested`]). No-op on scalar-only spans, whose merged keys are already unique.
     pub(crate) fn dedup_if_needed(&mut self) {
         if self.had_nested {
             dedup_first_wins_in(&mut self.meta, self.bump);
@@ -101,17 +142,21 @@ where
         }
     }
 
+    /// Consumes the accumulator and returns the lowered `(meta, metrics)` leaf vectors.
     pub(crate) fn into_leaves(self) -> (MetaLeaves<'a, 's>, MetricsLeaves<'s>) {
         (self.meta, self.metrics)
     }
 }
 
-/// Drops entries whose key was already seen, keeping the first occurrence, using `bump` for
-/// temporary bookkeeping instead of the global heap.
+/// Drops entries whose key was already seen, keeping the first occurrence and preserving order,
+/// using `bump` for temporary allocation (hash set).
 ///
-/// Two distinct attributes can flatten to the same dotted key (e.g. a literal `"a.0"` alongside
-/// an `Array` named `"a"` whose first element also flattens to `"a.0"`). Callers only need to
-/// invoke this when at least one nested attribute was flattened.
+/// Two distinct attributes can flatten to the same dotted key (e.g. a literal `"a.0"` attribute
+/// alongside an `Array` named `"a"` whose first element also flattens to `"a.0"`). Wire formats
+/// such as msgpack and JSON do not forbid duplicate map keys, nor do they define decoder
+/// precedence for them, so we enforce "each key written at most once" ourselves rather than
+/// leaving it to chance. Callers only need to invoke this when at least one nested attribute was
+/// flattened.
 pub(crate) fn dedup_first_wins_in<'s, K: AsRef<str>, V>(
     leaves: &mut AllocVec<(K, V), &'s ScratchBump>,
     bump: &'s ScratchBump,
@@ -120,16 +165,21 @@ pub(crate) fn dedup_first_wins_in<'s, K: AsRef<str>, V>(
         return;
     }
 
+    // Same two-pass technique as `VecMap::dedup`: collect a keep/drop bitmap using borrowed
+    // `&str`s (no per-key clone), then `retain` in place (no full re-collect into a new vector).
     let keep: AllocVec<bool, &'s ScratchBump> = {
         let mut seen =
             hashbrown::HashSet::<&str, hashbrown::DefaultHashBuilder, _>::with_capacity_in(
                 leaves.len(),
                 bump,
             );
+
         let mut keep = AllocVec::with_capacity_in(leaves.len(), bump);
+
         for (k, _) in leaves.iter() {
             keep.push(seen.insert(k.as_ref()));
         }
+
         keep
     };
 
@@ -141,13 +191,15 @@ pub(crate) fn dedup_first_wins_in<'s, K: AsRef<str>, V>(
     });
 }
 
-/// Recursively flattens a composite (`Array` / `KeyValueList`) attribute into dotted-key leaf
-/// entries for `meta` (string/bool) and `metrics` (int/float). Invokes `on_bytes` on nested
-/// `AttributeValue::Bytes` leaf, since each downgrade encoder handles nested bytes differently.
+/// Low-level recursive function backing [`FlattenedAttrs::flatten_attr`].
 ///
-/// Dotted keys are allocated in `bump` via [`ScratchBump::alloc_cow_str`] (spilling to an owned
-/// `String` only if the slab is exhausted). String and bool values borrow directly from the
-/// source span (`Cow::Borrowed`).
+/// Flattens `v` into dotted-key leaf entries for `meta_out` (strings and bools) and `metrics_out`
+/// (numbers), using `key` as a reusable string buffer. `key` is appended on the way down and
+/// truncated back on the way up, so it is unchanged once the call returns.
+///
+/// Dotted keys are allocated in `bump` via [`ScratchBump::alloc_cow_str`]. [AttributeValue::Bytes]
+/// leaves are handed to `on_bytes` as `(dotted_key, raw_bytes, meta_out)` (see
+/// [`FlattenedAttrs::flatten_attr`]).
 pub(crate) fn flatten_attr_into<'a, 's, T: TraceData>(
     key: &mut String,
     v: &'a AttributeValue<T>,
@@ -182,6 +234,9 @@ pub(crate) fn flatten_attr_into<'a, 's, T: TraceData>(
             on_bytes(bump.alloc_cow_str(key.as_str()), b.borrow(), meta_out);
         }
         AttributeValue::Array(items) => {
+            // Reuse `key`'s buffer across siblings instead of allocating a new `String` per
+            // recursion level. Append the suffix, recurse, then truncate back before the next
+            // sibling. Only leaves materialize their dotted key in `bump`.
             let base_len = key.len();
             let mut itoa_buf = itoa::Buffer::new();
 
