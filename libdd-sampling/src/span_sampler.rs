@@ -206,18 +206,16 @@ impl SpanSamplingRule {
     }
 }
 
-/// A limiter of `max_per_second` spans per second. A fractional limit allows one span per
-/// `1 / max_per_second` seconds. `max_per_second` is positive.
+/// A limiter of `max_per_second` spans per second, allowing bursts of `ceil(max_per_second)`
+/// spans, as in Go. `max_per_second` is positive.
 fn rate_limiter(max_per_second: f64, clock: Clock) -> RateLimiter {
-    if max_per_second.fract() == 0.0 {
-        // A whole number from 1 to i32::MAX, so the cast is exact
-        let rate_limit = max_per_second.min(f64::from(i32::MAX)) as i32;
-        RateLimiter::new_with_clock(clock, rate_limit, None)
-    } else {
-        // At least 1, and float-to-int casts saturate: a tiny limit gets the largest window
-        let time_window_ns = (NANOS_PER_SECOND / max_per_second).max(1.0) as u64;
-        RateLimiter::new_with_clock(clock, 1, Some(time_window_ns))
-    }
+    // From 1 to i32::MAX, as float-to-int casts saturate
+    let rate_limit = max_per_second.ceil().min(f64::from(i32::MAX)) as i32;
+    // The time for `max_per_second` to allow `rate_limit` spans: a second for a whole number. A
+    // tiny limit saturates to the largest window.
+    let time_window_ns =
+        (f64::from(rate_limit) / max_per_second * NANOS_PER_SECOND).max(1.0) as u64;
+    RateLimiter::new_with_clock(clock, rate_limit, Some(time_window_ns))
 }
 
 /// Applies span sampling rules to the spans of a trace whose sampling decision is to drop it
@@ -608,5 +606,25 @@ mod tests {
         assert_eq!(sample(&sampler, &WEB_REQUEST, 3), None);
         clock.advance(Duration::from_secs(1));
         assert!(sample(&sampler, &WEB_REQUEST, 4).is_some());
+    }
+
+    #[test]
+    fn test_fractional_max_per_second_above_one() {
+        let clock = Clock::mock();
+        let rules: ParsedSpanSamplingRules = r#"[{"max_per_second": 100.5}]"#.parse().unwrap();
+        let sampler = SpanSampler::new_with_clock(&rules, &clock);
+        let kept = |first_span_id: u64| {
+            (first_span_id..first_span_id + 200)
+                .filter(|&span_id| sample(&sampler, &WEB_REQUEST, span_id).is_some())
+                .count()
+        };
+
+        // A burst of ceil(100.5) spans
+        assert_eq!(kept(1), 101);
+        // Then 100.5 spans per second
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(kept(1_000), 100);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(kept(2_000), 101);
     }
 }
