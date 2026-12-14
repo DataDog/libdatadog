@@ -1,12 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! Publishes an OTel process context before crashing.
-//!
-//! The collector reads the process context from the parent's `/proc/<ppid>/mem`
-//! (the mapping is `MADV_DONTFORK` so it is not inherited by the fork) and
-//! emits the protobuf payload to the receiver, which decodes it into the crash
-//! report's `experimental.otel_process_context`.
+//! Publishes an OTel process context and thread context before crashing.
 
 use crate::modes::behavior::Behavior;
 use libdd_crashtracker::CrashtrackerConfiguration;
