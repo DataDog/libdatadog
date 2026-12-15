@@ -35,7 +35,7 @@ tokio-util.workspace = true
 libdd-capabilities = { path = "../libdd-capabilities", version = "4.0.1" }
 libdd-data-pipeline-core = { path = "../libdd-data-pipeline-core", version = "5.0.0" }
 libdd-types = { version = "1.0.0", path = "../libdd-types", default-features = false, features = ["std"] }
-libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity" }
+libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity" }
 libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false }
 libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 libdd-shared-runtime = { version = "8.0.0", path = "../libdd-shared-runtime", default-features = false }

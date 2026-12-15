@@ -57,7 +57,7 @@ thread_local.workspace = true
 
 libdd-capabilities = { path = "../libdd-capabilities", version = "4.0.1", optional = true }
 libdd-types = { version = "1.0.0", path = "../libdd-types", default-features = false, features = ["std"] }
-libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity" }
+libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity" }
 libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false, optional = true }
 libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 libdd-trace-normalization = { version = "4.3.1", path = "../libdd-trace-normalization" }
