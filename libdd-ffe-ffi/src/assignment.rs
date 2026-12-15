@@ -694,6 +694,8 @@ impl From<AssignmentReason> for Reason {
             AssignmentReason::Default => Reason::Default,
             AssignmentReason::Static => Reason::Static,
             AssignmentReason::Unknown => Reason::Unknown,
+            // AssignmentReason is non-exhaustive; report future reasons as unknown.
+            _ => Reason::Unknown,
         }
     }
 }

@@ -12,6 +12,7 @@ use super::models::Feature;
 /// Reason for assignment evaluation result.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
 pub enum AssignmentReason {
     /// Assignment was made based on targeting rules.
     TargetingMatch,

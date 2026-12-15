@@ -273,21 +273,33 @@ rules per expression, and 4096 retained conditions per flag. Expansion uses
 condition references rather than copying leaf values, and consecutive splits
 with the same time window share their targeting rules. Exceeding a flag limit
 invalidates that flag. A response-wide accounting budget also bounds condition
-visits and copied data, including referenced strings and repeated membership values. Its allowance
-is 64 times the input size, with a 1 MiB minimum and 64 MiB maximum; charges include
-JSON escaping and object overhead. Exhausting this budget rejects the entire
+visits, copied data (including referenced strings and repeated membership values),
+and emitted shard objects. Its allowance is 64 times the input size, with a 1 MiB
+minimum and 64 MiB maximum. The budget bounds expansion work and copied data; it is
+not a peak-memory bound, and transient ingestion memory can be several times the
+budget. Protobuf decoding runs before the budget applies, so callers should cap the
+response size. Exhausting this budget rejects the entire
 response with `ProtobufConfigurationError::ResourceLimit`, independent of flag
 iteration order. These are ingestion safety limits, not evaluation limits.
 Unknown feature levels and unknown condition/partition variants also invalidate
-only their flag.
+only their flag. Rejected flags are logged at debug level with their flag key and a
+cause (`Unsupported`, `Malformed`, or `Limit`), never with input values.
+
+Partition ranges use the protobuf half-open comparison: empty or inverted ranges
+never match, shard ranges past `total_shards` cover the remaining buckets, a time
+start after year 9999 is never reached, and a time end after year 9999 is open. MD5
+partition keys always require a targeting key, even when the shard range is full.
 
 `get_flags_configuration()`/`to_json()` output from protobuf ingestion contains
-libdd-ffe JSON extensions for sharding, time bounds, and reasons. Use a reader
+libdd-ffe JSON extensions: `saltIncludesSeparator`, `endAtExclusive`, and
+`protobufReason`. The JSON parser honors them from any input, and it ignores
+backend split `reason` fields. Use a reader
 that supports those extensions; older JSON readers can silently change evaluation
 or metadata. This output is not a transport format for older readers. Language
 SDKs should keep the original protobuf in the portable ConfigurationWire envelope.
 
 The schema is copied from `packages/core/proto/ufc.proto` in
-[openfeature-js-client](https://github.com/DataDog/openfeature-js-client).
+[openfeature-js-client](https://github.com/DataDog/openfeature-js-client) at commit
+`d8377f3757dd99e35fe8fdf963b901c8481b8099`.
 Regenerate the checked-in Prost types with
 `cargo check -p libdd-ffe --no-default-features --features generate-protobuf`.

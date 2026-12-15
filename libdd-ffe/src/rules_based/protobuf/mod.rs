@@ -17,6 +17,7 @@ use wire::{FlagsConfiguration, condition, partition_key, variation};
 
 /// A whole-response protobuf or configuration-envelope error. Messages never quote input.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum ProtobufConfigurationError {
     /// The response is not a valid protobuf message.
     #[error("invalid protobuf rules response")]
@@ -32,15 +33,27 @@ pub enum ProtobufConfigurationError {
     ResourceLimit,
 }
 
-type Checked<T> = Result<T, ()>;
+/// Why one flag was rejected. Logged at debug level without input values.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reject {
+    /// The flag uses an unsupported construct or an unknown variant.
+    Unsupported,
+    /// The flag references missing data or contains invalid values.
+    Malformed,
+    /// The flag exceeds an expansion limit or the response budget.
+    Limit,
+}
+
+type Checked<T> = Result<T, Reject>;
 const MAX_DEPTH: usize = 64;
 const MAX_RULES: usize = 128;
 const MAX_CONDITIONS: usize = 4096;
 const MIN_RESPONSE_BUDGET: usize = 1024 * 1024;
 const MAX_RESPONSE_BUDGET: usize = 64 * 1024 * 1024;
+const SHARD_JSON_COST: usize = 256;
 
-// Account for referenced text before copying it out of the protobuf tables. The
-// allowance includes JSON escaping and Value overhead, not just serialized bytes.
+// Account for referenced text before copying it out of the protobuf tables. Charges
+// approximate JSON escaping and Value overhead; they bound work, not peak memory.
 struct ResponseBudget {
     remaining: usize,
     exceeded: bool,
@@ -64,7 +77,7 @@ impl ResponseBudget {
             }
             None => {
                 self.exceeded = true;
-                Err(())
+                Err(Reject::Limit)
             }
         }
     }
@@ -89,11 +102,11 @@ impl UniversalFlagConfig {
         let config =
             FlagsConfiguration::decode(bytes).map_err(ProtobufConfigurationError::Decode)?;
         let created_at = timestamp(config.created_at.as_ref())
-            .map_err(|()| ProtobufConfigurationError::Timestamp)?;
+            .map_err(|_| ProtobufConfigurationError::Timestamp)?;
         let mut budget = ResponseBudget::new(bytes.len());
         budget
             .text(&config.environment_name)
-            .map_err(|()| ProtobufConfigurationError::ResourceLimit)?;
+            .map_err(|_| ProtobufConfigurationError::ResourceLimit)?;
         let mut flags = serde_json::Map::new();
         for (key, flag) in &config.flags {
             let value = budget
@@ -104,7 +117,11 @@ impl UniversalFlagConfig {
             if budget.exceeded {
                 return Err(ProtobufConfigurationError::ResourceLimit);
             }
-            flags.insert(key.clone(), value.unwrap_or(Value::Null));
+            let value = value.unwrap_or_else(|reason| {
+                log::debug!("rejected protobuf flag configuration {key:?}: {reason:?}");
+                Value::Null
+            });
+            flags.insert(key.clone(), value);
         }
         let mut value = json!({
             "createdAt": created_at,
@@ -126,15 +143,15 @@ impl UniversalFlagConfig {
 fn timestamp(value: Option<&prost_types::Timestamp>) -> Checked<String> {
     let (seconds, nanos) = value.map_or((0, 0), |value| (value.seconds, value.nanos));
     if !(0..1_000_000_000).contains(&nanos) {
-        return Err(());
+        return Err(Reject::Malformed);
     }
     DateTime::<Utc>::from_timestamp(seconds, nanos as u32)
         .map(|value| value.to_rfc3339())
-        .ok_or(())
+        .ok_or(Reject::Malformed)
 }
 
 fn get<T>(values: &[T], index: u32) -> Checked<&T> {
-    values.get(index as usize).ok_or(())
+    values.get(index as usize).ok_or(Reject::Malformed)
 }
 
 impl FlagsConfiguration {
@@ -144,19 +161,23 @@ impl FlagsConfiguration {
 
     fn attribute(&self, index: u32, budget: &mut ResponseBudget) -> Checked<&str> {
         use wire::{attribute_path_segment::Kind as Segment, attribute_reference::Kind};
-        let Some(Kind::AttributePath(path)) = &get(&self.attributes, index)?.kind else {
-            return Err(());
+        let path = match &get(&self.attributes, index)?.kind {
+            Some(Kind::AttributePath(path)) => path,
+            // Explicit targeting-key conditions and unknown references are unsupported.
+            _ => return Err(Reject::Unsupported),
         };
-        let [segment] = path.segments.as_slice() else {
-            return Err(());
+        let segment = match path.segments.as_slice() {
+            [segment] => segment,
+            [] => return Err(Reject::Malformed),
+            _ => return Err(Reject::Unsupported),
         };
         let Some(Segment::ObjectKeyStringIndex(index)) = segment.kind else {
-            return Err(());
+            return Err(Reject::Malformed);
         };
         let key = self.string(index, budget)?;
         // The JSON evaluator reserves id as a fallback for targeting_key; protobuf does not.
         if key == "id" {
-            return Err(());
+            return Err(Reject::Unsupported);
         }
         Ok(key)
     }
@@ -164,17 +185,17 @@ impl FlagsConfiguration {
     fn flag(&self, key: &str, flag: &wire::Flag, budget: &mut ResponseBudget) -> Checked<Value> {
         budget.charge(flag.encoded_len().saturating_mul(8).saturating_add(256))?;
         if flag.minimum_feature_level != 0 {
-            return Err(());
+            return Err(Reject::Unsupported);
         }
         use wire::VariationType;
-        let kind = VariationType::try_from(flag.variation_type).map_err(|_| ())?;
+        let kind = VariationType::try_from(flag.variation_type).map_err(|_| Reject::Unsupported)?;
         let variation_type = match kind {
             VariationType::String => "STRING",
             VariationType::Integer => "INTEGER",
             VariationType::Numeric => "NUMERIC",
             VariationType::Boolean => "BOOLEAN",
             VariationType::Json => "JSON",
-            _ => return Err(()),
+            _ => return Err(Reject::Malformed),
         };
         let mut variations = serde_json::Map::new();
         for variation in &flag.variations {
@@ -196,15 +217,15 @@ impl FlagsConfiguration {
                 }
                 (Some(variation::Value::JsonStringIndex(index)), VariationType::Json) => {
                     serde_json::from_str(budget.text(get(&self.json_strings, *index)?)?)
-                        .map_err(|_| ())?
+                        .map_err(|_| Reject::Malformed)?
                 }
-                _ => return Err(()),
+                _ => return Err(Reject::Malformed),
             };
             if variations
                 .insert(key.to_owned(), json!({"key":key,"value":value}))
                 .is_some()
             {
-                return Err(());
+                return Err(Reject::Malformed);
             }
         }
         let mut allocations = Vec::new();
@@ -235,7 +256,7 @@ impl FlagsConfiguration {
         for split in &allocation.splits {
             budget.charge(256_usize.saturating_add(split.features.len().saturating_mul(256)))?;
             if split.ranges.len() != allocation.partition_key.len() {
-                return Err(());
+                return Err(Reject::Malformed);
             }
             let mut shards = Vec::new();
             let mut start = None;
@@ -249,38 +270,52 @@ impl FlagsConfiguration {
                             get(&self.attributes, shard.attribute_index)?.kind,
                             Some(wire::attribute_reference::Kind::TargetingKey(()))
                         ) {
-                            return Err(());
+                            return Err(Reject::Unsupported);
                         }
-                        let total = u32::try_from(shard.total_shards).map_err(|_| ())?;
+                        let total =
+                            u32::try_from(shard.total_shards).map_err(|_| Reject::Unsupported)?;
                         let from = range.from.unwrap_or(0);
-                        let to = range.to.unwrap_or(shard.total_shards);
-                        if total == 0 || from > to || to > shard.total_shards {
-                            return Err(());
+                        // Match the half-open range check: inverted ranges are empty and
+                        // ranges past total_shards cover the remaining buckets.
+                        let to = range
+                            .to
+                            .unwrap_or(shard.total_shards)
+                            .min(shard.total_shards);
+                        if total == 0 {
+                            return Err(Reject::Malformed);
                         }
+                        let from = from.min(to);
                         empty |= from == to;
+                        // Each emitted shard is a nested JSON object with a range array.
+                        budget.charge(SHARD_JSON_COST)?;
                         budget.text(&shard.salt)?;
                         shards.push(json!({"salt":shard.salt, "saltIncludesSeparator":true, "totalShards":total, "ranges":[{"start":from,"end":to}]}));
                     }
                     Some(partition_key::Kind::Time(_)) => {
                         if has_time {
-                            return Err(());
+                            return Err(Reject::Unsupported);
                         }
                         has_time = true;
-                        if range.from.zip(range.to).is_some_and(|(from, to)| from > to) {
-                            return Err(());
-                        }
                         if range
                             .from
                             .zip(range.to)
-                            .is_some_and(|(from, to)| from == to)
+                            .is_some_and(|(from, to)| from >= to)
                         {
                             empty = true;
                             continue;
                         }
-                        start = range.from.map(time_bound).transpose()?;
-                        end = range.to.map(time_bound).transpose()?;
+                        // An unrepresentable start is never reached and an
+                        // unrepresentable end leaves the range open, as in JS.
+                        start = match range.from.map(time_bound) {
+                            Some(None) => {
+                                empty = true;
+                                continue;
+                            }
+                            bound => bound.flatten(),
+                        };
+                        end = range.to.and_then(time_bound);
                     }
-                    None => return Err(()),
+                    None => return Err(Reject::Unsupported),
                 }
             }
             if empty {
@@ -303,7 +338,7 @@ impl FlagsConfiguration {
                 };
                 Some(json!({"key":feature.key,"value":value,"destinations":feature.destinations}))
             }).collect();
-            let value = json!({"variationKey":self.string(variation.key_string_index, budget)?,"shards":shards,"serialId":split.serial_id,"features":features,"reason":reason});
+            let value = json!({"variationKey":self.string(variation.key_string_index, budget)?,"shards":shards,"serialId":split.serial_id,"features":features,"protobufReason":reason});
             if let Some((last_start, last_end, splits)) = groups.last_mut()
                 && *last_start == start
                 && *last_end == end
@@ -319,7 +354,7 @@ impl FlagsConfiguration {
                 .expanded_conditions
                 .saturating_add(rules.iter().map(Vec::len).sum::<usize>());
             if flag_budget.expanded_conditions > MAX_CONDITIONS {
-                return Err(());
+                return Err(Reject::Limit);
             }
             budget.text(&allocation.key)?;
             budget.charge(256)?;
@@ -342,7 +377,9 @@ impl FlagsConfiguration {
                 value["endAtExclusive"] = json!(true);
             }
             if let Some(activation) = &allocation.randomization_activated_at {
-                value["randomizationActivatedAt"] = json!(timestamp(Some(activation))?);
+                // Invalid activation metadata only matters to future-only opt-out.
+                value["randomizationActivatedAt"] = timestamp(Some(activation))
+                    .map_or_else(|_| json!("invalid"), |value| json!(value));
             }
             allocations.push(value);
         }
@@ -358,10 +395,13 @@ impl FlagsConfiguration {
     ) -> Checked<Vec<Vec<u32>>> {
         *visits += 1;
         if depth >= MAX_DEPTH || *visits > MAX_CONDITIONS {
-            return Err(());
+            return Err(Reject::Limit);
         }
         budget.charge(64)?;
-        let kind = get(&self.conditions, index)?.kind.as_ref().ok_or(())?;
+        let kind = get(&self.conditions, index)?
+            .kind
+            .as_ref()
+            .ok_or(Reject::Unsupported)?;
         if let condition::Kind::All(operands) | condition::Kind::Any(operands) = kind {
             let all = matches!(kind, condition::Kind::All(_));
             let mut result = if all { vec![Vec::new()] } else { Vec::new() };
@@ -386,7 +426,7 @@ impl FlagsConfiguration {
                     if result.len().saturating_mul(children.len()) > MAX_RULES
                         || size > MAX_CONDITIONS
                     {
-                        return Err(());
+                        return Err(Reject::Limit);
                     }
                     if let [child] = children.as_slice() {
                         budget.charge(
@@ -416,7 +456,7 @@ impl FlagsConfiguration {
                         || result.iter().chain(&children).map(Vec::len).sum::<usize>()
                             > MAX_CONDITIONS
                     {
-                        return Err(());
+                        return Err(Reject::Limit);
                     }
                     result.extend(children);
                 }
@@ -428,7 +468,10 @@ impl FlagsConfiguration {
 
     fn condition(&self, index: u32, budget: &mut ResponseBudget) -> Checked<Value> {
         budget.charge(256)?;
-        let kind = get(&self.conditions, index)?.kind.as_ref().ok_or(())?;
+        let kind = get(&self.conditions, index)?
+            .kind
+            .as_ref()
+            .ok_or(Reject::Unsupported)?;
         let (attribute, operator, value) = match kind {
             condition::Kind::Numeric(value) if value.comparand.is_finite() => (
                 value.attribute_index,
@@ -437,7 +480,7 @@ impl FlagsConfiguration {
                     Ok(wire::NumericComparator::LessThanOrEqual) => "LTE",
                     Ok(wire::NumericComparator::GreaterThan) => "GT",
                     Ok(wire::NumericComparator::GreaterThanOrEqual) => "GTE",
-                    _ => return Err(()),
+                    _ => return Err(Reject::Unsupported),
                 },
                 json!(value.comparand),
             ),
@@ -469,6 +512,10 @@ impl FlagsConfiguration {
             }
             condition::Kind::Version(value) => {
                 let version = get(&self.versions, value.version_index)?;
+                // Charge before validating so a shared invalid version is not rescanned for free.
+                for part in version.components.iter().chain(&version.prerelease) {
+                    budget.text(part)?;
+                }
                 let valid_numeric = |part: &str| {
                     !part.is_empty()
                         && part.bytes().all(|byte| byte.is_ascii_digit())
@@ -485,10 +532,7 @@ impl FlagsConfiguration {
                                 || valid_numeric(part))
                     })
                 {
-                    return Err(());
-                }
-                for part in version.components.iter().chain(&version.prerelease) {
-                    budget.text(part)?;
+                    return Err(Reject::Malformed);
                 }
                 let mut text = version.components.join(".");
                 if !version.prerelease.is_empty() {
@@ -504,7 +548,7 @@ impl FlagsConfiguration {
                         Ok(wire::VersionComparator::LessThanOrEqual) => "SEMVER_LTE",
                         Ok(wire::VersionComparator::GreaterThan) => "SEMVER_GT",
                         Ok(wire::VersionComparator::GreaterThanOrEqual) => "SEMVER_GTE",
-                        _ => return Err(()),
+                        _ => return Err(Reject::Unsupported),
                     },
                     json!(text),
                 )
@@ -520,7 +564,7 @@ impl FlagsConfiguration {
                     json!({"flagEvaluation":{"key":self.string(value.flag_key_string_index, budget)?},"operator":if value.negate {"NOT_ONE_OF"} else {"ONE_OF"},"value":value.variant_key_string_indexes.iter().map(|index| self.string(*index, budget)).collect::<Checked<Vec<_>>>()?}),
                 );
             }
-            _ => return Err(()),
+            _ => return Err(Reject::Unsupported),
         };
         Ok(
             json!({"attribute":self.attribute(attribute, budget)?,"operator":operator,"value":value}),
@@ -528,11 +572,15 @@ impl FlagsConfiguration {
     }
 }
 
-fn time_bound(value: u64) -> Checked<String> {
-    let value = i64::try_from(value).map_err(|_| ())?;
-    DateTime::<Utc>::from_timestamp_millis(value)
+/// Latest millisecond bound the JSON timestamp model represents (9999-12-31T23:59:59.999Z).
+const MAX_TIME_BOUND_MS: u64 = 253_402_300_799_999;
+
+fn time_bound(value: u64) -> Option<String> {
+    if value > MAX_TIME_BOUND_MS {
+        return None;
+    }
+    DateTime::<Utc>::from_timestamp_millis(i64::try_from(value).ok()?)
         .map(|value| value.to_rfc3339())
-        .ok_or(())
 }
 
 #[cfg(test)]

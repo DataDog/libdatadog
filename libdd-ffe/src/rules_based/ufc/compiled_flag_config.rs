@@ -230,10 +230,13 @@ fn compile_split(
 }
 
 fn compile_shard(shard: ShardWire) -> Option<Shard> {
-    if shard.ranges.contains(&ShardRange {
-        start: 0,
-        end: shard.total_shards.get(),
-    }) {
+    // Protobuf shards always require a targeting key, even when the range is full.
+    if !shard.salt_includes_separator
+        && shard.ranges.contains(&ShardRange {
+            start: 0,
+            end: shard.total_shards.get(),
+        })
+    {
         // The shard is "insignificant" because it always matches, so we don't need to waste time
         // checking it.
         None

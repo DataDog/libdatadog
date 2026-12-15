@@ -810,8 +810,10 @@ where
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct SplitWire {
-    /// libdd-ffe extension preserving the protobuf assignment reason.
+    /// libdd-ffe extension preserving the protobuf assignment reason. Backend `reason` fields
+    /// are ignored, as they were before protobuf support.
     #[serde(
+        rename = "protobufReason",
         default,
         deserialize_with = "deserialize_lenient_reason",
         skip_serializing_if = "Option::is_none"
@@ -868,7 +870,7 @@ mod tests {
         ] {
             let allocation: super::AllocationWire = serde_json::from_value(serde_json::json!({
                 "key":"allocation", "endAtExclusive":value, "splits":[{
-                    "variationKey":"on", "reason":value, "shards":[{
+                    "variationKey":"on", "protobufReason":value, "shards":[{
                         "salt":"salt", "saltIncludesSeparator":value, "totalShards":100,
                         "ranges":[{"start":0,"end":100}]
                     }]
@@ -885,7 +887,7 @@ mod tests {
     fn known_protobuf_json_extensions_round_trip() {
         let value = serde_json::json!({
             "key":"allocation", "endAtExclusive":true, "splits":[{
-                "variationKey":"on", "reason":"UNKNOWN", "shards":[{
+                "variationKey":"on", "protobufReason":"UNKNOWN", "shards":[{
                     "salt":"salt", "saltIncludesSeparator":true, "totalShards":100,
                     "ranges":[{"start":0,"end":100}]
                 }]
@@ -900,6 +902,15 @@ mod tests {
             Some(super::super::AssignmentReason::Unknown)
         );
         assert!(roundtrip.splits[0].shards[0].salt_includes_separator);
+    }
+
+    #[test]
+    fn backend_split_reasons_do_not_override_derived_reasons() {
+        let allocation: super::AllocationWire = serde_json::from_value(serde_json::json!({
+            "key":"allocation", "splits":[{"variationKey":"on", "reason":"STATIC", "shards":[]}]
+        }))
+        .unwrap();
+        assert!(allocation.splits[0].reason.is_none());
     }
 
     fn parse_features(features_json: &str) -> Vec<Feature> {

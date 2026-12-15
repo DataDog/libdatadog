@@ -4,7 +4,7 @@
 use super::*;
 use crate::rules_based::{
     AssignmentReason, AssignmentValue, Configuration, EvaluationContext, EvaluationError,
-    ExpectedFlagType,
+    EvaluationOptions, ExpectedFlagType, ExperimentationOptOutMode,
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{collections::HashMap, sync::Arc};
@@ -557,9 +557,20 @@ fn empty_shard_and_time_ranges_skip_the_split_not_the_flag() {
         assert_eq!(result.value, AssignmentValue::Boolean(false));
         assert_eq!(result.allocation_key.as_str(), "fallback");
     }
-    let mut wire = fixture();
-    set_shard(&mut wire, 34, 33);
-    assert_invalid_flag(&compile(&wire), "test-flag");
+    // Inverted and over-range bounds use the same half-open comparison as JS.
+    for (from, to, allocation) in [(34, 33, "fallback"), (0, 200, "allocation")] {
+        let mut wire = fixture();
+        set_shard(&mut wire, from, to);
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.allocation_key.as_str(), allocation, "{from}..{to}");
+    }
 }
 
 #[test]
@@ -702,4 +713,166 @@ fn condition_visits_consume_the_shared_response_budget() {
     assert!(wire.rules(0, 0, &mut visits, &mut budget).is_ok());
     assert!(wire.rules(0, 0, &mut visits, &mut budget).is_err());
     assert!(budget.exceeded);
+}
+
+#[test]
+fn full_range_shards_still_require_a_targeting_key() {
+    let subject = EvaluationContext::new(
+        None,
+        Arc::new(HashMap::from([("country".into(), "US".into())])),
+    );
+    assert!(matches!(
+        compile(&fixture()).eval_flag("test-flag", &subject, ExpectedFlagType::Boolean, Utc::now()),
+        Err(EvaluationError::TargetingKeyMissing)
+    ));
+}
+
+#[test]
+fn invalid_activation_does_not_reject_the_flag_without_future_opt_out() {
+    let mut wire = fixture();
+    wire.flags.get_mut("test-flag").unwrap().allocations[0].randomization_activated_at =
+        Some(prost_types::Timestamp {
+            seconds: 0,
+            nanos: -1,
+        });
+    let result = compile(&wire)
+        .eval_flag(
+            "test-flag",
+            &context("US"),
+            ExpectedFlagType::Boolean,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(result.variation_key.as_str(), "on");
+}
+
+#[test]
+fn shard_partition_keys_are_charged_to_the_response_budget() {
+    let mut wire = fixture();
+    set_shard(&mut wire, 0, 100);
+    let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+    let key = allocation.partition_key[0].clone();
+    allocation.partition_key = vec![key; 100];
+    let mut split = allocation.splits[0].clone();
+    split.ranges = vec![wire::PartitionRange::default(); 100];
+    allocation.splits = vec![split; 100];
+    assert!(matches!(
+        UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()),
+        Err(ProtobufConfigurationError::ResourceLimit)
+    ));
+}
+
+#[test]
+fn shared_invalid_versions_are_charged_before_validation() {
+    let mut wire = fixture();
+    let attribute_index = country_attribute(&wire);
+    let mut components = vec!["0".to_string(); 50_000];
+    *components.last_mut().unwrap() = "01".into();
+    wire.versions = vec![wire::Version {
+        components,
+        prerelease: vec![],
+    }];
+    wire.conditions[0].kind = Some(condition::Kind::Version(wire::VersionCondition {
+        attribute_index,
+        comparator: wire::VersionComparator::Equal.into(),
+        version_index: 0,
+    }));
+    let flag = wire.flags["test-flag"].clone();
+    for index in 0..50 {
+        wire.flags.insert(format!("flag-{index}"), flag.clone());
+    }
+    assert!(matches!(
+        UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()),
+        Err(ProtobufConfigurationError::ResourceLimit)
+    ));
+}
+
+#[test]
+fn unrepresentable_time_bounds_use_the_half_open_comparison() {
+    for (from, to, allocation_key) in [
+        (Some(0), Some(u64::MAX), "allocation"),
+        (Some(u64::MAX - 1), None, "fallback"),
+    ] {
+        let mut wire = fixture();
+        let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+        allocation.partition_key = vec![wire::PartitionKey {
+            kind: Some(partition_key::Kind::Time(wire::TimePartitionKey {})),
+        }];
+        allocation.splits[0].ranges = vec![wire::PartitionRange { from, to }];
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(
+            result.allocation_key.as_str(),
+            allocation_key,
+            "{from:?}..{to:?}"
+        );
+    }
+}
+
+#[test]
+fn invalid_activation_still_fails_future_only_opt_out() {
+    let subject = EvaluationContext::new(
+        Some("subject".into()),
+        Arc::new(HashMap::from([
+            ("country".into(), "US".into()),
+            (
+                "dd_experimentation_opt_out_at".into(),
+                "2020-01-01T00:00:00Z".into(),
+            ),
+        ])),
+    );
+    let options = EvaluationOptions {
+        experimentation_opt_out_mode: ExperimentationOptOutMode::FutureExperimentsOnly,
+    };
+    for (nanos, valid) in [(0, true), (-1, false)] {
+        let mut wire = fixture();
+        for allocation in &mut wire.flags.get_mut("test-flag").unwrap().allocations {
+            allocation.randomization_activated_at =
+                Some(prost_types::Timestamp { seconds: 0, nanos });
+        }
+        let result = compile(&wire).eval_flag_with_options(
+            "test-flag",
+            &subject,
+            ExpectedFlagType::Boolean,
+            Utc::now(),
+            options,
+        );
+        assert_eq!(result.is_ok(), valid, "{result:?}");
+    }
+}
+
+#[test]
+fn rejected_flags_report_their_cause() {
+    let mut wire = fixture();
+    let any = u32::try_from(wire.conditions.len()).unwrap();
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::Any(wire::ConditionOperands {
+            condition_indexes: vec![0; MAX_RULES + 1],
+        })),
+    });
+    let flag = wire.flags["test-flag"].clone();
+    let reject = |mutate: fn(&mut wire::Flag, u32)| {
+        let mut flag = flag.clone();
+        mutate(&mut flag, any);
+        wire.flag("flag", &flag, &mut ResponseBudget::new(wire.encoded_len()))
+            .unwrap_err()
+    };
+    assert_eq!(
+        reject(|flag, _| flag.minimum_feature_level = 1),
+        Reject::Unsupported
+    );
+    assert_eq!(
+        reject(|flag, _| flag.allocations[0].splits[0].variation_index = u32::MAX),
+        Reject::Malformed
+    );
+    assert_eq!(
+        reject(|flag, any| flag.allocations[0].targeting_condition_index = Some(any)),
+        Reject::Limit
+    );
 }

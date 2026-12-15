@@ -219,6 +219,7 @@ fn reason_from_assignment(reason: AssignmentReason) -> &'static str {
         AssignmentReason::Default => "DEFAULT",
         AssignmentReason::Static => "STATIC",
         AssignmentReason::Unknown => "UNKNOWN",
+        other => panic!("unexpected assignment reason: {other:?}"),
     }
 }
 

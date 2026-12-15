@@ -139,6 +139,7 @@ fn check(case: &TestCase, result: Result<Assignment, EvaluationError>, at: &str)
         AssignmentReason::Default => "DEFAULT",
         AssignmentReason::Static => "STATIC",
         AssignmentReason::Unknown => "UNKNOWN",
+        other => panic!("unexpected assignment reason: {other:?}"),
     };
     assert_eq!(reason, expected.reason, "{at}: reason");
     if let Some(serial_id) = &expected.serial_id {

@@ -1,6 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
-// Source: DataDog/openfeature-js-client, packages/core/proto/ufc.proto.
+// Source: DataDog/openfeature-js-client@d8377f3757dd99e35fe8fdf963b901c8481b8099,
+// packages/core/proto/ufc.proto.
 
 syntax = "proto3";
 

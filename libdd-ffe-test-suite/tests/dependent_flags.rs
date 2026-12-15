@@ -143,6 +143,7 @@ fn canonical_dependent_flag_results_and_telemetry() {
                     AssignmentReason::Split => "SPLIT",
                     AssignmentReason::Default => "DEFAULT",
                     AssignmentReason::Unknown => "UNKNOWN",
+                    other => panic!("unexpected assignment reason: {other:?}"),
                 },
                 None,
             ),
