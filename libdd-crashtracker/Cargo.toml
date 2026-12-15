@@ -58,7 +58,7 @@ errno = { workspace = true, default-features = true }
 libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities" }
 libdd-capabilities-impl = { version = "9.0.0", path = "../libdd-capabilities-impl" }
 libdd-types = { version = "0.1.0", path = "../libdd-types" }
-libdd-env = { version = "0.1.0", path = "../libdd-env" }
+libdd-env = { version = "1.0.0", path = "../libdd-env" }
 libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity" }
 libdd-networking = { path = "../libdd-networking", version = "0.1.0", features = ["hyper-proxy"] }
 libdd-process-utils = { version = "0.1.0", path = "../libdd-process-utils" }
