@@ -462,8 +462,10 @@ dependencies = [
  "errno",
  "libc",
  "libdd-crashtracker",
+ "libdd-library-config",
  "libdd-otel-thread-ctx",
  "libdd-regex",
+ "libdd-trace-protobuf",
  "libdd-types",
  "nix 0.29.0",
  "once_cell",
@@ -720,7 +722,7 @@ dependencies = [
 
 [[package]]
 name = "build_common"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "cbindgen",
  "serde_json",
@@ -729,7 +731,7 @@ dependencies = [
 
 [[package]]
 name = "builder"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "anyhow",
  "build_common",
@@ -744,9 +746,9 @@ dependencies = [
 
 [[package]]
 name = "bumpalo"
-version = "3.17.0"
+version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1628fb46dfa0b37568d12e5edd512553eccf6a22a78e8bde00bb4aed84d5bdbf"
+checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "byteorder"
@@ -988,12 +990,11 @@ checksum = "5b63caa9aa9397e2d9480a9b13673856c78d8ac123288526c37d7839f2a86990"
 
 [[package]]
 name = "colored"
-version = "2.2.0"
+version = "3.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "117725a109d387c937a1533ce01b450cbde6b88abceea8473c4d7a85853cda3c"
+checksum = "faf9468729b8cbcea668e36183cb69d317348c2e08e994829fb56ebfdfbaac34"
 dependencies = [
- "lazy_static",
- "windows-sys 0.59.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1126,9 +1127,9 @@ dependencies = [
 
 [[package]]
 name = "crc32fast"
-version = "1.4.2"
+version = "1.5.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a97769d94ddab943e4510d138150169a2758b5ef3eb191a9ee688de3e23ef7b3"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
 dependencies = [
  "cfg-if",
 ]
@@ -1367,7 +1368,7 @@ checksum = "d7a1e2f27636f116493b8b860f5546edb47c8d8f8ea73e1d2a20be88e28d1fea"
 
 [[package]]
 name = "datadog-profiling-replayer"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1998,8 +1999,21 @@ checksum = "73fea8450eea4bac3940448fb7ae50d91f034f941199fcd9d909a5a07aa455f0"
 dependencies = [
  "cfg-if",
  "libc",
- "r-efi",
+ "r-efi 5.2.0",
  "wasi 0.14.2+wasi-0.2.4",
+]
+
+[[package]]
+name = "getrandom"
+version = "0.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
+dependencies = [
+ "cfg-if",
+ "js-sys",
+ "libc",
+ "r-efi 7.2.0",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2777,7 +2791,7 @@ checksum = "7581282928bc99698341d1de7590964c28db747c164eaac9409432a3eaed098a"
 
 [[package]]
 name = "libdd-agent-client"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "bytes",
  "flate2",
@@ -2878,6 +2892,7 @@ dependencies = [
  "libdd-process-utils",
  "libdd-telemetry",
  "libdd-trace-model",
+ "libdd-trace-protobuf",
  "libdd-trace-utils",
  "libdd-types",
  "nix 0.29.0",
@@ -2886,6 +2901,7 @@ dependencies = [
  "os_info",
  "page_size",
  "portable-atomic",
+ "prost",
  "rand 0.8.8",
  "schemars",
  "serde",
@@ -2901,7 +2917,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-crashtracker-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "anyhow",
  "build_common",
@@ -2986,6 +3002,7 @@ dependencies = [
  "libdd-regex",
  "libdd-tinybytes",
  "libdd-trace-obfuscation",
+ "libdd-trace-semantics",
  "libdd-trace-stats",
  "libdd-trace-utils",
  "libdd-types",
@@ -2996,7 +3013,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-data-pipeline-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "build_common",
  "httpmock",
@@ -3031,7 +3048,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-ddsketch-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "build_common",
  "libdd-ddsketch",
@@ -3121,7 +3138,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-ffe-test-suite"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "chrono",
  "criterion",
@@ -3177,7 +3194,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-http-client-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "build_common",
  "httpmock",
@@ -3330,7 +3347,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-log-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "build_common",
  "libdd-log",
@@ -3494,6 +3511,7 @@ dependencies = [
  "criterion",
  "libc",
  "libdd-profiling-heap-sampler",
+ "tools",
 ]
 
 [[package]]
@@ -3508,7 +3526,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-profiling-heap-gotter-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "anyhow",
  "build_common",
@@ -3532,6 +3550,10 @@ dependencies = [
 [[package]]
 name = "libdd-profiling-ng"
 version = "1.0.0"
+dependencies = [
+ "equivalent",
+ "foldhash 0.2.0",
+]
 
 [[package]]
 name = "libdd-profiling-protobuf"
@@ -3624,7 +3646,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-shared-runtime-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "async-trait",
  "build_common",
@@ -3652,7 +3674,6 @@ dependencies = [
  "libdd-capabilities",
  "libdd-capabilities-impl",
  "libdd-ddsketch",
- "libdd-env",
  "libdd-host-identity",
  "libdd-networking",
  "libdd-shared-runtime",
@@ -3667,7 +3688,6 @@ dependencies = [
  "thiserror 2.0.17",
  "tokio",
  "tokio-util",
- "tools",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -3677,12 +3697,14 @@ dependencies = [
 
 [[package]]
 name = "libdd-telemetry-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "build_common",
  "function_name",
  "libdd-capabilities-impl",
  "libdd-regex",
+ "libdd-shared-runtime",
+ "libdd-shared-runtime-ffi",
  "libdd-telemetry",
  "libdd-types",
  "libdd-types-ffi",
@@ -3927,7 +3949,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-types-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "anyhow",
  "assert_no_alloc",
@@ -4034,11 +4056,11 @@ dependencies = [
 
 [[package]]
 name = "log"
-version = "0.4.27"
+version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13dc2df351e3202783a1fe0d44375f7295ffb4049267b0f3018346dc122a1d94"
+checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 dependencies = [
- "serde",
+ "serde_core",
  "value-bag",
 ]
 
@@ -4273,6 +4295,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "nix"
+version = "0.31.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cf20d2fde8ff38632c426f1165ed7436270b44f199fc55284c38276f9db47c3d"
+dependencies = [
+ "bitflags",
+ "cfg-if",
+ "cfg_aliases",
+ "libc",
+]
+
+[[package]]
 name = "nom"
 version = "7.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4305,13 +4339,13 @@ checksum = "521739c6d2bac4aa25192232afe6841231376b2b26d4d9fae5ecf8ca5772e441"
 
 [[package]]
 name = "num-derive"
-version = "0.4.2"
+version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed3955f1a9c7c0c15e092f9c887db08b1fc683305fdf6eb6684f22555355e202"
+checksum = "e4e98dc3b890f6c23a0f9d3d491a2823d0dea0fa656302a13dd225fa924112a8"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.87",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -5087,6 +5121,12 @@ name = "r-efi"
 version = "5.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "74765f6d916ee2faa39bc8e68e4f3ed8949b48cccdac59983d287a7cb71ce9c5"
+
+[[package]]
+name = "r-efi"
+version = "7.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand"
@@ -6027,34 +6067,35 @@ checksum = "13c2bddecc57b384dee18652358fb23172facb8a2c51ccc10d74c157bdea3292"
 
 [[package]]
 name = "sval"
-version = "2.16.0"
+version = "2.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "502b8906c4736190684646827fbab1e954357dfe541013bbd7994d033d53a1ca"
+checksum = "b81b254da21fe1fcc4e3a74fe39b46e25e3a863078f8b71c954d47f84889dbc6"
 
 [[package]]
 name = "sval_buffer"
-version = "2.16.0"
+version = "2.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4b854348b15b6c441bdd27ce9053569b016a0723eab2d015b1fd8e6abe4f708"
+checksum = "50be352d2822ffafb59e3e2ddac9d5ee60f2eeadbb7b5a2a951b9f3651e87a6f"
 dependencies = [
  "sval",
  "sval_ref",
+ "zerocopy 0.8.24",
 ]
 
 [[package]]
 name = "sval_dynamic"
-version = "2.16.0"
+version = "2.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a0bd9e8b74410ddad37c6962587c5f9801a2caadba9e11f3f916ee3f31ae4a1f"
+checksum = "b048ca293b998d9a45659159f94a64063791e74cdc670164943dbb434405573d"
 dependencies = [
  "sval",
 ]
 
 [[package]]
 name = "sval_fmt"
-version = "2.16.0"
+version = "2.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6fe17b8deb33a9441280b4266c2d257e166bafbaea6e66b4b34ca139c91766d9"
+checksum = "e6b5888e40f80568733217f27b7317b845f463400ced36c424b1a804730e53b2"
 dependencies = [
  "itoa 1.0.11",
  "ryu",
@@ -6063,9 +6104,9 @@ dependencies = [
 
 [[package]]
 name = "sval_json"
-version = "2.16.0"
+version = "2.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "854addb048a5bafb1f496c98e0ab5b9b581c3843f03ca07c034ae110d3b7c623"
+checksum = "e17664d6bb6b74947afaab9d7c991caa9bf5638d4dee16fcbef637f440796049"
 dependencies = [
  "itoa 1.0.11",
  "ryu",
@@ -6074,9 +6115,9 @@ dependencies = [
 
 [[package]]
 name = "sval_nested"
-version = "2.16.0"
+version = "2.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "96cf068f482108ff44ae8013477cb047a1665d5f1a635ad7cf79582c1845dce9"
+checksum = "07c059969ca5ca163ea7fef6c9661758973d17691aba92abdcf5c428f4ec122c"
 dependencies = [
  "sval",
  "sval_buffer",
@@ -6085,18 +6126,18 @@ dependencies = [
 
 [[package]]
 name = "sval_ref"
-version = "2.16.0"
+version = "2.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed02126365ffe5ab8faa0abd9be54fbe68d03d607cd623725b0a71541f8aaa6f"
+checksum = "42d6b29ff568c85c87561807f51d2adfff4b6016c6363133f7cd1652a12548f3"
 dependencies = [
  "sval",
 ]
 
 [[package]]
 name = "sval_serde"
-version = "2.16.0"
+version = "2.22.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a263383c6aa2076c4ef6011d3bae1b356edf6ea2613e3d8e8ebaa7b57dd707d5"
+checksum = "8f33ec9edc42b12764d5c90ca0a1d84189c6bde81ed27507f1e661c6e4e05853"
 dependencies = [
  "serde_core",
  "sval",
@@ -6129,7 +6170,7 @@ dependencies = [
 
 [[package]]
 name = "symbolizer-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "blazesym-c",
  "build_common",
@@ -6585,7 +6626,7 @@ dependencies = [
 
 [[package]]
 name = "tools"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6756,6 +6797,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "typed-path"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9ce898823d8cd0f028662d2f349694b1af0a5cc9be83f1d213a00d3147445e1e"
+
+[[package]]
 name = "typeid"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6863,9 +6910,9 @@ checksum = "830b7e5d4d90034032940e4ace0d9a9a057e7a45cd94e6c007832e39edb82f6d"
 
 [[package]]
 name = "value-bag"
-version = "1.10.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3ef4c4aa54d5d05a279399bfa921ec387b7aba77caf7a682ae8d86785b8fdad2"
+checksum = "2799ffb329a792ecfd902b71306c8a815a6ef1c0470fa9953a6aa4d4cecbe511"
 dependencies = [
  "value-bag-serde1",
  "value-bag-sval2",
@@ -6873,9 +6920,9 @@ dependencies = [
 
 [[package]]
 name = "value-bag-serde1"
-version = "1.12.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "16530907bfe2999a1773ca5900a65101e092c70f642f25cc23ca0c43573262c5"
+checksum = "0941feceafbe7a8f59ea1096d45b97002884a41306315ad797b3684b63a81d8c"
 dependencies = [
  "erased-serde",
  "serde_core",
@@ -6884,9 +6931,9 @@ dependencies = [
 
 [[package]]
 name = "value-bag-sval2"
-version = "1.12.0"
+version = "1.14.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d00ae130edd690eaa877e4f40605d534790d1cf1d651e7685bd6a144521b251f"
+checksum = "839752af8179287d27eb2b94164641b1ede9e60ab7424163388dc21ebd0508cd"
 dependencies = [
  "sval",
  "sval_buffer",
@@ -7742,15 +7789,19 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "4.0.0"
+version = "9.4.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "153a6fff49d264c4babdcfa6b4d534747f520e56e8f0f384f3b808c4b64cc1fd"
+checksum = "23f17fbc870bfac28c6228aed7d6e6df352e26bf7015c4313727e16a7a01ce5e"
 dependencies = [
- "arbitrary",
  "crc32fast",
  "flate2",
+ "getrandom 0.4.4",
  "indexmap 2.12.1",
+ "libc",
  "memchr",
+ "nix 0.31.3",
+ "typed-path",
+ "windows-sys 0.61.2",
  "zopfli",
 ]
 
@@ -7762,9 +7813,9 @@ checksum = "626bd9fa9734751fc50d6060752170984d7053f5a39061f524cda68023d4db8a"
 
 [[package]]
 name = "zopfli"
-version = "0.8.2"
+version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "edfc5ee405f504cd4984ecc6f14d02d55cfda60fa4b689434ef4102aae150cd7"
+checksum = "f05cd8797d63865425ff89b5c4a48804f35ba0ce8d125800027ad6017d2b5249"
 dependencies = [
  "bumpalo",
  "crc32fast",

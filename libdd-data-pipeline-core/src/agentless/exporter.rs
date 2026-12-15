@@ -112,6 +112,11 @@ where
 /// Encodes and sends already-decoded v1 trace chunks.
 ///
 /// V1-native counterpart of [`send_agentless_traces`].
+///
+/// When `client_side_stats` is `true`, the encoder will **not** inject
+/// `meta["_dd.compute_stats"]="1"` on the first span of each chunk. Set this when
+/// the caller is already computing and exporting stats locally so that the intake
+/// does not double-count the same traces.
 pub async fn send_agentless_traces_v1<C, T>(
     capabilities: &C,
     traces: PooledTraceChunks<'_, T>,

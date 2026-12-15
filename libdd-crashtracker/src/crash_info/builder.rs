@@ -119,10 +119,11 @@ pub struct CrashInfoBuilder {
     pub log_messages: Option<Vec<String>>,
     pub metadata: Option<Metadata>,
     pub os_info: Option<OsInfo>,
+    pub otel_process_context: Option<OtelProcessContext>,
     pub otel_thread_contexts: Option<Vec<OtelThreadContext>>,
     #[cfg(all(
         target_os = "linux",
-        feature = "otel-thread-ctx",
+        feature = "otel-ctx",
         any(feature = "collector", feature = "receiver")
     ))]
     pub otel_tls_resolution: Option<crate::otel_tls_reader::OtelTlsResolution>,
@@ -149,10 +150,11 @@ impl Default for CrashInfoBuilder {
             log_messages: None,
             metadata: None,
             os_info: None,
+            otel_process_context: None,
             otel_thread_contexts: None,
             #[cfg(all(
                 target_os = "linux",
-                feature = "otel-thread-ctx",
+                feature = "otel-ctx",
                 any(feature = "collector", feature = "receiver")
             ))]
             otel_tls_resolution: None,
@@ -173,8 +175,14 @@ impl CrashInfoBuilder {
         let counters = self.counters.unwrap_or_default();
         let data_schema_version = CrashInfo::current_schema_version().to_string();
         let (error, incomplete_error) = self.error.build()?;
+        let otel_process_context = self.otel_process_context;
         let otel_thread_contexts = self.otel_thread_contexts.unwrap_or_default();
         let mut experimental = self.experimental;
+        if otel_process_context.is_some() {
+            experimental
+                .get_or_insert_with(Experimental::default)
+                .otel_process_context = otel_process_context;
+        }
         if !otel_thread_contexts.is_empty() {
             experimental
                 .get_or_insert_with(Experimental::default)
@@ -352,6 +360,11 @@ impl CrashInfoBuilder {
 
     pub fn with_os_info_this_machine(&mut self) -> anyhow::Result<()> {
         self.with_os_info(::os_info::get().into())?;
+        Ok(())
+    }
+
+    pub fn with_otel_process_context(&mut self, ctx: OtelProcessContext) -> anyhow::Result<()> {
+        self.otel_process_context = Some(ctx);
         Ok(())
     }
 

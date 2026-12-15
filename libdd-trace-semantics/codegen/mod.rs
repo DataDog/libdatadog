@@ -341,6 +341,15 @@ impl Registry {
             quote! { &[#(#entries),*] }
         });
         let count = Literal::usize_unsuffixed(self.concepts.len());
+        let mut peer_tag_keys: Vec<&str> = self
+            .concepts
+            .iter()
+            .filter(|c| c.name == "_dd.base_service" || c.name.starts_with("peer."))
+            .flat_map(|c| c.entries.iter().map(|e| e.name.as_str()))
+            .collect();
+        peer_tag_keys.sort_unstable();
+        peer_tag_keys.dedup();
+        let peer_tag_count = Literal::usize_unsuffixed(peer_tag_keys.len());
         let version = &self.version;
         let content_hash = &self.content_hash;
 
@@ -374,6 +383,8 @@ impl Registry {
             }
 
             static CONCEPTS: [Concept; #count] = [#(Concept::#variants),*];
+
+            static DEFAULT_PEER_TAG_KEYS: [&str; #peer_tag_count] = [#(#peer_tag_keys),*];
 
             fn concept_by_name(name: &str) -> Option<Concept> {
                 match name {
