@@ -25,6 +25,7 @@ use crate::service::evp_proxy::EVENT_PLATFORM_INTAKE_SUBDOMAIN;
 use crate::service::evp_transport::EvpTransport;
 use crate::service::remote_configs::RemoteConfigNotifyTarget;
 use crate::service::stats_flusher::{StatsConfig, stats_endpoint};
+use crate::service::tracing::trace_flusher::PayloadPermit;
 use crate::service::{EvpTransportConfigWithIdentity, InstanceId, RuntimeMetadata, SessionConfig};
 use crate::{spawn_map_err, tracer};
 
@@ -478,11 +479,13 @@ impl ConnectionSession {
         }
     }
 
+    /// `permit`: the room `payload` takes in the trace budget, held until it was sent.
     pub(crate) fn send_debugger_data<R: AsRef<[u8]> + Sync + Send + 'static>(
         self: &Arc<Self>,
         app: &mut ActiveApplication,
         debugger_type: DebuggerType,
         payload: R,
+        permit: Option<PayloadPermit>,
     ) {
         async fn do_send(
             session: Arc<ConnectionSession>,
@@ -559,7 +562,10 @@ impl ConnectionSession {
         let sender = app.debugger_payload_sender(debugger_type);
         let session = self.clone();
         spawn_map_err!(
-            send(session, debugger_type, new_tags, tags, sender, payload),
+            async move {
+                send(session, debugger_type, new_tags, tags, sender, payload).await;
+                drop(permit);
+            },
             |e| {
                 error!("Error sending to live debugger {debugger_type:?} endpoint: {e:?}");
             }

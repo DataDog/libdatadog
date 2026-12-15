@@ -40,6 +40,7 @@ pub(crate) mod rate_sampler;
 pub(crate) mod rules_sampler;
 pub(crate) mod sampling_rule;
 pub(crate) mod sampling_rule_config;
+pub(crate) mod span_sampler;
 pub(crate) mod stack_str;
 pub(crate) mod types;
 
@@ -52,6 +53,10 @@ pub use datadog_sampler::{DatadogSampler, OtelConsistentSampling, SamplingRulesC
 pub use dd_sampling::{SamplingDecision, SamplingMechanism, SamplingPriority, mechanism, priority};
 pub use sampling_rule::SamplingRule;
 pub use sampling_rule_config::{ParsedSamplingRules, SamplingRuleConfig};
+pub use span_sampler::{
+    ParsedSpanSamplingRules, SpanSampler, SpanSamplingDecision, SpanSamplingRuleConfig,
+};
 pub use types::{
-    AttributeFactory, AttributeLike, SamplingData, SpanProperties, TraceIdLike, ValueLike,
+    AttributeFactory, AttributeLike, SamplingData, SpanProperties, SpanSamplingData, TraceIdLike,
+    ValueLike,
 };

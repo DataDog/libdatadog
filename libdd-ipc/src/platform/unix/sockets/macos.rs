@@ -26,7 +26,7 @@ use super::{
     max_message_size, poll_with_timeout, sendmsg, set_nonblocking,
 };
 use crate::PeerCredentials;
-use nix::sys::socket::{AddressFamily, SockFlag, SockType, bind};
+use nix::sys::socket::{AddressFamily, SockFlag, SockType, bind, getsockopt, sockopt};
 use std::os::fd::RawFd;
 use std::{
     ffi::CString,
@@ -127,8 +127,8 @@ impl SeqpacketListener {
 
     /// Accept a connection by receiving a client fd via SCM_RIGHTS.
     ///
-    /// Returns `Err(WouldBlock)` when no connection is pending.
-    /// Silently discards messages without SCM_RIGHTS (liveness probes from `is_listening`).
+    /// Returns `Err(WouldBlock)` when no connection is pending. Discards liveness probes, without
+    /// SCM_RIGHTS, and datagrams any local process may send: an error is the listener's own.
     pub fn try_accept(&self) -> io::Result<SeqpacketConn> {
         loop {
             // Use an 8-byte buffer rather than 1 byte: `recvmsg_raw` rejects a datagram
@@ -139,26 +139,42 @@ impl SeqpacketListener {
                 &mut buf,
                 MsgFlags::MSG_DONTWAIT,
             ) {
-                // `recvmsg_raw` returns EMSGSIZE when the kernel truncated the datagram to
-                // the buffer, discarding the rest and closing the fds received with it.
-                // Treat it as a discarded handshake: log and continue so the accept loop
-                // does not die. The client will retry via the reconnect mechanism.
-                Err(ref e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
-                    // Shouldn't occur with our larger buffers, but guard defensively.
-                    tracing::warn!(
-                        "rendezvous socket: oversized datagram discarded (EMSGSIZE), client will retry"
-                    );
+                Ok(received) => received,
+                // Consumed, and its descriptors closed: an empty datagram (BrokenPipe), one too
+                // long for the buffer (EMSGSIZE), or one passing more descriptors than a receive
+                // takes (ENOBUFS). The client retries via the reconnect mechanism.
+                Err(e)
+                    if e.kind() == io::ErrorKind::BrokenPipe
+                        || matches!(e.raw_os_error(), Some(libc::EMSGSIZE | libc::ENOBUFS)) =>
+                {
+                    tracing::debug!("rendezvous socket: datagram discarded: {e}");
                     continue;
                 }
-                other => other?,
+                Err(e) => return Err(e),
             };
             let mut it = owned_fds.into_iter();
             if let Some(client_fd) = it.next() {
+                // `connect()` passes its datagram socket: any other descriptor is no connection,
+                // which `from_owned` would not notice.
+                if !matches!(
+                    getsockopt(&client_fd, sockopt::SockType),
+                    Ok(SockType::Datagram)
+                ) {
+                    tracing::debug!(
+                        "rendezvous socket: handshake without a datagram socket discarded"
+                    );
+                    continue;
+                }
                 // The second fd (if present) is the liveness pipe read end from `connect()`.
                 // Holding it alive lets the client detect when we drop this connection.
                 // Unlike socketpairs, pipes aren't autoclosed when the transferred end is closed
                 // locally.
-                return SeqpacketConn::from_owned(client_fd, it.next());
+                match SeqpacketConn::from_owned(client_fd, it.next()) {
+                    Ok(conn) => return Ok(conn),
+                    // Not a connection: dropped, its descriptors closed.
+                    Err(e) => tracing::debug!("rendezvous socket: handshake discarded: {e}"),
+                }
+                continue;
             }
             // No SCM_RIGHTS: liveness probe — discard and try the next message.
             // If the socket is empty, the next recvmsg call returns WouldBlock.
@@ -380,6 +396,46 @@ mod tests {
     // only AF_INET/AF_INET6, refuses those foreign calls, and its isolation blocks the `mkdir`
     // a bound path needs - so none of them can run under it.
     use super::*;
+
+    /// Datagrams that are no handshake, which any local process may send, are discarded: the
+    /// listener accepts the connection behind them.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn datagrams_that_are_no_handshake_are_discarded() {
+        let tmpdir = tempfile::tempdir().expect("tempdir");
+        let path = tmpdir.path().join("test.sock");
+        let listener = SeqpacketListener::bind(&path).expect("bind");
+        let files: Vec<_> = (0..=crate::platform::message::MAX_FDS)
+            .map(|_| std::fs::File::open("/dev/null").expect("open"))
+            .collect();
+        let fds: Vec<RawFd> = files.iter().map(|file| file.as_raw_fd()).collect();
+        let addr = UnixAddr::new(&path).expect("addr");
+        let sender = create_dgram_socket().expect("socket");
+        let send = |data: &[u8], cmsgs: &[ControlMessage]| {
+            sendmsg::<UnixAddr>(
+                sender.as_raw_fd(),
+                &[std::io::IoSlice::new(data)],
+                cmsgs,
+                MsgFlags::empty(),
+                Some(&addr),
+            )
+            .expect("send");
+        };
+        // Empty, too long for the handshake buffer, passing a file that is no socket, and passing
+        // more descriptors than a handshake does.
+        send(&[], &[ControlMessage::ScmRights(&fds[..1])]);
+        send(&[0; 16], &[]);
+        send(&[0], &[ControlMessage::ScmRights(&fds[..1])]);
+        send(&[0], &[ControlMessage::ScmRights(&fds)]);
+        let client = SeqpacketConn::connect(&path).expect("connect");
+        let server = listener.try_accept().expect("try_accept");
+        client
+            .try_send_raw(vec![1u8; 10], &[])
+            .expect("client send");
+        let mut buf = vec![0u8; 64];
+        let (n, _) = server.try_recv_raw(&mut buf).expect("server recv");
+        assert_eq!(&buf[..n], &[1u8; 10]);
+    }
 
     /// Verify that connect/accept round-trip works for both directions.
     #[test]
