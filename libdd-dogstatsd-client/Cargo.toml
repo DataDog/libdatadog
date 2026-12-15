@@ -13,7 +13,7 @@ bench = false
 
 [dependencies]
 libdd-types = { version = "1.0.0", path = "../libdd-types", default-features = false, features = ["std"] }
-libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false }
+libdd-networking = { path = "../libdd-networking", version = "1.0.0", default-features = false }
 libdd-process-utils = { version = "1.0.0", path = "../libdd-process-utils" }
 cadence.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }

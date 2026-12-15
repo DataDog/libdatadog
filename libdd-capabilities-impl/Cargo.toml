@@ -21,7 +21,7 @@ bytes = { workspace = true, features = ["std"] }
 http = { workspace = true, features = ["std"] }
 libdd-capabilities = { path = "../libdd-capabilities", version = "4.0.1" }
 libdd-types = { path = "../libdd-types", version = "1.0.0", default-features = false }
-libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false, features = ["http-client"] }
+libdd-networking = { path = "../libdd-networking", version = "1.0.0", default-features = false, features = ["http-client"] }
 libdd-process-utils = { version = "1.0.0", path = "../libdd-process-utils" }
 tokio = { workspace = true, features = ["fs", "time"] }
 

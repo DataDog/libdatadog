@@ -13,7 +13,7 @@ anyhow.workspace = true
 libdd-remote-config = { version = "9.0.0", path = "../libdd-remote-config", default-features = false }
 libdd-types = { version = "1.0.0", path = "../libdd-types" }
 libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity" }
-libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false }
+libdd-networking = { path = "../libdd-networking", version = "1.0.0", default-features = false }
 libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 libdd-data-pipeline = { version = "14.0.0", path = "../libdd-data-pipeline" }
 libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities" }
