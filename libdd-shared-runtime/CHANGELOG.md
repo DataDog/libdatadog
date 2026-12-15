@@ -2,6 +2,25 @@
 
 
 
+## [9.0.0](https://github.com/datadog/libdatadog/compare/libdd-shared-runtime-v8.0.0..libdd-shared-runtime-v9.0.0) - 2026-12-15
+
+### Added
+
+- Add force flush to PausableWorker ([#2800](https://github.com/datadog/libdatadog/issues/2800)) - ([c6dc410](https://github.com/datadog/libdatadog/commit/c6dc410f1613a4b8116fdd5ca34025e0453f0824))
+- Add libdd-regex crate with the regex engine facade ([#2783](https://github.com/datadog/libdatadog/issues/2783)) - ([863dd1d](https://github.com/datadog/libdatadog/commit/863dd1deba35a6415026c185a6e2d0fb9f008858))
+
+### Changed
+
+- Rename libdd-common to libdd-types ([#2930](https://github.com/datadog/libdatadog/issues/2930)) - ([293742f](https://github.com/datadog/libdatadog/commit/293742f96c434424b2c20ddce16a1993293da7a0))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+### Fixed
+
+- Spawn hyper client tasks with a weak waker ([#2933](https://github.com/datadog/libdatadog/issues/2933)) - ([588d68a](https://github.com/datadog/libdatadog/commit/588d68a06212a2eb751c8ceef75bfe91f9816454))
+- Let a pause cancel the agent info fetch 🪩 #2850 ([#2910](https://github.com/datadog/libdatadog/issues/2910)) - ([6c8fefc](https://github.com/datadog/libdatadog/commit/6c8fefc556e7cc6d085dcecc74684b0dd36802dc))
+
+
+
 ## [8.0.0](https://github.com/datadog/libdatadog/compare/libdd-shared-runtime-v7.0.0..libdd-shared-runtime-v8.0.0) - 2026-10-28
 
 ### Changed
