@@ -3530,16 +3530,17 @@ fn test_crash_tracking_sidecar_otel_with_ucontext() {
     );
 }
 
-/// Verify that the receiver reads the OTel process context from the crashing process.
-/// This is the fork + execve receiver path
+/// Verify that the receiver reads the OTel process context, thread context, and
+/// resolves thread context attribute key indices to names from the process
+/// context's `threadlocal.attribute_key_map`. Fork-exec receiver path.
 #[test]
 #[cfg_attr(miri, ignore)]
 #[cfg(target_os = "linux")]
 fn test_crash_tracking_otel_process_ctx() {
     use bin_tests::modes::unix::test_027_otel_process_ctx::{
         ARRAY_ATTR_KEY, ARRAY_ATTR_VALUE, BOOL_ATTR_KEY, BOOL_ATTR_VALUE, DOUBLE_ATTR_KEY,
-        DOUBLE_ATTR_VALUE, EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, INT_ATTR_KEY, INT_ATTR_VALUE,
-        SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
+        DOUBLE_ATTR_VALUE, EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, HTTP_METHOD, HTTP_ROUTE, INT_ATTR_KEY,
+        INT_ATTR_VALUE, SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME, TRACE_ID,
     };
 
     let config = CrashTestConfig::new(
@@ -3551,6 +3552,7 @@ fn test_crash_tracking_otel_process_ctx() {
     let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
 
     let validator: ValidatorFn = Box::new(move |payload, _fixtures| {
+        // --- Process context ---
         let proc_ctx = &payload["experimental"]["otel_process_context"];
         assert!(
             !proc_ctx.is_null(),
@@ -3568,7 +3570,6 @@ fn test_crash_tracking_otel_process_ctx() {
                 .map(|a| a["value"].clone())
         };
 
-        // String values
         assert_eq!(
             find_attr(resource_attrs, "service.name"),
             Some(Value::String(SERVICE_NAME.to_string())),
@@ -3581,28 +3582,20 @@ fn test_crash_tracking_otel_process_ctx() {
             find_attr(resource_attrs, "telemetry.sdk.version"),
             Some(Value::String(SDK_VERSION.to_string())),
         );
-
-        // Int value
         assert_eq!(
             find_attr(resource_attrs, INT_ATTR_KEY),
             Some(Value::Number(INT_ATTR_VALUE.into())),
         );
-
-        // Double value
         assert_eq!(
             find_attr(resource_attrs, DOUBLE_ATTR_KEY),
             Some(Value::Number(
                 serde_json::Number::from_f64(DOUBLE_ATTR_VALUE).unwrap()
             )),
         );
-
-        // Bool value
         assert_eq!(
             find_attr(resource_attrs, BOOL_ATTR_KEY),
             Some(Value::Bool(BOOL_ATTR_VALUE)),
         );
-
-        // Array value
         let expected_array: Vec<Value> = ARRAY_ATTR_VALUE
             .iter()
             .map(|s| Value::String(s.to_string()))
@@ -3612,7 +3605,6 @@ fn test_crash_tracking_otel_process_ctx() {
             Some(Value::Array(expected_array)),
         );
 
-        // Extra attributes (string)
         let extra_attrs = proc_ctx["extra_attributes"]
             .as_array()
             .expect("extra_attributes should be an array");
@@ -3620,6 +3612,37 @@ fn test_crash_tracking_otel_process_ctx() {
             find_attr(extra_attrs, EXTRA_ATTR_KEY),
             Some(Value::String(EXTRA_ATTR_VALUE.to_string())),
         );
+
+        // --- Thread context with resolved keys ---
+        let contexts = payload["experimental"]["otel_thread_contexts"]
+            .as_array()
+            .expect("otel_thread_contexts should be an array");
+
+        let main_ctx = contexts
+            .iter()
+            .find(|c| c["trace_id"].as_str() == Some(TRACE_ID))
+            .expect("crashing thread context not found");
+
+        let attrs = main_ctx["attributes"]
+            .as_array()
+            .expect("attributes should be an array");
+
+        let find_thread_attr = |key: &str| -> Option<String> {
+            attrs
+                .iter()
+                .find(|a| a["key"].as_str() == Some(key))
+                .and_then(|a| a["value"].as_str().map(String::from))
+        };
+
+        assert_eq!(
+            find_thread_attr("local_root_span_id"),
+            Some("deadbeefcafebabe".to_string()),
+        );
+        assert_eq!(
+            find_thread_attr("http.method"),
+            Some(HTTP_METHOD.to_string()),
+        );
+        assert_eq!(find_thread_attr("http.route"), Some(HTTP_ROUTE.to_string()),);
 
         Ok(())
     });
@@ -3638,8 +3661,8 @@ fn test_crash_tracking_otel_process_ctx() {
 fn test_crash_tracking_sidecar_otel_process_ctx() {
     use bin_tests::modes::unix::test_028_sidecar_otel_process_ctx::{
         ARRAY_ATTR_KEY, ARRAY_ATTR_VALUE, BOOL_ATTR_KEY, BOOL_ATTR_VALUE, DOUBLE_ATTR_KEY,
-        DOUBLE_ATTR_VALUE, EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, INT_ATTR_KEY, INT_ATTR_VALUE,
-        SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
+        DOUBLE_ATTR_VALUE, EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, HTTP_METHOD, HTTP_ROUTE, INT_ATTR_KEY,
+        INT_ATTR_VALUE, SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME, TRACE_ID,
     };
 
     const RECEIVER_TIMEOUT_MS: &str = "15000";
@@ -3756,4 +3779,35 @@ fn test_crash_tracking_sidecar_otel_process_ctx() {
         find_attr(extra_attrs, EXTRA_ATTR_KEY),
         Some(Value::String(EXTRA_ATTR_VALUE.to_string())),
     );
+
+    // --- Thread context with resolved keys ---
+    let contexts = crash_payload["experimental"]["otel_thread_contexts"]
+        .as_array()
+        .expect("otel_thread_contexts should be an array (sidecar)");
+
+    let main_ctx = contexts
+        .iter()
+        .find(|c| c["trace_id"].as_str() == Some(TRACE_ID))
+        .expect("crashing thread context not found (sidecar)");
+
+    let attrs = main_ctx["attributes"]
+        .as_array()
+        .expect("attributes should be an array");
+
+    let find_thread_attr = |key: &str| -> Option<String> {
+        attrs
+            .iter()
+            .find(|a| a["key"].as_str() == Some(key))
+            .and_then(|a| a["value"].as_str().map(String::from))
+    };
+
+    assert_eq!(
+        find_thread_attr("local_root_span_id"),
+        Some("deadbeefcafebabe".to_string()),
+    );
+    assert_eq!(
+        find_thread_attr("http.method"),
+        Some(HTTP_METHOD.to_string()),
+    );
+    assert_eq!(find_thread_attr("http.route"), Some(HTTP_ROUTE.to_string()),);
 }
