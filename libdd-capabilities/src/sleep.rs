@@ -6,11 +6,11 @@
 //! Abstracts async sleep so that native code can use `tokio::time::sleep`
 //! while wasm delegates to `setTimeout` via `JsFuture`.
 
-use crate::maybe_send::MaybeSend;
+use crate::maybe_send::{MaybeSend, MaybeSync};
 use core::future::Future;
 use std::time::Duration;
 
-pub trait SleepCapability: Clone + std::fmt::Debug {
+pub trait SleepCapability: Clone + MaybeSend + MaybeSync + std::fmt::Debug {
     /// Construct a new sleeper.
     ///
     /// Stateless impls return a unit struct; stateful impls (mock clocks,
@@ -20,5 +20,5 @@ pub trait SleepCapability: Clone + std::fmt::Debug {
     /// `new_client()` + `request(&self)` shape.
     fn new() -> Self;
 
-    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + MaybeSend;
+    fn sleep(&self, duration: Duration) -> impl Future<Output = ()> + MaybeSend + MaybeSync;
 }

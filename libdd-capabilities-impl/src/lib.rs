@@ -7,7 +7,9 @@
 //! traits using platform-native backends (hyper for HTTP, tokio for sleep,
 //! etc.). Leaf crates (FFI, benchmarks) pin this type as the generic parameter.
 
+pub mod clock;
 pub mod env;
+pub mod executor;
 pub mod file;
 mod http;
 pub mod sleep;
@@ -15,15 +17,18 @@ pub mod sleep;
 use core::future::Future;
 use std::time::Duration;
 
+pub use clock::NativeClockCapability;
 pub use env::NativeEnvCapability;
+pub use executor::{NativeBlockingTaskHandle, NativeExecutorCapability, NativeTaskHandle};
 pub use file::NativeFileCapability;
 pub use http::{NativeHttpClient, ResponseBodyLimit};
 pub use libdd_capabilities::{
-    EnvCapability, EnvError, FileCapability, FileError, FileMetadata, HttpClientCapability,
-    LogWriterCapability, SleepCapability,
+    ClockCapability, EnvCapability, EnvError, ExecutorCapability, FileCapability, FileError,
+    FileMetadata, HttpClientCapability, LogWriterCapability, SleepCapability,
 };
 use libdd_capabilities::{
     MaybeSend,
+    executor::TaskHandle,
     http::{BodySender, HttpError, ResponseFuture},
 };
 pub use sleep::NativeSleepCapability;
@@ -43,6 +48,10 @@ pub struct NativeCapabilities {
     sleep: NativeSleepCapability,
     env: NativeEnvCapability,
     file: NativeFileCapability,
+    clock: NativeClockCapability,
+    // Lazily bound to the ambient tokio runtime on first spawn, so the
+    // bundle can be constructed outside a runtime context.
+    executor: NativeExecutorCapability,
 }
 
 impl Default for NativeCapabilities {
@@ -58,6 +67,8 @@ impl NativeCapabilities {
             sleep: NativeSleepCapability,
             env: NativeEnvCapability,
             file: NativeFileCapability,
+            clock: NativeClockCapability,
+            executor: NativeExecutorCapability::new(),
         }
     }
 }
@@ -73,6 +84,8 @@ impl HttpClientCapability for NativeCapabilities {
             sleep: NativeSleepCapability,
             env: NativeEnvCapability,
             file: NativeFileCapability,
+            clock: NativeClockCapability,
+            executor: NativeExecutorCapability::new(),
         }
     }
 
@@ -149,5 +162,41 @@ impl FileCapability for NativeCapabilities {
 
     fn exists(&self, path: &str) -> impl Future<Output = Result<bool, FileError>> + MaybeSend {
         self.file.exists(path)
+    }
+}
+
+impl ClockCapability for NativeCapabilities {
+    fn new() -> Self {
+        Self::new()
+    }
+
+    fn now(&self) -> libdd_capabilities::Instant {
+        self.clock.now()
+    }
+}
+
+impl ExecutorCapability for NativeCapabilities {
+    type Handle = NativeTaskHandle;
+
+    fn new() -> Self {
+        Self::new()
+    }
+
+    fn spawn<F>(&self, task: F) -> Self::Handle
+    where
+        F: Future<Output = ()> + MaybeSend + 'static,
+    {
+        self.executor.spawn(task)
+    }
+
+    fn spawn_blocking<F, T>(
+        &self,
+        task: F,
+    ) -> impl libdd_capabilities::executor::BlockingTaskHandle<T>
+    where
+        F: FnOnce() -> T + MaybeSend + 'static,
+        T: MaybeSend + 'static,
+    {
+        self.executor.spawn_blocking(task)
     }
 }

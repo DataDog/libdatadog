@@ -23,7 +23,7 @@ libdd-capabilities = { path = "../libdd-capabilities", version = "4.0.1" }
 libdd-types = { path = "../libdd-types", version = "0.1.0", default-features = false }
 libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false, features = ["http-client"] }
 libdd-process-utils = { version = "0.1.0", path = "../libdd-process-utils" }
-tokio = { workspace = true, features = ["fs", "time"] }
+tokio = { workspace = true, features = ["fs", "rt", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 http-body-util.workspace = true
