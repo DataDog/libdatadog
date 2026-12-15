@@ -9,6 +9,7 @@ use libdd_telemetry::{
     config, data,
     worker::{TelemetryWorkerBuilder, TelemetryWorkerFlavor},
 };
+use libdd_types::mutable_metadata::MutableMetadataHandle;
 use libdd_types_ffi as ffi;
 use std::ptr::NonNull;
 
@@ -29,6 +30,7 @@ mod expanded;
 pub use expanded::*;
 
 use crate::try_c;
+use libdd_shared_runtime_ffi::DynWorker;
 
 /// # Safety
 /// * builder should be a non null pointer to a null pointer to a builder
@@ -47,8 +49,8 @@ pub unsafe extern "C" fn ddog_telemetry_builder_instantiate(
             language_version.to_utf8_lossy().into_owned(),
             tracer_version.to_utf8_lossy().into_owned(),
         );
-        // This is not great but maintains compatibility code remove in Builder::run
-        builder.config = libdd_telemetry::config::Config::from_env();
+        // Default agent endpoint; override through the endpoint/config setters
+        builder.config = libdd_telemetry::config::Config::with_default_agent();
 
         let new = Box::new(builder);
         out_builder.as_ptr().write(new);
@@ -75,8 +77,8 @@ pub unsafe extern "C" fn ddog_telemetry_builder_instantiate_with_hostname(
             language_version.to_utf8_lossy().into_owned(),
             tracer_version.to_utf8_lossy().into_owned(),
         );
-        // This is not great but maintains compatibility code remove in Builder::run
-        builder.config = libdd_telemetry::config::Config::from_env();
+        // Default agent endpoint; override through the endpoint/config setters
+        builder.config = libdd_telemetry::config::Config::with_default_agent();
 
         let new = Box::new(builder);
         out_builder.as_ptr().write(new);
@@ -101,6 +103,68 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_rust_shared_lib_deps(
     include_rust_shared_lib_deps: bool,
 ) -> MaybeError {
     builder.rust_shared_lib_deps = include_rust_shared_lib_deps;
+    MaybeError::None
+}
+
+/// Sets the interval between heartbeats, in milliseconds. 0 restores the default (60 seconds).
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_telemetry_builder_with_heartbeat_interval_ms(
+    builder: &mut TelemetryWorkerBuilder,
+    interval_ms: u64,
+) -> MaybeError {
+    let interval = if interval_ms == 0 {
+        config::Config::default().telemetry_heartbeat_interval
+    } else {
+        std::time::Duration::from_millis(interval_ms)
+    };
+    builder.config.set_heartbeat_interval(interval);
+    MaybeError::None
+}
+
+/// Sets the interval between extended heartbeats, in milliseconds. 0 restores the default
+/// (24 hours).
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_telemetry_builder_with_extended_heartbeat_interval_ms(
+    builder: &mut TelemetryWorkerBuilder,
+    interval_ms: u64,
+) -> MaybeError {
+    let interval = if interval_ms == 0 {
+        config::Config::default().telemetry_extended_heartbeat_interval
+    } else {
+        std::time::Duration::from_millis(interval_ms)
+    };
+    builder.config.set_extended_heartbeat_interval(interval);
+    MaybeError::None
+}
+
+/// Sets the maximum number of endpoints serialized into one payload. 0 restores the default
+/// (300).
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_telemetry_builder_with_endpoints_message_limit(
+    builder: &mut TelemetryWorkerBuilder,
+    limit: u32,
+) -> MaybeError {
+    let limit = if limit == 0 {
+        config::Config::default().endpoints_message_limit
+    } else {
+        limit
+    };
+    builder.config.set_endpoints_message_limit(limit);
+    MaybeError::None
+}
+
+/// Enables or disables direct submission to the intake. This rewrites the path of the
+/// endpoint, if one is set; an endpoint set afterwards also takes the setting into account.
+#[allow(clippy::missing_safety_doc)]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_telemetry_builder_with_direct_submission_enabled(
+    builder: &mut TelemetryWorkerBuilder,
+    enabled: bool,
+) -> MaybeError {
+    try_c!(builder.config.set_direct_submission_enabled(enabled));
     MaybeError::None
 }
 
@@ -217,6 +281,32 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_product(
 }
 
 #[unsafe(no_mangle)]
+#[named]
+/// Shares a mutable metadata handle with the worker.
+///
+/// The worker reads its identity (runtime id, sessions) from the handle. The builder-level
+/// `ddog_telemetry_builder_with_str_runtime_id` is ignored while a handle is set. All clones
+/// of the handle share one state: the worker reads the current values when it builds each
+/// payload, so later changes made through the `ddog_mutable_metadata_*` functions are
+/// visible to it.
+///
+/// The handle is cloned: the caller keeps ownership and must still free its own handle with
+/// `ddog_mutable_metadata_free`.
+///
+/// # Safety
+/// * `telemetry_builder` must be a valid, non-null pointer to a live builder, not dropped during
+///   the call. `metadata` is null or a handle that stays alive for the duration of the call.
+pub unsafe extern "C" fn ddog_telemetry_builder_set_mutable_metadata(
+    telemetry_builder: &mut TelemetryWorkerBuilder,
+    metadata: Option<&MutableMetadataHandle>,
+) -> MaybeError {
+    catch_panic!({
+        telemetry_builder.mutable_metadata = metadata.cloned();
+        MaybeError::None
+    })
+}
+
+#[unsafe(no_mangle)]
 /// Builds the telemetry worker and return a handle to it
 ///
 /// # Safety
@@ -250,6 +340,41 @@ pub unsafe extern "C" fn ddog_telemetry_builder_run_metric_logs(
             .as_ptr()
             .write(Box::new(crate::try_c!(builder.run::<NativeCapabilities>())));
         MaybeError::None
+    }
+}
+
+/// Builds the telemetry worker and its handle, without starting a thread or a runtime.
+///
+/// Returns the worker as a `ddog_DynWorker`, meant to be spawned on a shared runtime with
+/// `ddog_shared_runtime_spawn_worker` from the shared-runtime FFI. Until the worker runs,
+/// the handle only queues messages. If the worker is never spawned, free it with
+/// `ddog_shared_runtime_worker_free` instead.
+///
+/// Stop the worker through the shared runtime: flush with `ddog_shared_runtime_worker_flush`,
+/// stop it with `ddog_shared_runtime_worker_stop` (which runs the final flush), or tear the
+/// whole runtime down with `ddog_shared_runtime_shutdown`.
+/// `ddog_telemetry_handle_wait_for_shutdown` and `ddog_telemetry_handle_wait_for_shutdown_ms`
+/// log an error and return without blocking in this mode.
+///
+/// # Safety
+/// * `out_handle` and `out_worker` must be non-null pointers to uninitialized (or disposable)
+///   slots.
+#[unsafe(no_mangle)]
+#[named]
+pub unsafe extern "C" fn ddog_telemetry_builder_build_worker(
+    builder: Box<TelemetryWorkerBuilder>,
+    out_handle: NonNull<Box<TelemetryWorkerHandle>>,
+    out_worker: NonNull<*mut DynWorker>,
+) -> MaybeError {
+    unsafe {
+        catch_panic!({
+            let (handle, worker) = builder.build_worker::<NativeCapabilities>();
+            out_handle.as_ptr().write(Box::new(handle));
+            out_worker
+                .as_ptr()
+                .write(Box::into_raw(Box::new(DynWorker::new(Box::new(worker)))));
+            MaybeError::None
+        })
     }
 }
 
@@ -397,15 +522,96 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_endpoint_named_property(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     fn builder() -> TelemetryWorkerBuilder {
         TelemetryWorkerBuilder::new(
-            "host".to_string(),
-            "service".to_string(),
-            "lang".to_string(),
-            "1.0".to_string(),
-            "0.0.0".to_string(),
+            "host".into(),
+            "svc".into(),
+            "lang".into(),
+            "1".into(),
+            "1".into(),
         )
+    }
+
+    #[test]
+    fn heartbeat_intervals() {
+        let mut b = builder();
+        {
+            assert!(matches!(
+                unsafe { ddog_telemetry_builder_with_heartbeat_interval_ms(&mut b, 1500) },
+                MaybeError::None
+            ));
+            assert!(matches!(
+                unsafe { ddog_telemetry_builder_with_extended_heartbeat_interval_ms(&mut b, 2500) },
+                MaybeError::None
+            ));
+        }
+        assert_eq!(
+            b.config.telemetry_heartbeat_interval,
+            Duration::from_millis(1500)
+        );
+        assert_eq!(
+            b.config.telemetry_extended_heartbeat_interval,
+            Duration::from_millis(2500)
+        );
+        {
+            assert!(matches!(
+                unsafe { ddog_telemetry_builder_with_heartbeat_interval_ms(&mut b, 0) },
+                MaybeError::None
+            ));
+            assert!(matches!(
+                unsafe { ddog_telemetry_builder_with_extended_heartbeat_interval_ms(&mut b, 0) },
+                MaybeError::None
+            ));
+        }
+        let default = config::Config::default();
+        assert_eq!(
+            b.config.telemetry_heartbeat_interval,
+            default.telemetry_heartbeat_interval
+        );
+        assert_eq!(
+            b.config.telemetry_extended_heartbeat_interval,
+            default.telemetry_extended_heartbeat_interval
+        );
+    }
+
+    #[test]
+    fn endpoints_message_limit() {
+        let mut b = builder();
+        assert!(matches!(
+            unsafe { ddog_telemetry_builder_with_endpoints_message_limit(&mut b, 7) },
+            MaybeError::None
+        ));
+        assert_eq!(b.config.endpoints_message_limit, 7);
+        assert!(matches!(
+            unsafe { ddog_telemetry_builder_with_endpoints_message_limit(&mut b, 0) },
+            MaybeError::None
+        ));
+        assert_eq!(
+            b.config.endpoints_message_limit,
+            config::Config::default().endpoints_message_limit
+        );
+    }
+
+    #[test]
+    fn direct_submission_rewrites_path() {
+        let mut b = builder();
+        b.config
+            .set_endpoint(config::TelemetryEndpoint {
+                url: Some("https://example.org".to_owned()),
+                api_key: Some("key".to_owned()),
+                ..Default::default()
+            })
+            .unwrap();
+        let url = |b: &TelemetryWorkerBuilder| b.config.endpoint().unwrap().url().to_string();
+        assert!(url(&b).contains("/telemetry/proxy/"));
+        assert!(matches!(
+            unsafe { ddog_telemetry_builder_with_direct_submission_enabled(&mut b, true) },
+            MaybeError::None
+        ));
+        assert!(b.config.direct_submission_enabled);
+        assert!(!url(&b).contains("/telemetry/proxy/"));
     }
 
     fn set(b: &mut TelemetryWorkerBuilder, id: &'static str, ty: &'static str, time: &'static str) {

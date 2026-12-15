@@ -112,9 +112,9 @@ pub unsafe extern "C" fn ddog_crasht_CrashInfo_upload_to_endpoint(
 ) -> VoidResult {
     unsafe {
         wrap_with_void_ffi_result!({
-            crash_info
-                .to_inner_mut()?
-                .upload_to_endpoint(&endpoint.cloned())?;
+            let endpoint = endpoint
+                .ok_or_else(|| anyhow::anyhow!("no endpoint provided to upload the crash info"))?;
+            crash_info.to_inner_mut()?.upload_to_endpoint(endpoint)?;
         })
     }
 }

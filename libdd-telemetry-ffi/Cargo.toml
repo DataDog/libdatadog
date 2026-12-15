@@ -17,13 +17,15 @@ bench = false
 default = ["cbindgen", "expanded_builder_macros"]
 cbindgen = ["build_common/cbindgen", "libdd-types-ffi/cbindgen", "expanded_builder_macros"]
 expanded_builder_macros = []
-regex-lite = ["libdd-regex/regex-lite"]
+regex-lite = ["libdd-regex/regex-lite", "libdd-shared-runtime-ffi/regex-lite"]
 
 [build-dependencies]
 build_common = { path = "../build-common" }
 
 [dependencies]
 libdd-capabilities-impl = { path = "../libdd-capabilities-impl" }
+# Panic containment is always on: the telemetry FFI catches panics unconditionally.
+libdd-shared-runtime-ffi = { path = "../libdd-shared-runtime-ffi", default-features = false, features = ["catch_panic"] }
 libdd-telemetry = { path = "../libdd-telemetry" }
 libdd-types = { path = "../libdd-types" }
 libdd-types-ffi = { path = "../libdd-types-ffi", default-features = false, features = ["std"] }
@@ -32,6 +34,7 @@ function_name.workspace = true
 paste.workspace = true
 
 [dev-dependencies]
+libdd-shared-runtime = { version = "8.0.0", path = "../libdd-shared-runtime" }
 tempfile.workspace = true
 serde_json.workspace = true
 

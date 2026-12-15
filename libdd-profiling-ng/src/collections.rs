@@ -5,4 +5,7 @@
 
 pub mod alloc;
 pub mod hash_table;
+pub mod index_map;
+pub mod index_set;
+pub mod regions;
 pub mod vec;
