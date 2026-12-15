@@ -167,7 +167,7 @@ cmake = { version = "0.1.50", default-features = false }
 colored = { version = "3", default-features = false }
 console-subscriber = { version = "0.5", default-features = false }
 const_format = { version = "0.2.34", default-features = false }
-constcat = { version = "0.4.1", default-features = false }
+constcat = { version = "0.6.1", default-features = false }
 # allow(workspace-deps-features): some default features are necessary: without
 # `cargo_bench_support` the harness refuses to run under a plain `cargo bench`,
 # and `plotters`/`rayon` are required for report plots. All benches want them,
