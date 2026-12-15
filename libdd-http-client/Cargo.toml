@@ -57,7 +57,7 @@ reqwest = { workspace = true, optional = true }
 http = { workspace = true, features = ["std"], optional = true }
 rustls = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
-libdd-types = { version = "0.1.0", path = "../libdd-types", default-features = false, features = ["std"], optional = true }
+libdd-types = { version = "1.0.0", path = "../libdd-types", default-features = false, features = ["std"], optional = true }
 libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false, optional = true }
 hyper = { workspace = true, optional = true, features = ["http1", "client"] }
 hyper-util = { workspace = true, optional = true, features = ["http1", "client", "client-legacy", "tokio"] }

@@ -96,7 +96,7 @@ uuid = { workspace = true, features = ["v4", "std"], optional = true }
 hashbrown = { workspace = true, default-features = true, optional = true }
 bytes = { workspace = true, features = ["std"], optional = true }
 libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities", optional = true }
-libdd-types = { version = "0.1.0", path = "../libdd-types", default-features = false }
+libdd-types = { version = "1.0.0", path = "../libdd-types", default-features = false }
 libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity", optional = true }
 embedded-io = { workspace = true, optional = true }
 embedded-io-async = { workspace = true, optional = true }
