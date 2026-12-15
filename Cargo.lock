@@ -3771,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-protobuf"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "bolero",
  "libdd-trace-model",
