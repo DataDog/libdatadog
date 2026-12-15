@@ -247,10 +247,7 @@ int main() {
             );
             // http_code is 0 when no HTTP response was received; a failure
             // with a non-zero http_code means the upload was rejected.
-            if (!export_result.status.check_and_print()) {
-                std::cerr << "HTTP status code: " << export_result.http_code << std::endl;
-                return 1;
-            }
+            if (!export_result.status.check_and_print()) return 1;
             std::cout << "✅ Profile exported successfully (HTTP " << export_result.http_code << ")" << std::endl;
 
             // A second send using the non-cancellable encoded-profile API.

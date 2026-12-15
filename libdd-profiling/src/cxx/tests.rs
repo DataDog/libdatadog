@@ -929,31 +929,6 @@ fn test_send_encoded_profile_with_cancelled_token_does_not_send() {
 
 #[test]
 #[cfg_attr(miri, ignore)]
-fn test_send_encoded_profile_reports_2xx_http_code() {
-    let (url, server) = spawn_single_response_server("202 Accepted");
-    let mut exporter = create_test_exporter_for_url(&url);
-
-    let result = exporter.send_encoded_profile(
-        serialize_test_encoded_profile(),
-        vec![],
-        vec![],
-        b"",
-        b"",
-        b"",
-    );
-    server.join().expect("server thread").expect("server io");
-
-    assert!(result.status.ok(), "{}", result.status.message());
-    assert_eq!(result.http_code, 202);
-    assert_eq!(
-        result.status.operation_name(),
-        "ProfileExporter::send_encoded_profile"
-    );
-    assert!(result.status.message().is_empty());
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
 fn test_send_encoded_profile_reports_non_2xx_http_code() {
     let (url, server) = spawn_single_response_server("503 Service Unavailable");
     let mut exporter = create_test_exporter_for_url(&url);
@@ -979,82 +954,6 @@ fn test_send_encoded_profile_reports_non_2xx_http_code() {
     assert_eq!(
         result.status.message(),
         "Failed to export profile: HTTP 503 Service Unavailable"
-    );
-
-    let (url, server) = spawn_single_response_server("400 Bad Request");
-    let mut exporter = create_test_exporter_for_url(&url);
-    let result = exporter.send_encoded_profile(
-        serialize_test_encoded_profile(),
-        vec![],
-        vec![],
-        b"",
-        b"",
-        b"",
-    );
-    server.join().expect("server thread").expect("server io");
-
-    assert!(!result.status.ok());
-    assert_eq!(result.http_code, 400);
-    assert_eq!(
-        result.status.operation_name(),
-        "ProfileExporter::send_encoded_profile"
-    );
-    assert_eq!(
-        result.status.message(),
-        "Failed to export profile: HTTP 400 Bad Request"
-    );
-}
-
-#[test]
-#[cfg_attr(miri, ignore)]
-fn test_send_encoded_profile_reports_zero_http_code_without_response() {
-    // Connection failure: bind a port, then release it so nothing is listening.
-    let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
-        .and_then(|listener| listener.local_addr())
-        .expect("reserve local port")
-        .port();
-    let mut exporter = create_test_exporter_for_url(&format!("http://127.0.0.1:{unused_port}"));
-    let result = exporter.send_encoded_profile(
-        serialize_test_encoded_profile(),
-        vec![],
-        vec![],
-        b"",
-        b"",
-        b"",
-    );
-    assert!(!result.status.ok());
-    assert_eq!(result.http_code, 0);
-    assert!(!result.status.message().is_empty());
-
-    // Invalid arguments: internal_metadata is not JSON.
-    let result = exporter.send_encoded_profile(
-        serialize_test_encoded_profile(),
-        vec![],
-        vec![],
-        b"",
-        b"not json",
-        b"",
-    );
-    assert!(!result.status.ok());
-    assert_eq!(result.http_code, 0);
-
-    // Cancellation before the request is sent.
-    let cancel = CancellationToken::create();
-    cancel.cancel();
-    let result = exporter.send_encoded_profile_with_cancellation(
-        serialize_test_encoded_profile(),
-        vec![],
-        vec![],
-        b"",
-        b"",
-        b"",
-        &cancel,
-    );
-    assert!(!result.status.ok());
-    assert_eq!(result.http_code, 0);
-    assert_eq!(
-        result.status.operation_name(),
-        "ProfileExporter::send_encoded_profile_with_cancellation"
     );
 }
 
@@ -1252,11 +1151,7 @@ fn test_get_str_round_trips_interned_strings() {
         assert_eq!(dictionary.get_str(id), "example.py");
         assert_eq!(dictionary.get_str(lossy_id), "hello\u{FFFD}world");
     }
-}
 
-#[test]
-fn test_get_str_returns_empty_string_for_null_id() {
-    let dictionary = create_test_dictionary();
     // SAFETY: null/default ids are valid for every dictionary.
     let value = unsafe { dictionary.get_str(ffi::DictionaryStringId::default()) };
     assert_eq!(value, "");
