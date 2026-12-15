@@ -41,13 +41,17 @@ impl SpinLock {
         None
     }
 
-    /// Waits for the lock. Only fork preparation waits; table operations use
-    /// [`Self::try_lock`].
+    /// Spins until it acquires the lock and leaves it held for
+    /// [`Self::unlock_after_fork`]. Unlike [`Self::try_lock`], this
+    /// deliberately has no spin budget and cannot return `Busy`: a
+    /// `pthread_atfork` prepare callback cannot veto the fork, and proceeding
+    /// without the lock could leave the child with a lock held by a thread that
+    /// no longer exists.
     #[cfg(unix)]
-    pub fn lock(&self) -> SpinLockGuard<'_> {
+    pub fn lock_for_fork(&self) {
         loop {
             if self.try_once() {
-                return SpinLockGuard(self);
+                return;
             }
             while self.held.load(Ordering::Relaxed) != 0 {
                 hint::spin_loop();
@@ -55,14 +59,14 @@ impl SpinLock {
         }
     }
 
-    /// Releases the lock without a guard, for a lock whose guard was
-    /// forgotten (a lock held across `fork` through FFI).
+    /// Releases a lock taken by [`Self::lock_for_fork`].
     ///
     /// # Safety
     ///
-    /// The lock is held, and no guard for it will release it.
+    /// The caller owns the acquisition in this process, either directly or
+    /// as the forking thread in the child, and has not released it yet.
     #[cfg(unix)]
-    pub unsafe fn force_unlock(&self) {
+    pub unsafe fn unlock_after_fork(&self) {
         self.held.store(0, Ordering::Release);
     }
 

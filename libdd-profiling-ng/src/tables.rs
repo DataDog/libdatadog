@@ -98,7 +98,7 @@
 //! are never rolled back, and readers keep working throughout.
 #![cfg_attr(
     unix,
-    doc = "\nThe library registers no fork handlers. Hold [`ThreadTable::prepare_fork`] across `fork` and finish it in both processes."
+    doc = "\nThe library registers no fork handlers. Call [`ThreadTable::prepare_fork`] before `fork` and [`ThreadTable::finish_fork`] afterward in both processes."
 )]
 
 use crate::collections::hash_table::{Bucket, Entry, HashTable, HashTableRef};
@@ -222,42 +222,34 @@ macro_rules! table_methods {
             self.0.reserved_bytes()
         }
 
-        /// Takes this process's thread lock before a `fork`, waiting for it.
-        /// Hold the guard across `fork`, then finish it in both the parent and
-        /// the child before using the table; finish it in the parent even if
-        /// `fork` fails.
+        /// Spins until it acquires this process's thread lock before `fork`
+        /// and leaves it held for [`Self::finish_fork`]. It does not take the
+        /// process lock: only writers in the forking process can leave its
+        /// thread lock held in the child.
         ///
-        /// Without this, a child forked while another thread holds the thread
-        /// lock would inherit it held, with no thread to release it. A process
-        /// lock needs no such care: a child does not inherit record locks.
-        ///
-        /// With several tables, prepare them in a consistent order. Do not
-        /// call this from a thread that is inside an operation on the same
-        /// table.
+        /// Call from the thread that will fork. Prepare each distinct table
+        /// once (even when reachable through several handles), in a consistent
+        /// order, and keep the tables alive until finished. Do not call while
+        /// holding the same table's thread lock; the lock is not reentrant.
         #[cfg(unix)]
-        pub fn prepare_fork(&self) -> $crate::tables::ForkGuard<'_> {
-            self.0.prepare_fork()
+        pub fn prepare_fork(&self) {
+            self.0.prepare_fork();
         }
 
-        /// [`Self::prepare_fork`] for callers without a guard (FFI): takes
-        /// this process's thread lock and keeps it held until
-        /// [`Self::finish_fork`].
+        /// Releases the thread lock taken by [`Self::prepare_fork`]. Finish in
+        /// both the parent and child after `fork`, before using the table there.
+        /// Finish in the parent even if `fork` fails.
         ///
-        /// Preparing again before finishing does nothing, so reaching one
-        /// table through several handles is safe. Do not mix it with
-        /// [`Self::prepare_fork`] on the same table: that one waits for the
-        /// lock.
+        /// # Safety
+        ///
+        /// The calling thread must have prepared this table with
+        /// [`Self::prepare_fork`] and not yet finished that preparation in
+        /// this process. In the child, this is the preparation inherited
+        /// from the forking thread.
         #[cfg(unix)]
-        pub fn prepare_fork_unguarded(&self) {
-            self.0.prepare_fork_unguarded();
-        }
-
-        /// Releases the thread lock taken by [`Self::prepare_fork_unguarded`]:
-        /// call it in the parent and in the child after `fork`. Only the first
-        /// call after a prepare does anything.
-        #[cfg(unix)]
-        pub fn finish_fork(&self) {
-            self.0.finish_fork();
+        pub unsafe fn finish_fork(&self) {
+            // SAFETY: the caller owns the corresponding acquisition.
+            unsafe { self.0.finish_fork() };
         }
 
         #[cfg(test)]
@@ -303,28 +295,6 @@ pub type LocationIndex = Index<Location>;
 /// An index into a stack table of any kind: a list of locations, leaf first.
 /// Index 0 is the empty stack.
 pub type StackIndex = Index<[LocationIndex]>;
-
-/// Holds a table's thread lock across a `fork`. See
-/// [`ThreadTable::prepare_fork`].
-#[cfg(unix)]
-#[must_use = "hold this across fork, then finish it in both processes"]
-pub struct ForkGuard<'t> {
-    _thread_lock: SpinLockGuard<'t>,
-    _not_send: PhantomData<*mut ()>,
-}
-
-#[cfg(unix)]
-impl ForkGuard<'_> {
-    /// Releases this process's thread lock.
-    pub fn finish(self) {}
-}
-
-#[cfg(unix)]
-impl fmt::Debug for ForkGuard<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("ForkGuard")
-    }
-}
 
 /// The most regions any table can have.
 ///
@@ -673,11 +643,6 @@ struct Local<R: Record + ?Sized> {
     /// Set when releasing the process lock failed: this process no longer
     /// knows whether it holds it, so it refuses to write.
     broken: AtomicBool,
-    /// Set while [`Handle::prepare_fork_unguarded`] holds the thread lock, so
-    /// a second prepare does not wait for itself and a finish without a
-    /// prepare does nothing. A forked child inherits it with the lock.
-    #[cfg(unix)]
-    fork_prepared: AtomicBool,
     process_lock: ProcessLock,
     /// Regions prepared in this process. Concurrent preparations may overlap.
     regions_prepared: AtomicU32,
@@ -760,8 +725,6 @@ impl<R: Record + ?Sized> Local<R> {
                 extra: R::Storage::extra(arena),
             },
             broken: AtomicBool::new(false),
-            #[cfg(unix)]
-            fork_prepared: AtomicBool::new(false),
             process_lock,
             regions_prepared: AtomicU32::new(0),
             slots_prepared: AtomicUsize::new(slots_offset),
@@ -1353,54 +1316,19 @@ impl<R: Record + ?Sized> Handle<R> {
         self.local().total
     }
 
-    /// Takes this process's thread lock before a `fork`, waiting for it.
-    /// Hold the guard across `fork`, then finish it in both the parent and
-    /// the child before using the table; finish it in the parent even if
-    /// `fork` fails.
-    ///
-    /// Without this, a child forked while another thread holds the thread
-    /// lock would inherit it held, with no thread to release it. The process
-    /// lock needs no such care: a child does not inherit record locks.
-    ///
-    /// With several tables, prepare them in a consistent order. Do not call
-    /// this from a thread that is inside an operation on the same table.
     #[cfg(unix)]
-    pub fn prepare_fork(&self) -> ForkGuard<'_> {
-        ForkGuard {
-            _thread_lock: self.local().thread_lock.lock(),
-            _not_send: PhantomData,
-        }
+    fn prepare_fork(&self) {
+        self.local().thread_lock.lock_for_fork();
     }
 
-    /// [`Self::prepare_fork`] for callers without a guard (FFI): takes this
-    /// process's thread lock and keeps it held until
-    /// [`Self::finish_fork`].
+    /// # Safety
     ///
-    /// Preparing again before finishing does nothing, so a caller that
-    /// reaches one table through several handles (a profile's and its own
-    /// clone) does not wait on itself. Prepare from the thread that forks.
+    /// The caller owns the outstanding fork preparation in this process.
     #[cfg(unix)]
-    pub fn prepare_fork_unguarded(&self) {
-        let local = self.local();
-        if local.fork_prepared.load(Ordering::Acquire) {
-            return;
-        }
-        core::mem::forget(local.thread_lock.lock());
-        local.fork_prepared.store(true, Ordering::Release);
-    }
-
-    /// Releases the thread lock taken by [`Self::prepare_fork_unguarded`]:
-    /// call it in the parent and in the child after `fork`. The first call
-    /// after a prepare releases the lock; any other does nothing.
-    #[cfg(unix)]
-    pub fn finish_fork(&self) {
-        let local = self.local();
-        if local.fork_prepared.swap(false, Ordering::AcqRel) {
-            // SAFETY: the flag was set, so `prepare_fork_unguarded` holds the
-            // lock (in a child, inherited across `fork`), and only the one
-            // call that cleared the flag releases it.
-            unsafe { local.thread_lock.force_unlock() };
-        }
+    unsafe fn finish_fork(&self) {
+        // SAFETY: the caller owns the guardless acquisition, possibly
+        // inherited from the forking thread in the child.
+        unsafe { self.local().thread_lock.unlock_after_fork() };
     }
 
     const fn local(&self) -> &Local<R> {

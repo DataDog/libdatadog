@@ -429,24 +429,53 @@ fn a_forked_child_gets_a_copy() {
     );
 }
 
-/// Preparing a thread table for `fork` holds its thread lock, as for the
-/// fork-safe kind: new keys wait (`Busy`) until it is finished, and preparing
-/// twice takes it once.
+/// New keys get `Busy` while the thread lock is held for `fork`.
 #[cfg(unix)]
 #[test]
 fn preparing_for_fork_holds_the_thread_lock() {
     let table = strings(2, 1 << 12);
-    table.prepare_fork_unguarded();
-    table.prepare_fork_unguarded();
+    table.prepare_fork();
     assert_eq!(table.intern("x"), Err(Error::Busy));
-    table.finish_fork();
+    // SAFETY: this thread prepared the table and has not finished it yet.
+    unsafe { table.finish_fork() };
     assert_eq!(table.intern("x").map(Index::index), Ok(first_free_index()));
-    // A finish without a prepare does nothing.
-    let guard = table.prepare_fork();
-    table.finish_fork();
-    assert_eq!(table.intern("y"), Err(Error::Busy));
-    guard.finish();
-    assert!(table.intern("y").is_ok());
+}
+
+#[cfg(all(unix, not(miri)))]
+#[test]
+fn concurrent_fork_preparations_serialize() {
+    use core::time::Duration;
+    use std::sync::{Barrier, mpsc};
+    use std::thread;
+
+    let table = strings(2, 1 << 12);
+    let alias = table.try_clone().unwrap();
+    let start = Barrier::new(2);
+    let (prepared_tx, prepared_rx) = mpsc::channel();
+    let (finish_tx, finish_rx) = mpsc::channel();
+
+    table.prepare_fork();
+    thread::scope(|scope| {
+        let start = &start;
+        scope.spawn(move || {
+            start.wait();
+            alias.prepare_fork();
+            prepared_tx.send(()).unwrap();
+            if finish_rx.recv().unwrap() {
+                assert_eq!(alias.intern("x"), Err(Error::Busy));
+                // SAFETY: this thread prepared the table and has not finished it yet.
+                unsafe { alias.finish_fork() };
+            }
+        });
+        start.wait();
+        let while_held = prepared_rx.recv_timeout(Duration::from_millis(50));
+        // SAFETY: this thread prepared the table and has not finished it yet.
+        unsafe { table.finish_fork() };
+        let waited = while_held == Err(mpsc::RecvTimeoutError::Timeout);
+        finish_tx.send(waited).unwrap();
+        assert!(waited, "second prepare returned while the lock was held");
+    });
+    assert_eq!(table.intern("x").map(Index::index), Ok(first_free_index()));
 }
 
 /// The child of a fork taken with the lock held gets the lock held too, and
@@ -456,20 +485,22 @@ fn preparing_for_fork_holds_the_thread_lock() {
 fn a_child_forked_with_the_lock_prepared_can_write() {
     let table = strings(2, 1 << 12);
     let before = table.intern("before fork").unwrap();
-    table.prepare_fork_unguarded();
+    table.prepare_fork();
     // SAFETY: the child only uses the table, which does not allocate, and
     // then exits immediately.
     let pid = unsafe { libc::fork() };
-    assert!(pid >= 0, "fork failed");
     if pid == 0 {
         let held = table.intern("child only") == Err(Error::Busy);
-        table.finish_fork();
+        // SAFETY: the child inherited this thread's outstanding preparation.
+        unsafe { table.finish_fork() };
         let ok =
             held && table.intern("before fork") == Ok(before) && table.intern("child only").is_ok();
         // SAFETY: ends the child without running the parent's cleanup.
         unsafe { libc::_exit(i32::from(!ok)) };
     }
-    table.finish_fork();
+    // SAFETY: this thread prepared the table and has not finished it yet.
+    unsafe { table.finish_fork() };
+    assert!(pid > 0, "fork failed");
     let mut status = 0;
     // SAFETY: waits for the child just forked.
     assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
