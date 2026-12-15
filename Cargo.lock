@@ -3614,7 +3614,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-sampling"
-version = "10.0.0"
+version = "11.0.0"
 dependencies = [
  "criterion",
  "libdd-trace-utils",
