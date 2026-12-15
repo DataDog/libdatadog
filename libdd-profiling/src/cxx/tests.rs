@@ -1255,6 +1255,34 @@ fn test_intern_string_lossy_invalid_utf8() {
 }
 
 #[test]
+fn test_get_str_round_trips_interned_strings() {
+    let dictionary = create_test_dictionary();
+    let mut id = ffi::DictionaryStringId::default();
+    assert!(dictionary.intern_string("example.py", &mut id));
+    let mut lossy_id = ffi::DictionaryStringId::default();
+    assert!(dictionary.intern_string_lossy(b"hello\xFFworld", &mut lossy_id));
+
+    // SAFETY: both ids were produced by this dictionary.
+    unsafe {
+        assert_eq!(dictionary.get_str(id), "example.py");
+        assert_eq!(dictionary.get_str(lossy_id), "hello\u{FFFD}world");
+    }
+}
+
+#[test]
+fn test_get_str_returns_empty_string_for_null_id() {
+    let dictionary = create_test_dictionary();
+    // SAFETY: null/default ids are valid for every dictionary.
+    let value = unsafe { dictionary.get_str(ffi::DictionaryStringId::default()) };
+    assert_eq!(value, "");
+
+    let mut empty_id = ffi::DictionaryStringId::default();
+    assert!(dictionary.intern_string("", &mut empty_id));
+    // SAFETY: empty_id was produced by this dictionary.
+    assert_eq!(unsafe { dictionary.get_str(empty_id) }, "");
+}
+
+#[test]
 fn test_type_conversions() {
     // AttachmentFile conversion is now handled inline in prepare_export_args
     // to manage lossy UTF-8 lifetimes. No standalone From impl to test.

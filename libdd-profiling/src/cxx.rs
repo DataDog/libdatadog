@@ -424,6 +424,25 @@ pub mod ffi {
             out: &mut DictionaryStringId,
         ) -> bool;
 
+        /// Returns the string that id represents in this dictionary.
+        ///
+        /// A null/default id returns the empty string. Ids from
+        /// intern_string_lossy return the converted string, with invalid
+        /// UTF-8 replaced by U+FFFD. The lookup cannot fail and reports
+        /// nothing through the dictionary's errors.
+        ///
+        /// The returned string borrows the dictionary's storage, which does
+        /// not move while the dictionary is alive: it stays valid until this
+        /// ProfileDictionary is dropped. Copy the string to keep it longer.
+        /// Like interning, this takes &self and is safe to call from several
+        /// threads at once.
+        ///
+        /// # Safety
+        /// id must be null/default or produced by this dictionary. Ids are
+        /// unchecked handles, so passing an id from another dictionary, or
+        /// one whose dictionary was dropped, is undefined behavior.
+        unsafe fn get_str(self: &ProfileDictionary, id: DictionaryStringId) -> &str;
+
         /// Interns function into this dictionary and writes the opaque id to out.
         ///
         /// Returns false on failure. Error details are reported through the
