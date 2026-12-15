@@ -13,7 +13,7 @@ use crate::glob_matcher::GlobMatcher;
 use crate::rate_limiter::{Clock, RateLimiter};
 use crate::rate_sampler::RateSampler;
 use crate::sampling_rule::SamplingRule;
-use crate::types::{SpanProperties, SpanSamplingData, TraceIdLike};
+use crate::types::{SpanProperties, SpanSamplingData};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Display;
@@ -144,16 +144,6 @@ impl SpanSamplingDecision {
     }
 }
 
-/// The span id, hashed like the trace id of a trace sampling rule
-#[derive(PartialEq, Eq)]
-struct SpanId(u64);
-
-impl TraceIdLike for SpanId {
-    fn to_u128(&self) -> u128 {
-        u128::from(self.0)
-    }
-}
-
 /// Unlike a trace sampling rule's, an empty pattern isn't ignored: it only matches an empty
 /// value.
 #[derive(Debug)]
@@ -250,7 +240,10 @@ impl SpanSampler {
     pub fn sample(&self, span: &impl SpanSamplingData) -> Option<SpanSamplingDecision> {
         let properties = span.properties();
         let rule = self.rules.iter().find(|rule| rule.matches(&properties))?;
-        if !rule.rate_sampler.sample(&SpanId(span.span_id())) {
+
+        // Hashed like the trace id of a trace sampling rule; the widening to `u128` is undone by
+        // `RateSampler`, which hashes the low 64 bits.
+        if !rule.rate_sampler.sample(&u128::from(span.span_id())) {
             return None;
         }
         if let Some(rate_limiter) = &rule.rate_limiter
