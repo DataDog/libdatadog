@@ -2,6 +2,14 @@
 
 
 
+## [1.3.0](https://github.com/datadog/libdatadog/compare/libdd-profiling-heap-allocator-v1.2.0..libdd-profiling-heap-allocator-v1.3.0) - 2026-12-15
+
+### Changed
+
+- Gate thread_cpu benchmarks on the noop variants ([#2945](https://github.com/datadog/libdatadog/issues/2945)) - ([8810fe6](https://github.com/datadog/libdatadog/commit/8810fe66192f443f4d9aec6030f498bd7648d7fa))
+
+
+
 ## [1.2.0](https://github.com/datadog/libdatadog/compare/libdd-profiling-heap-allocator-v1.1.0..libdd-profiling-heap-allocator-v1.2.0) - 2026-10-02
 
 ### Changed
