@@ -27,7 +27,7 @@ https = [
   "rustls?/tls12",
   "dep:rustls-platform-verifier",
 ]
-reqwest-backend = ["dep:reqwest", "reqwest?/hickory-dns", "reqwest?/multipart"]
+reqwest-backend = ["dep:reqwest", "dep:http", "reqwest?/hickory-dns", "reqwest?/multipart"]
 hyper-backend = [
     "dep:libdd-types",
     "dep:libdd-networking",
@@ -54,6 +54,7 @@ thiserror = { workspace = true, default-features = true }
 fastrand = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "time"] }
 reqwest = { workspace = true, optional = true }
+http = { workspace = true, features = ["std"], optional = true }
 rustls = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
 libdd-types = { version = "0.1.0", path = "../libdd-types", default-features = false, features = ["std"], optional = true }

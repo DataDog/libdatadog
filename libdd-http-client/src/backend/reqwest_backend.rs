@@ -35,16 +35,17 @@ impl super::Backend for ReqwestBackend {
         if proxy_config.is_empty() {
             builder = builder.no_proxy();
         } else {
-            // reqwest uses the first matching proxy: scheme-specific ones go first.
+            // One proxy per scheme: reqwest takes `Proxy-Authorization` from the
+            // first configured proxy with credentials matching the destination,
+            // not from the one it connects through, so overlapping proxies would
+            // send one proxy's credentials to another.
             let no_proxy = reqwest::NoProxy::from_string(&proxy_config.no_proxy_joined());
-            if let Some(url) = proxy_config.http_proxy() {
+            let all = proxy_config.all_proxy();
+            if let Some(url) = proxy_config.http_proxy().or(all) {
                 builder = add_proxy(builder, url, |url| reqwest::Proxy::http(url), &no_proxy)?;
             }
-            if let Some(url) = proxy_config.https_proxy() {
+            if let Some(url) = proxy_config.https_proxy().or(all) {
                 builder = add_proxy(builder, url, |url| reqwest::Proxy::https(url), &no_proxy)?;
-            }
-            if let Some(url) = proxy_config.all_proxy() {
-                builder = add_proxy(builder, url, |url| reqwest::Proxy::all(url), &no_proxy)?;
             }
         }
 
@@ -212,13 +213,15 @@ fn add_proxy(
 
 /// Whether reqwest actually routes through the proxy at `url`. reqwest hands
 /// the normalized URL (`user:@` becomes `user@`) to hyper-util's matcher,
-/// which drops userinfo without a `:`, so a username without a password
-/// silently connects directly.
+/// which re-parses it as an `http::Uri` and drops userinfo without a `:`; a
+/// URL it cannot parse (e.g. `{` in the host, which `url` accepts) or a
+/// username without a password silently connects directly.
 fn proxy_url_routable(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| {
         matches!(url.scheme(), "http" | "https")
             && url.host_str().is_some()
             && (url.username().is_empty() || url.password().is_some())
+            && url.as_str().parse::<http::Uri>().is_ok()
     })
 }
 
@@ -324,6 +327,7 @@ mod tests {
         for url in [
             "http://user@127.0.0.1:1",
             "http://user:@127.0.0.1:1",
+            "http://pro{xy:3128",
             "socks5://127.0.0.1:1080",
             "not a url",
         ] {

@@ -12,23 +12,31 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
-/// A proxy stand-in counting the connections it receives, whatever they ask.
-async fn spawn_counting_proxy() -> (String, Arc<AtomicUsize>) {
+/// A proxy stand-in counting the connections it receives, whatever they ask,
+/// and how many of them carried `Proxy-Authorization`.
+async fn spawn_counting_proxy() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let hits = Arc::new(AtomicUsize::new(0));
-    let counter = hits.clone();
+    let authorized = Arc::new(AtomicUsize::new(0));
+    let (counter, auth_counter) = (hits.clone(), authorized.clone());
     tokio::spawn(async move {
         while let Ok((mut socket, _)) = listener.accept().await {
             counter.fetch_add(1, Ordering::SeqCst);
             let mut buf = [0u8; 1024];
-            let _ = socket.read(&mut buf).await;
+            let n = socket.read(&mut buf).await.unwrap_or(0);
+            if String::from_utf8_lossy(&buf[..n])
+                .to_ascii_lowercase()
+                .contains("proxy-authorization:")
+            {
+                auth_counter.fetch_add(1, Ordering::SeqCst);
+            }
             let _ = socket
                 .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
                 .await;
         }
     });
-    (url, hits)
+    (url, hits, authorized)
 }
 
 /// Sends a request to `url` through `proxy`; the outcome is irrelevant, only
@@ -49,9 +57,9 @@ async fn send(proxy: &ProxyConfig, url: &str) {
 #[tokio::test]
 async fn scheme_specific_proxies_take_precedence_over_all() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let (all_url, all_hits) = spawn_counting_proxy().await;
-    let (http_url, http_hits) = spawn_counting_proxy().await;
-    let (https_url, https_hits) = spawn_counting_proxy().await;
+    let (all_url, all_hits, _) = spawn_counting_proxy().await;
+    let (http_url, http_hits, _) = spawn_counting_proxy().await;
+    let (https_url, https_hits, _) = spawn_counting_proxy().await;
     let hits = || [&all_hits, &http_hits, &https_hits].map(|hits| hits.swap(0, Ordering::SeqCst));
 
     let all_and_http = ProxyConfig::all(&all_url).with_http(&http_url);
@@ -80,5 +88,24 @@ async fn scheme_specific_proxies_take_precedence_over_all() {
         hits(),
         [0, 0, 1],
         "https destination with http + https proxies"
+    );
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn the_all_proxy_credentials_never_reach_a_scheme_specific_proxy() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (all_url, all_hits, _) = spawn_counting_proxy().await;
+    let (http_url, http_hits, http_authorized) = spawn_counting_proxy().await;
+    let all_with_credentials = all_url.replacen("http://", "http://user:secret@", 1);
+
+    let proxy = ProxyConfig::all(all_with_credentials).with_http(&http_url);
+    send(&proxy, "http://example.invalid/").await;
+    assert_eq!(all_hits.load(Ordering::SeqCst), 0);
+    assert_eq!(http_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        http_authorized.load(Ordering::SeqCst),
+        0,
+        "the http proxy received the all proxy's credentials"
     );
 }
