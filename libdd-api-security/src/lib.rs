@@ -13,6 +13,8 @@ use alloc::borrow::Cow;
 
 mod json;
 mod serialization;
+mod source;
+pub use source::{SchemaSource, SourceKind, extract_schema_from_source};
 
 /// Maximum visited value levels, including the root.
 pub const MAX_CONTAINER_DEPTH: usize = 18;
