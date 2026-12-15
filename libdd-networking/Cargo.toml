@@ -82,7 +82,7 @@ http-client = [
 ]
 # Default HTTPS: ring as crypto provider
 https = ["hyper-rustls/ring", "rustls/ring", "tls-core"]
-# Honor HTTP(S)_PROXY/NO_PROXY environment variables for the hyper connector,
+# Proxy support for the hyper connector (`Connector::with_proxy`).
 hyper-proxy = ["http-client", "hyper-util/client-proxy"]
 reqwest = ["http-client", "dep:reqwest", "dep:httparse", "dep:rand"]
 # TLS plumbing without a crypto provider. Use `https` or `fips` to select one.

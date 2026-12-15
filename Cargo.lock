@@ -3173,6 +3173,7 @@ version = "2.0.0"
 dependencies = [
  "bytes",
  "fastrand",
+ "http 1.1.0",
  "http-body-util",
  "httpmock",
  "hyper",
