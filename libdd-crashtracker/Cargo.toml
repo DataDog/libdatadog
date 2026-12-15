@@ -56,7 +56,7 @@ chrono = { workspace = true, features = ["std", "clock", "serde"] }
 cxx = { workspace = true, default-features = true, optional = true }
 errno = { workspace = true, default-features = true }
 libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities" }
-libdd-capabilities-impl = { version = "9.0.0", path = "../libdd-capabilities-impl" }
+libdd-capabilities-impl = { version = "9.1.0", path = "../libdd-capabilities-impl" }
 libdd-types = { version = "1.0.0", path = "../libdd-types" }
 libdd-env = { version = "1.0.0", path = "../libdd-env" }
 libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity" }
