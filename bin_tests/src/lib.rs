@@ -156,13 +156,12 @@ fn cargo_build_batch(profile: BuildProfile, crates: &[&ArtifactsBuild]) -> anyho
         build_cmd.arg(&c.name);
     }
 
-    let output = build_cmd.output()?;
-    if !output.status.success() {
-        anyhow::bail!(
-            "Cargo build failed: status code {:?}\nstderr:\n {}",
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    // Stream the batch's output instead of capturing it: the per-batch
+    // `Compiling`/`Finished` lines are the only visibility into where
+    // prebuild time goes once it runs inside a nextest setup script.
+    let status = build_cmd.status()?;
+    if !status.success() {
+        anyhow::bail!("Cargo build failed: {status}");
     }
 
     Ok(())

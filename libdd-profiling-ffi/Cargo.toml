@@ -42,7 +42,7 @@ catch_panic = [
   "libdd-shared-runtime-ffi?/catch_panic",
 ]
 cbindgen = ["build_common/cbindgen", "libdd-types-ffi/cbindgen", "libdd-shared-runtime-ffi?/cbindgen", "libdd-otel-thread-ctx-ffi?/cbindgen", "libdd-http-client-ffi?/cbindgen"]
-ddtelemetry-ffi = ["dep:libdd-telemetry-ffi"]
+ddtelemetry-ffi = ["dep:libdd-telemetry-ffi", "shared-runtime"]
 datadog-log-ffi = ["dep:libdd-log-ffi"]
 symbolizer = ["symbolizer-ffi"]
 data-pipeline-ffi = ["dep:libdd-data-pipeline-ffi"]
@@ -55,9 +55,9 @@ data-pipeline-stats-obfuscation = ["data-pipeline-ffi", "libdd-data-pipeline-ffi
 data-pipeline-external-observations = ["data-pipeline-ffi", "libdd-data-pipeline-ffi/external-observations"]
 crashtracker-ffi = ["dep:libdd-crashtracker-ffi"]
 # Enables the in-process collection of crash-info
-crashtracker-collector = ["crashtracker-ffi", "libdd-crashtracker-ffi/collector", "libdd-crashtracker-ffi/otel-thread-ctx"]
+crashtracker-collector = ["crashtracker-ffi", "libdd-crashtracker-ffi/collector", "libdd-crashtracker-ffi/otel-ctx"]
 # Enables the use of this library to receiver crash-info from a suitable collector
-crashtracker-receiver = ["crashtracker-ffi", "libdd-crashtracker-ffi/receiver", "libdd-crashtracker-ffi/otel-thread-ctx"]
+crashtracker-receiver = ["crashtracker-ffi", "libdd-crashtracker-ffi/receiver", "libdd-crashtracker-ffi/otel-ctx"]
 demangler = ["crashtracker-ffi", "libdd-crashtracker-ffi/demangler"]
 datadog-library-config-ffi = ["dep:libdd-library-config-ffi", "libdd-library-config-ffi/std"]
 ddtypes-ffi = ["dep:libdd-types-ffi", "libdd-types-ffi/std"]
@@ -95,7 +95,7 @@ tokio-util.workspace = true
 libdd-ffe-ffi = { path = "../libdd-ffe-ffi", default-features = false, optional = true }
 libdd-shared-runtime-ffi = { path = "../libdd-shared-runtime-ffi", default-features = false, optional = true }
 libdd-otel-thread-ctx-ffi = { path = "../libdd-otel-thread-ctx-ffi", default-features = false, optional = true }
-libdd-http-client-ffi = { path = "../libdd-http-client-ffi", default-features = false, features = ["hyper-backend", "https"], optional = true }
+libdd-http-client-ffi = { path = "../libdd-http-client-ffi", default-features = false, features = ["hyper-backend", "hyper-proxy", "https"], optional = true }
 
 [package.metadata.cargo-machete]
 ignored = ["libdd-regex"]

@@ -18,7 +18,9 @@ current_platform.workspace = true
 libdd-crashtracker = { path = "../libdd-crashtracker" }
 libdd-types = { path = "../libdd-types" }
 libdd-regex = { path = "../libdd-regex" }
+libdd-library-config = { path = "../libdd-library-config", features = ["process-context-writer"] }
 libdd-otel-thread-ctx = { path = "../libdd-otel-thread-ctx", default-features = false, features = ["owned-context"] }
+libdd-trace-protobuf = { path = "../libdd-trace-protobuf" }
 tempfile.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, features = ["io-util", "rt"] }

@@ -7,7 +7,7 @@
 #[allow(dead_code)]
 mod codegen;
 
-use codegen::{Error, Predicate, parse, variant_name};
+use codegen::{Error, Predicate, constant_name, parse, variant_name};
 
 fn registry(concepts: &str) -> String {
     format!(r#"{{"version":"v1","metadata":{{"content_hash":"h"}},"concepts":{{{concepts}}}}}"#)
@@ -37,6 +37,7 @@ fn accepts_a_minimal_registry() {
     assert_eq!(registry.version, "v1");
     assert_eq!(registry.content_hash, "h");
     assert_eq!(registry.concepts[0].variant, "HttpMethod");
+    assert_eq!(registry.concepts[0].constant, "HTTP_METHOD");
 }
 
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
@@ -173,6 +174,10 @@ fn rejects_invalid_registries() {
             registry(r#""a.b":{"canonical":"a.b","fallbacks":[{"name":"a","provider":"otel"}]},"a_b":{"canonical":"a_b","fallbacks":[{"name":"a","provider":"otel"}]}"#),
             "concepts `a.b` and `a_b` both map to the Rust name `AB`",
         ),
+        (
+            registry(r#""x.ab":{"canonical":"x.ab","fallbacks":[{"name":"a","provider":"otel"}]},"x.aB":{"canonical":"x.aB","fallbacks":[{"name":"a","provider":"otel"}]}"#),
+            "concepts `x.ab` and `x.aB` both map to the Rust name `X_AB`",
+        ),
     ];
     for (json, want) in cases {
         let msg = rejected(&json);
@@ -195,5 +200,82 @@ fn variant_names() {
     }
     for concept in ["", "1a", "_.", "a b", "a/b", "é", "self", "_self"] {
         assert!(variant_name(concept).is_err(), "{concept}");
+    }
+}
+
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
+#[test]
+fn constant_names() {
+    for (concept, want) in [
+        ("http.method", "HTTP_METHOD"),
+        ("_dd.top_level", "DD_TOP_LEVEL"),
+        ("peer.aws.s3.bucket", "PEER_AWS_S3_BUCKET"),
+        ("_sampling_priority_v1", "SAMPLING_PRIORITY_V1"),
+        ("k8s.pod.uid", "K8S_POD_UID"),
+        ("a-b", "A_B"),
+    ] {
+        assert_eq!(constant_name(concept), want);
+    }
+}
+
+#[test]
+fn generates_default_peer_tag_keys() {
+    let json = registry(
+        r#"
+        "http.method":{"canonical":"http.method","fallbacks":[{"name":"http.method","provider":"otel"}]},
+        "peer.b":{"canonical":"peer.b","fallbacks":[
+            {"name":"z.tag","provider":"otel","when":[{"attribute":"cond","eq":"v"}]},
+            {"name":"shared.tag","provider":"datadog"}
+        ]},
+        "peer.a":{"canonical":"peer.a","fallbacks":[
+            {"name":"shared.tag","provider":"otel"},
+            {"name":"a.tag","provider":"datadog"}
+        ]},
+        "_dd.base_service":{"canonical":"_dd.base_service","fallbacks":[
+            {"name":"_dd.base_service","provider":"datadog"}
+        ]}
+    "#,
+    );
+    let generated = parse(&json).expect("valid").generate();
+    assert!(
+        generated.contains(
+            r#"static DEFAULT_PEER_TAG_KEYS : [& str ; 4] = ["_dd.base_service" , "a.tag" , "shared.tag" , "z.tag"] ;"#
+        ),
+        "unexpected generated code:\n{generated}"
+    );
+}
+
+#[test]
+fn generates_empty_default_peer_tag_keys() {
+    let generated = parse(&registry(HTTP_METHOD)).expect("valid").generate();
+    assert!(
+        generated.contains("static DEFAULT_PEER_TAG_KEYS : [& str ; 0] = [] ;"),
+        "unexpected generated code:\n{generated}"
+    );
+
+    let empty = codegen::Registry {
+        version: "v1".to_owned(),
+        content_hash: "h".to_owned(),
+        concepts: Vec::new(),
+    };
+    let generated_empty = empty.generate();
+    assert!(
+        generated_empty.contains("static DEFAULT_PEER_TAG_KEYS : [& str ; 0] = [] ;"),
+        "unexpected generated code:\n{generated_empty}"
+    );
+}
+
+#[test]
+fn generates_an_opaque_concept() {
+    let generated = parse(&registry(HTTP_METHOD)).expect("valid").generate();
+    for want in [
+        "pub struct Concept (ConceptId) ;",
+        "# [non_exhaustive] # [derive (Clone , Copy , Debug , PartialEq , Eq , Hash)] enum ConceptId { HttpMethod , }",
+        "pub const HTTP_METHOD : Self = Self (ConceptId :: HttpMethod) ;",
+    ] {
+        assert!(
+            generated.contains(want),
+            "missing `{want}` in generated code:\n{generated}"
+        );
     }
 }
