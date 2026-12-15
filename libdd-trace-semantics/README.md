@@ -8,14 +8,14 @@ uses (`pkg/trace/semantics`), so libdatadog and the Agent read a concept from th
 use libdd_trace_semantics::{lookup_str, Concept};
 
 // The first non-empty value among `http.request.method` and `http.method`.
-let method = lookup_str(&span, Concept::HttpMethod);
+let method = lookup_str(&span, Concept::HTTP_METHOD);
 ```
 
 Promoted tags (e.g. `span.kind` or `_dd.origin`) live in dedicated fields, so lookups can't read
 them. Use the `Span` and `TraceChunk` getters instead.
 
 `Concept` is opaque: concepts have no stable numeric value or order, and new concepts may appear in
-any release, so a `match` on the `Concept` constants needs a `_` arm.
+any release.
 
 It also exposes `default_peer_tag_keys()`, derived from `_dd.base_service` and every `peer.*`
 concept (sorted and deduplicated), like the Agent's defaults; a new `peer.*` concept appears here

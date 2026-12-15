@@ -99,17 +99,17 @@ fn string_lookup_follows_precedence() {
         ("http.request.method", s("POST")),
     ]);
     assert_eq!(
-        lookup_str(&both, Concept::HttpMethod).as_deref(),
+        lookup_str(&both, Concept::HTTP_METHOD).as_deref(),
         Some("POST")
     );
 
     let dd_only = Typed::new([("http.method", s("GET"))]);
     assert_eq!(
-        lookup_str(&dd_only, Concept::HttpMethod).as_deref(),
+        lookup_str(&dd_only, Concept::HTTP_METHOD).as_deref(),
         Some("GET")
     );
 
-    assert_eq!(lookup_str(&Typed::default(), Concept::HttpMethod), None);
+    assert_eq!(lookup_str(&Typed::default(), Concept::HTTP_METHOD), None);
 }
 
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
@@ -117,7 +117,7 @@ fn string_lookup_follows_precedence() {
 fn string_lookup_skips_empty_strings() {
     let attrs = Typed::new([("http.request.method", s("")), ("http.method", s("GET"))]);
     assert_eq!(
-        lookup_str(&attrs, Concept::HttpMethod).as_deref(),
+        lookup_str(&attrs, Concept::HTTP_METHOD).as_deref(),
         Some("GET")
     );
 }
@@ -127,7 +127,7 @@ fn string_lookup_skips_empty_strings() {
 fn string_lookup_borrows_strings() {
     let attrs = Typed::new([("http.method", s("GET"))]);
     assert!(matches!(
-        lookup_str(&attrs, Concept::HttpMethod),
+        lookup_str(&attrs, Concept::HTTP_METHOD),
         Some(Cow::Borrowed("GET"))
     ));
 }
@@ -138,26 +138,26 @@ fn string_lookup_formats_numbers() {
     // http.status_code: int64 first, then string.
     let int = Typed::new([("http.status_code", V::Int(200))]);
     assert_eq!(
-        lookup_str(&int, Concept::HttpStatusCode).as_deref(),
+        lookup_str(&int, Concept::HTTP_STATUS_CODE).as_deref(),
         Some("200")
     );
 
     let v04 = V04::new([], [("http.status_code", 404.0)]);
     assert_eq!(
-        lookup_str(&v04, Concept::HttpStatusCode).as_deref(),
+        lookup_str(&v04, Concept::HTTP_STATUS_CODE).as_deref(),
         Some("404")
     );
 
     // _dd.top_level is float64.
     let float = Typed::new([("_dd.top_level", V::Float(1.0))]);
     assert_eq!(
-        lookup_str(&float, Concept::DdTopLevel).as_deref(),
+        lookup_str(&float, Concept::DD_TOP_LEVEL).as_deref(),
         Some("1")
     );
     for (v, want) in [(1.5, "1.5"), (1e6, "1000000"), (-0.0, "-0")] {
         let float = Typed::new([("_dd.top_level", V::Float(v))]);
         assert_eq!(
-            lookup_str(&float, Concept::DdTopLevel).as_deref(),
+            lookup_str(&float, Concept::DD_TOP_LEVEL).as_deref(),
             Some(want),
             "{v:?}"
         );
@@ -173,7 +173,7 @@ fn string_lookup_ignores_values_of_another_type() {
         ("http.method", s("GET")),
     ]);
     assert_eq!(
-        lookup_str(&attrs, Concept::HttpMethod).as_deref(),
+        lookup_str(&attrs, Concept::HTTP_METHOD).as_deref(),
         Some("GET")
     );
 }
@@ -184,35 +184,35 @@ fn value_lookup_types_values_by_entry() {
     // http.method: string entries.
     let method = Typed::new([("http.method", s("GET"))]);
     assert_eq!(
-        lookup_value(&method, Concept::HttpMethod),
+        lookup_value(&method, Concept::HTTP_METHOD),
         Some(LookupValue::String("GET"))
     );
 
     // http.status_code: int64 first, then string.
     let int = Typed::new([("http.status_code", V::Int(200))]);
     assert_eq!(
-        lookup_value(&int, Concept::HttpStatusCode),
+        lookup_value(&int, Concept::HTTP_STATUS_CODE),
         Some(LookupValue::Int(200))
     );
     let v04 = V04::new([], [("http.status_code", 404.0)]);
     assert_eq!(
-        lookup_value(&v04, Concept::HttpStatusCode),
+        lookup_value(&v04, Concept::HTTP_STATUS_CODE),
         Some(LookupValue::Int(404))
     );
     let meta = V04::new([("http.status_code", "200")], []);
     assert_eq!(
-        lookup_value(&meta, Concept::HttpStatusCode),
+        lookup_value(&meta, Concept::HTTP_STATUS_CODE),
         Some(LookupValue::String("200"))
     );
 
     // _dd.top_level is float64.
     let float = Typed::new([("_dd.top_level", V::Float(1.5))]);
     assert_eq!(
-        lookup_value(&float, Concept::DdTopLevel),
+        lookup_value(&float, Concept::DD_TOP_LEVEL),
         Some(LookupValue::Float(1.5))
     );
 
-    assert_eq!(lookup_value(&Typed::default(), Concept::HttpMethod), None);
+    assert_eq!(lookup_value(&Typed::default(), Concept::HTTP_METHOD), None);
 }
 
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
@@ -220,7 +220,7 @@ fn value_lookup_types_values_by_entry() {
 fn value_lookup_skips_empty_strings() {
     let attrs = Typed::new([("http.request.method", s("")), ("http.method", s("GET"))]);
     assert_eq!(
-        lookup_value(&attrs, Concept::HttpMethod),
+        lookup_value(&attrs, Concept::HTTP_METHOD),
         Some(LookupValue::String("GET"))
     );
 }
@@ -233,7 +233,7 @@ fn value_lookup_checks_conditions() {
         ("rpc.system.name", s("grpc")),
     ]);
     assert_eq!(
-        lookup_value(&grpc, Concept::RpcGrpcStatusCode),
+        lookup_value(&grpc, Concept::RPC_GRPC_STATUS_CODE),
         Some(LookupValue::Int(7))
     );
 
@@ -241,34 +241,34 @@ fn value_lookup_checks_conditions() {
         ("rpc.response.status_code", V::Int(7)),
         ("rpc.system.name", s("jsonrpc")),
     ]);
-    assert_eq!(lookup_value(&jsonrpc, Concept::RpcGrpcStatusCode), None);
+    assert_eq!(lookup_value(&jsonrpc, Concept::RPC_GRPC_STATUS_CODE), None);
 
-    assert_eq!(lookup_i64(&grpc, Concept::RpcGrpcStatusCode), Some(7));
-    assert_eq!(lookup_i64(&jsonrpc, Concept::RpcGrpcStatusCode), None);
-    assert_eq!(lookup_f64(&grpc, Concept::RpcGrpcStatusCode), Some(7.0));
-    assert_eq!(lookup_f64(&jsonrpc, Concept::RpcGrpcStatusCode), None);
+    assert_eq!(lookup_i64(&grpc, Concept::RPC_GRPC_STATUS_CODE), Some(7));
+    assert_eq!(lookup_i64(&jsonrpc, Concept::RPC_GRPC_STATUS_CODE), None);
+    assert_eq!(lookup_f64(&grpc, Concept::RPC_GRPC_STATUS_CODE), Some(7.0));
+    assert_eq!(lookup_f64(&jsonrpc, Concept::RPC_GRPC_STATUS_CODE), None);
 }
 
 #[test]
 fn int_lookup_reads_typed_values_and_strings() {
     let int = Typed::new([("http.status_code", V::Int(200))]);
-    assert_eq!(lookup_i64(&int, Concept::HttpStatusCode), Some(200));
+    assert_eq!(lookup_i64(&int, Concept::HTTP_STATUS_CODE), Some(200));
 
     // A v0.4 meta string is reached through the string entry.
     let meta = V04::new([("http.status_code", "200")], []);
-    assert_eq!(lookup_i64(&meta, Concept::HttpStatusCode), Some(200));
+    assert_eq!(lookup_i64(&meta, Concept::HTTP_STATUS_CODE), Some(200));
 
     let metrics = V04::new([], [("http.status_code", 200.0)]);
-    assert_eq!(lookup_i64(&metrics, Concept::HttpStatusCode), Some(200));
+    assert_eq!(lookup_i64(&metrics, Concept::HTTP_STATUS_CODE), Some(200));
 
     let float_string = V04::new([("http.status_code", "200.0")], []);
     assert_eq!(
-        lookup_i64(&float_string, Concept::HttpStatusCode),
+        lookup_i64(&float_string, Concept::HTTP_STATUS_CODE),
         Some(200)
     );
 
     let big = Typed::new([("http.status_code", V::Int(i64::MAX))]);
-    assert_eq!(lookup_i64(&big, Concept::HttpStatusCode), Some(i64::MAX));
+    assert_eq!(lookup_i64(&big, Concept::HTTP_STATUS_CODE), Some(i64::MAX));
 }
 
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
@@ -299,7 +299,7 @@ fn int_lookup_falls_through_invalid_values() {
             attrs.metrics.insert("http.status_code", metric);
         }
         assert_eq!(
-            lookup_i64(&attrs, Concept::HttpStatusCode),
+            lookup_i64(&attrs, Concept::HTTP_STATUS_CODE),
             Some(418),
             "meta {meta:?}, metric {metric:?}"
         );
@@ -324,7 +324,7 @@ fn int_lookup_parses_decimal_strings() {
             [],
         );
         assert_eq!(
-            lookup_i64(&attrs, Concept::HttpStatusCode),
+            lookup_i64(&attrs, Concept::HTTP_STATUS_CODE),
             Some(want),
             "{valid:?}"
         );
@@ -335,19 +335,22 @@ fn int_lookup_parses_decimal_strings() {
 #[test]
 fn float_lookup() {
     let int = Typed::new([("http.status_code", V::Int(200))]);
-    assert_eq!(lookup_f64(&int, Concept::HttpStatusCode), Some(200.0));
+    assert_eq!(lookup_f64(&int, Concept::HTTP_STATUS_CODE), Some(200.0));
 
     let meta = V04::new([("http.status_code", "200")], []);
-    assert_eq!(lookup_f64(&meta, Concept::HttpStatusCode), Some(200.0));
+    assert_eq!(lookup_f64(&meta, Concept::HTTP_STATUS_CODE), Some(200.0));
 
     let top_level = V04::new([], [("_top_level", 1.0)]);
-    assert_eq!(lookup_f64(&top_level, Concept::DdTopLevel), Some(1.0));
+    assert_eq!(lookup_f64(&top_level, Concept::DD_TOP_LEVEL), Some(1.0));
 
     let unparseable = V04::new([("http.status_code", "abc")], []);
-    assert_eq!(lookup_f64(&unparseable, Concept::HttpStatusCode), None);
+    assert_eq!(lookup_f64(&unparseable, Concept::HTTP_STATUS_CODE), None);
 
     let fractional = V04::new([("http.status_code", "1.5")], []);
-    assert_eq!(lookup_f64(&fractional, Concept::HttpStatusCode), Some(1.5));
+    assert_eq!(
+        lookup_f64(&fractional, Concept::HTTP_STATUS_CODE),
+        Some(1.5)
+    );
 }
 
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
@@ -374,7 +377,7 @@ fn float_lookup_falls_through_invalid_strings() {
             [],
         );
         assert_eq!(
-            lookup_f64(&attrs, Concept::HttpStatusCode),
+            lookup_f64(&attrs, Concept::HTTP_STATUS_CODE),
             Some(418.0),
             "{invalid:?}"
         );
@@ -401,7 +404,7 @@ fn float_lookup_parses_decimal_strings() {
             ],
             [],
         );
-        let got = lookup_f64(&attrs, Concept::HttpStatusCode);
+        let got = lookup_f64(&attrs, Concept::HTTP_STATUS_CODE);
         // Compare bits so that the sign of zero counts.
         assert_eq!(got.map(f64::to_bits), Some(want.to_bits()), "{valid:?}");
     }
@@ -412,7 +415,7 @@ fn float_lookup_parses_decimal_strings() {
 fn float_entries_return_stored_values() {
     // Only strings are checked for finiteness: a stored NaN is returned as is, like the Agent.
     let attrs = V04::new([], [("_dd.top_level", f64::NAN), ("_top_level", 1.0)]);
-    assert!(lookup_f64(&attrs, Concept::DdTopLevel).is_some_and(f64::is_nan));
+    assert!(lookup_f64(&attrs, Concept::DD_TOP_LEVEL).is_some_and(f64::is_nan));
 }
 
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
@@ -421,7 +424,7 @@ fn float_entries_read_large_integers_exactly() {
     // _dd.top_level is a float64 entry. Above 2^53, going through f64 would round.
     let big = Typed::new([("_dd.top_level", V::Int(9_007_199_254_740_993))]);
     assert_eq!(
-        lookup_i64(&big, Concept::DdTopLevel),
+        lookup_i64(&big, Concept::DD_TOP_LEVEL),
         Some(9_007_199_254_740_993)
     );
 }
@@ -432,7 +435,7 @@ fn float_entries_also_match_integers() {
     // Known difference with the Agent's V1 accessor, which only matches doubles for float64
     // entries and would return 0 here. See the lookup module docs.
     let attrs = Typed::new([("_dd.top_level", V::Int(1)), ("_top_level", V::Float(0.0))]);
-    assert_eq!(lookup_i64(&attrs, Concept::DdTopLevel), Some(1));
+    assert_eq!(lookup_i64(&attrs, Concept::DD_TOP_LEVEL), Some(1));
 }
 
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
@@ -502,7 +505,7 @@ fn grpc_status_code_conditional_fallback() {
     ];
     for (name, attrs, want) in cases {
         assert_eq!(
-            lookup_str(&attrs, Concept::RpcGrpcStatusCode).as_deref(),
+            lookup_str(&attrs, Concept::RPC_GRPC_STATUS_CODE).as_deref(),
             want,
             "{name}"
         );
@@ -512,7 +515,7 @@ fn grpc_status_code_conditional_fallback() {
         ("rpc.response.status_code", V::Int(7)),
         ("rpc.system.name", s("grpc")),
     ]);
-    assert_eq!(lookup_i64(&typed, Concept::RpcGrpcStatusCode), Some(7));
+    assert_eq!(lookup_i64(&typed, Concept::RPC_GRPC_STATUS_CODE), Some(7));
 }
 
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
@@ -525,7 +528,7 @@ fn conditions_treat_empty_strings_as_absent() {
         ("rpc.system", s("grpc")),
     ]);
     assert_eq!(
-        lookup_str(&attrs, Concept::RpcGrpcStatusCode).as_deref(),
+        lookup_str(&attrs, Concept::RPC_GRPC_STATUS_CODE).as_deref(),
         Some("OK")
     );
 }

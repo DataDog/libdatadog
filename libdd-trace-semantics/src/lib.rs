@@ -13,9 +13,9 @@
 //! # use libdd_trace_model::Attributes;
 //! # fn method(span: &impl Attributes) -> Option<std::borrow::Cow<'_, str>> {
 //! // The first non-empty value among `http.request.method` and `http.method`.
-//! lookup_str(span, Concept::HttpMethod)
+//! lookup_str(span, Concept::HTTP_METHOD)
 //! # }
-//! assert_eq!(Concept::HttpMethod.entries()[0].name, "http.request.method");
+//! assert_eq!(Concept::HTTP_METHOD.entries()[0].name, "http.request.method");
 //! ```
 //!
 //! The library only says where a concept is stored. It never renames attributes. Keys chosen by
@@ -26,7 +26,7 @@
 //! can't read them. Use the `Span` and `TraceChunk` getters instead.
 //!
 //! A [`Concept`] is opaque: it has no stable numeric value or order, and new concepts may appear
-//! in any release, so a `match` on the `Concept` constants needs a `_` arm.
+//! in any release.
 
 #![cfg_attr(not(test), deny(clippy::panic))]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
@@ -65,7 +65,7 @@ pub enum ValueType {
 ///
 /// For example, OpenTelemetry spans report the gRPC status code in `rpc.response.status_code`,
 /// which other RPC systems also use. The registry declares that entry of
-/// [`Concept::RpcGrpcStatusCode`] as
+/// [`Concept::RPC_GRPC_STATUS_CODE`] as
 ///
 /// ```json
 /// { "name": "rpc.response.status_code", "when": [{ "attribute": "rpc.system.name", "eq": "grpc" }] }

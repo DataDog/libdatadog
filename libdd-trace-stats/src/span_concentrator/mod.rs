@@ -117,15 +117,15 @@ fn align_timestamp(t: u64, bucket_size: u64) -> u64 {
 }
 
 fn is_top_level(attrs: &impl Attributes) -> bool {
-    lookup_i64(attrs, Concept::DdTopLevel) == Some(1)
+    lookup_i64(attrs, Concept::DD_TOP_LEVEL) == Some(1)
 }
 
 fn is_measured(attrs: &impl Attributes) -> bool {
-    lookup_i64(attrs, Concept::DdMeasured) == Some(1)
+    lookup_i64(attrs, Concept::DD_MEASURED) == Some(1)
 }
 
 fn is_partial_snapshot(attrs: &impl Attributes) -> bool {
-    lookup_f64(attrs, Concept::DdPartialVersion).is_some_and(|v| v >= 0.0)
+    lookup_f64(attrs, Concept::DD_PARTIAL_VERSION).is_some_and(|v| v >= 0.0)
 }
 
 /// Result of [`check_span_eligibility`].
