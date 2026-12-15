@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-telemetry"
-version = "12.0.0"
+version = "13.0.0"
 dependencies = [
  "anyhow",
  "assert_no_alloc",
