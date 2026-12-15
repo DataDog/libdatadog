@@ -5,12 +5,31 @@ use super::*;
 use core::ptr::NonNull;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+#[cfg(all(not(miri), any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn interrupted_advice_retries_until_success_or_another_error() {
+    let invalid = if cfg!(target_os = "macos") {
+        Err(Error::OutOfMemory)
+    } else {
+        Ok(())
+    };
+    for (last, expected) in [
+        (Ok(()), Ok(())),
+        (Err(libc::ENOMEM), Err(Error::OutOfMemory)),
+        (Err(libc::EINVAL), invalid),
+    ] {
+        let mut results = [Err(libc::EINTR), Err(libc::EINTR), last].into_iter();
+        assert_eq!(imp::retry_madvise(|| results.next().unwrap()), expected);
+        assert_eq!(results.len(), 0);
+    }
+}
+
 #[test]
 fn repeated_and_concurrent_preparation_preserves_contents() {
     let page = page_size().unwrap();
     let base = reserve(page, false).unwrap();
     // SAFETY: the range is the whole live, page-aligned reservation.
-    assert!(unsafe { soft_populate(base, page, page) });
+    unsafe { soft_populate(base, page, page) }.unwrap();
     // SAFETY: the writable mapping is page-aligned and holds a new atomic.
     let value = unsafe {
         base.cast::<AtomicU32>().as_ptr().write(AtomicU32::new(123));
@@ -21,7 +40,7 @@ fn repeated_and_concurrent_preparation_preserves_contents() {
             scope.spawn(|| {
                 for _ in 0..16 {
                     // SAFETY: the whole reservation remains live until the threads join.
-                    assert!(unsafe { soft_populate(NonNull::from(value).cast(), page, page) });
+                    unsafe { soft_populate(NonNull::from(value).cast(), page, page) }.unwrap();
                     value.fetch_add(1, Ordering::Relaxed);
                 }
             });
@@ -37,7 +56,7 @@ fn empty_range_succeeds() {
     let page = page_size().unwrap();
     let base = reserve(page, false).unwrap();
     // SAFETY: the empty range begins at the live, page-aligned reservation.
-    assert!(unsafe { soft_populate(base, 0, page) });
+    unsafe { soft_populate(base, 0, page) }.unwrap();
     // SAFETY: no accesses remain and this is the whole reservation.
     unsafe { release(base, page) };
 }
@@ -48,7 +67,7 @@ fn shared_mapping_can_be_prepared_concurrently_across_processes() {
     let page = page_size().unwrap();
     let base = reserve(page, true).unwrap();
     // SAFETY: the range is the whole live, page-aligned reservation.
-    assert!(unsafe { soft_populate(base, page, page) });
+    unsafe { soft_populate(base, page, page) }.unwrap();
     // SAFETY: the writable mapping is page-aligned and holds a new atomic.
     let value = unsafe {
         base.cast::<AtomicU32>().as_ptr().write(AtomicU32::new(1));
@@ -62,7 +81,7 @@ fn shared_mapping_can_be_prepared_concurrently_across_processes() {
         let mut ok = true;
         for _ in 0..64 {
             // SAFETY: the shared reservation remains live in this process.
-            ok &= unsafe { soft_populate(base, page, page) };
+            ok &= unsafe { soft_populate(base, page, page) }.is_ok();
             value.fetch_add(1, Ordering::Relaxed);
         }
         // SAFETY: exit immediately without running the parent's cleanup.
@@ -71,7 +90,7 @@ fn shared_mapping_can_be_prepared_concurrently_across_processes() {
     let mut ok = true;
     for _ in 0..64 {
         // SAFETY: the shared reservation remains live in this process.
-        ok &= unsafe { soft_populate(base, page, page) };
+        ok &= unsafe { soft_populate(base, page, page) }.is_ok();
         value.fetch_add(1, Ordering::Relaxed);
     }
     let mut status = 0;

@@ -718,10 +718,10 @@ impl<R: Record + ?Sized> Local<R> {
             total,
         } = plan;
         // SAFETY: the first page is the header's, and the reservation is new.
-        if !unsafe { os::soft_populate(base, page, page) } {
+        if let Err(error) = unsafe { os::soft_populate(base, page, page) } {
             // SAFETY: nothing uses the new reservation.
             unsafe { os::release(base, total) };
-            return Err(Error::OutOfMemory);
+            return Err(error);
         }
         // SAFETY: the header page is committed, aligned and unused, and the
         // other offsets lie within the reservation (`Plan`).
@@ -773,8 +773,7 @@ impl<R: Record + ?Sized> Local<R> {
     /// Makes region 0 usable and adds the zero value, then the reserved
     /// values.
     fn initialize(&self) -> Result<(), Error> {
-        self.soft_populate_region(0)
-            .map_err(|_| Error::OutOfMemory)?;
+        self.soft_populate_region(0)?;
         let reserved = (0..).map_while(R::reserved);
         for (index, value) in (0_u32..).zip(core::iter::once(R::ZERO).chain(reserved)) {
             match self.intern(value) {
@@ -1141,9 +1140,7 @@ impl<R: Record + ?Sized> Local<R> {
         // SAFETY: the page-aligned region lies within the live reservation.
         let start = unsafe { self.base.add(region.offset) };
         // SAFETY: as above; the reservation remains live throughout this call.
-        if !unsafe { os::soft_populate(start, region.len, self.page) } {
-            return Err(Error::OutOfMemory);
-        }
+        unsafe { os::soft_populate(start, region.len, self.page)? };
         self.regions_prepared
             .fetch_or(1_u32 << index, Ordering::Release);
         Ok(())
@@ -1168,11 +1165,7 @@ impl<R: Record + ?Sized> Local<R> {
             .checked_next_multiple_of(self.page)
             .map_or(self.total, |mark| mark.min(self.total));
         // SAFETY: `prepared..new_mark` is page-aligned and within the live reservation.
-        let ok =
-            unsafe { os::soft_populate(self.base.add(prepared), new_mark - prepared, self.page) };
-        if !ok {
-            return Err(Error::OutOfMemory);
-        }
+        unsafe { os::soft_populate(self.base.add(prepared), new_mark - prepared, self.page)? };
         // Another thread may have prepared a longer range concurrently.
         mark.fetch_max(new_mark, Ordering::Release);
         Ok(())

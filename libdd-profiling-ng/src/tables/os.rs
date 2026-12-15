@@ -17,40 +17,58 @@
 //! process-local state ([`map_private`]); a forked child gets a copy-on-write
 //! copy of it.
 
+#[cfg(target_os = "android")]
+compile_error!("libdd-profiling-ng is not supported on Android");
+
 #[cfg(test)]
 mod tests;
 
+use crate::error::Error;
 pub use imp::{map_private, page_size, release, reserve};
 
-/// Prepares a range without changing its contents. On Windows this commits
-/// the pages; on Linux and Android it attempts to fault them in for writing;
-/// on macOS it advises that they will be needed. If the Linux advice is
-/// unavailable, or on other Unix systems, this is a no-op. Returns `true` if
-/// preparation succeeds or is a no-op, and `false` if the OS reports failure.
-/// A successful call does not pin pages or guarantee that later accesses will
-/// not fault or fail under memory pressure. Failure may leave part of the range
-/// prepared.
+/// Prepares a range for use without changing its contents. On success the
+/// caller may mark the range prepared. This does not pin pages or guarantee
+/// that later accesses will not fault or fail under memory pressure.
+///
+/// Windows requires commitment before access. Linux attempts to prefault
+/// writable pages; macOS is advised that the pages will be needed.
+/// Interrupted advice is retried. An empty range, unavailable Linux advice
+/// and platforms without a preparation step all succeed without further work.
 ///
 /// Calls may overlap each other and ordinary accesses, including through a
 /// shared mapping in another process; no table lock is required. Preparing a
 /// private mapping in one process does not prepare another process's mapping.
 /// The caller must separately synchronize access to the range's contents.
 ///
+/// # Errors
+///
+/// [`Error::OutOfMemory`] if the OS fails to prepare the range. Some pages
+/// may be ready, but the caller must not advance the preparation mark. It
+/// is safe to retry the entire range.
+///
 /// # Safety
 ///
 /// `page` is the OS page size. `start` and `len` are multiples of `page`, and
-/// the entire range lies within a live writable reservation that cannot be
-/// unmapped, decommitted or have its protection changed during this call.
-pub unsafe fn soft_populate(start: core::ptr::NonNull<u8>, len: usize, page: usize) -> bool {
+/// the entire range lies within a live reservation for writable memory that
+/// cannot be unmapped, decommitted or have its protection changed during this call.
+pub unsafe fn soft_populate(
+    start: core::ptr::NonNull<u8>,
+    len: usize,
+    page: usize,
+) -> Result<(), Error> {
     debug_assert!(page.is_power_of_two());
     debug_assert!(start.as_ptr().addr().is_multiple_of(page));
     debug_assert!(len.is_multiple_of(page));
-    // SAFETY: forwarded; an empty range needs no system call.
-    len == 0 || unsafe { imp::soft_populate(start, len) }
+    if len == 0 {
+        return Ok(());
+    }
+    // SAFETY: forwarded from the caller.
+    unsafe { imp::soft_populate(start, len) }
 }
 
 #[cfg(unix)]
 mod imp {
+    use super::Error;
     use core::ptr::{self, NonNull};
 
     pub fn page_size() -> Option<usize> {
@@ -67,9 +85,9 @@ mod imp {
         };
         // Linux would otherwise charge the whole reservation against the
         // commit limit up front; most of it is address space never touched.
-        #[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
+        #[cfg(all(not(miri), target_os = "linux"))]
         let flags = share | libc::MAP_ANON | libc::MAP_NORESERVE;
-        #[cfg(not(all(not(miri), any(target_os = "linux", target_os = "android"))))]
+        #[cfg(not(all(not(miri), target_os = "linux")))]
         let flags = share | libc::MAP_ANON;
         // SAFETY: a new anonymous mapping replaces nothing; the fd is ignored.
         let start = unsafe {
@@ -106,31 +124,48 @@ mod imp {
         NonNull::new(start.cast())
     }
 
-    #[cfg(all(not(miri), any(target_os = "linux", target_os = "android")))]
-    pub unsafe fn soft_populate(start: NonNull<u8>, len: usize) -> bool {
-        // SAFETY: the range is page-aligned and within a live reservation.
-        let result =
-            unsafe { libc::madvise(start.as_ptr().cast(), len, libc::MADV_POPULATE_WRITE) };
-        if result == 0 {
-            return true;
+    #[cfg(all(not(miri), any(target_os = "linux", target_os = "macos")))]
+    pub(super) fn retry_madvise(
+        mut attempt: impl FnMut() -> Result<(), libc::c_int>,
+    ) -> Result<(), Error> {
+        loop {
+            match attempt() {
+                Ok(()) => return Ok(()),
+                // Both kinds of advice preserve contents, even after partial progress.
+                Err(libc::EINTR) => {}
+                // Linux kernels before 5.14 do not recognize MADV_POPULATE_WRITE.
+                #[cfg(target_os = "linux")]
+                Err(libc::EINVAL) => return Ok(()),
+                Err(_) => return Err(Error::OutOfMemory),
+            }
         }
-        // EINVAL includes kernels before 5.14, which do not know the advice.
-        // SAFETY: libc returns this thread's errno pointer.
-        unsafe { *libc::__errno_location() == libc::EINVAL }
     }
 
-    #[cfg(all(not(miri), target_os = "macos"))]
-    pub unsafe fn soft_populate(start: NonNull<u8>, len: usize) -> bool {
-        // SAFETY: the range is page-aligned and within a live reservation.
-        unsafe { libc::madvise(start.as_ptr().cast(), len, libc::MADV_WILLNEED) == 0 }
+    #[cfg(all(not(miri), any(target_os = "linux", target_os = "macos")))]
+    pub unsafe fn soft_populate(start: NonNull<u8>, len: usize) -> Result<(), Error> {
+        #[cfg(target_os = "linux")]
+        let advice = libc::MADV_POPULATE_WRITE;
+        #[cfg(target_os = "macos")]
+        let advice = libc::MADV_WILLNEED;
+        retry_madvise(|| {
+            // SAFETY: the range remains page-aligned and live across retries.
+            if unsafe { libc::madvise(start.as_ptr().cast(), len, advice) } == 0 {
+                return Ok(());
+            }
+            // SAFETY: libc returns this thread's errno pointer on each platform.
+            unsafe {
+                #[cfg(target_os = "linux")]
+                let errno = *libc::__errno_location();
+                #[cfg(target_os = "macos")]
+                let errno = *libc::__error();
+                Err(errno)
+            }
+        })
     }
 
-    #[cfg(any(
-        miri,
-        not(any(target_os = "linux", target_os = "android", target_os = "macos"))
-    ))]
-    pub const unsafe fn soft_populate(_: NonNull<u8>, _: usize) -> bool {
-        true
+    #[cfg(any(miri, not(any(target_os = "linux", target_os = "macos"))))]
+    pub const unsafe fn soft_populate(_: NonNull<u8>, _: usize) -> Result<(), Error> {
+        Ok(())
     }
 
     /// # Safety
@@ -145,6 +180,7 @@ mod imp {
 
 #[cfg(windows)]
 mod imp {
+    use super::Error;
     use core::ptr::{self, NonNull};
     use windows_sys::Win32::System::Memory::{
         MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
@@ -183,9 +219,15 @@ mod imp {
         NonNull::new(start.cast())
     }
 
-    pub unsafe fn soft_populate(start: NonNull<u8>, len: usize) -> bool {
+    pub unsafe fn soft_populate(start: NonNull<u8>, len: usize) -> Result<(), Error> {
         // SAFETY: the range is within the reservation; recommitting is allowed.
-        !unsafe { VirtualAlloc(start.as_ptr().cast(), len, MEM_COMMIT, PAGE_READWRITE) }.is_null()
+        let committed =
+            unsafe { VirtualAlloc(start.as_ptr().cast(), len, MEM_COMMIT, PAGE_READWRITE) };
+        if committed.is_null() {
+            Err(Error::OutOfMemory)
+        } else {
+            Ok(())
+        }
     }
 
     /// # Safety

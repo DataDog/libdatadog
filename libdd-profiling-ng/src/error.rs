@@ -22,7 +22,7 @@ pub enum Error {
     /// length, invalid UTF-8, a slice or string longer than the call allows,
     /// or a value out of range.
     InvalidInput = 1,
-    /// An allocation or a commit of memory failed.
+    /// Allocating, committing, or preparing memory for use failed.
     OutOfMemory = 2,
     /// Something the call needs is in use right now, such as a lock held by
     /// another thread or process. Try again; nothing changed.
