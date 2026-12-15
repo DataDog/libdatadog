@@ -1,7 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use libdd_common::Endpoint;
+use libdd_types::Endpoint;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use url::Url;
@@ -53,8 +53,8 @@ impl TryFrom<SerializedEndpoint> for CdnEndpoint {
 impl From<CdnEndpoint> for SerializedEndpoint {
     fn from(value: CdnEndpoint) -> Self {
         Self {
-            url: value.endpoint.url.to_string(),
-            api_key: value.endpoint.api_key.map(|key| key.into_owned()),
+            url: value.endpoint.url().to_string(),
+            api_key: value.endpoint.api_key().map(str::to_owned),
         }
     }
 }
@@ -78,13 +78,9 @@ impl CdnEndpoint {
             }
             http::HeaderValue::from_str(key).map_err(|_| EndpointError::InvalidApiKey)?;
         }
-        Ok(Self {
-            endpoint: Endpoint {
-                url: Self::parse_uri(url)?,
-                api_key: api_key.map(Into::into),
-                ..Endpoint::default()
-            },
-        })
+        let mut endpoint = Endpoint::from_url(Self::parse_uri(url)?);
+        endpoint.set_api_key(api_key.map(std::borrow::Cow::Owned));
+        Ok(Self { endpoint })
     }
 
     fn parse_uri(raw: &str) -> Result<http::Uri, EndpointError> {
@@ -132,19 +128,19 @@ impl CdnEndpoint {
     }
 
     pub fn uri(&self) -> &http::Uri {
-        &self.endpoint.url
+        self.endpoint.url()
     }
 
     pub fn is_managed(&self) -> bool {
-        self.endpoint.api_key.is_some()
+        self.endpoint.api_key().is_some()
     }
 
     pub fn api_key(&self) -> Option<&str> {
-        self.endpoint.api_key.as_deref()
+        self.endpoint.api_key()
     }
 
     pub(super) fn is_valid(&self) -> bool {
-        let endpoint_url = self.endpoint.url.to_string();
+        let endpoint_url = self.endpoint.url().to_string();
         let Ok(url) = Url::parse(&endpoint_url) else {
             return false;
         };
@@ -272,6 +268,7 @@ fn normalize_site(site: &str) -> Result<String, EndpointError> {
 mod tests {
     use super::*;
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn url_credentials_are_case_sensitive_subscription_identity() {
         let endpoints: std::collections::HashSet<_> = [
@@ -293,6 +290,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn shared_endpoint_preserves_the_subscription_wire_contract() {
         // The previous endpoint was serialized as these two fields. Keep
@@ -324,6 +322,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn invalid_serialized_endpoint_does_not_disclose_credentials() {
         let wire = serde_json::json!({
@@ -334,6 +333,7 @@ mod tests {
         assert!(!error.to_string().contains("private-credential"));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn managed_endpoint_uses_normalized_site_and_encoded_environment() {
         let endpoint = CdnEndpoint::build("", " DATADOGHQ.EU \t", "prod / blue", "key")
@@ -347,6 +347,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn managed_endpoint_omits_an_absent_environment_and_defaults_blank_site() {
         let endpoint = CdnEndpoint::build("", "  ", "", "key").expect("managed endpoint");
@@ -356,6 +357,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn managed_endpoint_requires_an_api_key() {
         assert_eq!(
@@ -364,6 +366,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn managed_endpoint_rejects_invalid_api_key_headers_without_disclosing_them() {
         for key in ["secret\r", "secret\n", "secret\0", "secret\u{7f}"] {
@@ -382,6 +385,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn managed_endpoint_rejects_sites_that_can_change_the_url_meaning() {
         for site in [
@@ -402,6 +406,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn custom_root_endpoint_gets_the_canonical_path_and_keeps_its_query() {
         for base_url in ["http://localhost:8080", "http://localhost:8080/"] {
@@ -427,6 +432,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn custom_non_root_endpoint_is_preserved_without_environment() {
         let endpoint = CdnEndpoint::build(
@@ -444,6 +450,7 @@ mod tests {
         assert_eq!(endpoint.api_key(), None);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn custom_endpoint_validation_errors_never_contain_the_url() {
         let credential = "credential-that-must-not-leak";
@@ -464,6 +471,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL validation logic")]
     #[test]
     fn endpoint_debug_output_is_redacted() {
         let endpoint = CdnEndpoint::build("https://user:password@localhost/custom", "", "", "key")

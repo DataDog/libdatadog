@@ -7,12 +7,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use arc_swap::ArcSwapOption;
-use libdd_common::Endpoint;
-use libdd_common::tag::Tag;
 use libdd_dogstatsd_client::DogStatsDClient;
 use libdd_live_debugger::sender::{DebuggerType, PayloadSender};
 use libdd_remote_config::fetch::{ConfigInvariants, ConfigOptions};
 use libdd_telemetry::config::TelemetryEndpoint;
+use libdd_types::Endpoint;
+use libdd_types::tag::Tag;
 use tracing::{debug, error, trace, warn};
 
 use crate::config::get_product_endpoint;
@@ -25,6 +25,7 @@ use crate::service::evp_proxy::EVENT_PLATFORM_INTAKE_SUBDOMAIN;
 use crate::service::evp_transport::EvpTransport;
 use crate::service::remote_configs::RemoteConfigNotifyTarget;
 use crate::service::stats_flusher::{StatsConfig, stats_endpoint};
+use crate::service::tracing::trace_flusher::PayloadPermit;
 use crate::service::{EvpTransportConfigWithIdentity, InstanceId, RuntimeMetadata, SessionConfig};
 use crate::{spawn_map_err, tracer};
 
@@ -109,6 +110,46 @@ impl ConnectionSessionHandle {
     }
 }
 
+/// Builds the telemetry configuration of a session exclusively from its [`SessionConfig`].
+fn telemetry_config_from_session(
+    instance_id: &InstanceId,
+    config: &SessionConfig,
+) -> libdd_telemetry::config::Config {
+    let mut telemetry_config = libdd_telemetry::config::Config::default();
+    let endpoint = get_product_endpoint(
+        libdd_telemetry::config::PROD_INTAKE_SUBDOMAIN,
+        &config.endpoint,
+    );
+    // An API key means agentless: telemetry goes straight to the intake instead of the agent proxy.
+    telemetry_config
+        .set_direct_submission_enabled(endpoint.api_key().is_some())
+        .ok();
+    telemetry_config
+        .set_endpoint(TelemetryEndpoint {
+            api_key: endpoint.api_key().map(str::to_owned),
+            test_token: endpoint.test_token().map(str::to_owned),
+            timeout_ms: endpoint.timeout_ms(),
+            use_system_resolver: endpoint.use_system_resolver(),
+            ..Default::default()
+        })
+        .ok();
+    telemetry_config
+        .set_endpoint_uri(endpoint.url().clone())
+        .ok();
+    telemetry_config
+        .set_heartbeat_interval(config.telemetry_heartbeat_interval)
+        .set_extended_heartbeat_interval(config.telemetry_extended_heartbeat_interval)
+        .set_debug_logging_enabled(config.telemetry_debug_enabled);
+    telemetry_config.session_id = Some(instance_id.session_id.clone());
+    telemetry_config
+        .parent_session_id
+        .clone_from(&config.parent_session_id);
+    telemetry_config
+        .root_session_id
+        .clone_from(&config.root_session_id);
+    telemetry_config
+}
+
 impl ConnectionSession {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn from_config(
@@ -119,27 +160,7 @@ impl ConnectionSession {
         agent_infos: &AgentInfos,
         dogstatsd: &DogStatsDPool,
     ) -> ConnectionSession {
-        let mut telemetry_config = libdd_telemetry::config::Config::from_env();
-        let endpoint = get_product_endpoint(
-            libdd_telemetry::config::PROD_INTAKE_SUBDOMAIN,
-            &config.endpoint,
-        );
-        telemetry_config
-            .set_endpoint(TelemetryEndpoint {
-                api_key: endpoint.api_key.as_deref().map(str::to_owned),
-                test_token: endpoint.test_token.as_deref().map(str::to_owned),
-                timeout_ms: endpoint.timeout_ms,
-                use_system_resolver: endpoint.use_system_resolver,
-                ..Default::default()
-            })
-            .ok();
-        telemetry_config.set_endpoint_uri(endpoint.url).ok();
-        telemetry_config.telemetry_heartbeat_interval = config.telemetry_heartbeat_interval;
-        telemetry_config.telemetry_extended_heartbeat_interval =
-            config.telemetry_extended_heartbeat_interval;
-        telemetry_config.session_id = Some(instance_id.session_id.clone());
-        telemetry_config.parent_session_id = config.parent_session_id;
-        telemetry_config.root_session_id = config.root_session_id;
+        let telemetry_config = telemetry_config_from_session(&instance_id, &config);
 
         let mut tracer_config = tracer::Config::default();
         tracer_config
@@ -171,7 +192,7 @@ impl ConnectionSession {
         // no agent info if agentless
         let agent_info = config
             .endpoint
-            .api_key
+            .api_key()
             .is_none()
             .then(|| Arc::new(agent_infos.query_for(config.endpoint.clone())));
 
@@ -286,7 +307,7 @@ impl ConnectionSession {
             return;
         }
 
-        if endpoint.api_key.is_none() {
+        if endpoint.api_key().is_none() {
             match EvpTransport::agent_only(endpoint, intake_subdomain) {
                 Ok(transport) => {
                     if state
@@ -409,14 +430,14 @@ impl ConnectionSession {
         self.telemetry_config.set_endpoint_test_token(token.clone());
         self.tracer_config.set_endpoint_test_token(token.clone());
         if let Some(endpoint) = self.otlp_metrics_endpoint.as_mut() {
-            endpoint.test_token = token.clone();
+            endpoint.set_test_token(token.clone());
         }
         // So that newly created concentrators carry the test token.
         if let Some(stats) = self.stats_config.as_mut() {
-            stats.endpoint.test_token = token.clone();
+            stats.endpoint.set_test_token(token.clone());
         }
         if let Some(dsm) = self.dsm_config.as_mut() {
-            dsm.endpoint.test_token = token;
+            dsm.endpoint.set_test_token(token);
         }
         // TODO(APMSP-1377): the dogstatsd-client doesn't support test_session tokens yet
     }
@@ -458,11 +479,13 @@ impl ConnectionSession {
         }
     }
 
+    /// `permit`: the room `payload` takes in the trace budget, held until it was sent.
     pub(crate) fn send_debugger_data<R: AsRef<[u8]> + Sync + Send + 'static>(
         self: &Arc<Self>,
         app: &mut ActiveApplication,
         debugger_type: DebuggerType,
         payload: R,
+        permit: Option<PayloadPermit>,
     ) {
         async fn do_send(
             session: Arc<ConnectionSession>,
@@ -539,7 +562,10 @@ impl ConnectionSession {
         let sender = app.debugger_payload_sender(debugger_type);
         let session = self.clone();
         spawn_map_err!(
-            send(session, debugger_type, new_tags, tags, sender, payload),
+            async move {
+                send(session, debugger_type, new_tags, tags, sender, payload).await;
+                drop(permit);
+            },
             |e| {
                 error!("Error sending to live debugger {debugger_type:?} endpoint: {e:?}");
             }
@@ -550,9 +576,54 @@ impl ConnectionSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn telemetry_config_is_agentless_when_an_api_key_is_set() {
+        // `for_test` is agentless: the endpoint carries an API key.
+        let config = SessionConfig::for_test();
+        let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
+        assert!(telemetry.direct_submission_enabled);
+        let url = telemetry.endpoint().unwrap().url().to_string();
+        assert!(url.contains("instrumentation-telemetry-intake"), "{url}");
+        assert!(url.ends_with("/api/v2/apmtelemetry"), "{url}");
+        assert!(!url.contains("/telemetry/proxy/"), "{url}");
+        assert_eq!(telemetry.session_id.as_deref(), Some("s"));
+    }
+
+    #[test]
+    fn telemetry_config_uses_the_agent_proxy_without_an_api_key() {
+        let mut config = SessionConfig::for_test();
+        config.endpoint = Endpoint::from_slice("http://localhost:8126");
+        let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
+        assert!(!telemetry.direct_submission_enabled);
+        let url = telemetry.endpoint().unwrap().url().to_string();
+        assert!(
+            url.ends_with("/telemetry/proxy/api/v2/apmtelemetry"),
+            "{url}"
+        );
+    }
+
+    #[test]
+    fn telemetry_debug_logging_follows_the_dedicated_flag() {
+        for (log_level, flag) in [("error", false), ("debug", false), ("error", true)] {
+            let mut config = SessionConfig::for_test();
+            config.log_level = log_level.to_owned();
+            config.telemetry_debug_enabled = flag;
+            let telemetry = telemetry_config_from_session(&InstanceId::new("s", "r"), &config);
+            assert_eq!(
+                telemetry.telemetry_debug_logging_enabled, flag,
+                "{log_level}/{flag}"
+            );
+        }
+    }
+
     #[cfg(feature = "tracing")]
     use std::sync::Mutex;
 
+    #[cfg_attr(
+        miri,
+        ignore = "session and dedup logic over mock transports; no unsafe in path"
+    )]
     #[test]
     #[cfg(feature = "tracing")]
     fn invalid_legacy_evp_configuration_is_logged_without_endpoint_details() {
@@ -581,12 +652,11 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
         let mut session = ConnectionSession::for_test(InstanceId::new("session", "runtime"));
         session.set_default_evp_transport(
-            Endpoint {
-                url: "http://agent.internal:8126/private-endpoint-canary"
+            Endpoint::from_url(
+                "http://agent.internal:8126/private-endpoint-canary"
                     .parse()
                     .unwrap(),
-                ..Endpoint::default()
-            },
+            ),
             "invalid.target-canary",
         );
 
@@ -599,20 +669,21 @@ mod tests {
         assert!(session.get_evp_transport("invalid.target-canary").is_none());
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "session and dedup logic over mock transports; no unsafe in path"
+    )]
     #[test]
     fn explicit_evp_transport_is_shared_and_not_overwritten_by_legacy_config() {
         let mut session = ConnectionSession::for_test(InstanceId::new("session", "runtime"));
-        let agent_endpoint = Endpoint {
-            url: "http://agent.internal:8126/v0.4/traces".parse().unwrap(),
-            ..Endpoint::default()
-        };
-        let direct_endpoint = Endpoint {
-            url: "https://event-platform-intake.datadoghq.com/"
+        let agent_endpoint =
+            Endpoint::from_url("http://agent.internal:8126/v0.4/traces".parse().unwrap());
+        let direct_endpoint = Endpoint::from_url(
+            "https://event-platform-intake.datadoghq.com/"
                 .parse()
                 .unwrap(),
-            api_key: Some("session-key".into()),
-            ..Endpoint::default()
-        };
+        )
+        .with_api_key("session-key");
 
         session
             .add_evp_transport(
@@ -644,13 +715,15 @@ mod tests {
         assert!(exposure_transport.shares_route_state(&after_legacy_config));
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "session and dedup logic over mock transports; no unsafe in path"
+    )]
     #[test]
     fn separately_configured_evp_targets_have_isolated_route_state() {
         let mut session = ConnectionSession::for_test(InstanceId::new("session", "runtime"));
-        let agent_endpoint = Endpoint {
-            url: "http://agent.internal:8126/v0.4/traces".parse().unwrap(),
-            ..Endpoint::default()
-        };
+        let agent_endpoint =
+            Endpoint::from_url("http://agent.internal:8126/v0.4/traces".parse().unwrap());
         for intake_subdomain in [EVENT_PLATFORM_INTAKE_SUBDOMAIN, "errors-intake"] {
             session
                 .add_evp_transport(
@@ -673,6 +746,10 @@ mod tests {
         assert!(!ffe.shares_route_state(&errors));
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "session and dedup logic over mock transports; no unsafe in path"
+    )]
     #[test]
     fn evp_updates_preserve_snapshots_and_isolate_connections() {
         use crate::service::{EvpProducerIdentity, EvpTransportConfig};
@@ -731,13 +808,14 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "session and dedup logic over mock transports; no unsafe in path"
+    )]
     #[test]
     fn repeated_legacy_configuration_preserves_exposure_deduplication_scope() {
         let mut session = ConnectionSession::for_test(InstanceId::new("session", "runtime"));
-        let endpoint = Endpoint {
-            url: "http://localhost:8126/".parse().unwrap(),
-            ..Endpoint::default()
-        };
+        let endpoint = Endpoint::from_url("http://localhost:8126/".parse().unwrap());
         session.set_default_evp_transport(endpoint.clone(), EVENT_PLATFORM_INTAKE_SUBDOMAIN);
         let before = session
             .get_evp_transport(EVENT_PLATFORM_INTAKE_SUBDOMAIN)
@@ -750,23 +828,25 @@ mod tests {
         assert_eq!(before.deduplication_scope(), after.deduplication_scope());
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "session and dedup logic over mock transports; no unsafe in path"
+    )]
     #[test]
     fn meaningful_configuration_changes_replace_the_transport() {
         use crate::service::{EvpProducerIdentity, EvpTransportConfig, EvpTransportMode};
 
         let config = EvpTransportConfigWithIdentity::new(
             EvpTransportConfig::prefer_local_then_direct(
-                Endpoint {
-                    url: "http://localhost:8126/".parse().unwrap(),
-                    ..Endpoint::default()
-                },
-                Some(Endpoint {
-                    url: "https://event-platform-intake.datadoghq.com/"
-                        .parse()
-                        .unwrap(),
-                    api_key: Some("first-key".into()),
-                    ..Endpoint::default()
-                }),
+                Endpoint::from_url("http://localhost:8126/".parse().unwrap()),
+                Some(
+                    Endpoint::from_url(
+                        "https://event-platform-intake.datadoghq.com/"
+                            .parse()
+                            .unwrap(),
+                    )
+                    .with_api_key("first-key"),
+                ),
                 EVENT_PLATFORM_INTAKE_SUBDOMAIN,
             ),
             EvpProducerIdentity::new("dd-trace-rb", "3.0.0").unwrap(),
@@ -780,21 +860,23 @@ mod tests {
                 .unwrap();
             let mut updated = config.clone();
             match change {
-                0 => {
-                    updated.transport.direct_endpoint.as_mut().unwrap().api_key =
-                        Some("second-key".into())
-                }
-                1 => {
-                    updated.transport.agent_endpoint.url = "http://localhost:9126/".parse().unwrap()
-                }
+                0 => updated
+                    .transport
+                    .direct_endpoint
+                    .as_mut()
+                    .unwrap()
+                    .set_api_key(Some("second-key".into())),
+                1 => updated
+                    .transport
+                    .agent_endpoint
+                    .set_url("http://localhost:9126/".parse().unwrap()),
                 2 => updated.transport.mode = EvpTransportMode::AgentOnly,
                 3 => updated.producer = EvpProducerIdentity::new("dd-trace-rb", "3.1.0").unwrap(),
-                _ => {
-                    updated.transport.direct_endpoint.as_mut().unwrap().url =
-                        "https://event-platform-intake.datadoghq.eu/"
-                            .parse()
-                            .unwrap()
-                }
+                _ => updated.transport.direct_endpoint.as_mut().unwrap().set_url(
+                    "https://event-platform-intake.datadoghq.eu/"
+                        .parse()
+                        .unwrap(),
+                ),
             }
             session.add_evp_transport(updated).unwrap();
             let after = session
@@ -808,14 +890,15 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "session and dedup logic over mock transports; no unsafe in path"
+    )]
     #[test]
     fn legacy_api_key_endpoint_disables_ffe_transport_including_after_local_config() {
         let mut session = ConnectionSession::for_test(InstanceId::new("session", "runtime"));
         session.set_default_evp_transport(
-            Endpoint {
-                url: "http://localhost:8126/".parse().unwrap(),
-                ..Endpoint::default()
-            },
+            Endpoint::from_url("http://localhost:8126/".parse().unwrap()),
             EVENT_PLATFORM_INTAKE_SUBDOMAIN,
         );
         assert!(
@@ -825,11 +908,8 @@ mod tests {
         );
 
         session.set_default_evp_transport(
-            Endpoint {
-                url: "https://trace.agent.datadoghq.com/".parse().unwrap(),
-                api_key: Some("legacy-agentless-key".into()),
-                ..Endpoint::default()
-            },
+            Endpoint::from_url("https://trace.agent.datadoghq.com/".parse().unwrap())
+                .with_api_key("legacy-agentless-key"),
             EVENT_PLATFORM_INTAKE_SUBDOMAIN,
         );
         assert!(

@@ -303,25 +303,27 @@ impl TraceFilterer {
 
     fn check_tag_filter_with_normalization(filter: &impl TagFilter, root_span: &impl Span) -> bool {
         // Filter keys are user-configured v0.4 tag names, which may name a promoted tag.
-        let Some(value) = root_span.compat().attribute_str(filter.key()) else {
+        let Some(value) = root_span.compat().attribute(filter.key()) else {
             return false;
         };
+        let value = value.format_as_string();
         match filter.key() {
             "env" => {
-                let normalized_value = normalize_utils::normalize_tag_cloned(value);
+                let mut normalized_value = value.to_string();
+                normalize_utils::normalize_tag_value(&mut normalized_value);
                 filter.matches_tag_value(&normalized_value)
             }
             "http.status_code" => {
-                if !normalizer::is_valid_http_status_code(value) {
+                if !normalizer::is_valid_http_status_code(&value) {
                     debug!(
                         ?value,
                         "trace filter on http.status_code ignored because root span's `http.status_code` is invalid"
                     );
                     return false;
                 }
-                filter.matches_tag_value(value)
+                filter.matches_tag_value(&value)
             }
-            _ => filter.matches_tag_value(value),
+            _ => filter.matches_tag_value(&value),
         }
     }
 }
@@ -465,6 +467,10 @@ mod tests {
 
     // ---- reject_regex (TagRegexFilter – literal key, regex value) ----
 
+    #[cfg_attr(
+        miri,
+        ignore = "regex matching runs in external regex engine; only sibling tinybytes unsafe in path, covered by libdd-tinybytes miri tests"
+    )]
     #[test]
     fn reject_regex_value_match_drops() {
         let mut traces = one_trace(span_with("r", &[("env", "production")]));
@@ -538,6 +544,10 @@ mod tests {
         assert_eq!(traces.len(), 1);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "regex matching runs in external regex engine; only sibling tinybytes unsafe in path, covered by libdd-tinybytes miri tests"
+    )]
     #[test]
     fn require_regex_missing_drops() {
         let mut traces = one_trace(span_with("r", &[]));
@@ -709,6 +719,10 @@ mod tests {
         assert_eq!(traces.len(), 1);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "regex matching runs in external regex engine; only sibling tinybytes unsafe in path, covered by libdd-tinybytes miri tests"
+    )]
     #[test]
     fn regex_reject_spaces_around_colon_drops() {
         // " env : prod.* " → key="env", regex="prod.*"

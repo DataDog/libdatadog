@@ -10,14 +10,13 @@
 pub use libdd_trace_stats::span_concentrator::CardinalityLimitConfig;
 use libdd_trace_utils::span::span_pool::PooledChunks;
 use libdd_trace_utils::span::trace_utils::compute_top_level_span;
+use std::borrow::Cow;
 
 use super::TracerMetadata;
 use super::add_path;
 use crate::agent_info::schema::AgentInfo;
 use arc_swap::ArcSwap;
 use libdd_capabilities::{HttpClientCapability, MaybeSend, SleepCapability};
-use libdd_common::Endpoint;
-use libdd_common::MutexExt;
 use libdd_shared_runtime::{SharedRuntime, WorkerHandle};
 #[cfg(feature = "stats-obfuscation")]
 use libdd_trace_obfuscation::obfuscation_config::SqlConfig;
@@ -31,6 +30,8 @@ use libdd_trace_stats::stats_exporter::{
     FlushableStatsExport, SharedStatsExporter, StatsExporter, StatsMetadata,
 };
 use libdd_trace_utils::trace_filter::TraceFilterer;
+use libdd_types::Endpoint;
+use libdd_types::MutexExt;
 use std::fmt::Debug;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -96,6 +97,7 @@ pub(crate) enum StatsComputationStatus {
 #[derive(Debug)]
 pub(crate) struct StatsComputationConfig {
     pub(crate) status: ArcSwap<StatsComputationStatus>,
+    pub(crate) peer_tags_aggregation: bool,
     pub(crate) stats_cardinality_limits: Option<CardinalityLimitConfig>,
     pub(crate) additional_metric_tag_keys: Vec<String>,
     #[cfg(feature = "stats-obfuscation")]
@@ -142,6 +144,14 @@ fn get_span_kinds_for_stats(agent_info: &Arc<AgentInfo>) -> Vec<String> {
         .unwrap_or_else(default_stats_eligible_span_kinds)
 }
 
+/// Get peer tags from agent `/info`, or an empty list when peer tags aggregation is disabled.
+pub(crate) fn agent_peer_tags(agent_info: &AgentInfo, enabled: bool) -> Vec<String> {
+    if !enabled {
+        return Vec::new();
+    }
+    agent_info.info.peer_tags.clone().unwrap_or_default()
+}
+
 /// Start the stats exporter and enable stats computation
 ///
 /// Should only be used if the agent enabled stats computation
@@ -184,14 +194,17 @@ fn create_and_start_stats_worker<
     client_side_stats: &StatsComputationConfig,
 ) -> anyhow::Result<()> {
     let bucket_size = stats_concentrator.lock_or_panic().get_bucket_size();
+    let mut stats_endpoint = Endpoint::from_url(add_path(ctx.endpoint.url(), STATS_ENDPOINT));
+    stats_endpoint.set_test_token(
+        ctx.endpoint
+            .test_token()
+            .map(|token| Cow::Owned(token.to_string())),
+    );
     let stats_exporter = StatsExporter::<C>::new(
         bucket_size,
         stats_concentrator.clone(),
         StatsMetadata::from(ctx.metadata.clone()),
-        Endpoint {
-            test_token: ctx.endpoint.test_token.clone(),
-            ..Endpoint::from_url(add_path(&ctx.endpoint.url, STATS_ENDPOINT))
-        },
+        stats_endpoint,
         capabilities.clone(),
         #[cfg(feature = "stats-obfuscation")]
         SUPPORTED_OBFUSCATION_VERSION_STR,
@@ -251,7 +264,7 @@ pub(crate) fn handle_stats_disabled_by_agent<
         let status = start_stats_computation(
             ctx,
             get_span_kinds_for_stats(agent_info),
-            agent_info.info.peer_tags.clone().unwrap_or_default(),
+            agent_peer_tags(agent_info, client_side_stats.peer_tags_aggregation),
             capabilities,
             client_side_stats,
         );
@@ -321,7 +334,10 @@ pub(crate) async fn handle_stats_enabled(
     if is_stats_computation_supported(agent_info) {
         let mut concentrator = stats_concentrator.lock_or_panic();
         concentrator.set_span_kinds(get_span_kinds_for_stats(agent_info));
-        concentrator.set_peer_tags(agent_info.info.peer_tags.clone().unwrap_or_default());
+        concentrator.set_peer_tags(agent_peer_tags(
+            agent_info,
+            client_side_stats.peer_tags_aggregation,
+        ));
         concentrator.set_big_resource(agent_info.is_big_resource_enabled());
         #[cfg(feature = "stats-obfuscation")]
         update_obfuscation_config(agent_info, client_side_stats);
@@ -542,12 +558,14 @@ mod tests {
             }
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn supported_when_all_requirements_met() {
             let info = make_agent_info(Some(true), Some(vec!["/v0.4/traces", STATS_ENDPOINT]));
             assert!(is_stats_computation_supported(&info));
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn unsupported_when_client_drop_p0s_missing_or_false() {
             let info = make_agent_info(None, Some(vec![STATS_ENDPOINT]));
@@ -557,6 +575,7 @@ mod tests {
             assert!(!is_stats_computation_supported(&info));
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn unsupported_when_stats_endpoint_absent() {
             let info = make_agent_info(Some(true), Some(vec!["/v0.4/traces"]));
@@ -564,6 +583,128 @@ mod tests {
 
             let info = make_agent_info(Some(true), None);
             assert!(!is_stats_computation_supported(&info));
+        }
+    }
+
+    mod agent_peer_tags_tests {
+        use super::super::*;
+        use crate::agent_info::schema::{AgentInfo, AgentInfoStruct};
+        use libdd_tinybytes::BytesString;
+        use libdd_trace_utils::span::v04::SpanBytes;
+
+        fn info_with_peer_tags(peer_tags: Option<Vec<&str>>) -> Arc<AgentInfo> {
+            Arc::new(AgentInfo {
+                state_hash: "state-1".to_owned(),
+                info: AgentInfoStruct {
+                    client_drop_p0s: Some(true),
+                    endpoints: Some(vec![STATS_ENDPOINT.to_owned()]),
+                    peer_tags: peer_tags.map(|tags| tags.into_iter().map(String::from).collect()),
+                    ..Default::default()
+                },
+            })
+        }
+
+        #[test]
+        fn agent_peer_tags_respects_enabled_flag() {
+            let info = info_with_peer_tags(Some(vec!["agent.peer", "db.system"]));
+            assert_eq!(
+                agent_peer_tags(&info, true),
+                vec!["agent.peer".to_owned(), "db.system".to_owned()]
+            );
+            assert!(agent_peer_tags(&info, false).is_empty());
+
+            let empty_info = info_with_peer_tags(None);
+            assert!(agent_peer_tags(&empty_info, true).is_empty());
+            assert!(agent_peer_tags(&empty_info, false).is_empty());
+        }
+
+        #[tokio::test]
+        async fn handle_stats_enabled_applies_or_drops_agent_peer_tags() {
+            let info = info_with_peer_tags(Some(vec!["agent.peer"]));
+            let make_span = || {
+                let mut span = SpanBytes {
+                    service: BytesString::from_static("svc"),
+                    name: BytesString::from_static("db.query"),
+                    resource: BytesString::from_static("SELECT 1"),
+                    trace_id: 1,
+                    span_id: 1,
+                    start: 1_000_000_000,
+                    duration: 5_000_000,
+                    ..Default::default()
+                };
+                span.meta.insert(
+                    BytesString::from_static("span.kind"),
+                    BytesString::from_static("client"),
+                );
+                span.meta.insert(
+                    BytesString::from_static("agent.peer"),
+                    BytesString::from_static("from-agent"),
+                );
+                span.meta.insert(
+                    BytesString::from_static("db.system"),
+                    BytesString::from_static("postgres"),
+                );
+                span
+            };
+
+            let flush_peer_tags = |concentrator: &Mutex<SpanConcentrator>| -> Vec<String> {
+                let flushed = concentrator.lock_or_panic().flush(SystemTime::now(), true);
+                flushed
+                    .obfuscated_buckets
+                    .into_iter()
+                    .chain(flushed.unobfuscated_buckets)
+                    .flat_map(|b| b.stats)
+                    .flat_map(|g| g.peer_tags)
+                    .collect()
+            };
+
+            // Default (peer_tags_aggregation = true): uses /info list as is (not registry
+            // defaults).
+            let concentrator = Arc::new(Mutex::new(SpanConcentrator::new(
+                Duration::from_secs(10),
+                SystemTime::now(),
+                default_stats_eligible_span_kinds(),
+                vec![],
+                None,
+                vec![],
+                #[cfg(feature = "stats-obfuscation")]
+                None,
+            )));
+            let enabled_cfg = StatsComputationConfig {
+                status: ArcSwap::new(Arc::new(StatsComputationStatus::Disabled)),
+                peer_tags_aggregation: true,
+                stats_cardinality_limits: None,
+                additional_metric_tag_keys: vec![],
+                #[cfg(feature = "stats-obfuscation")]
+                obfuscation_config: Arc::new(ArcSwap::new(Arc::new(
+                    StatsComputationObfuscationConfig::default(),
+                ))),
+                #[cfg(feature = "stats-obfuscation")]
+                obfuscation_enabled: false,
+            };
+            handle_stats_enabled(&info, &concentrator, &enabled_cfg).await;
+            add_spans_to_stats(&concentrator, &mut [vec![make_span()]], false);
+            assert_eq!(
+                flush_peer_tags(&concentrator),
+                vec!["agent.peer:from-agent"]
+            );
+
+            // Opt-out (peer_tags_aggregation = false): drops /info peer tags.
+            let disabled_cfg = StatsComputationConfig {
+                status: ArcSwap::new(Arc::new(StatsComputationStatus::Disabled)),
+                peer_tags_aggregation: false,
+                stats_cardinality_limits: None,
+                additional_metric_tag_keys: vec![],
+                #[cfg(feature = "stats-obfuscation")]
+                obfuscation_config: Arc::new(ArcSwap::new(Arc::new(
+                    StatsComputationObfuscationConfig::default(),
+                ))),
+                #[cfg(feature = "stats-obfuscation")]
+                obfuscation_enabled: false,
+            };
+            handle_stats_enabled(&info, &concentrator, &disabled_cfg).await;
+            add_spans_to_stats(&concentrator, &mut [vec![make_span()]], false);
+            assert!(flush_peer_tags(&concentrator).is_empty());
         }
     }
 
@@ -616,6 +757,7 @@ mod tests {
                 .sum()
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_aggregates_eligible_spans_across_chunks() {
             let stats_concentrator = new_concentrator();
@@ -635,6 +777,7 @@ mod tests {
             assert_eq!(total_hits(&stats_concentrator), 2);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_skips_ineligible_spans() {
             let stats_concentrator = new_concentrator();
@@ -653,6 +796,7 @@ mod tests {
             assert_eq!(total_hits(&stats_concentrator), 0);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_falls_back_to_chunk_attributes_for_eligibility() {
             // The span itself is not top-level/measured and has a dedicated span_kind of
@@ -677,6 +821,7 @@ mod tests {
             assert_eq!(total_hits(&stats_concentrator), 1);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_falls_back_to_chunk_attributes_for_aggregation() {
             // The span is eligible via `_top_level` and has no own "http.method" attribute; the
@@ -705,6 +850,7 @@ mod tests {
             assert_eq!(http_methods, vec!["POST"]);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_reads_synthetics_from_chunk_origin() {
             let stats_concentrator = new_concentrator();
@@ -729,6 +875,7 @@ mod tests {
             assert_eq!(synthetics, vec![true]);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn add_spans_to_stats_v1_uses_dedicated_span_kind_for_eligibility() {
             // The span itself is not top-level/measured and has no "span.kind" attribute; it's
@@ -749,6 +896,7 @@ mod tests {
             assert_eq!(total_hits(&stats_concentrator), 1);
         }
 
+        #[cfg_attr(miri, ignore = "safe span aggregation; no unsafe in path")]
         #[test]
         fn process_traces_for_stats_v1_is_noop_when_disabled() {
             let client_side_stats = ArcSwap::new(Arc::new(StatsComputationStatus::Disabled));

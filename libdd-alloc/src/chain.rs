@@ -66,7 +66,10 @@ impl<A: Allocator> ChainNode<A> {
     }
 }
 
-unsafe impl<A: Allocator + Clone> Send for ChainAllocator<A> {}
+// SAFETY: The allocator owns the list of chunks that back the allocated memory and may thus be
+// entirely moved to and used on another thread, as long as `A` can be as well. It is *not* `Sync`
+// though, since it uses unsynchronized interior mutability.
+unsafe impl<A: Allocator + Clone + Send> Send for ChainAllocator<A> {}
 
 impl<A: Allocator> ChainNode<A> {
     fn remaining_capacity(&self) -> usize {
@@ -217,6 +220,9 @@ impl<A: Allocator + Clone> ChainAllocator<A> {
     /// Can the requested `layout` be allocated without requesting more
     /// from the underlying allocator.
     pub fn has_capacity_for(&self, layout: Layout) -> bool {
+        // `allocate` pads the layout to its alignment before allocating, so check the padded
+        // layout. Otherwise a layout that fits unpadded could still make `allocate` grow.
+        let layout = layout.pad_to_align();
         // Only need to look at the top node of the chain, all the previous
         // nodes are considered full.
         let chain_ptr = self.top.get();
@@ -240,6 +246,9 @@ unsafe impl<A: Allocator + Clone> Allocator for ChainAllocator<A> {
 
         if !self.has_capacity_for(layout) {
             let header_overhead = size_of::<ChainNode<A>>();
+            // Neither addition below can overflow: a padded `Layout` has
+            // `size + align - 1 <= isize::MAX`, and the header is small. The checks are kept as
+            // a defensive measure.
             let min_size = layout
                 .size()
                 .checked_add(header_overhead)
@@ -380,6 +389,32 @@ mod tests {
         );
         // Doesn't return memory, just ensuring we don't panic.
         unsafe { allocator.deallocate(ptr.cast(), layout) };
+    }
+
+    /// `has_capacity_for` must predict whether `allocate` grows the chain. `allocate` pads the
+    /// layout to its alignment first, so a layout that fits unpadded but not padded must not be
+    /// reported as fitting.
+    #[test]
+    fn test_has_capacity_for_predicts_growth() {
+        // A multiple of 8 but not of any larger power of two, so a node's end is only aligned to
+        // a small power of two and a larger alignment can need padding there.
+        const NODE_SIZE: usize = 4096 + 8;
+        for align in [16, 32, 64, 128, 256] {
+            for remaining in 1..align {
+                let chain = ChainAllocator::new_in(NODE_SIZE, Global);
+                chain.allocate(Layout::new::<u8>()).unwrap(); // Creates the first node.
+                let fill = chain.remaining_capacity() - remaining;
+                chain.allocate(Layout::array::<u8>(fill).unwrap()).unwrap();
+                assert_eq!(chain.remaining_capacity(), remaining);
+
+                let layout = Layout::from_size_align(remaining, align).unwrap();
+                let fits = chain.has_capacity_for(layout);
+                let reserved = chain.reserved_bytes();
+                chain.allocate(layout).unwrap();
+                let grew = chain.reserved_bytes() > reserved;
+                assert_eq!(fits, !grew, "align {align}, {remaining} bytes left");
+            }
+        }
     }
 
     #[track_caller]

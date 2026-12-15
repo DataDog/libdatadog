@@ -24,7 +24,7 @@ default = [
 ]
 crashtracker = []
 profiling = []
-telemetry = []
+telemetry = ["shared-runtime"]
 data-pipeline = []
 # Enable zstd compression for the agentless trace intake sender. Native builds
 # link the C implementation; WASM builds use pure-Rust zrip.
@@ -42,6 +42,7 @@ ddsketch = []
 ffe = []
 shared-runtime = []
 otel-thread-ctx = []
+http-client = ["shared-runtime"]
 catch_panic = []
 regex-lite = ["libdd-regex/regex-lite"]
 

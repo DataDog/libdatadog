@@ -89,11 +89,9 @@ pub fn init(
     register_panic_hook()?;
     #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
     super::assert_interceptor::install_assert_hook();
-    // Pre-cache OTel TLS metadata. This is okay because if we unload ddtrace, CT
-    // is also unloaded.
-    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+    #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
     if config.collect_otel_thread_contexts() {
-        crate::otel_tls_reader::cache_otel_tls_info();
+        crate::otel_tls_reader::cache_otel_tls_resolution();
     }
     enable();
     Ok(())
@@ -117,6 +115,10 @@ pub fn reconfigure(
     update_metadata(metadata)?;
     update_config(config.clone())?;
     Receiver::update_stored_config(receiver_config)?;
+    #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+    if config.collect_otel_thread_contexts() {
+        crate::otel_tls_reader::cache_otel_tls_resolution();
+    }
     enable();
     Ok(())
 }
@@ -129,7 +131,7 @@ mod single_threaded_tests {
     };
     use chrono::Utc;
     use core::time::Duration;
-    use libdd_common::tag;
+    use libdd_types::tag;
 
     const PATH_TO_RECEIVER: &str = "/tmp/libdatadog/bin/libdatadog-crashtracking-receiver";
     // We can't run this in the main test runner because it (deliberately) crashes,
@@ -192,6 +194,7 @@ mod single_threaded_tests {
         assert_eq!(q, 3);
     }
 
+    #[cfg_attr(miri, ignore = "builder validation error; no unsafe in path")]
     #[test]
     fn test_altstack_paradox() {
         let time = Utc::now().to_rfc3339();

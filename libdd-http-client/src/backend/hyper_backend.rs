@@ -12,14 +12,24 @@ use libdd_networking::http_common::{self, Body};
 pub(crate) struct HyperBackend {
     client: http_common::GenericHttpClient<Connector>,
     transport: TransportConfig,
+    base_url_is_https: bool,
 }
 
 impl std::fmt::Debug for HyperBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("HyperBackend")
             .field("transport", &self.transport)
+            .field("base_url_is_https", &self.base_url_is_https)
             .finish_non_exhaustive()
     }
+}
+
+/// Returns whether `url` parses with an `https` scheme.
+fn is_https_url(url: &str) -> bool {
+    url.parse::<hyper::Uri>().is_ok_and(|uri| {
+        uri.scheme_str()
+            .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+    })
 }
 
 impl HyperBackend {
@@ -76,12 +86,12 @@ fn build_body(request: &mut HttpRequest) -> Result<(Body, Option<String>), HttpC
     }
 
     if !request.multipart_parts.is_empty() {
-        let parts: Vec<libdd_common::multipart::MultipartPart> =
+        let parts: Vec<libdd_types::multipart::MultipartPart> =
             std::mem::take(&mut request.multipart_parts)
                 .into_iter()
                 .map(convert_multipart_part)
                 .collect();
-        let form = libdd_common::multipart::MultipartFormData::encode(parts);
+        let form = libdd_types::multipart::MultipartFormData::encode(parts);
         let ct = form.content_type();
         Ok((Body::from_bytes(form.into_body().into()), Some(ct)))
     } else if !request.body.is_empty() {
@@ -94,8 +104,8 @@ fn build_body(request: &mut HttpRequest) -> Result<(Body, Option<String>), HttpC
 
 fn convert_multipart_part(
     p: crate::request::MultipartPart,
-) -> libdd_common::multipart::MultipartPart {
-    let mut part = libdd_common::multipart::MultipartPart::new(p.name, p.data.to_vec());
+) -> libdd_types::multipart::MultipartPart {
+    let mut part = libdd_types::multipart::MultipartPart::new(p.name, p.data.to_vec());
     if let Some(f) = p.filename {
         part = part.filename(f);
     }
@@ -149,6 +159,11 @@ impl super::Backend for HyperBackend {
         client_config: &HttpClientConfig,
         transport: TransportConfig,
     ) -> Result<Self, HttpClientError> {
+        if client_config.follow_redirects() {
+            return Err(HttpClientError::InvalidConfig(
+                "the hyper backend does not follow redirects".to_owned(),
+            ));
+        }
         let mut builder = http_common::client_builder();
 
         // Limit the number of idle connections kept in the pool, as a safety resource bound.
@@ -166,6 +181,7 @@ impl super::Backend for HyperBackend {
         Ok(Self {
             client: builder.build(Connector::default()),
             transport,
+            base_url_is_https: is_https_url(client_config.base_url()),
         })
     }
 
@@ -174,6 +190,9 @@ impl super::Backend for HyperBackend {
         mut request: HttpRequest,
         config: &HttpClientConfig,
     ) -> Result<HttpResponse, HttpClientError> {
+        if is_https_url(&request.url) != self.base_url_is_https {
+            return Err(super::scheme_mismatch(&request.url));
+        }
         let uri = self.rewrite_url(&request.url)?;
         let method = convert_method(request.method);
         let (body, multipart_content_type) = build_body(&mut request)?;

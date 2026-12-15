@@ -4,7 +4,7 @@
 mod builder;
 pub use builder::CrashtrackerConfigurationBuilder;
 use core::time::Duration;
-use libdd_common::Endpoint;
+use libdd_types::Endpoint;
 use serde::{Deserialize, Serialize};
 
 /// Stacktrace collection occurs in the context of a crashing process.
@@ -32,10 +32,16 @@ pub struct CrashtrackerConfiguration {
     additional_files: Vec<String>,
     #[serde(default)]
     collect_all_threads: bool,
-    /// Read OTel thread-level contexts from all threads at crash time and include
-    /// them in the crash report. Requires the `otel-thread-ctx` feature.
+    /// Read OTel thread-level contexts from all threads at crash time and
+    /// include them in the crash report. Requires `collect_all_threads` and
+    /// the `otel-ctx` feature.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     collect_otel_thread_contexts: bool,
+    /// Read the OTel process-level context at crash time and include it in the
+    /// crash report. Does not require `collect_all_threads`. Requires the
+    /// `otel-ctx` feature.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    collect_otel_process_context: bool,
     create_alt_stack: bool,
     // Whether to demangle symbol names in stack traces
     demangle_names: bool,
@@ -71,6 +77,7 @@ impl PartialEq for CrashtrackerConfiguration {
         self.additional_files == other.additional_files
             && self.collect_all_threads == other.collect_all_threads
             && self.collect_otel_thread_contexts == other.collect_otel_thread_contexts
+            && self.collect_otel_process_context == other.collect_otel_process_context
             && self.create_alt_stack == other.create_alt_stack
             && self.demangle_names == other.demangle_names
             && self.endpoint == other.endpoint
@@ -166,6 +173,10 @@ impl CrashtrackerConfiguration {
         self.collect_otel_thread_contexts
     }
 
+    pub fn collect_otel_process_context(&self) -> bool {
+        self.collect_otel_process_context
+    }
+
     pub fn create_alt_stack(&self) -> bool {
         self.create_alt_stack
     }
@@ -226,6 +237,10 @@ impl CrashtrackerConfiguration {
         self.collect_otel_thread_contexts = collect;
     }
 
+    pub fn set_collect_otel_process_context(&mut self, collect: bool) {
+        self.collect_otel_process_context = collect;
+    }
+
     pub fn set_max_threads(&mut self, max: usize) {
         self.max_threads = max;
     }
@@ -261,6 +276,7 @@ impl CrashtrackerConfiguration {
 mod tests {
     use super::CrashtrackerReceiverConfig;
 
+    #[cfg_attr(miri, ignore = "config struct construction; no unsafe in path")]
     #[test]
     fn test_receiver_config_new() -> anyhow::Result<()> {
         let args = vec!["foo".to_string()];

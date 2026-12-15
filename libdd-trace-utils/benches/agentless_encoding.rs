@@ -5,12 +5,12 @@
 //! runtime and HTTP metadata. A second case adds one span link to each root span.
 
 use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group};
-use libdd_common::mutable_metadata::MutableMetadataHandle;
 use libdd_tinybytes::BytesString;
 use libdd_trace_utils::agentless_encoder::encode_payload;
 use libdd_trace_utils::span::BytesData;
 use libdd_trace_utils::span::v04::{Span, SpanLink, VecMap};
 use libdd_trace_utils::tracer_metadata::TracerMetadata;
+use libdd_types::mutable_metadata::MutableMetadataHandle;
 
 const NUM_TRACES: usize = 20;
 const SPANS_PER_TRACE: usize = 5;
@@ -101,6 +101,7 @@ fn traces(with_span_links: bool) -> Vec<Vec<Span<BytesData>>> {
 fn agentless_encoding_benches(c: &mut Criterion) {
     let metadata = metadata();
     let mut group = c.benchmark_group("agentless_encoding");
+    group.sample_size(100);
     let span_count =
         u64::try_from(NUM_TRACES * SPANS_PER_TRACE).expect("benchmark span count must fit in u64");
     group.throughput(Throughput::Elements(span_count));

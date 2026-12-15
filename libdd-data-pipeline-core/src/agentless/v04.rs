@@ -4,27 +4,46 @@
 use std::time::Duration;
 
 use libdd_capabilities::{HttpClientCapability, SleepCapability};
-use libdd_common::Endpoint;
 use libdd_trace_stats::stats_exporter::{
     AgentlessStatsExporter, AgentlessStatsExporterError, AgentlessStatsTarget, StatsMetadata,
 };
 use libdd_trace_utils::span::span_pool::PooledChunks;
 use libdd_trace_utils::tracer_metadata::TracerMetadata;
+use libdd_types::Endpoint;
 use thiserror::Error;
 
 use super::{AgentlessError, AgentlessTraceConfig, send_agentless_traces};
+use crate::merged_default_peer_tags;
 
 /// Configuration for agentless trace stats.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct AgentlessStatsConfig {
     /// Full URL for the agentless stats intake.
     pub endpoint_url: String,
     /// Stats aggregation and flush interval.
     pub bucket_size: Duration,
-    /// Peer tags included in aggregation keys.
+    /// When `true`, merges `peer_tags` with the default peer tags from the trace semantics
+    /// registry. When `false`, disables peer tags aggregation.
+    pub peer_tags_aggregation: bool,
+    /// Additional peer tag keys added to the registry defaults when `peer_tags_aggregation` is
+    /// `true`.
     pub peer_tags: Vec<String>,
     /// Additional metric tags included in aggregation keys.
     pub additional_metric_tag_keys: Vec<String>,
+}
+
+impl AgentlessStatsConfig {
+    /// Create a config with `peer_tags_aggregation` enabled and no extra peer or metric tag keys.
+    pub fn new(endpoint_url: impl Into<String>, bucket_size: Duration) -> Self {
+        Self {
+            endpoint_url: endpoint_url.into(),
+            bucket_size,
+            peer_tags_aggregation: true,
+            peer_tags: Vec::new(),
+            additional_metric_tag_keys: Vec::new(),
+        }
+    }
 }
 
 /// Errors returned by the agentless v0.4 exporter.
@@ -127,27 +146,21 @@ where
     let Some(config) = stats_config else {
         return Ok(None);
     };
-    let url = libdd_common::parse_uri(&config.endpoint_url)
+    let url = libdd_types::parse_uri(&config.endpoint_url)
         .map_err(|error| AgentlessV04Error::InvalidStatsEndpoint(error.to_string()))?;
     if !matches!(url.scheme_str(), Some("http" | "https")) || url.host().is_none() {
         return Err(AgentlessV04Error::InvalidStatsEndpoint(config.endpoint_url));
     }
     let version = agentless_stats_version(&metadata.tracer_version, &metadata.language);
-    let target = AgentlessStatsTarget {
-        endpoint: Endpoint {
-            url,
-            api_key: Some(trace_config.api_key.clone().into()),
-            timeout_ms: u64::try_from(trace_config.timeout.as_millis()).unwrap_or(u64::MAX),
-            ..Endpoint::default()
-        },
-        version,
-    };
+    let mut endpoint = Endpoint::from_url(url).with_api_key(trace_config.api_key.clone());
+    endpoint.set_timeout_ms(u64::try_from(trace_config.timeout.as_millis()).unwrap_or(u64::MAX));
+    let target = AgentlessStatsTarget { endpoint, version };
     AgentlessStatsExporter::new(
         config.bucket_size,
         StatsMetadata::from(metadata.clone()),
         target,
         capabilities,
-        config.peer_tags,
+        merged_default_peer_tags(&config.peer_tags, config.peer_tags_aggregation),
         config.additional_metric_tag_keys,
     )
     .map(Some)
@@ -235,12 +248,10 @@ mod tests {
     }
 
     fn stats_config() -> AgentlessStatsConfig {
-        AgentlessStatsConfig {
-            endpoint_url: "https://stats.example.test/api/v0.2/stats".to_string(),
-            bucket_size: Duration::from_secs(10),
-            peer_tags: Vec::new(),
-            additional_metric_tag_keys: Vec::new(),
-        }
+        AgentlessStatsConfig::new(
+            "https://stats.example.test/api/v0.2/stats",
+            Duration::from_secs(10),
+        )
     }
 
     fn payload_with_sampling_priority(sampling_priority: Option<f64>) -> Vec<u8> {
@@ -453,5 +464,94 @@ mod tests {
 
         let result = futures::executor::block_on(exporter.send_v04(b"invalid"));
         assert!(matches!(result, Err(AgentlessV04Error::Deserialization(_))));
+    }
+
+    #[test]
+    fn merges_default_and_configured_peer_tags_in_stats() {
+        let mut stats = stats_config();
+        stats.peer_tags = vec!["custom.peer".to_string()];
+
+        let span = SpanBytes {
+            name: BytesString::from_static("db.query"),
+            service: BytesString::from_static("service-1"),
+            resource: BytesString::from_static("SELECT 1"),
+            trace_id: 1,
+            span_id: 2,
+            start: 1,
+            duration: 2,
+            meta: vec![
+                ("span.kind".into(), "client".into()),
+                ("db.system".into(), "postgres".into()),
+                ("custom.peer".into(), "custom-val".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let payload = libdd_trace_utils::msgpack_encoder::v04::to_vec_from_v04(&[vec![span]]);
+
+        let capabilities = TestCapabilities::default();
+        let exporter = AgentlessV04Exporter::new(
+            capabilities.clone(),
+            metadata(),
+            trace_config(),
+            Some(stats),
+        )
+        .unwrap();
+
+        futures::executor::block_on(async {
+            exporter.send_v04(&payload).await.unwrap();
+            assert!(exporter.flush_stats(true).await.unwrap());
+        });
+
+        let requests = capabilities.requests.lock().unwrap();
+        #[cfg(feature = "compression")]
+        let stats_body = zstd::decode_all(requests[1].body().as_ref()).unwrap();
+        #[cfg(not(feature = "compression"))]
+        let stats_body = requests[1].body();
+        assert!(
+            stats_body
+                .windows(b"db.system:postgres".len())
+                .any(|bytes| bytes == b"db.system:postgres"),
+            "default peer tag db.system:postgres missing from stats payload"
+        );
+        assert!(
+            stats_body
+                .windows(b"custom.peer:custom-val".len())
+                .any(|bytes| bytes == b"custom.peer:custom-val"),
+            "configured peer tag custom.peer:custom-val missing from stats payload"
+        );
+
+        let mut disabled_stats = stats_config();
+        disabled_stats.peer_tags_aggregation = false;
+        disabled_stats.peer_tags = vec!["custom.peer".to_string()];
+        let disabled_caps = TestCapabilities::default();
+        let disabled_exporter = AgentlessV04Exporter::new(
+            disabled_caps.clone(),
+            metadata(),
+            trace_config(),
+            Some(disabled_stats),
+        )
+        .unwrap();
+
+        futures::executor::block_on(async {
+            disabled_exporter.send_v04(&payload).await.unwrap();
+            assert!(disabled_exporter.flush_stats(true).await.unwrap());
+        });
+
+        let disabled_requests = disabled_caps.requests.lock().unwrap();
+        #[cfg(feature = "compression")]
+        let disabled_body = zstd::decode_all(disabled_requests[1].body().as_ref()).unwrap();
+        #[cfg(not(feature = "compression"))]
+        let disabled_body = disabled_requests[1].body();
+        assert!(
+            !disabled_body
+                .windows(b"db.system:postgres".len())
+                .any(|bytes| bytes == b"db.system:postgres")
+        );
+        assert!(
+            !disabled_body
+                .windows(b"custom.peer:custom-val".len())
+                .any(|bytes| bytes == b"custom.peer:custom-val")
+        );
     }
 }

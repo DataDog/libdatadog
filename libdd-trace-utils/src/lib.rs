@@ -14,7 +14,9 @@ pub mod json_log_encoder;
 pub mod msgpack_decoder;
 pub mod msgpack_encoder;
 pub mod otlp_encoder;
+#[cfg(feature = "send")]
 pub mod send_data;
+#[cfg(feature = "send")]
 pub mod send_with_retry;
 mod stack_alloc;
 pub mod stats_payload_encoder;
@@ -26,6 +28,7 @@ pub mod trace_utils;
 pub mod tracer_header_tags;
 pub mod tracer_metadata;
 pub mod tracer_payload;
+mod v1_downgrade_attrs;
 
 pub mod span;
 

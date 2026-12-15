@@ -97,6 +97,31 @@ fn run_standard_crash_test_refactored(
 // These tests below use the new infrastructure but require custom validation logic
 // that doesn't fit the simple macro-generated pattern.
 
+/// Validates that the crash report includes `/proc/self/maps` in the `files` section.
+/// The collector child reads this from procfs (which reflects the crashing process's
+/// memory layout thanks to fork-without-exec) and transmits it over the wire protocol.
+#[test]
+#[cfg(target_os = "linux")]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_proc_self_maps() {
+    let config = CrashTestConfig::new(
+        BuildProfile::Release,
+        TestMode::DoNothing,
+        CrashType::NullDeref,
+    );
+    let artifacts = StandardArtifacts::new(config.profile);
+    let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
+
+    let validator: ValidatorFn = Box::new(|payload, _fixtures| {
+        PayloadValidator::new(payload)
+            .validate_counters()?
+            .validate_proc_self_maps()?;
+        Ok(())
+    });
+
+    run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_crash_tracking_bin_errno_preservation() {
@@ -122,6 +147,71 @@ fn test_crash_tracking_bin_errno_preservation() {
     });
 
     run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
+/// Runs a signal filter test mode: the app crashes with a null deref, then the validator checks
+/// the report's signal and the status file written by the mode's chained handler.
+fn run_signal_filter_test(mode: TestMode, expect_null_deref: bool, expected_status: &'static str) {
+    use bin_tests::modes::unix::test_024_signal_filter_skip_and_chain::STATUS_FILENAME;
+
+    let config = CrashTestConfig::new(BuildProfile::Release, mode, CrashType::NullDeref);
+    let artifacts = StandardArtifacts::new(config.profile);
+    let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
+
+    let validator: ValidatorFn = Box::new(move |payload, fixtures| {
+        PayloadValidator::new(payload).validate_counters()?;
+        let sig_info = &payload["sig_info"];
+        if expect_null_deref {
+            assert_siginfo_message(sig_info, "null_deref");
+        } else {
+            assert_siginfo_message(sig_info, "raise_sigsegv");
+            // On macOS, a SIGSEGV raised by a thread gets the si_code and si_addr of that thread's
+            // last fault (here the null deref), so only check this on other platforms.
+            #[cfg(not(target_os = "macos"))]
+            assert!(
+                sig_info["si_code_human_readable"] != "SEGV_MAPERR"
+                    && sig_info["si_code_human_readable"] != "SEGV_ACCERR",
+                "expected the report for the raised signal, got {sig_info:?}"
+            );
+        }
+        let status_path = fixtures.output_dir.join(STATUS_FILENAME);
+        let content = fs::read_to_string(&status_path)
+            .context("reading signal filter status file; chained handler may not have run")?;
+        assert_eq!(content, expected_status);
+        Ok(())
+    });
+
+    run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_skip_and_chain() {
+    run_signal_filter_test(
+        TestMode::SignalFilterSkipAndChain,
+        true,
+        "FILTER_CALLS=2 CHAINED_CALLS=2",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_handled_return() {
+    run_signal_filter_test(
+        TestMode::SignalFilterHandledReturn,
+        true,
+        "FILTER_CALLS=2 CHAINED_CALLS=1",
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_signal_filter_reentrant() {
+    run_signal_filter_test(
+        TestMode::SignalFilterReentrant,
+        false,
+        "FILTER_CALLS=1 IN_FILTER=1",
+    );
 }
 
 #[test]
@@ -653,11 +743,26 @@ fn test_crash_tracking_thread_limit() {
             .as_array()
             .expect("error.threads should be a JSON array of thread objects");
 
+        let log_messages = payload["log_messages"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join("\n  ")
+            })
+            .unwrap_or_default();
+
         assert!(
             thread_array.len() == THREAD_COUNT,
-            "expected {} thread entries ({THREAD_COUNT} workers), got {}",
+            "expected {} thread entries ({THREAD_COUNT} workers), got {}\n\
+             log_messages:\n  {log_messages}\n\
+             incomplete: {:?}\n\
+             counters: {:?}",
             THREAD_COUNT,
             thread_array.len(),
+            payload["incomplete"],
+            payload["counters"],
         );
 
         let crashed_threads: Vec<_> = thread_array
@@ -707,7 +812,7 @@ fn wait_for_socket(path: &str, timeout: std::time::Duration) -> bool {
 
 /// Wait for a child process to exit within a timeout. If it doesn't exit in time,
 /// kill it and return the exit status.
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 fn wait_or_kill(child: &mut process::Child, timeout: std::time::Duration) -> process::ExitStatus {
     let deadline = std::time::Instant::now() + timeout;
     loop {
@@ -2190,98 +2295,6 @@ fn assert_os_info_matches(os_info_val: &Value, context: &str) {
     );
 }
 
-#[test]
-#[cfg_attr(miri, ignore)]
-#[cfg(unix)]
-#[allow(clippy::zombie_processes)]
-fn crash_tracking_empty_endpoint() {
-    use std::os::unix::net::UnixListener;
-
-    let (crashtracker_bin, crashtracker_receiver) = setup_crashtracking_crates(BuildProfile::Debug);
-    let fixtures = setup_test_fixtures(&[&crashtracker_receiver, &crashtracker_bin]);
-
-    let socket_path = extend_path(fixtures.tmpdir.path(), "trace_agent.socket");
-    let listener = UnixListener::bind(&socket_path).unwrap();
-
-    let mut child = process::Command::new(&fixtures.artifacts[&crashtracker_bin])
-        // empty url, endpoint will be set to none
-        .arg("")
-        .arg(fixtures.artifacts[&crashtracker_receiver].as_os_str())
-        .arg(&fixtures.output_dir)
-        .arg("donothing")
-        .arg("null_deref")
-        .env("DD_CRASHTRACKING_ERRORS_INTAKE_ENABLED", "true")
-        .env(
-            "DD_TRACE_AGENT_URL",
-            format!("unix://{}", socket_path.display()),
-        )
-        .spawn()
-        .unwrap();
-
-    // With parallel crash ping and crash report emission to both telemetry and errors intake, we
-    // might receive requests in any order
-    let (mut stream1, _) = listener.accept().unwrap();
-    let body1 = read_http_request_body(&mut stream1);
-
-    let _ = stream1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-
-    let (mut stream2, _) = listener.accept().unwrap();
-    let body2 = read_http_request_body(&mut stream2);
-
-    let _ = stream2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-
-    let (mut stream3, _) = listener.accept().unwrap();
-    let body3 = read_http_request_body(&mut stream3);
-
-    let _ = stream3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-
-    let (mut stream4, _) = listener.accept().unwrap();
-    let body4 = read_http_request_body(&mut stream4);
-
-    let _ = stream4.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-
-    let all_bodies = [body1, body2, body3, body4];
-
-    // Separate crash pings from crash reports
-    let mut crash_pings = Vec::new();
-    let mut crash_reports = Vec::new();
-
-    for (i, body) in all_bodies.iter().enumerate() {
-        if body.contains("is_crash_ping:true") {
-            crash_pings.push((i + 1, body));
-        } else if body.contains("is_crash:true") {
-            crash_reports.push((i + 1, body));
-        }
-    }
-
-    assert_eq!(
-        crash_pings.len(),
-        2,
-        "Expected 2 crash pings (telemetry + errors intake), got {}",
-        crash_pings.len()
-    );
-    assert_eq!(
-        crash_reports.len(),
-        2,
-        "Expected 2 crash reports (telemetry + errors intake), got {}",
-        crash_reports.len()
-    );
-
-    let telemetry_crash_ping = crash_pings
-        .iter()
-        .find(|(_, body)| body.contains("api_version") && body.contains("request_type"))
-        .expect("Should have telemetry crash ping");
-    assert_crash_ping_message(telemetry_crash_ping.1);
-
-    let telemetry_crash_report = crash_reports
-        .iter()
-        .find(|(_, body)| body.contains("api_version") && body.contains("request_type"))
-        .expect("Should have telemetry crash report");
-    assert_telemetry_message(telemetry_crash_report.1.as_bytes(), "null_deref");
-
-    let _ = child.wait();
-}
-
 /// Verifies graceful degradation: when the receiver's timeout fires before the collector
 /// sends all data, the receiver still uploads a partial crash report (incomplete=true)
 /// rather than silently discarding everything collected up to that point.
@@ -2296,7 +2309,9 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     let artifacts = fetch_built_artifacts(&[&receiver])?;
     let fixtures = bin_tests::test_runner::TestFixtures::new()?;
 
+    let socket_path = fixtures.output_dir.join("trace_agent.socket");
     let config = CrashtrackerConfiguration::builder()
+        .endpoint_url(&format!("unix://{}", socket_path.display()))
         .create_alt_stack(true)
         .demangle_names(false)
         .resolve_frames(StacktraceCollection::WithoutSymbols)
@@ -2325,7 +2340,6 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         si_signo_human_readable: SignalNames::SIGSEGV,
     };
 
-    let socket_path = fixtures.output_dir.join("trace_agent.socket");
     let listener = std::os::unix::net::UnixListener::bind(&socket_path)
         .context("binding mock agent socket")?;
     listener
@@ -2336,10 +2350,6 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
         .stdin(process::Stdio::piped())
         .stdout(process::Stdio::null())
         .stderr(process::Stdio::null())
-        .env(
-            "DD_TRACE_AGENT_URL",
-            format!("unix://{}", socket_path.display()),
-        )
         .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", "500")
         .spawn()
         .context("spawning receiver")?;
@@ -2451,6 +2461,143 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The receiver must exit through its read timeout even when the collector
+/// never writes a single byte and keeps its end of the socket open.
+#[test]
+#[cfg_attr(miri, ignore)]
+#[cfg(unix)]
+fn test_receiver_exits_on_timeout_without_collector_input() -> anyhow::Result<()> {
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let receiver = artifacts::crashtracker_receiver(BuildProfile::Debug);
+    let artifacts = fetch_built_artifacts(&[&receiver])?;
+    let (collector_socket, receiver_socket) = UnixStream::pair()?;
+    let mut child = process::Command::new(&artifacts[&receiver])
+        .stdin(process::Stdio::from(OwnedFd::from(receiver_socket)))
+        .stderr(process::Stdio::piped())
+        .stdout(process::Stdio::null())
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", "500")
+        .spawn()
+        .context("spawning receiver")?;
+
+    // Don't write anything, just hold the socket open. The deadline is only a
+    // safety net so a regression fails instead of hanging the suite
+    let status = wait_or_kill(&mut child, Duration::from_secs(60));
+
+    // Keep the collector end alive until after the receiver exits so it
+    // can't see EOF from the socket closing.
+    drop(collector_socket);
+
+    let mut stderr = String::new();
+    if let Some(mut pipe) = child.stderr.take() {
+        pipe.read_to_string(&mut stderr)?;
+    }
+
+    // The receiver must exit on its own: being killed at the safety-net
+    // deadline (a signal, no exit code) means it hung on the blocking read.
+    assert!(
+        status.code().is_some(),
+        "receiver did not exit on its own (status: {status:?}), stderr:\n{stderr}"
+    );
+    // ...and it must have exited because the read timeout fired, not because
+    // of EOF or an IO error on stdin.
+    assert!(
+        stderr.contains("Timeout: Err(Elapsed(()))"),
+        "receiver should exit through its read timeout (status: {status:?}), stderr:\n{stderr}"
+    );
+    Ok(())
+}
+
+/// The sidecar collector skips ptracing the crashing thread to prevent
+/// deadlocks. Verify the crashing thread's entry in error.threads still
+/// gets the collector's local backtrace (from error.stack) even when
+/// unwind_from_ucontext is false.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg_attr(miri, ignore)]
+fn test_sidecar_crashing_thread_has_stack_without_ucontext() {
+    const RECEIVER_TIMEOUT_MS: &str = "15000";
+    const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let profile = BuildProfile::Release;
+    let socket_receiver = artifacts::crashtracker_unix_socket_receiver(profile);
+    let artifacts = StandardArtifacts::new(profile);
+    let all_artifacts: Vec<&ArtifactsBuild> = vec![
+        &artifacts.crashtracker_bin,
+        &artifacts.crashtracker_receiver,
+        &socket_receiver,
+    ];
+    let artifacts_map = fetch_built_artifacts(&all_artifacts).unwrap();
+
+    let fixtures = bin_tests::test_runner::TestFixtures::new().unwrap();
+    let socket_path = fixtures.output_dir.join("crashtracker.sock");
+    let socket_path_str = socket_path.to_str().unwrap();
+
+    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
+        .arg(socket_path_str)
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+        .spawn()
+        .unwrap();
+
+    assert!(
+        wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
+        "Sidecar receiver did not bind socket within timeout"
+    );
+
+    // Explicitly not set DD_TEST_UNWIND_FROM_UCONTEXT.
+    let mut cmd = process::Command::new(&artifacts_map[&artifacts.crashtracker_bin]);
+    cmd.arg(format!("file://{}", fixtures.crash_profile_path.display()))
+        .arg(&artifacts_map[&artifacts.crashtracker_receiver])
+        .arg(&fixtures.output_dir)
+        .arg(TestMode::SidecarMultiThreadCollection.as_str())
+        .arg(CrashType::NullDeref.as_str())
+        .env("DD_TEST_UNIX_SOCKET_PATH", socket_path_str)
+        .env("DD_TEST_RECEIVER_PID", receiver_proc.id().to_string())
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS);
+
+    let mut child = cmd.spawn().unwrap();
+    let exit_status = child.wait().unwrap();
+    assert!(
+        !exit_status.success(),
+        "Expected crash, got: {exit_status:?}"
+    );
+
+    let receiver_status = wait_or_kill(&mut receiver_proc, RECEIVER_WAIT_TIMEOUT);
+    assert!(
+        receiver_status.success(),
+        "Sidecar receiver error: {receiver_status:?}"
+    );
+
+    let crash_payload =
+        bin_tests::validation::read_and_parse_crash_payload(&fixtures.crash_profile_path).unwrap();
+
+    // Find the crashed thread.
+    let all_threads = crash_payload["error"]["threads"]
+        .as_array()
+        .expect("error.threads should be an array");
+    let crashed = all_threads
+        .iter()
+        .find(|t| t["crashed"].as_bool() == Some(true))
+        .expect("no crashed thread found");
+
+    // The crashing thread should have a non-empty stack from the collector's
+    // local backtrace, even though unwind_from_ucontext is off and the
+    // collector skipped ptracing it.
+    let frames = crashed["stack"]["frames"]
+        .as_array()
+        .expect("crashed thread stack.frames should be an array");
+    assert!(
+        !frames.is_empty(),
+        "crashed thread should have a non-empty stack from the collector's local backtrace \
+         (recover_received_stack fallback), got empty stack"
+    );
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 #[cfg(unix)]
@@ -2463,7 +2610,9 @@ fn test_receiver_emits_debug_logs_on_receiver_issue() -> anyhow::Result<()> {
 
     let missing_file = fixtures.output_dir.join("missing_additional_file.txt");
 
+    let socket_path = fixtures.output_dir.join("trace_agent.socket");
     let config = CrashtrackerConfiguration::builder()
+        .endpoint_url(&format!("unix://{}", socket_path.display()))
         .additional_files(vec![missing_file.display().to_string()])
         .create_alt_stack(true)
         .demangle_names(true)
@@ -2493,7 +2642,6 @@ fn test_receiver_emits_debug_logs_on_receiver_issue() -> anyhow::Result<()> {
         si_signo_human_readable: SignalNames::SIGSEGV,
     };
 
-    let socket_path = fixtures.output_dir.join("trace_agent.socket");
     let listener = std::os::unix::net::UnixListener::bind(&socket_path)
         .context("binding unix socket for agent interception")?;
     listener
@@ -2504,10 +2652,6 @@ fn test_receiver_emits_debug_logs_on_receiver_issue() -> anyhow::Result<()> {
         .stdin(process::Stdio::piped())
         .stdout(process::Stdio::null())
         .stderr(process::Stdio::null())
-        .env(
-            "DD_TRACE_AGENT_URL",
-            format!("unix://{}", socket_path.display()),
-        )
         .spawn()
         .context("spawning receiver process")?;
 
@@ -3066,4 +3210,550 @@ fn test_crash_tracking_otel_thread_ctx() {
     });
 
     run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
+/// Tests that OTel thread context collection works through a sidecar (Unix socket) receiver.
+/// The collector reads the crashing thread's OTel record from its own TLS (no ptrace)
+/// and ptraces the other threads for their records.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_sidecar_otel_thread_ctx() {
+    use bin_tests::modes::unix::test_023_sidecar_otel_thread_ctx::{MAIN_SPAN_ID, MAIN_TRACE_ID};
+
+    const RECEIVER_TIMEOUT_MS: &str = "15000";
+    const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let profile = BuildProfile::Release;
+    let socket_receiver = artifacts::crashtracker_unix_socket_receiver(profile);
+    let artifacts = StandardArtifacts::new(profile);
+    let all_artifacts: Vec<&ArtifactsBuild> = vec![
+        &artifacts.crashtracker_bin,
+        &artifacts.crashtracker_receiver,
+        &socket_receiver,
+    ];
+    let artifacts_map = fetch_built_artifacts(&all_artifacts).unwrap();
+
+    let fixtures = bin_tests::test_runner::TestFixtures::new().unwrap();
+    let socket_path = fixtures.output_dir.join("crashtracker.sock");
+    let socket_path_str = socket_path.to_str().unwrap();
+
+    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
+        .arg(socket_path_str)
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+        .spawn()
+        .unwrap();
+
+    assert!(
+        wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
+        "Sidecar receiver did not bind socket within timeout"
+    );
+
+    let mut cmd = process::Command::new(&artifacts_map[&artifacts.crashtracker_bin]);
+    cmd.arg(format!("file://{}", fixtures.crash_profile_path.display()))
+        .arg(&artifacts_map[&artifacts.crashtracker_receiver])
+        .arg(&fixtures.output_dir)
+        .arg(TestMode::SidecarOtelThreadCtx.as_str())
+        .arg(CrashType::NullDeref.as_str())
+        .env("DD_TEST_UNIX_SOCKET_PATH", socket_path_str)
+        .env("DD_TEST_RECEIVER_PID", receiver_proc.id().to_string())
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS);
+
+    let mut child = cmd.spawn().unwrap();
+    let exit_status = child.wait().unwrap();
+    assert!(
+        !exit_status.success(),
+        "Expected crash test to exit with failure (signal), got: {exit_status:?}"
+    );
+
+    let receiver_status = wait_or_kill(&mut receiver_proc, RECEIVER_WAIT_TIMEOUT);
+    assert!(
+        receiver_status.success(),
+        "Sidecar receiver exited with error: {receiver_status:?}"
+    );
+
+    let crash_payload =
+        bin_tests::validation::read_and_parse_crash_payload(&fixtures.crash_profile_path).unwrap();
+
+    let contexts = crash_payload["experimental"]["otel_thread_contexts"]
+        .as_array()
+        .expect("experimental.otel_thread_contexts should be an array");
+    assert!(
+        contexts.len() >= 3,
+        "expected at least 3 OTel thread contexts (main + 2 workers) via sidecar, got {}",
+        contexts.len()
+    );
+
+    // Verify crashing thread context
+    let main_ctx = contexts
+        .iter()
+        .find(|c| c["trace_id"].as_str() == Some(MAIN_TRACE_ID))
+        .expect("crashing thread context not found in sidecar otel test");
+    assert_eq!(main_ctx["span_id"].as_str(), Some(MAIN_SPAN_ID));
+
+    // Verify worker thread contexts
+    let has_http = contexts
+        .iter()
+        .any(|c| c["trace_id"].as_str().is_some_and(|t| t.starts_with("aa")));
+    let has_db = contexts
+        .iter()
+        .any(|c| c["trace_id"].as_str().is_some_and(|t| t.starts_with("cc")));
+    assert!(has_http, "worker-http thread context not found (sidecar)");
+    assert!(has_db, "worker-db thread context not found (sidecar)");
+}
+
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_otel_thread_ctx_with_ucontext() {
+    use bin_tests::modes::unix::test_022_otel_thread_ctx::{MAIN_SPAN_ID, MAIN_TRACE_ID};
+
+    let config = CrashTestConfig::new(
+        BuildProfile::Release,
+        TestMode::OtelThreadCtx,
+        CrashType::NullDeref,
+    )
+    .with_env("DD_TEST_UNWIND_FROM_UCONTEXT", "1");
+    let artifacts = StandardArtifacts::new(config.profile);
+    let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
+
+    let validator: ValidatorFn = Box::new(move |payload, _fixtures| {
+        // Verify OTel contexts are present.
+        let contexts = payload["experimental"]["otel_thread_contexts"]
+            .as_array()
+            .context("experimental.otel_thread_contexts should be an array")?;
+        anyhow::ensure!(
+            contexts.len() >= 3,
+            "expected at least 3 OTel contexts, got {}",
+            contexts.len()
+        );
+        let main_ctx = contexts
+            .iter()
+            .find(|c| c["trace_id"].as_str() == Some(MAIN_TRACE_ID))
+            .context("crashing thread otel context not found")?;
+        anyhow::ensure!(
+            main_ctx["span_id"].as_str() == Some(MAIN_SPAN_ID),
+            "crashing thread span_id mismatch"
+        );
+
+        // Verify thread stacks are present.
+        let threads = payload["error"]["threads"]
+            .as_array()
+            .context("error.threads should be an array")?;
+        anyhow::ensure!(threads.len() >= 3, "expected at least 3 threads");
+
+        Ok(())
+    });
+
+    run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_sidecar_multi_thread_with_ucontext() {
+    const RECEIVER_TIMEOUT_MS: &str = "15000";
+    const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let profile = BuildProfile::Release;
+    let socket_receiver = artifacts::crashtracker_unix_socket_receiver(profile);
+    let artifacts = StandardArtifacts::new(profile);
+    let all_artifacts: Vec<&ArtifactsBuild> = vec![
+        &artifacts.crashtracker_bin,
+        &artifacts.crashtracker_receiver,
+        &socket_receiver,
+    ];
+    let artifacts_map = fetch_built_artifacts(&all_artifacts).unwrap();
+
+    let fixtures = bin_tests::test_runner::TestFixtures::new().unwrap();
+    let socket_path = fixtures.output_dir.join("crashtracker.sock");
+    let socket_path_str = socket_path.to_str().unwrap();
+
+    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
+        .arg(socket_path_str)
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+        .spawn()
+        .unwrap();
+
+    assert!(
+        wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
+        "Sidecar receiver did not bind socket within timeout"
+    );
+
+    let mut cmd = process::Command::new(&artifacts_map[&artifacts.crashtracker_bin]);
+    cmd.arg(format!("file://{}", fixtures.crash_profile_path.display()))
+        .arg(&artifacts_map[&artifacts.crashtracker_receiver])
+        .arg(&fixtures.output_dir)
+        .arg(TestMode::SidecarMultiThreadCollection.as_str())
+        .arg(CrashType::NullDeref.as_str())
+        .env("DD_TEST_UNIX_SOCKET_PATH", socket_path_str)
+        .env("DD_TEST_RECEIVER_PID", receiver_proc.id().to_string())
+        .env("DD_TEST_UNWIND_FROM_UCONTEXT", "1")
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS);
+
+    let mut child = cmd.spawn().unwrap();
+    let exit_status = child.wait().unwrap();
+    assert!(
+        !exit_status.success(),
+        "Expected crash, got: {exit_status:?}"
+    );
+
+    let receiver_status = wait_or_kill(&mut receiver_proc, RECEIVER_WAIT_TIMEOUT);
+    assert!(
+        receiver_status.success(),
+        "Sidecar receiver error: {receiver_status:?}"
+    );
+
+    let crash_payload =
+        bin_tests::validation::read_and_parse_crash_payload(&fixtures.crash_profile_path).unwrap();
+
+    let all_threads = crash_payload["error"]["threads"]
+        .as_array()
+        .expect("error.threads should be an array");
+    assert!(
+        all_threads.len() >= 3,
+        "expected at least 3 threads (sidecar + ucontext), got {}",
+        all_threads.len()
+    );
+
+    for expected in ["ct_worker_0", "ct_worker_1"] {
+        let worker = all_threads
+            .iter()
+            .find(|t| t["name"].as_str() == Some(expected));
+        assert!(worker.is_some(), "{expected} not found in threads");
+        let frames = worker.unwrap()["stack"]["frames"]
+            .as_array()
+            .expect("stack.frames should be an array");
+        assert!(
+            !frames.is_empty(),
+            "{expected} should have non-empty stack (sidecar + ucontext)"
+        );
+    }
+}
+
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_sidecar_otel_with_ucontext() {
+    use bin_tests::modes::unix::test_023_sidecar_otel_thread_ctx::{MAIN_SPAN_ID, MAIN_TRACE_ID};
+
+    const RECEIVER_TIMEOUT_MS: &str = "15000";
+    const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let profile = BuildProfile::Release;
+    let socket_receiver = artifacts::crashtracker_unix_socket_receiver(profile);
+    let artifacts = StandardArtifacts::new(profile);
+    let all_artifacts: Vec<&ArtifactsBuild> = vec![
+        &artifacts.crashtracker_bin,
+        &artifacts.crashtracker_receiver,
+        &socket_receiver,
+    ];
+    let artifacts_map = fetch_built_artifacts(&all_artifacts).unwrap();
+
+    let fixtures = bin_tests::test_runner::TestFixtures::new().unwrap();
+    let socket_path = fixtures.output_dir.join("crashtracker.sock");
+    let socket_path_str = socket_path.to_str().unwrap();
+
+    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
+        .arg(socket_path_str)
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+        .spawn()
+        .unwrap();
+
+    assert!(
+        wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
+        "Sidecar receiver did not bind socket within timeout"
+    );
+
+    let mut cmd = process::Command::new(&artifacts_map[&artifacts.crashtracker_bin]);
+    cmd.arg(format!("file://{}", fixtures.crash_profile_path.display()))
+        .arg(&artifacts_map[&artifacts.crashtracker_receiver])
+        .arg(&fixtures.output_dir)
+        .arg(TestMode::SidecarOtelThreadCtx.as_str())
+        .arg(CrashType::NullDeref.as_str())
+        .env("DD_TEST_UNIX_SOCKET_PATH", socket_path_str)
+        .env("DD_TEST_RECEIVER_PID", receiver_proc.id().to_string())
+        .env("DD_TEST_UNWIND_FROM_UCONTEXT", "1")
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS);
+
+    let mut child = cmd.spawn().unwrap();
+    let exit_status = child.wait().unwrap();
+    assert!(
+        !exit_status.success(),
+        "Expected crash, got: {exit_status:?}"
+    );
+
+    let receiver_status = wait_or_kill(&mut receiver_proc, RECEIVER_WAIT_TIMEOUT);
+    assert!(
+        receiver_status.success(),
+        "Sidecar receiver error: {receiver_status:?}"
+    );
+
+    let crash_payload =
+        bin_tests::validation::read_and_parse_crash_payload(&fixtures.crash_profile_path).unwrap();
+
+    // Verify OTel contexts.
+    let contexts = crash_payload["experimental"]["otel_thread_contexts"]
+        .as_array()
+        .expect("experimental.otel_thread_contexts should be an array");
+    assert!(
+        contexts.len() >= 3,
+        "expected at least 3 OTel contexts (sidecar + ucontext), got {}",
+        contexts.len()
+    );
+    let main_ctx = contexts
+        .iter()
+        .find(|c| c["trace_id"].as_str() == Some(MAIN_TRACE_ID))
+        .expect("crashing thread context not found (sidecar + ucontext)");
+    assert_eq!(main_ctx["span_id"].as_str(), Some(MAIN_SPAN_ID));
+
+    // Verify threads are collected.
+    let all_threads = crash_payload["error"]["threads"]
+        .as_array()
+        .expect("error.threads should be an array");
+    assert!(
+        all_threads.len() >= 3,
+        "expected at least 3 threads (sidecar + otel + ucontext), got {}",
+        all_threads.len()
+    );
+}
+
+/// Verify that the receiver reads the OTel process context from the crashing process.
+/// This is the fork + execve receiver path
+#[test]
+#[cfg_attr(miri, ignore)]
+#[cfg(target_os = "linux")]
+fn test_crash_tracking_otel_process_ctx() {
+    use bin_tests::modes::unix::test_027_otel_process_ctx::{
+        ARRAY_ATTR_KEY, ARRAY_ATTR_VALUE, BOOL_ATTR_KEY, BOOL_ATTR_VALUE, DOUBLE_ATTR_KEY,
+        DOUBLE_ATTR_VALUE, EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, INT_ATTR_KEY, INT_ATTR_VALUE,
+        SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
+    };
+
+    let config = CrashTestConfig::new(
+        BuildProfile::Release,
+        TestMode::OtelProcessCtx,
+        CrashType::NullDeref,
+    );
+    let artifacts = StandardArtifacts::new(config.profile);
+    let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
+
+    let validator: ValidatorFn = Box::new(move |payload, _fixtures| {
+        let proc_ctx = &payload["experimental"]["otel_process_context"];
+        assert!(
+            !proc_ctx.is_null(),
+            "experimental.otel_process_context should be present"
+        );
+
+        let resource_attrs = proc_ctx["resource_attributes"]
+            .as_array()
+            .expect("resource_attributes should be an array");
+
+        let find_attr = |attrs: &[Value], key: &str| -> Option<Value> {
+            attrs
+                .iter()
+                .find(|a| a["key"].as_str() == Some(key))
+                .map(|a| a["value"].clone())
+        };
+
+        // String values
+        assert_eq!(
+            find_attr(resource_attrs, "service.name"),
+            Some(Value::String(SERVICE_NAME.to_string())),
+        );
+        assert_eq!(
+            find_attr(resource_attrs, "telemetry.sdk.language"),
+            Some(Value::String(SDK_LANGUAGE.to_string())),
+        );
+        assert_eq!(
+            find_attr(resource_attrs, "telemetry.sdk.version"),
+            Some(Value::String(SDK_VERSION.to_string())),
+        );
+
+        // Int value
+        assert_eq!(
+            find_attr(resource_attrs, INT_ATTR_KEY),
+            Some(Value::Number(INT_ATTR_VALUE.into())),
+        );
+
+        // Double value
+        assert_eq!(
+            find_attr(resource_attrs, DOUBLE_ATTR_KEY),
+            Some(Value::Number(
+                serde_json::Number::from_f64(DOUBLE_ATTR_VALUE).unwrap()
+            )),
+        );
+
+        // Bool value
+        assert_eq!(
+            find_attr(resource_attrs, BOOL_ATTR_KEY),
+            Some(Value::Bool(BOOL_ATTR_VALUE)),
+        );
+
+        // Array value
+        let expected_array: Vec<Value> = ARRAY_ATTR_VALUE
+            .iter()
+            .map(|s| Value::String(s.to_string()))
+            .collect();
+        assert_eq!(
+            find_attr(resource_attrs, ARRAY_ATTR_KEY),
+            Some(Value::Array(expected_array)),
+        );
+
+        // Extra attributes (string)
+        let extra_attrs = proc_ctx["extra_attributes"]
+            .as_array()
+            .expect("extra_attributes should be an array");
+        assert_eq!(
+            find_attr(extra_attrs, EXTRA_ATTR_KEY),
+            Some(Value::String(EXTRA_ATTR_VALUE.to_string())),
+        );
+
+        Ok(())
+    });
+
+    run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
+/// Verify that the collector reads and emits the OTel process context via the
+/// sidecar (Unix socket) path, exercising `emit_otel_process_context`.
+#[test]
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_sidecar_otel_process_ctx() {
+    use bin_tests::modes::unix::test_028_sidecar_otel_process_ctx::{
+        ARRAY_ATTR_KEY, ARRAY_ATTR_VALUE, BOOL_ATTR_KEY, BOOL_ATTR_VALUE, DOUBLE_ATTR_KEY,
+        DOUBLE_ATTR_VALUE, EXTRA_ATTR_KEY, EXTRA_ATTR_VALUE, INT_ATTR_KEY, INT_ATTR_VALUE,
+        SDK_LANGUAGE, SDK_VERSION, SERVICE_NAME,
+    };
+
+    const RECEIVER_TIMEOUT_MS: &str = "15000";
+    const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    let profile = BuildProfile::Release;
+    let socket_receiver = artifacts::crashtracker_unix_socket_receiver(profile);
+    let artifacts = StandardArtifacts::new(profile);
+    let all_artifacts: Vec<&ArtifactsBuild> = vec![
+        &artifacts.crashtracker_bin,
+        &artifacts.crashtracker_receiver,
+        &socket_receiver,
+    ];
+    let artifacts_map = fetch_built_artifacts(&all_artifacts).unwrap();
+
+    let fixtures = bin_tests::test_runner::TestFixtures::new().unwrap();
+    let socket_path = fixtures.output_dir.join("crashtracker.sock");
+    let socket_path_str = socket_path.to_str().unwrap();
+
+    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
+        .arg(socket_path_str)
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+        .spawn()
+        .unwrap();
+
+    assert!(
+        wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
+        "Sidecar receiver did not bind socket within timeout"
+    );
+
+    let mut cmd = process::Command::new(&artifacts_map[&artifacts.crashtracker_bin]);
+    cmd.arg(format!("file://{}", fixtures.crash_profile_path.display()))
+        .arg(&artifacts_map[&artifacts.crashtracker_receiver])
+        .arg(&fixtures.output_dir)
+        .arg(TestMode::SidecarOtelProcessCtx.as_str())
+        .arg(CrashType::NullDeref.as_str())
+        .env("DD_TEST_UNIX_SOCKET_PATH", socket_path_str)
+        .env("DD_TEST_RECEIVER_PID", receiver_proc.id().to_string())
+        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS);
+
+    let mut child = cmd.spawn().unwrap();
+    let exit_status = child.wait().unwrap();
+    assert!(
+        !exit_status.success(),
+        "Expected crash test to exit with failure (signal), got: {exit_status:?}"
+    );
+
+    let receiver_status = wait_or_kill(&mut receiver_proc, RECEIVER_WAIT_TIMEOUT);
+    assert!(
+        receiver_status.success(),
+        "Sidecar receiver exited with error: {receiver_status:?}"
+    );
+
+    let crash_payload =
+        bin_tests::validation::read_and_parse_crash_payload(&fixtures.crash_profile_path).unwrap();
+
+    // --- Process context ---
+    let proc_ctx = &crash_payload["experimental"]["otel_process_context"];
+    assert!(
+        !proc_ctx.is_null(),
+        "experimental.otel_process_context should be present (sidecar)"
+    );
+
+    let resource_attrs = proc_ctx["resource_attributes"]
+        .as_array()
+        .expect("resource_attributes should be an array");
+
+    let find_attr = |attrs: &[Value], key: &str| -> Option<Value> {
+        attrs
+            .iter()
+            .find(|a| a["key"].as_str() == Some(key))
+            .map(|a| a["value"].clone())
+    };
+
+    assert_eq!(
+        find_attr(resource_attrs, "service.name"),
+        Some(Value::String(SERVICE_NAME.to_string())),
+    );
+    assert_eq!(
+        find_attr(resource_attrs, "telemetry.sdk.language"),
+        Some(Value::String(SDK_LANGUAGE.to_string())),
+    );
+    assert_eq!(
+        find_attr(resource_attrs, "telemetry.sdk.version"),
+        Some(Value::String(SDK_VERSION.to_string())),
+    );
+    assert_eq!(
+        find_attr(resource_attrs, INT_ATTR_KEY),
+        Some(Value::Number(INT_ATTR_VALUE.into())),
+    );
+    assert_eq!(
+        find_attr(resource_attrs, DOUBLE_ATTR_KEY),
+        Some(Value::Number(
+            serde_json::Number::from_f64(DOUBLE_ATTR_VALUE).unwrap()
+        )),
+    );
+    assert_eq!(
+        find_attr(resource_attrs, BOOL_ATTR_KEY),
+        Some(Value::Bool(BOOL_ATTR_VALUE)),
+    );
+    let expected_array: Vec<Value> = ARRAY_ATTR_VALUE
+        .iter()
+        .map(|s| Value::String(s.to_string()))
+        .collect();
+    assert_eq!(
+        find_attr(resource_attrs, ARRAY_ATTR_KEY),
+        Some(Value::Array(expected_array)),
+    );
+
+    let extra_attrs = proc_ctx["extra_attributes"]
+        .as_array()
+        .expect("extra_attributes should be an array");
+    assert_eq!(
+        find_attr(extra_attrs, EXTRA_ATTR_KEY),
+        Some(Value::String(EXTRA_ATTR_VALUE.to_string())),
+    );
 }

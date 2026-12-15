@@ -9,10 +9,17 @@
 //! degrade with size and with duplicates rate.
 
 use criterion::{BatchSize, BenchmarkId, Criterion, criterion_group, criterion_main};
+use foldhash::fast::FixedState;
 use libdd_tinybytes::BytesString;
 use libdd_trace_utils::span::vec_map::VecMap;
 use std::hint::black_box;
 use std::time::Duration;
+
+/// Deterministic hasher version of hashbrown's default hasher. Avoid random noise in the
+/// measurements.
+type DetBuildHasher = FixedState;
+
+type DetVecMap<K, V> = VecMap<K, V, DetBuildHasher>;
 
 /// Representative map sizes: the small end is the common case (a span carries a handful of tags),
 /// the larger end covers heavily-tagged spans. Deliberately bounded — `VecMap` is never expected
@@ -51,12 +58,12 @@ fn values(n: usize) -> Vec<BytesString> {
 }
 
 /// A pre-populated `meta`-shaped map (`BytesString -> BytesString`) with `n` unique keys.
-fn populated_meta(n: usize) -> VecMap<BytesString, BytesString> {
+fn populated_meta(n: usize) -> DetVecMap<BytesString, BytesString> {
     keys(n).into_iter().zip(values(n)).collect()
 }
 
 /// A `metrics`-shaped map (`BytesString -> f64`) with `n` unique keys.
-fn populated_metrics(n: usize) -> VecMap<BytesString, f64> {
+fn populated_metrics(n: usize) -> DetVecMap<BytesString, f64> {
     keys(n)
         .into_iter()
         .enumerate()
@@ -92,7 +99,8 @@ fn bench_insert(c: &mut Criterion) {
             b.iter_batched(
                 || (ks.clone(), vs.clone()),
                 |(ks, vs)| {
-                    let mut map = VecMap::with_capacity(n);
+                    let mut map = DetVecMap::default();
+                    map.reserve(n);
                     for (k, v) in ks.into_iter().zip(vs) {
                         map.insert(black_box(k), black_box(v));
                     }
@@ -140,25 +148,25 @@ fn bench_get_miss(c: &mut Criterion) {
     group.finish();
 }
 
-/// Get_mut (hit): mutable lookup of every key.
+/// Mutable lookup of every key. The map is built once and reused: `get_mut` mutates values only, so
+/// its structure (and thus its cost) is identical on every iteration. Batching was deliberately
+/// removed: it materialized thousands of map copies per batch on this ~100 ns routine, and
+/// allocation pressure messed with the cache and with the benchmark's stability.
 fn bench_get_mut(c: &mut Criterion) {
     let mut group = fast_group(c, "vec_map/get_mut");
 
     for &n in SIZES {
         group.throughput(criterion::Throughput::Elements(n as u64));
+        let mut map = populated_metrics(n);
         let lookups = keys(n);
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
-            b.iter_batched_ref(
-                || populated_metrics(n),
-                |map| {
-                    for k in &lookups {
-                        if let Some(v) = map.get_mut(black_box(k.as_str())) {
-                            *v += 1.0;
-                        }
+            b.iter(|| {
+                for k in &lookups {
+                    if let Some(v) = map.get_mut(black_box(k.as_str())) {
+                        *v += 1.0;
                     }
-                },
-                BatchSize::SmallInput,
-            )
+                }
+            })
         });
     }
     group.finish();
@@ -205,8 +213,9 @@ fn bench_iter(c: &mut Criterion) {
 /// A `meta`-shaped map where roughly one in `period` of the inserts is a duplicate key (a tag being
 /// overwritten). This is the realistic "has duplicates" shape that `dedup` has to compact; a
 /// smaller `period` means more duplicates.
-fn meta_with_duplicates(n: usize, period: usize) -> VecMap<BytesString, BytesString> {
-    let mut map = VecMap::with_capacity(n + n / period);
+fn meta_with_duplicates(n: usize, period: usize) -> DetVecMap<BytesString, BytesString> {
+    let mut map = DetVecMap::default();
+    map.reserve(n + n / period);
 
     for (i, (k, v)) in keys(n).into_iter().zip(values(n)).enumerate() {
         // Re-insert every `period`-th key first to create a duplicate (the earlier value gets
@@ -220,8 +229,33 @@ fn meta_with_duplicates(n: usize, period: usize) -> VecMap<BytesString, BytesStr
     map
 }
 
+/// Napkin estimate of the heap footprint of one input map with `n` entries: 64 bytes of `Vec<(K,
+/// V)>` storage per entry (`BytesString` wraps a 32-byte `bytes::Bytes` handle) plus ~32 bytes of
+/// allocator-rounded string data per entry. Order of magnitude only.
+const ESTIMATED_ENTRY_BYTES: usize = size_of::<(BytesString, BytesString)>() + 32;
+
+/// Fresh input data materialized per batch, in the "few pages" range: small enough that a whole
+/// batch's working set stays cache-resident, big enough that the allocator recycles the same recent
+/// pages.
+const TARGET_BATCH_BYTES: usize = 8 * 1024;
+
+/// Batch size for benches that rebuild their input map each iteration.
+///
+/// We previously used the default ([BatchSize::SmallInput]) but it proved to allocate _en masse_
+/// and to disturb the benchmark, making it flakier.
+/// Now we run enough iterations per batch to generate around [`TARGET_BATCH_BYTES`] of input data
+/// for a map of `n` entries.
+fn rebuild_input_batch_size(n: usize) -> BatchSize {
+    let bytes_per_input = u64::try_from(n * ESTIMATED_ENTRY_BYTES).expect("map size overflows u64");
+    BatchSize::NumIterations(
+        u64::try_from(TARGET_BATCH_BYTES)
+            .expect("target batch size overflows u64")
+            .div_ceil(bytes_per_input),
+    )
+}
+
 /// dedup(): runs once per span on decode. `dedup` mutates and sets a flag, so we rebuild the
-/// (un-deduped) input each iteration. Benched both with and without duplicates.
+/// (un-deduped) input each iteration.
 fn bench_dedup(c: &mut Criterion) {
     let mut group = fast_group(c, "vec_map/dedup");
 
@@ -233,7 +267,7 @@ fn bench_dedup(c: &mut Criterion) {
                     map.dedup();
                     black_box(&*map);
                 },
-                BatchSize::SmallInput,
+                rebuild_input_batch_size(n),
             )
         });
         for &period in DUP_PERIODS {
@@ -247,7 +281,7 @@ fn bench_dedup(c: &mut Criterion) {
                             map.dedup();
                             black_box(&*map);
                         },
-                        BatchSize::SmallInput,
+                        rebuild_input_batch_size(n),
                     )
                 },
             );

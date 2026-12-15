@@ -41,10 +41,6 @@ use datadog_sidecar::shm_remote_config::{
     RemoteConfigInvariants, RemoteConfigReader, path_for_remote_config,
 };
 use libc::c_char;
-use libdd_common::Endpoint;
-use libdd_common::tag::Tag;
-use libdd_common_ffi::slice::{AsBytes, CharSlice, Slice};
-use libdd_common_ffi::{self as ffi, MaybeError};
 #[cfg(windows)]
 use libdd_crashtracker_ffi::Metadata;
 use libdd_dogstatsd_client::DogStatsDActionOwned;
@@ -60,6 +56,10 @@ use libdd_telemetry_ffi::try_c;
 use libdd_trace_utils::msgpack_encoder;
 use libdd_trace_utils::span::v1::TracerPayloadBytes;
 use libdd_trace_utils::trace_utils::TracerGenericTags;
+use libdd_types::Endpoint;
+use libdd_types::tag::Tag;
+use libdd_types_ffi::slice::{AsBytes, CharSlice, Slice};
+use libdd_types_ffi::{self as ffi, MaybeError};
 use std::ffi::{CStr, CString, c_void};
 use std::fs::File;
 #[cfg(unix)]
@@ -77,9 +77,13 @@ fn otlp_metrics_endpoint_with_agent_test_token(
     agent_endpoint: &Endpoint,
 ) -> Option<Endpoint> {
     if let Some(endpoint) = &mut otlp_metrics_endpoint
-        && endpoint.test_token.is_none()
+        && endpoint.test_token().is_none()
     {
-        endpoint.test_token = agent_endpoint.test_token.clone();
+        endpoint.set_test_token(
+            agent_endpoint
+                .test_token()
+                .map(|token| token.to_string().into()),
+        );
     }
 
     otlp_metrics_endpoint
@@ -268,7 +272,7 @@ pub unsafe extern "C" fn ddog_remote_config_reader_for_endpoint<'a>(
     service_name: ffi::CharSlice,
     env_name: ffi::CharSlice,
     app_version: ffi::CharSlice,
-    tags: &libdd_common_ffi::Vec<Tag>,
+    tags: &libdd_types_ffi::Vec<Tag>,
 ) -> Box<RemoteConfigReader> {
     Box::new(RemoteConfigReader::new(
         &ConfigInvariants {
@@ -497,6 +501,7 @@ pub unsafe extern "C" fn ddog_sidecar_telemetry_addEndpoint(
     path: CharSlice,
     operation_name: CharSlice,
     resource_name: CharSlice,
+    r#type: CharSlice,
 ) -> MaybeError {
     let endpoint = TelemetryActions::AddEndpoint(libdd_telemetry::data::Endpoint {
         method: Some(method),
@@ -506,6 +511,14 @@ pub unsafe extern "C" fn ddog_sidecar_telemetry_addEndpoint(
         request_body_type: None,
         response_body_type: None,
         response_code: None,
+        r#type: {
+            let r#type = r#type.to_utf8_lossy();
+            if r#type.is_empty() {
+                None
+            } else {
+                Some(r#type.into_owned())
+            }
+        },
     });
 
     try_c!(blocking::enqueue_actions(
@@ -639,6 +652,8 @@ pub struct RemoteConfigNotification {
 ///
 /// `default_service_name` is the process-stable service name the tracer resolves when `DD_SERVICE`
 /// is not set, reported as `svc.auto:<name>`. Pass an empty `CharSlice` if it is not reported.
+///
+/// `telemetry_debug_enabled` turns on debug logging of the telemetry worker.
 #[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ddog_sidecar_set_connection_config(
@@ -665,13 +680,14 @@ pub unsafe extern "C" fn ddog_sidecar_set_connection_config(
     remote_config_capabilities: *const RemoteConfigCapabilities,
     remote_config_capabilities_count: usize,
     remote_config_enabled: bool,
-    process_tags: &libdd_common_ffi::Vec<Tag>,
+    process_tags: &libdd_types_ffi::Vec<Tag>,
     default_service_name: ffi::CharSlice,
     hostname: ffi::CharSlice,
     root_service: ffi::CharSlice,
     root_session_id: ffi::CharSlice,
     parent_session_id: ffi::CharSlice,
     force_v04_traces: bool,
+    telemetry_debug_enabled: bool,
 ) -> MaybeError {
     unsafe {
         let otlp_metrics_endpoint: Option<Endpoint> = otlp_metrics_endpoint.as_ref().cloned();
@@ -737,6 +753,7 @@ pub unsafe extern "C" fn ddog_sidecar_set_connection_config(
             },
             retry_interval: Duration::from_millis(retry_interval_milliseconds as u64),
             force_v04_traces,
+            telemetry_debug_enabled,
         };
         #[cfg(unix)]
         let _ = win_remote_config_notification;
@@ -765,7 +782,7 @@ pub unsafe extern "C" fn ddog_sidecar_set_connection_config(
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn ddog_sidecar_set_process_tags(
     transport: &mut Box<SidecarTransport>,
-    process_tags: &libdd_common_ffi::Vec<Tag>,
+    process_tags: &libdd_types_ffi::Vec<Tag>,
 ) -> MaybeError {
     try_c!(blocking::set_process_tags(transport, process_tags.to_vec()));
 
@@ -1129,7 +1146,7 @@ pub unsafe extern "C" fn ddog_sidecar_send_ffe_exposure_batch(
         ddog_sidecar_send_ffe_exposure_batch_impl(transport, context, exposures)
     }))
     .unwrap_or_else(|panic| {
-        MaybeError::Some(libdd_common_ffi::utils::handle_panic_error(
+        MaybeError::Some(libdd_types_ffi::utils::handle_panic_error(
             panic,
             "ddog_sidecar_send_ffe_exposure_batch",
         ))
@@ -1203,7 +1220,7 @@ pub unsafe extern "C" fn ddog_sidecar_send_ffe_flag_evaluation_batch(
         ddog_sidecar_send_ffe_flag_evaluation_batch_impl(transport, context, flag_evaluations)
     }))
     .unwrap_or_else(|panic| {
-        MaybeError::Some(libdd_common_ffi::utils::handle_panic_error(
+        MaybeError::Some(libdd_types_ffi::utils::handle_panic_error(
             panic,
             "ddog_sidecar_send_ffe_flag_evaluation_batch",
         ))
@@ -1453,7 +1470,7 @@ pub unsafe extern "C" fn ddog_sidecar_set_application(
     service_name: ffi::CharSlice,
     env_name: ffi::CharSlice,
     app_version: ffi::CharSlice,
-    global_tags: &libdd_common_ffi::Vec<Tag>,
+    global_tags: &libdd_types_ffi::Vec<Tag>,
     dynamic_instrumentation_state: DynamicInstrumentationConfigState,
     remote_config_generation: u64,
 ) -> MaybeError {
@@ -1532,7 +1549,7 @@ pub unsafe extern "C" fn ddog_sidecar_dogstatsd_count(
     transport: &mut Box<SidecarTransport>,
     metric: ffi::CharSlice,
     value: i64,
-    tags: Option<&libdd_common_ffi::Vec<Tag>>,
+    tags: Option<&libdd_types_ffi::Vec<Tag>>,
 ) -> MaybeError {
     try_c!(blocking::send_dogstatsd_actions(
         transport,
@@ -1554,7 +1571,7 @@ pub unsafe extern "C" fn ddog_sidecar_dogstatsd_distribution(
     transport: &mut Box<SidecarTransport>,
     metric: ffi::CharSlice,
     value: f64,
-    tags: Option<&libdd_common_ffi::Vec<Tag>>,
+    tags: Option<&libdd_types_ffi::Vec<Tag>>,
 ) -> MaybeError {
     try_c!(blocking::send_dogstatsd_actions(
         transport,
@@ -1576,7 +1593,7 @@ pub unsafe extern "C" fn ddog_sidecar_dogstatsd_gauge(
     transport: &mut Box<SidecarTransport>,
     metric: ffi::CharSlice,
     value: f64,
-    tags: Option<&libdd_common_ffi::Vec<Tag>>,
+    tags: Option<&libdd_types_ffi::Vec<Tag>>,
 ) -> MaybeError {
     try_c!(blocking::send_dogstatsd_actions(
         transport,
@@ -1598,7 +1615,7 @@ pub unsafe extern "C" fn ddog_sidecar_dogstatsd_histogram(
     transport: &mut Box<SidecarTransport>,
     metric: ffi::CharSlice,
     value: f64,
-    tags: Option<&libdd_common_ffi::Vec<Tag>>,
+    tags: Option<&libdd_types_ffi::Vec<Tag>>,
 ) -> MaybeError {
     try_c!(blocking::send_dogstatsd_actions(
         transport,
@@ -1620,7 +1637,7 @@ pub unsafe extern "C" fn ddog_sidecar_dogstatsd_set(
     transport: &mut Box<SidecarTransport>,
     metric: ffi::CharSlice,
     value: i64,
-    tags: Option<&libdd_common_ffi::Vec<Tag>>,
+    tags: Option<&libdd_types_ffi::Vec<Tag>>,
 ) -> MaybeError {
     try_c!(blocking::send_dogstatsd_actions(
         transport,
@@ -1818,17 +1835,12 @@ pub unsafe extern "C" fn ddog_send_traces_to_sidecar(
             }
         };
 
-        // Send traces to the sidecar via the shared memory handler
-        let mut size_hint = written;
-        if parameters.n_requests > 0 {
-            size_hint =
-                size_hint.max((parameters.buffer_size / parameters.n_requests + 1) as usize);
-        }
-
+        // Send traces to the sidecar via the shared memory handler: it charges the length sent
+        // to its budget of received payloads.
         let send_error = blocking::send_trace_v04_shm(
             &mut parameters.transport,
             shm,
-            size_hint,
+            written,
             check!(
                 (&parameters.tracer_headers_tags).try_into(),
                 "Failed to convert tracer headers tags"
@@ -1927,16 +1939,12 @@ pub unsafe extern "C" fn ddog_send_traces_to_sidecar_v1(
         }
     };
 
-    // Send traces to the sidecar via the shared memory handler
-    let mut size_hint = written;
-    if parameters.n_requests > 0 {
-        size_hint = size_hint.max((parameters.buffer_size / parameters.n_requests + 1) as usize);
-    }
-
+    // Send traces to the sidecar via the shared memory handler: it charges the length sent to its
+    // budget of received payloads.
     let send_error = blocking::send_trace_v1_shm(
         &mut parameters.transport,
         shm,
-        size_hint,
+        written,
         TracerGenericTags {
             client_computed_top_level: parameters.tracer_headers_tags.client_computed_top_level,
             client_computed_stats: parameters.tracer_headers_tags.client_computed_stats,
@@ -2110,7 +2118,6 @@ pub extern "C" fn ddog_sidecar_appsec_response_drop(response: AppsecCResponse) {
 mod tests {
     use super::*;
     use datadog_sidecar::service::{MAX_CONTEXT_FIELDS, MAX_FIELD_LENGTH};
-    use std::borrow::Cow;
 
     fn ffi_producer_identity<'a>(origin: &'a str, version: &'a str) -> EvpProducerIdentity<'a> {
         EvpProducerIdentity {
@@ -2119,6 +2126,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure native-input string validation; no unsafe in path"
+    )]
     #[test]
     fn evp_producer_identity_validates_native_input() {
         let identity =
@@ -2152,6 +2163,69 @@ mod tests {
             observe_full_evaluation_data: true,
             features_json: CharSlice::empty(),
         }
+    }
+
+    /// The sidecar charges a trace payload the length sent with it: that is the length written,
+    /// whatever `n_requests`, or payloads a healthy agent would take are rejected.
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore)]
+    fn trace_payloads_are_sent_with_the_length_written() {
+        use crate::span::{ddog_new_chunk, ddog_new_span, ddog_set_span_name, ddog_v1_new_builder};
+        use datadog_sidecar::service::sidecar_interface::SidecarInterfaceRequest;
+        use libdd_ipc::SeqpacketConn;
+
+        let builder = || {
+            let mut builder = ddog_v1_new_builder();
+            // Safety: `chunk` and `span` were just returned and nothing was pushed since.
+            let chunk = unsafe { &mut *ddog_new_chunk(&mut builder, 0, 1) };
+            let span = unsafe { &mut *ddog_new_span(chunk) };
+            ddog_set_span_name(span, CharSlice::from("op"));
+            builder
+        };
+        let (conn, peer) = SeqpacketConn::socketpair().unwrap();
+        let mut parameters = SenderParameters {
+            tracer_headers_tags: TracerHeaderTags {
+                lang: CharSlice::from("php"),
+                lang_version: CharSlice::empty(),
+                lang_interpreter: CharSlice::empty(),
+                lang_vendor: CharSlice::empty(),
+                tracer_version: CharSlice::empty(),
+                container_id: CharSlice::empty(),
+                client_computed_top_level: false,
+                client_computed_stats: false,
+            },
+            transport: Box::new(SidecarTransport::from(conn)),
+            limit: 1 << 20,
+            // A flush every request: the payloads would have been padded to the whole buffer.
+            n_requests: 1,
+            buffer_size: 2 << 20,
+            url: CharSlice::empty(),
+        };
+        let sent_length = || {
+            let mut buf = vec![0; 1 << 16];
+            let (received, _) = peer.try_recv_raw(&mut buf).unwrap();
+            match libdd_ipc::codec::decode::<SidecarInterfaceRequest>(&buf[..received]).unwrap() {
+                SidecarInterfaceRequest::SendTraceV04Shm { len, .. }
+                | SidecarInterfaceRequest::SendTraceV1Shm { len, .. } => len,
+                other => panic!("not a trace payload: {other:?}"),
+            }
+        };
+
+        let mut traces = ddog_downgrade_v1_builder_to_v04_traces(builder(), true);
+        // Safety: `traces` and `parameters` are live and exclusively borrowed.
+        unsafe { ddog_send_traces_to_sidecar(&mut traces, &mut parameters) };
+        let written = msgpack_encoder::v04::to_vec_from_v04(&traces).len();
+        assert_eq!(sent_length(), written, "v0.4");
+        crate::span_v04::ddog_free_traces(traces);
+
+        let metadata = TracerMetadataV1 {
+            runtime_id: CharSlice::empty(),
+        };
+        // Safety: `parameters` is live and exclusively borrowed; the builder is consumed.
+        unsafe { ddog_send_traces_to_sidecar_v1(builder(), &mut parameters, &metadata) };
+        let sent = sent_length();
+        assert!(sent < 1 << 10, "V1: {sent} bytes sent for one span");
     }
 
     #[test]
@@ -2230,30 +2304,23 @@ mod tests {
         ddog_free_traces(traces);
     }
 
+    #[cfg_attr(miri, ignore = "pure endpoint config logic; no unsafe in path")]
     #[test]
     fn otlp_metrics_endpoint_inherits_agent_test_token_when_missing() {
-        let agent_endpoint = Endpoint {
-            test_token: Some(Cow::Borrowed("agent-token")),
-            ..Endpoint::default()
-        };
+        let agent_endpoint = Endpoint::default().with_test_token("agent-token");
 
         let endpoint =
             otlp_metrics_endpoint_with_agent_test_token(Some(Endpoint::default()), &agent_endpoint)
                 .expect("expected OTLP metrics endpoint");
 
-        assert_eq!(endpoint.test_token.as_deref(), Some("agent-token"));
+        assert_eq!(endpoint.test_token(), Some("agent-token"));
     }
 
+    #[cfg_attr(miri, ignore = "pure endpoint config logic; no unsafe in path")]
     #[test]
     fn otlp_metrics_endpoint_keeps_explicit_test_token() {
-        let agent_endpoint = Endpoint {
-            test_token: Some(Cow::Borrowed("agent-token")),
-            ..Endpoint::default()
-        };
-        let otlp_metrics_endpoint = Endpoint {
-            test_token: Some(Cow::Borrowed("metrics-token")),
-            ..Endpoint::default()
-        };
+        let agent_endpoint = Endpoint::default().with_test_token("agent-token");
+        let otlp_metrics_endpoint = Endpoint::default().with_test_token("metrics-token");
 
         let endpoint = otlp_metrics_endpoint_with_agent_test_token(
             Some(otlp_metrics_endpoint),
@@ -2261,7 +2328,7 @@ mod tests {
         )
         .expect("expected OTLP metrics endpoint");
 
-        assert_eq!(endpoint.test_token.as_deref(), Some("metrics-token"));
+        assert_eq!(endpoint.test_token(), Some("metrics-token"));
     }
 
     fn ffi_exposure<'a>(serial_id: i32, has_serial_id: bool) -> FfeExposure<'a> {
@@ -2322,6 +2389,10 @@ mod tests {
         assert_eq!(converted.features_json, r#"{"a":"x"}"#);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_canonicalizes_features_regardless_of_consent() {
         for consent in [false, true] {
@@ -2345,6 +2416,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion of native input structs; no unsafe in path"
+    )]
     #[test]
     fn ffe_exposure_carries_a_present_serial_id() {
         let converted = ffe_exposure_from_ffi(&ffi_exposure(4242, true)).unwrap();
@@ -2352,6 +2427,10 @@ mod tests {
         assert_eq!(converted.serial_id, Some(4242));
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion of native input structs; no unsafe in path"
+    )]
     #[test]
     fn ffe_exposure_carries_a_zero_serial_id() {
         let converted = ffe_exposure_from_ffi(&ffi_exposure(0, true)).unwrap();
@@ -2359,6 +2438,10 @@ mod tests {
         assert_eq!(converted.serial_id, Some(0));
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion of native input structs; no unsafe in path"
+    )]
     #[test]
     fn ffe_exposure_ignores_the_serial_id_value_when_absent() {
         let converted = ffe_exposure_from_ffi(&ffi_exposure(4242, false)).unwrap();
@@ -2366,6 +2449,10 @@ mod tests {
         assert_eq!(converted.serial_id, None);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_preserves_service_without_evaluation_context() {
         let event = ffi_flag_evaluation("");
@@ -2380,6 +2467,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_carries_consent_and_sanitizes_errors() {
         for consent in [false, true] {
@@ -2393,6 +2484,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_error_codes_preserve_existing_policy() {
         let long_error = "private-error-canary".repeat(4096);
@@ -2490,6 +2585,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_context_owns_pruned_output_without_changing_input() {
         let original = serde_json::json!({
@@ -2529,6 +2628,10 @@ mod tests {
         assert_eq!(converted, before_normalization);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_context_preserves_empty_and_invalid_input_policy() {
         for consent in [false, true] {
@@ -2567,6 +2670,10 @@ mod tests {
         }
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_keeps_multibyte_context_at_character_limit() {
         let raw =
@@ -2578,6 +2685,10 @@ mod tests {
         assert!(value.get("long").is_none());
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_prunes_context_field_count_and_long_strings() {
         let mut attrs = serde_json::Map::new();
@@ -2605,6 +2716,10 @@ mod tests {
         assert!(!attrs.contains_key(&format!("field_{MAX_CONTEXT_FIELDS:03}")));
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_prunes_context_beyond_depth_four() {
         let raw = serde_json::json!({

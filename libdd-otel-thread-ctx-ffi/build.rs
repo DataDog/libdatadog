@@ -7,6 +7,7 @@ use std::env;
 
 fn main() {
     generate_and_configure_header("otel-thread-ctx.h");
+    println!("cargo:rerun-if-changed=tls-dynamic-list.txt");
 
     let cross_compiling = env::var("HOST").unwrap() != env::var("TARGET").unwrap();
     println!("cargo:rustc-env=LIBDD_OTEL_THREAD_CTX_FFI_CROSS_COMPILING={cross_compiling}");
