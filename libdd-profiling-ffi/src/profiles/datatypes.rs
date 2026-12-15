@@ -9,6 +9,7 @@ use libdd_profiling::api::{self, ManagedStringId};
 use libdd_profiling::profiles::datatypes::{ProfilesDictionary, StringId2};
 use libdd_profiling::{api2, internal};
 use libdd_types_ffi::slice::{AsBytes, ByteSlice, CharSlice, Slice};
+use libdd_types_ffi::utils::handle_panic_error;
 use libdd_types_ffi::{Error, Handle, Timespec, ToInner, wrap_with_ffi_result};
 use std::num::NonZeroI64;
 use std::str::Utf8Error;
@@ -1044,14 +1045,24 @@ pub unsafe extern "C" fn ddog_prof_Profile_reset(profile: *mut Profile) -> Profi
 pub unsafe extern "C" fn ddog_prof_Profile_reset_and_return_previous(
     profile: *mut Profile,
 ) -> ProfileNewResult {
-    let result = unsafe {
-        profile_reset_and_return_previous(profile)
-            .context("ddog_prof_Profile_reset_and_return_previous failed")
-    };
-    match result {
-        Ok(old_profile) => ProfileNewResult::Ok(Profile::new(old_profile)),
-        Err(err) => ProfileNewResult::Err(err.into()),
-    }
+    // `wrap_with_ffi_result!` can't build a `ProfileNewResult` (no `From`
+    // impls), so contain panics by hand like the macro does.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = unsafe {
+            profile_reset_and_return_previous(profile)
+                .context("ddog_prof_Profile_reset_and_return_previous failed")
+        };
+        match result {
+            Ok(old_profile) => ProfileNewResult::Ok(Profile::new(old_profile)),
+            Err(err) => ProfileNewResult::Err(err.into()),
+        }
+    }))
+    .unwrap_or_else(|panic| {
+        ProfileNewResult::Err(handle_panic_error(
+            panic,
+            "ddog_prof_Profile_reset_and_return_previous",
+        ))
+    })
 }
 
 unsafe fn profile_reset_and_return_previous(
