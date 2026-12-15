@@ -28,10 +28,13 @@ pub trait TableOps<R: Record + ?Sized + 'static>: Intern<R> + Send {
     /// hold do nothing.
     fn prepare_fork(&self) {}
 
-    /// Releases what [`Self::prepare_fork`] took, in the parent and in the
-    /// child. Preparing twice takes the lock once, and only the first finish
-    /// after a prepare releases it, so neither can deadlock or double-release.
-    fn finish_fork(&self) {}
+    /// Releases what [`Self::prepare_fork`] took, in the parent and in the child.
+    ///
+    /// # Safety
+    ///
+    /// The caller is the forking thread (or the child it created) and owns
+    /// an outstanding preparation for this table in this process.
+    unsafe fn finish_fork(&self) {}
 }
 
 /// Fork and thread safe.
@@ -45,11 +48,12 @@ impl<R: Record + ?Sized + 'static> TableOps<R> for MapSharedTable<R> {
     }
 
     fn prepare_fork(&self) {
-        self.prepare_fork_unguarded();
+        Self::prepare_fork(self);
     }
 
-    fn finish_fork(&self) {
-        Self::finish_fork(self);
+    unsafe fn finish_fork(&self) {
+        // SAFETY: the caller owns the outstanding preparation.
+        unsafe { Self::finish_fork(self) };
     }
 }
 
@@ -65,12 +69,13 @@ impl<R: Record + ?Sized + 'static> TableOps<R> for ThreadTable<R> {
 
     #[cfg(unix)]
     fn prepare_fork(&self) {
-        self.prepare_fork_unguarded();
+        Self::prepare_fork(self);
     }
 
     #[cfg(unix)]
-    fn finish_fork(&self) {
-        Self::finish_fork(self);
+    unsafe fn finish_fork(&self) {
+        // SAFETY: the caller owns the outstanding preparation.
+        unsafe { Self::finish_fork(self) };
     }
 }
 

@@ -297,9 +297,10 @@ ddog_prof_Status ddog_prof_FunctionTable_intern(const ddog_prof_FunctionTable *t
                                                 ddog_prof_FunctionIndex *out);
 
 /**
- * Takes the table's thread lock before `fork`. Preparing the same table again
- * (through any handle) before the `after_fork` calls does nothing. A no-op for
- * the local kind, which has no lock.
+ * Waits for the table's thread lock before `fork`. No-op for local tables.
+ *
+ * From the thread that forks, prepare each distinct table only once, including
+ * through aliases. If preparing several tables, use a consistent order.
  *
  * # Safety
  *
@@ -311,7 +312,7 @@ ddog_prof_Status ddog_prof_FunctionTable_prepare_fork(const ddog_prof_FunctionTa
 
 /**
  * Releases the lock from `prepare_fork`, in the parent (even if `fork` failed).
- * Without a `prepare_fork` first, or a second time, it does nothing.
+ * Call exactly once on the forking thread for the matching preparation.
  *
  * # Safety
  *
@@ -322,7 +323,8 @@ ddog_prof_Status ddog_prof_FunctionTable_prepare_fork(const ddog_prof_FunctionTa
 ddog_prof_Status ddog_prof_FunctionTable_after_fork_parent(const ddog_prof_FunctionTable *table);
 
 /**
- * Releases the lock from `prepare_fork`, in the child.
+ * Releases the lock from `prepare_fork`, in the child. Call exactly once for
+ * the matching preparation inherited from the forking thread.
  *
  * # Safety
  *
@@ -426,9 +428,10 @@ ddog_prof_Status ddog_prof_LocationTable_intern(const ddog_prof_LocationTable *t
                                                 ddog_prof_LocationIndex *out);
 
 /**
- * Takes the table's thread lock before `fork`. Preparing the same table again
- * (through any handle) before the `after_fork` calls does nothing. A no-op for
- * the local kind, which has no lock.
+ * Waits for the table's thread lock before `fork`. No-op for local tables.
+ *
+ * From the thread that forks, prepare each distinct table only once, including
+ * through aliases. If preparing several tables, use a consistent order.
  *
  * # Safety
  *
@@ -440,7 +443,7 @@ ddog_prof_Status ddog_prof_LocationTable_prepare_fork(const ddog_prof_LocationTa
 
 /**
  * Releases the lock from `prepare_fork`, in the parent (even if `fork` failed).
- * Without a `prepare_fork` first, or a second time, it does nothing.
+ * Call exactly once on the forking thread for the matching preparation.
  *
  * # Safety
  *
@@ -451,7 +454,8 @@ ddog_prof_Status ddog_prof_LocationTable_prepare_fork(const ddog_prof_LocationTa
 ddog_prof_Status ddog_prof_LocationTable_after_fork_parent(const ddog_prof_LocationTable *table);
 
 /**
- * Releases the lock from `prepare_fork`, in the child.
+ * Releases the lock from `prepare_fork`, in the child. Call exactly once for
+ * the matching preparation inherited from the forking thread.
  *
  * # Safety
  *
@@ -549,9 +553,10 @@ ddog_prof_Status ddog_prof_MappingTable_intern(const ddog_prof_MappingTable *tab
                                                ddog_prof_MappingIndex *out);
 
 /**
- * Takes the table's thread lock before `fork`. Preparing the same table again
- * (through any handle) before the `after_fork` calls does nothing. A no-op for
- * the local kind, which has no lock.
+ * Waits for the table's thread lock before `fork`. No-op for local tables.
+ *
+ * From the thread that forks, prepare each distinct table only once, including
+ * through aliases. If preparing several tables, use a consistent order.
  *
  * # Safety
  *
@@ -563,7 +568,7 @@ ddog_prof_Status ddog_prof_MappingTable_prepare_fork(const ddog_prof_MappingTabl
 
 /**
  * Releases the lock from `prepare_fork`, in the parent (even if `fork` failed).
- * Without a `prepare_fork` first, or a second time, it does nothing.
+ * Call exactly once on the forking thread for the matching preparation.
  *
  * # Safety
  *
@@ -574,7 +579,8 @@ ddog_prof_Status ddog_prof_MappingTable_prepare_fork(const ddog_prof_MappingTabl
 ddog_prof_Status ddog_prof_MappingTable_after_fork_parent(const ddog_prof_MappingTable *table);
 
 /**
- * Releases the lock from `prepare_fork`, in the child.
+ * Releases the lock from `prepare_fork`, in the child. Call exactly once for
+ * the matching preparation inherited from the forking thread.
  *
  * # Safety
  *
@@ -720,9 +726,10 @@ ddog_prof_Status ddog_prof_StackTable_resolve(const ddog_prof_StackTable *table,
                                               size_t *out_len);
 
 /**
- * Takes the table's thread lock before `fork`. Preparing the same table again
- * (through any handle) before the `after_fork` calls does nothing. A no-op for
- * the local kind, which has no lock.
+ * Waits for the table's thread lock before `fork`. No-op for local tables.
+ *
+ * From the thread that forks, prepare each distinct table only once, including
+ * through aliases. If preparing several tables, use a consistent order.
  *
  * # Safety
  *
@@ -734,7 +741,7 @@ ddog_prof_Status ddog_prof_StackTable_prepare_fork(const ddog_prof_StackTable *t
 
 /**
  * Releases the lock from `prepare_fork`, in the parent (even if `fork` failed).
- * Without a `prepare_fork` first, or a second time, it does nothing.
+ * Call exactly once on the forking thread for the matching preparation.
  *
  * # Safety
  *
@@ -745,7 +752,8 @@ ddog_prof_Status ddog_prof_StackTable_prepare_fork(const ddog_prof_StackTable *t
 ddog_prof_Status ddog_prof_StackTable_after_fork_parent(const ddog_prof_StackTable *table);
 
 /**
- * Releases the lock from `prepare_fork`, in the child.
+ * Releases the lock from `prepare_fork`, in the child. Call exactly once for
+ * the matching preparation inherited from the forking thread.
  *
  * # Safety
  *
@@ -868,9 +876,10 @@ ddog_prof_Status ddog_prof_StringTable_resolve(const ddog_prof_StringTable *tabl
                                                size_t *out_len);
 
 /**
- * Takes the table's thread lock before `fork`. Preparing the same table again
- * (through any handle) before the `after_fork` calls does nothing. A no-op for
- * the local kind, which has no lock.
+ * Waits for the table's thread lock before `fork`. No-op for local tables.
+ *
+ * From the thread that forks, prepare each distinct table only once, including
+ * through aliases. If preparing several tables, use a consistent order.
  *
  * # Safety
  *
@@ -882,7 +891,7 @@ ddog_prof_Status ddog_prof_StringTable_prepare_fork(const ddog_prof_StringTable 
 
 /**
  * Releases the lock from `prepare_fork`, in the parent (even if `fork` failed).
- * Without a `prepare_fork` first, or a second time, it does nothing.
+ * Call exactly once on the forking thread for the matching preparation.
  *
  * # Safety
  *
@@ -893,7 +902,8 @@ ddog_prof_Status ddog_prof_StringTable_prepare_fork(const ddog_prof_StringTable 
 ddog_prof_Status ddog_prof_StringTable_after_fork_parent(const ddog_prof_StringTable *table);
 
 /**
- * Releases the lock from `prepare_fork`, in the child.
+ * Releases the lock from `prepare_fork`, in the child. Call exactly once for
+ * the matching preparation inherited from the forking thread.
  *
  * # Safety
  *

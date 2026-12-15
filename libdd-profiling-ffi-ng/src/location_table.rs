@@ -250,9 +250,10 @@ pub(crate) fn below(index: u32, len: usize) -> bool {
     usize::try_from(index).is_ok_and(|i| i < len)
 }
 
-/// Takes the table's thread lock before `fork`. Preparing the same table again
-/// (through any handle) before the `after_fork` calls does nothing. A no-op for
-/// the local kind, which has no lock.
+/// Waits for the table's thread lock before `fork`. No-op for local tables.
+///
+/// From the thread that forks, prepare each distinct table only once, including
+/// through aliases. If preparing several tables, use a consistent order.
 ///
 /// # Safety
 ///
@@ -271,7 +272,7 @@ pub unsafe extern "C" fn ddog_prof_LocationTable_prepare_fork(
 }
 
 /// Releases the lock from `prepare_fork`, in the parent (even if `fork` failed).
-/// Without a `prepare_fork` first, or a second time, it does nothing.
+/// Call exactly once on the forking thread for the matching preparation.
 ///
 /// # Safety
 ///
@@ -285,11 +286,13 @@ pub unsafe extern "C" fn ddog_prof_LocationTable_after_fork_parent(
     table: *const ddog_prof_LocationTable,
 ) -> ddog_prof_Status {
     let table = check!(unsafe { handle(table) });
-    table.table.finish_fork();
+    // SAFETY: the caller owns the matching parent preparation.
+    unsafe { table.table.finish_fork() };
     ddog_prof_Status::Ok
 }
 
-/// Releases the lock from `prepare_fork`, in the child.
+/// Releases the lock from `prepare_fork`, in the child. Call exactly once for
+/// the matching preparation inherited from the forking thread.
 ///
 /// # Safety
 ///
@@ -303,7 +306,8 @@ pub unsafe extern "C" fn ddog_prof_LocationTable_after_fork_child(
     table: *const ddog_prof_LocationTable,
 ) -> ddog_prof_Status {
     let table = check!(unsafe { handle(table) });
-    table.table.finish_fork();
+    // SAFETY: the caller inherited the matching child preparation.
+    unsafe { table.table.finish_fork() };
     ddog_prof_Status::Ok
 }
 
