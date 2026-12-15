@@ -60,7 +60,7 @@ libdd-types = { version = "1.0.0", path = "../libdd-types", default-features = f
 libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity" }
 libdd-networking = { path = "../libdd-networking", version = "1.0.0", default-features = false, optional = true }
 libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
-libdd-trace-normalization = { version = "4.3.1", path = "../libdd-trace-normalization" }
+libdd-trace-normalization = { version = "4.4.0", path = "../libdd-trace-normalization" }
 libdd-trace-protobuf = { version = "5.2.0", path = "../libdd-trace-protobuf", features = ["trace-model"] }
 libdd-trace-model = { version = "1.1.0", path = "../libdd-trace-model" }
 libdd-tinybytes = { version = "1.3.0", path = "../libdd-tinybytes", features = [
