@@ -225,7 +225,7 @@ int main() {
             auto encoded_result = profile->serialize();
             if (!encoded_result->check_and_print()) return 1;
             auto encoded = encoded_result->take_value();
-            if (!(*exporter)->send_encoded_profile_with_cancellation(
+            auto export_result = (*exporter)->send_encoded_profile_with_cancellation(
                 std::move(encoded),
                 // Files to compress and attach
                 {AttachmentFile{
@@ -244,8 +244,14 @@ int main() {
                 // System info (JSON string)
                 strings::bytes(R"({"os": "macos", "arch": "arm64", "cores": 8})"),
                 *cancel_token
-            ).check_and_print()) return 1;
-            std::cout << "✅ Profile exported successfully!" << std::endl;
+            );
+            // http_code is 0 when no HTTP response was received; a failure
+            // with a non-zero http_code means the upload was rejected.
+            if (!export_result.status.check_and_print()) {
+                std::cerr << "HTTP status code: " << export_result.http_code << std::endl;
+                return 1;
+            }
+            std::cout << "✅ Profile exported successfully (HTTP " << export_result.http_code << ")" << std::endl;
 
             // A second send using the non-cancellable encoded-profile API.
             std::cout << "Exporting a second profile with split serialize/send..." << std::endl;
@@ -288,7 +294,7 @@ int main() {
                 strings::bytes("language:cpp,profiler_version:1.0,runtime:native"),
                 strings::bytes(R"({"profiler_version": "1.0", "export_flow": "split"})"),
                 strings::bytes(R"({"os": "macos", "arch": "arm64", "cores": 8})")
-            ).check_and_print()) return 1;
+            ).status.check_and_print()) return 1;
             std::cout << "✅ Split profile exported successfully!" << std::endl;
             
             // Print mode-specific info

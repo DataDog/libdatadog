@@ -187,6 +187,67 @@ fn read_dumped_request_and_event(file_path: &std::path::Path) -> (HttpRequest, s
     (request, event_json)
 }
 
+/// Serves a single HTTP request on a local port, answering with `status_line`
+/// (for example "503 Service Unavailable"). Returns the agent URL and the server thread.
+fn spawn_single_response_server(
+    status_line: &'static str,
+) -> (String, std::thread::JoinHandle<std::io::Result<()>>) {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind test server");
+    let url = format!("http://{}", listener.local_addr().expect("local addr"));
+    let server = std::thread::spawn(move || -> std::io::Result<()> {
+        let (mut stream, _) = listener.accept()?;
+        stream.set_read_timeout(Some(std::time::Duration::from_secs(10)))?;
+        let mut request = Vec::new();
+        let mut buf = [0u8; 8192];
+        loop {
+            let n = stream.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            request.extend_from_slice(&buf[..n]);
+            let Some(headers_end) = request.windows(4).position(|w| w == b"\r\n\r\n") else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..headers_end]).to_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|len| len.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if request.len() - (headers_end + 4) >= content_length {
+                break;
+            }
+        }
+        write!(
+            stream,
+            "HTTP/1.1 {status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )?;
+        stream.flush()
+    });
+    (url, server)
+}
+
+fn create_test_exporter_for_url(url: &str) -> Box<ProfileExporter> {
+    ProfileExporter::create_agent_exporter(
+        TEST_LIB_NAME,
+        TEST_LIB_VERSION,
+        TEST_FAMILY,
+        vec![],
+        url.as_bytes(),
+        10_000,
+        false,
+    )
+    .unwrap()
+}
+
+fn serialize_test_encoded_profile() -> Box<EncodedProfile> {
+    let mut profile = create_test_profile();
+    profile.add_sample(&create_test_sample());
+    profile.serialize().unwrap()
+}
+
 #[test]
 fn test_profile_operations() {
     let mut profile = create_test_profile();
@@ -753,12 +814,16 @@ fn test_send_encoded_profile_with_attachments() {
         br#"{"os": "linux", "arch": "x86_64", "cores": 8}"#,
     );
 
-    assert!(!result.ok(), "Should fail when no server is available");
+    assert!(
+        !result.status.ok(),
+        "Should fail when no server is available"
+    );
+    assert_eq!(result.http_code, 0);
     assert_eq!(
-        result.operation_name(),
+        result.status.operation_name(),
         "ProfileExporter::send_encoded_profile"
     );
-    assert!(!result.message().is_empty());
+    assert!(!result.status.message().is_empty());
 }
 
 #[test]
@@ -774,22 +839,22 @@ fn test_send_encoded_profile_file_export_preserves_metadata() {
     let (mut exporter, file_path) = create_test_file_exporter("cxx_send_encoded_profile");
     let attachment_data = br#"{"test": "data", "number": 123}"#.to_vec();
 
-    exporter
-        .send_encoded_profile(
-            encoded,
-            vec![ffi::AttachmentFile {
-                name: b"metadata.json",
-                data: &attachment_data,
-            }],
-            vec![ffi::Tag {
-                key: b"profile_type",
-                value: b"cpu",
-            }],
-            b"language:rust,profiler_version:1.0",
-            br#"{"version": "1.0", "profiler": "test"}"#,
-            br#"{"os": "linux", "arch": "x86_64", "cores": 8}"#,
-        )
-        .unwrap();
+    let result = exporter.send_encoded_profile(
+        encoded,
+        vec![ffi::AttachmentFile {
+            name: b"metadata.json",
+            data: &attachment_data,
+        }],
+        vec![ffi::Tag {
+            key: b"profile_type",
+            value: b"cpu",
+        }],
+        b"language:rust,profiler_version:1.0",
+        br#"{"version": "1.0", "profiler": "test"}"#,
+        br#"{"os": "linux", "arch": "x86_64", "cores": 8}"#,
+    );
+    assert_eq!(result.http_code, 200);
+    result.status.unwrap();
 
     let (request, event_json) = read_dumped_request_and_event(file_path.as_ref());
     assert_eq!(request.method, "POST");
@@ -865,14 +930,146 @@ fn test_send_encoded_profile_with_cancelled_token_does_not_send() {
         &cancel,
     );
 
-    assert!(!result.ok(), "pre-cancelled upload should fail");
+    assert!(!result.status.ok(), "pre-cancelled upload should fail");
+    assert_eq!(result.http_code, 0);
     assert_eq!(
-        result.operation_name(),
+        result.status.operation_name(),
         "ProfileExporter::send_encoded_profile_with_cancellation"
     );
     assert!(
         !file_path.exists(),
         "pre-cancelled upload should not write a request dump"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_send_encoded_profile_reports_2xx_http_code() {
+    let (url, server) = spawn_single_response_server("202 Accepted");
+    let mut exporter = create_test_exporter_for_url(&url);
+
+    let result = exporter.send_encoded_profile(
+        serialize_test_encoded_profile(),
+        vec![],
+        vec![],
+        b"",
+        b"",
+        b"",
+    );
+    server.join().expect("server thread").expect("server io");
+
+    assert!(result.status.ok(), "{}", result.status.message());
+    assert_eq!(result.http_code, 202);
+    assert_eq!(
+        result.status.operation_name(),
+        "ProfileExporter::send_encoded_profile"
+    );
+    assert!(result.status.message().is_empty());
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_send_encoded_profile_reports_non_2xx_http_code() {
+    let (url, server) = spawn_single_response_server("503 Service Unavailable");
+    let mut exporter = create_test_exporter_for_url(&url);
+    let cancel = CancellationToken::create();
+
+    let result = exporter.send_encoded_profile_with_cancellation(
+        serialize_test_encoded_profile(),
+        vec![],
+        vec![],
+        b"",
+        b"",
+        b"",
+        &cancel,
+    );
+    server.join().expect("server thread").expect("server io");
+
+    assert!(!result.status.ok());
+    assert_eq!(result.http_code, 503);
+    assert_eq!(
+        result.status.operation_name(),
+        "ProfileExporter::send_encoded_profile_with_cancellation"
+    );
+    assert_eq!(
+        result.status.message(),
+        "Failed to export profile: HTTP 503 Service Unavailable"
+    );
+
+    let (url, server) = spawn_single_response_server("400 Bad Request");
+    let mut exporter = create_test_exporter_for_url(&url);
+    let result = exporter.send_encoded_profile(
+        serialize_test_encoded_profile(),
+        vec![],
+        vec![],
+        b"",
+        b"",
+        b"",
+    );
+    server.join().expect("server thread").expect("server io");
+
+    assert!(!result.status.ok());
+    assert_eq!(result.http_code, 400);
+    assert_eq!(
+        result.status.operation_name(),
+        "ProfileExporter::send_encoded_profile"
+    );
+    assert_eq!(
+        result.status.message(),
+        "Failed to export profile: HTTP 400 Bad Request"
+    );
+}
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_send_encoded_profile_reports_zero_http_code_without_response() {
+    // Connection failure: bind a port, then release it so nothing is listening.
+    let unused_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("reserve local port")
+        .port();
+    let mut exporter = create_test_exporter_for_url(&format!("http://127.0.0.1:{unused_port}"));
+    let result = exporter.send_encoded_profile(
+        serialize_test_encoded_profile(),
+        vec![],
+        vec![],
+        b"",
+        b"",
+        b"",
+    );
+    assert!(!result.status.ok());
+    assert_eq!(result.http_code, 0);
+    assert!(!result.status.message().is_empty());
+
+    // Invalid arguments: internal_metadata is not JSON.
+    let result = exporter.send_encoded_profile(
+        serialize_test_encoded_profile(),
+        vec![],
+        vec![],
+        b"",
+        b"not json",
+        b"",
+    );
+    assert!(!result.status.ok());
+    assert_eq!(result.http_code, 0);
+
+    // Cancellation before the request is sent.
+    let cancel = CancellationToken::create();
+    cancel.cancel();
+    let result = exporter.send_encoded_profile_with_cancellation(
+        serialize_test_encoded_profile(),
+        vec![],
+        vec![],
+        b"",
+        b"",
+        b"",
+        &cancel,
+    );
+    assert!(!result.status.ok());
+    assert_eq!(result.http_code, 0);
+    assert_eq!(
+        result.status.operation_name(),
+        "ProfileExporter::send_encoded_profile_with_cancellation"
     );
 }
 
