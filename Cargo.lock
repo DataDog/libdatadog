@@ -2852,7 +2852,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-capabilities-impl"
-version = "9.0.0"
+version = "9.1.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -2936,7 +2936,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-data-pipeline"
-version = "14.0.0"
+version = "15.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -2991,7 +2991,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-data-pipeline-core"
-version = "5.0.0"
+version = "6.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3036,7 +3036,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-ddsketch"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "criterion",
  "prost",
@@ -3058,7 +3058,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-dogstatsd-client"
-version = "10.0.0"
+version = "11.0.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3075,7 +3075,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-env"
-version = "0.1.0"
+version = "1.0.0"
 
 [[package]]
 name = "libdd-ffe"
@@ -3155,7 +3155,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-host-identity"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "http 1.1.0",
  "indexmap 2.12.1",
@@ -3248,7 +3248,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-library-config"
-version = "5.0.1"
+version = "5.1.0"
 dependencies = [
  "anyhow",
  "libc",
@@ -3355,7 +3355,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-networking"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3391,7 +3391,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-otel-thread-ctx"
-version = "2.0.1"
+version = "2.1.0"
 dependencies = [
  "anyhow",
  "elf",
@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-process-utils"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "nix 0.29.0",
@@ -3504,7 +3504,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-profiling-heap-allocator"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "criterion",
  "libc",
@@ -3537,7 +3537,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-profiling-heap-sampler"
-version = "1.1.3"
+version = "1.1.4"
 dependencies = [
  "anyhow",
  "bindgen 0.71.1",
@@ -3564,7 +3564,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-regex"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "regex",
  "regex-lite",
@@ -3572,7 +3572,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-remote-config"
-version = "9.0.0"
+version = "10.0.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3614,7 +3614,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-sampling"
-version = "10.0.0"
+version = "11.0.0"
 dependencies = [
  "criterion",
  "libdd-trace-utils",
@@ -3627,7 +3627,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-shared-runtime"
-version = "8.0.0"
+version = "9.0.0"
 dependencies = [
  "async-trait",
  "futures",
@@ -3655,7 +3655,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-telemetry"
-version = "12.0.0"
+version = "13.0.0"
 dependencies = [
  "anyhow",
  "assert_no_alloc",
@@ -3713,7 +3713,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-tinybytes"
-version = "1.2.0"
+version = "1.3.0"
 dependencies = [
  "libdd-tinybytes",
  "libdd-trace-model",
@@ -3728,14 +3728,14 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-model"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "libdd-trace-normalization"
-version = "4.3.1"
+version = "4.4.0"
 dependencies = [
  "anyhow",
  "arbitrary",
@@ -3749,7 +3749,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-obfuscation"
-version = "12.0.0"
+version = "13.0.0"
 dependencies = [
  "anyhow",
  "criterion",
@@ -3771,7 +3771,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-protobuf"
-version = "5.1.1"
+version = "5.2.0"
 dependencies = [
  "bolero",
  "libdd-trace-model",
@@ -3786,7 +3786,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-semantics"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libdd-trace-model",
  "proc-macro2",
@@ -3797,7 +3797,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-stats"
-version = "13.0.0"
+version = "14.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3830,7 +3830,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-utils"
-version = "16.0.0"
+version = "17.0.0"
 dependencies = [
  "allocator-api2",
  "anyhow",
@@ -3933,7 +3933,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-types"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -3973,7 +3973,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-weak-waker"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "futures",
  "futures-util",

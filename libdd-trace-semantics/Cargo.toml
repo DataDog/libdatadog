@@ -3,7 +3,7 @@
 
 [package]
 name = "libdd-trace-semantics"
-version = "0.1.0"
+version = "1.0.0"
 description = "Semantic equivalences between Datadog and OpenTelemetry span attributes, embedded at compile time"
 homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-semantics"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-semantics"
@@ -20,7 +20,7 @@ bench = false
 workspace = true
 
 [dependencies]
-libdd-trace-model = { version = "1.0.0", path = "../libdd-trace-model" }
+libdd-trace-model = { version = "1.1.0", path = "../libdd-trace-model" }
 
 [build-dependencies]
 proc-macro2.workspace = true
