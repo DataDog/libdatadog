@@ -20,8 +20,8 @@ http.workspace = true
 httparse = { workspace = true, optional = true }
 hyper-rustls = { workspace = true, features = ["http1", "tls12"], optional = true }
 libdd-types = { path = "../libdd-types", version = "1.0.0" }
-# `race::OnceBox` holds the default connector and the proxy matcher without a lock that a
-# `fork()` could strand.
+# `race::OnceBox` holds the default connector, the reqwest TLS configuration and the distrusted
+# keys without a lock that a `fork()` could strand.
 once_cell = { workspace = true, features = ["alloc"], optional = true }
 rand = { workspace = true, default-features = true, optional = true }
 # Use hickory-dns instead of the default system DNS resolver to avoid fork safety issues.
