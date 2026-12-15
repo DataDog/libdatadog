@@ -19,6 +19,7 @@ thiserror.workspace = true
 
 [dev-dependencies]
 serde_json = { workspace = true, features = ["std"] }
+proptest = { workspace = true, features = ["std"] }
 
 [lints]
 workspace = true
