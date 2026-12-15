@@ -454,6 +454,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
 
 [[package]]
+name = "base64"
+version = "0.23.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ac07cdecf99051d9a5238b80f35af32cdeba5b336e55d957b318b50137e18da5"
+
+[[package]]
 name = "bin_tests"
 version = "0.1.0"
 dependencies = [
@@ -1384,7 +1390,7 @@ version = "0.0.1"
 dependencies = [
  "anyhow",
  "arc-swap",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "chrono",
  "console-subscriber",
@@ -3081,7 +3087,7 @@ version = "0.1.0"
 name = "libdd-ffe"
 version = "2.0.0"
 dependencies = [
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "chrono",
  "derive_more",
@@ -3575,7 +3581,7 @@ name = "libdd-remote-config"
 version = "9.0.0"
 dependencies = [
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "chrono",
  "futures",
@@ -3660,7 +3666,7 @@ dependencies = [
  "anyhow",
  "assert_no_alloc",
  "async-trait",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bytes",
  "embedded-io",
  "embedded-io-async",
@@ -3834,7 +3840,7 @@ version = "16.0.0"
 dependencies = [
  "allocator-api2",
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bolero",
  "bytes",
  "cargo-platform",
@@ -4812,7 +4818,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "059a34f111a9dee2ce1ac2826a68b24601c4298cfeb1a587c3cb493d5ab46f52"
 dependencies = [
  "libc",
- "nix 0.30.1",
+ "nix 0.31.3",
 ]
 
 [[package]]
