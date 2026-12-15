@@ -115,7 +115,7 @@ type AttributeMap = <BytesData as ValueTypes>::Map;
 /// `crash_endpoint`, where the crash tracker sends the report.
 pub(crate) fn prepare_all(
     crash_info: &mut CrashInfo,
-    crash_endpoint: Option<&Endpoint>,
+    crash_endpoint: &Endpoint,
 ) -> Vec<Submission> {
     let blocks = std::mem::take(&mut crash_info.spans_to_close);
     if blocks.is_empty() {
@@ -144,7 +144,7 @@ pub(crate) fn prepare_all(
 fn prepare(
     block: &SpansToClose,
     crash: &CrashDetails,
-    crash_endpoint: Option<&Endpoint>,
+    crash_endpoint: &Endpoint,
 ) -> anyhow::Result<Submission> {
     let endpoint = traces_endpoint(block.agent_url.as_deref(), crash_endpoint)?;
     let mut payload = TracerPayloadBytes::from(block);
@@ -288,19 +288,13 @@ fn attributes(attributes: &Attributes) -> AttributeMap {
 /// tracker reports to, keeping that endpoint's settings (timeout, test token,
 /// resolver). An endpoint with an API key is the errors intake, and a file
 /// endpoint writes the report locally; neither takes traces.
-fn traces_endpoint(
-    agent_url: Option<&str>,
-    crash_endpoint: Option<&Endpoint>,
-) -> anyhow::Result<Endpoint> {
+fn traces_endpoint(agent_url: Option<&str>, crash_endpoint: &Endpoint) -> anyhow::Result<Endpoint> {
     if let Some(agent_url) = agent_url {
         return Ok(Endpoint::from_url(traces_uri(
             agent_uri(agent_url)?,
             V1_TRACES_PATH,
         )?));
     }
-    let Some(crash_endpoint) = crash_endpoint else {
-        anyhow::bail!("no agent URL, and the crash tracker has no endpoint");
-    };
     anyhow::ensure!(
         crash_endpoint.api_key().is_none(),
         "no agent URL, and the crash tracker sends to the intake, not an agent"
@@ -460,7 +454,7 @@ mod tests {
             START + 42_000_000_000,
             Some("Crash during training (SIGSEGV)"),
         );
-        let submission = prepare(&block(), &crash, None).unwrap();
+        let submission = prepare(&block(), &crash, &default_crash_endpoint()).unwrap();
         assert_eq!(submission.send.get_payloads().size(), 1);
         assert_eq!(
             submission.send.get_target().url().to_string(),
@@ -536,7 +530,8 @@ mod tests {
     fn keeps_the_staged_message_and_priority_and_never_ends_before_the_start() {
         let mut block = block();
         block.traces[0].priority = Some(0);
-        let submission = prepare(&block, &crash(START - 1, None), None).unwrap();
+        let submission =
+            prepare(&block, &crash(START - 1, None), &default_crash_endpoint()).unwrap();
         let body = body(&submission);
         let (payload, _) = decode_v1::from_slice(&body).unwrap();
         let chunk = &payload.chunks[0];
@@ -574,7 +569,7 @@ mod tests {
         crash_info.timestamp = "yesterday".to_string();
         crash_info.spans_to_close = vec![block()];
         let before = Utc::now().timestamp_nanos_opt().unwrap();
-        let submissions = prepare_all(&mut crash_info, None);
+        let submissions = prepare_all(&mut crash_info, &default_crash_endpoint());
         assert_eq!(submissions.len(), 1);
         assert!(crash_info.spans_to_close.is_empty());
         assert!(
@@ -598,7 +593,10 @@ mod tests {
         let mut unsupported = block();
         unsupported.agent_url = Some("ftp://agent:21".to_string());
         crash_info.spans_to_close = vec![bad, block(), unsupported];
-        assert_eq!(prepare_all(&mut crash_info, None).len(), 1);
+        assert_eq!(
+            prepare_all(&mut crash_info, &default_crash_endpoint()).len(),
+            1
+        );
         let logs = &crash_info.log_messages;
         assert!(logs.iter().any(|m| m.contains("#0 not sent")), "{logs:?}");
         assert!(
@@ -608,7 +606,11 @@ mod tests {
         );
     }
 
-    fn url_of(agent_url: Option<&str>, crash_endpoint: Option<&Endpoint>) -> String {
+    fn default_crash_endpoint() -> Endpoint {
+        Endpoint::from_slice("http://localhost:8126")
+    }
+
+    fn url_of(agent_url: Option<&str>, crash_endpoint: &Endpoint) -> String {
         traces_endpoint(agent_url, crash_endpoint)
             .unwrap()
             .url()
@@ -620,12 +622,20 @@ mod tests {
     fn traces_go_to_the_blocks_agent_for_http_and_unix_agents() {
         let crash = Endpoint::from_slice("http://other:8126");
         assert_eq!(
-            url_of(Some("http://agent:8126"), Some(&crash)),
+            url_of(Some("http://agent:8126"), &crash),
             "http://agent:8126/v1.0/traces"
         );
-        let based = traces_endpoint(Some("http://agent:8126/some/base"), None).unwrap();
+        let based = traces_endpoint(
+            Some("http://agent:8126/some/base"),
+            &default_crash_endpoint(),
+        )
+        .unwrap();
         assert_eq!(based.url().path(), V1_TRACES_PATH);
-        let unix = traces_endpoint(Some("unix:///var/run/datadog/apm.socket"), None).unwrap();
+        let unix = traces_endpoint(
+            Some("unix:///var/run/datadog/apm.socket"),
+            &default_crash_endpoint(),
+        )
+        .unwrap();
         assert_eq!(unix.url().scheme_str(), Some("unix"));
         assert_eq!(unix.url().path(), V1_TRACES_PATH);
     }
@@ -637,13 +647,13 @@ mod tests {
             Endpoint::from_slice("http://agent:8126/telemetry/proxy/api/v2/apmtelemetry");
         crash.set_timeout_ms(1234);
         crash.set_test_token(Some("token".into()));
-        let endpoint = traces_endpoint(None, Some(&crash)).unwrap();
+        let endpoint = traces_endpoint(None, &crash).unwrap();
         assert_eq!(endpoint.url().to_string(), "http://agent:8126/v1.0/traces");
         assert_eq!(endpoint.timeout_ms(), 1234);
         assert_eq!(endpoint.test_token(), Some("token"));
         let unix = Endpoint::from_slice("unix:///var/run/datadog/apm.socket");
         assert_eq!(
-            url_of(None, Some(&unix)),
+            url_of(None, &unix),
             traces_uri(unix.url().clone(), V1_TRACES_PATH)
                 .unwrap()
                 .to_string()
@@ -656,11 +666,7 @@ mod tests {
         let mut intake = Endpoint::from_slice("https://intake.datadoghq.com");
         intake.set_api_key(Some("key".into()));
         let file = Endpoint::from_slice("file:///tmp/crash.json");
-        for (crash_endpoint, why) in [
-            (None, "no endpoint"),
-            (Some(&intake), "intake"),
-            (Some(&file), "file"),
-        ] {
+        for (crash_endpoint, why) in [(&intake, "intake"), (&file, "file")] {
             let err = traces_endpoint(None, crash_endpoint)
                 .unwrap_err()
                 .to_string();
@@ -712,7 +718,7 @@ mod tests {
     fn submission_to(url: &str) -> Submission {
         let mut block = block();
         block.agent_url = Some(url.to_string());
-        prepare(&block, &crash(START + 1, None), None).unwrap()
+        prepare(&block, &crash(START + 1, None), &default_crash_endpoint()).unwrap()
     }
 
     async fn submit_once(submission: Submission) -> anyhow::Result<u16> {
@@ -724,7 +730,8 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         block.agent_url = Some(format!("http://{}", listener.local_addr().unwrap()));
         let server = tokio::spawn(async move { serve_once(&listener, "200 OK").await });
-        let submission = prepare(&block, &crash(START + 1, None), None).unwrap();
+        let submission =
+            prepare(&block, &crash(START + 1, None), &default_crash_endpoint()).unwrap();
         assert_eq!(submit_once(submission).await.unwrap(), 200);
         server.await.unwrap().0.to_ascii_lowercase()
     }
@@ -843,14 +850,14 @@ mod tests {
             "ftp://agent:21",
             "https://agent:8126",
         ] {
-            let err = traces_endpoint(Some(url), None).unwrap_err();
+            let err = traces_endpoint(Some(url), &default_crash_endpoint()).unwrap_err();
             assert!(
                 err.to_string().contains("unsupported agent scheme"),
                 "{url}: {err}"
             );
         }
         let https_agent = Endpoint::from_slice("https://agent:8126");
-        let err = traces_endpoint(None, Some(&https_agent)).unwrap_err();
+        let err = traces_endpoint(None, &https_agent).unwrap_err();
         assert!(
             err.to_string().contains("unsupported agent scheme"),
             "{err}"
@@ -871,7 +878,8 @@ mod tests {
         };
         let sent = |attributes: &str| {
             let block = SpansToClose::parse(&child(attributes)).unwrap();
-            let submission = prepare(&block, &crash(START + 1, None), None).unwrap();
+            let submission =
+                prepare(&block, &crash(START + 1, None), &default_crash_endpoint()).unwrap();
             let body = body(&submission);
             let (payload, _) = decode_v1::from_slice(&body).unwrap();
             let span = &payload.chunks[0].spans[0];

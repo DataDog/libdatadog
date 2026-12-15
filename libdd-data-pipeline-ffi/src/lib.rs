@@ -7,12 +7,14 @@
 #![cfg_attr(not(test), deny(clippy::unimplemented))]
 
 mod error;
+mod ffi_utils;
 #[cfg(feature = "external-observations")]
 mod observations;
 mod response;
 mod structured_value;
 mod trace_exporter;
 mod tracer;
+mod tracer_v1;
 
 #[cfg(all(feature = "catch_panic", panic = "unwind"))]
 macro_rules! catch_panic {
