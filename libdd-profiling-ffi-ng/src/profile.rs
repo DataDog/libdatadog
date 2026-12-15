@@ -281,11 +281,12 @@ pub unsafe extern "C" fn ddog_prof_Profile_intern_function_lines(
     }
 }
 
-/// Takes the thread locks of the profile's tables before `fork`.
+/// Waits for the profile's thread locks before `fork`.
 ///
-/// Preparing a table again, directly or through another profile, before the
-/// `after_fork` calls does nothing, so overlapping preparations cannot
-/// deadlock. Prepare from the thread that forks.
+/// Prepare from the thread that forks. Locks are taken in strings, functions,
+/// mappings, locations, and stacks order. Do not also prepare any of these
+/// tables directly or through another profile for the same fork. If preparing
+/// other tables or profiles, ensure a consistent lock order across forks.
 ///
 /// # Safety
 ///
@@ -307,7 +308,8 @@ pub unsafe extern "C" fn ddog_prof_Profile_prepare_fork(
     ddog_prof_Status::Ok
 }
 
-/// Releases what `Profile_prepare_fork` took, in the parent.
+/// Releases what `Profile_prepare_fork` took, in the parent, even if `fork`
+/// failed. Call exactly once on the forking thread for the matching preparation.
 ///
 /// # Safety
 ///
@@ -321,15 +323,13 @@ pub unsafe extern "C" fn ddog_prof_Profile_after_fork_parent(
     profile: *mut ddog_prof_Profile,
 ) -> ddog_prof_Status {
     let profile = check!(unsafe { handle_mut(profile) });
-    profile.profile.stacks().finish_fork();
-    profile.profile.locations().finish_fork();
-    profile.profile.mappings().finish_fork();
-    profile.profile.functions().finish_fork();
-    profile.profile.strings().finish_fork();
+    // SAFETY: the caller owns the matching parent preparation.
+    unsafe { finish_fork(profile) };
     ddog_prof_Status::Ok
 }
 
-/// Releases what `Profile_prepare_fork` took, in the child.
+/// Releases what `Profile_prepare_fork` took, in the child. Call exactly once
+/// for the matching preparation inherited from the forking thread.
 ///
 /// # Safety
 ///
@@ -343,12 +343,23 @@ pub unsafe extern "C" fn ddog_prof_Profile_after_fork_child(
     profile: *mut ddog_prof_Profile,
 ) -> ddog_prof_Status {
     let profile = check!(unsafe { handle_mut(profile) });
-    profile.profile.stacks().finish_fork();
-    profile.profile.locations().finish_fork();
-    profile.profile.mappings().finish_fork();
-    profile.profile.functions().finish_fork();
-    profile.profile.strings().finish_fork();
+    // SAFETY: the caller inherited the matching child preparation.
+    unsafe { finish_fork(profile) };
     ddog_prof_Status::Ok
+}
+
+/// # Safety
+///
+/// The caller owns an outstanding preparation for each table in this profile.
+unsafe fn finish_fork(profile: &ddog_prof_Profile) {
+    // SAFETY: the caller owns each acquisition. Release in reverse order.
+    unsafe {
+        profile.profile.stacks().finish_fork();
+        profile.profile.locations().finish_fork();
+        profile.profile.mappings().finish_fork();
+        profile.profile.functions().finish_fork();
+        profile.profile.strings().finish_fork();
+    }
 }
 
 /// Adds a sample. Exclusive access to the profile, like every `*mut` function.

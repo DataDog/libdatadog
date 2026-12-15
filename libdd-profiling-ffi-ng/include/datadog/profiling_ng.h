@@ -156,11 +156,11 @@ typedef uint32_t ddog_prof_FunctionIndex;
  */
 typedef struct {
   /**
-   * The trace ID in big-enddian format.
+   * The trace ID in big-endian format.
    */
   uint8_t trace_id[16];
   /**
-   * The span ID in big-enddian format.
+   * The span ID in big-endian format.
    */
   uint8_t span_id[8];
 } ddog_prof_Link;
@@ -851,11 +851,12 @@ ddog_prof_Status ddog_prof_Profile_intern_function_lines(ddog_prof_Profile *prof
                                                          ddog_prof_StackIndex *out);
 
 /**
- * Takes the thread locks of the profile's tables before `fork`.
+ * Waits for the profile's thread locks before `fork`.
  *
- * Preparing a table again, directly or through another profile, before the
- * `after_fork` calls does nothing, so overlapping preparations cannot
- * deadlock. Prepare from the thread that forks.
+ * Prepare from the thread that forks. Locks are taken in strings, functions,
+ * mappings, locations, and stacks order. Do not also prepare any of these
+ * tables directly or through another profile for the same fork. If preparing
+ * other tables or profiles, ensure a consistent lock order across forks.
  *
  * # Safety
  *
@@ -866,7 +867,8 @@ ddog_prof_Status ddog_prof_Profile_intern_function_lines(ddog_prof_Profile *prof
 ddog_prof_Status ddog_prof_Profile_prepare_fork(ddog_prof_Profile *profile);
 
 /**
- * Releases what `Profile_prepare_fork` took, in the parent.
+ * Releases what `Profile_prepare_fork` took, in the parent, even if `fork`
+ * failed. Call exactly once on the forking thread for the matching preparation.
  *
  * # Safety
  *
@@ -877,7 +879,8 @@ ddog_prof_Status ddog_prof_Profile_prepare_fork(ddog_prof_Profile *profile);
 ddog_prof_Status ddog_prof_Profile_after_fork_parent(ddog_prof_Profile *profile);
 
 /**
- * Releases what `Profile_prepare_fork` took, in the child.
+ * Releases what `Profile_prepare_fork` took, in the child. Call exactly once
+ * for the matching preparation inherited from the forking thread.
  *
  * # Safety
  *
