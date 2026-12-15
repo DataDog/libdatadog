@@ -2,6 +2,14 @@
 
 
 
+## [14.0.1](https://github.com/datadog/libdatadog/compare/libdd-data-pipeline-v14.0.0..libdd-data-pipeline-v14.0.1) - 2026-12-15
+
+### Fixed
+
+- Enable libdd-common http-client feature (14.0.1) ([#3135](https://github.com/datadog/libdatadog/issues/3135)) - ([647ddf9](https://github.com/datadog/libdatadog/commit/647ddf9469312f0f287139f31f8225d7d57a2228))
+
+
+
 ## [14.0.0](https://github.com/datadog/libdatadog/compare/libdd-data-pipeline-v13.0.0..libdd-data-pipeline-v14.0.0) - 2026-10-28
 
 ### Changed
