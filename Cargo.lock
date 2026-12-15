@@ -3070,6 +3070,7 @@ dependencies = [
  "async-trait",
  "cadence",
  "http 1.1.0",
+ "libdd-capabilities",
  "libdd-networking",
  "libdd-process-utils",
  "libdd-shared-runtime",

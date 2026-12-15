@@ -28,4 +28,5 @@ async-trait = { workspace = true, optional = true }
 shared-runtime = ["dep:libdd-shared-runtime", "dep:tokio", "dep:async-trait"]
 
 [dev-dependencies]
+libdd-capabilities = { path = "../libdd-capabilities", version = "4.0.1" }
 tokio = { workspace = true, features = ["rt", "time", "test-util", "rt-multi-thread"] }

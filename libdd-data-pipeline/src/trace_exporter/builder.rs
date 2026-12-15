@@ -750,8 +750,12 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
         let (dogstatsd, dogstatsd_handle) = self
             .dogstatsd_url
             .and_then(|u| {
-                DogStatsDClient::new_with_shared_runtime(Endpoint::from_slice(&u), &*shared_runtime)
-                    .ok()
+                DogStatsDClient::new_with_shared_runtime(
+                    Endpoint::from_slice(&u),
+                    &*shared_runtime,
+                    self.restart_after_fork,
+                )
+                .ok()
             })
             .unzip();
 

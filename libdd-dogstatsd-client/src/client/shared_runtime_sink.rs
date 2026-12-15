@@ -127,6 +127,7 @@ impl Worker for MetricSinkWorker {
 pub fn create_shared_runtime_sink(
     endpoint: &Endpoint,
     runtime: &impl SharedRuntime,
+    restart_on_fork: bool,
 ) -> anyhow::Result<(SharedRuntimeMetricSink, WorkerHandle)> {
     let (tx, rx) = mpsc::channel(QUEUE_SIZE);
 
@@ -144,7 +145,7 @@ pub fn create_shared_runtime_sink(
     };
 
     let handle = runtime
-        .spawn_worker(sink_worker, true)
+        .spawn_worker(sink_worker, restart_on_fork)
         .map_err(|e| anyhow!("failed to spawn MetricSinkWorker: {e}"))?;
 
     let shared_sink = SharedRuntimeMetricSink { sender: tx, sink };

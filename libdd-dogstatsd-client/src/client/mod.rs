@@ -59,6 +59,10 @@ impl DogStatsDClient {
     /// Returns the client and a [`WorkerHandle`] that can be used to stop the
     /// worker independently of the runtime.
     ///
+    /// `restart_on_fork` is passed to [`SharedRuntime::spawn_worker`]: whether the worker should
+    /// be restarted in both processes after a fork. Pass `false` for a runtime without fork
+    /// hooks, such as `BasicRuntime`, which warns when asked.
+    ///
     /// # Errors
     /// Returns an error if the endpoint is invalid or the worker cannot be spawned.
     // The background worker is a `MetricSinkWorker`.
@@ -66,8 +70,10 @@ impl DogStatsDClient {
     pub fn new_with_shared_runtime(
         endpoint: Endpoint,
         runtime: &impl SharedRuntime,
+        restart_on_fork: bool,
     ) -> anyhow::Result<(Self, WorkerHandle)> {
-        let (sink, handle) = shared_runtime_sink::create_shared_runtime_sink(&endpoint, runtime)?;
+        let (sink, handle) =
+            shared_runtime_sink::create_shared_runtime_sink(&endpoint, runtime, restart_on_fork)?;
 
         let client = Self {
             inner: Arc::new(InnerClient {
@@ -276,6 +282,63 @@ mod test {
     #[test]
     #[cfg_attr(miri, ignore)]
     #[cfg(feature = "shared-runtime")]
+    fn test_shared_runtime_worker_gets_the_callers_restart_on_fork() {
+        use libdd_capabilities::MaybeSend;
+        use libdd_capabilities::maybe_send::MaybeSync;
+        use libdd_shared_runtime::{
+            BasicRuntime, BlockingRuntime, SharedRuntime, SharedRuntimeError, Worker, WorkerHandle,
+        };
+        use std::sync::Mutex;
+
+        /// A `BasicRuntime` that records the `restart_on_fork` each worker was spawned with.
+        struct Recording {
+            inner: BasicRuntime,
+            restart_on_fork: Mutex<Vec<bool>>,
+        }
+
+        impl SharedRuntime for Recording {
+            fn new() -> Result<Self, SharedRuntimeError> {
+                Ok(Self {
+                    inner: BasicRuntime::new()?,
+                    restart_on_fork: Mutex::new(Vec::new()),
+                })
+            }
+
+            fn spawn_worker<T: Worker + MaybeSync + 'static>(
+                &self,
+                worker: T,
+                restart_on_fork: bool,
+            ) -> Result<WorkerHandle, SharedRuntimeError> {
+                self.restart_on_fork.lock().unwrap().push(restart_on_fork);
+                self.inner.spawn_worker(worker, restart_on_fork)
+            }
+
+            fn shutdown_async(&self) -> impl std::future::Future<Output = ()> + MaybeSend + '_ {
+                self.inner.shutdown_async()
+            }
+        }
+
+        let socket = net::UdpSocket::bind("127.0.0.1:0").expect("failed to bind host socket");
+        let endpoint = socket.local_addr().unwrap().to_string();
+        for restart_on_fork in [false, true] {
+            let runtime = Recording::new().unwrap();
+            let _client = DogStatsDClient::new_with_shared_runtime(
+                Endpoint::from_slice(&endpoint),
+                &runtime,
+                restart_on_fork,
+            )
+            .unwrap();
+            assert_eq!(*runtime.restart_on_fork.lock().unwrap(), [restart_on_fork]);
+            runtime
+                .inner
+                .block_on(runtime.inner.shutdown_async())
+                .expect("Failed to shutdown runtime");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[cfg(feature = "shared-runtime")]
     fn test_shared_runtime_flusher() {
         use libdd_shared_runtime::{BasicRuntime, BlockingRuntime, SharedRuntime};
 
@@ -287,6 +350,7 @@ mod test {
         let (flusher, _handle) = DogStatsDClient::new_with_shared_runtime(
             Endpoint::from_slice(socket.local_addr().unwrap().to_string().as_str()),
             &runtime,
+            false,
         )
         .unwrap();
 
