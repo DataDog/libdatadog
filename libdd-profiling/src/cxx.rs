@@ -274,6 +274,7 @@ pub mod ffi {
         AddUpscalingRulePoissonNonSampleTypeCount,
         AddUpscalingRuleProportional,
         SerializeProfile,
+        ResetAndReturnPreviousProfile,
         CreateProfileDictionary,
         InternDictionaryString,
         InternDictionaryFunction,
@@ -528,6 +529,11 @@ pub mod ffi {
         /// pprof bytes plus metadata needed by exporters, such as endpoint
         /// counts.
         fn serialize(self: &mut Profile) -> Box<EncodedProfileResult>;
+
+        /// Reset the profile and return the previous data as a new Profile,
+        /// which keeps the previous start time, so callers can serialize() it
+        /// after releasing their own lock.
+        fn reset_and_return_previous(self: &mut Profile) -> Box<ProfileResult>;
 
         /// Return the compressed pprof bytes.
         fn bytes(self: &EncodedProfile) -> &[u8];
