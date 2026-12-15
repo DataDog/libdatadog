@@ -24,7 +24,18 @@ macro_rules! catch_panic {
     ($f:expr, $err:expr) => {
         match std::panic::catch_unwind(core::panic::AssertUnwindSafe(|| $f)) {
             Ok(ret) => ret,
-            Err(_) => $err,
+            Err(info) => {
+                if let Some(s) = info.downcast_ref::<String>() {
+                    tracing::error!(panic = %s, "panic in libdd-trace-semantics-ffi");
+                } else if let Some(s) = info.downcast_ref::<&str>() {
+                    tracing::error!(panic = %s, "panic in libdd-trace-semantics-ffi");
+                } else {
+                    tracing::error!(
+                        "panic in libdd-trace-semantics-ffi: unable to retrieve panic context"
+                    );
+                }
+                $err
+            }
         }
     };
 }

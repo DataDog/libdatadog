@@ -3797,11 +3797,12 @@ dependencies = [
 
 [[package]]
 name = "libdd-trace-semantics-ffi"
-version = "52.0.0"
+version = "53.0.0"
 dependencies = [
  "build_common",
  "libdd-trace-semantics",
  "libdd-types-ffi",
+ "tracing",
 ]
 
 [[package]]

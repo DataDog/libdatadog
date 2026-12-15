@@ -19,7 +19,7 @@ workspace = true
 [features]
 default = ["cbindgen", "catch_panic"]
 # Must also be listed in the `catch_panic` feature of `libdd-profiling-ffi`.
-catch_panic = []
+catch_panic = ["dep:tracing"]
 cbindgen = ["build_common/cbindgen", "libdd-types-ffi/cbindgen"]
 
 [build-dependencies]
@@ -28,3 +28,4 @@ build_common = { path = "../build-common" }
 [dependencies]
 libdd-trace-semantics = { path = "../libdd-trace-semantics" }
 libdd-types-ffi = { path = "../libdd-types-ffi", default-features = false, features = ["std"] }
+tracing = { workspace = true, optional = true }
