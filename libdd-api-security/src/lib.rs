@@ -152,15 +152,68 @@ impl SchemaOptions {
     }
 }
 
-/// Errors from schema serialization.
+/// Errors from JSON schema extraction and serialization.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
+    /// Invalid JSON syntax, unsupported number, or trailing data.
+    #[error("invalid JSON input: {0}")]
+    InvalidJson(#[source] serde_json::Error),
     /// Failed to serialize the extracted schema.
     #[error("could not serialize schema: {0}")]
     Serialization(#[source] serde_json::Error),
 }
 
+/// Stream JSON text directly into a [`Schema`], borrowing unescaped keys.
+///
+/// # Errors
+///
+/// Fails if input is invalid JSON or has trailing data.
+pub fn extract_schema_from_json(input: &str) -> Result<Schema<'_>, serde_json::Error> {
+    parse_json(input, SchemaOptions::default())
+}
+
+/// Parse JSON text and return its schema as compact JSON.
+///
+/// # Errors
+///
+/// Returns [`SchemaError`] on invalid JSON or serialization failure.
+///
+/// # Examples
+///
+/// ```
+/// use libdd_api_security::extract_schema_json;
+/// assert_eq!(
+///     extract_schema_json(r#"["a", "b"]"#)?,
+///     r#"[[[8]],{"len":2}]"#
+/// );
+/// # Ok::<(), libdd_api_security::SchemaError>(())
+/// ```
+pub fn extract_schema_json(input: &str) -> Result<String, SchemaError> {
+    extract_schema_json_with_options(input, SchemaOptions::default())
+}
+
+/// Like [`extract_schema_json`], applying [`SchemaOptions`] before deduplication.
+///
+/// # Errors
+///
+/// Returns the same [`SchemaError`] variants as [`extract_schema_json`].
+pub fn extract_schema_json_with_options(
+    input: &str,
+    options: SchemaOptions,
+) -> Result<String, SchemaError> {
+    let schema = parse_json(input, options).map_err(SchemaError::InvalidJson)?;
+    schema.to_json()
+}
+
+fn parse_json(input: &str, options: SchemaOptions) -> Result<Schema<'_>, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    let schema = SchemaSeed::new(options)
+        .with_serde_json_arbitrary_precision(true)
+        .deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(schema)
+}
 pub(crate) fn insert_variant<'a>(variants: &mut Vec<Schema<'a>>, value: Schema<'a>) {
     let Some((last, prefix)) = variants.split_last() else {
         variants.reserve_exact(1);
