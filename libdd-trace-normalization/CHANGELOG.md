@@ -2,6 +2,26 @@
 
 
 
+## [4.4.0](https://github.com/datadog/libdatadog/compare/libdd-trace-normalization-v4.3.1..libdd-trace-normalization-v4.4.0) - 2026-12-15
+
+### Added
+
+- Report V1 normalization reasons ([#2936](https://github.com/datadog/libdatadog/issues/2936)) - ([134e70e](https://github.com/datadog/libdatadog/commit/134e70e3aab447e9ee30e84a126a0cf1dd23eba5))
+- Extract libdd-process-utils from libdd-common ([#2781](https://github.com/datadog/libdatadog/issues/2781)) - ([c0c8022](https://github.com/datadog/libdatadog/commit/c0c8022bc6cf29b149fd720675d8e1778fbe85b1))
+
+### Changed
+
+- Remove if-let chain clippy lint skip for core owned crates ([#2759](https://github.com/datadog/libdatadog/issues/2759)) - ([b6ec984](https://github.com/datadog/libdatadog/commit/b6ec984212da57d8ec957e80865a9b386e3bcc2a))
+- Don't allocate for already-normalized V1 spans ([#2935](https://github.com/datadog/libdatadog/issues/2935)) - ([ef88044](https://github.com/datadog/libdatadog/commit/ef8804460612804e38b4fd7f395ff53a71d70989))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+### Fixed
+
+- Normalize agentless V1 traces and fix the intake URL ([#2879](https://github.com/datadog/libdatadog/issues/2879)) - ([2163bc1](https://github.com/datadog/libdatadog/commit/2163bc1bc739f6e4e59c74142e8ffdcf387c361a))
+- Match the agent's V1 normalizer ([#2934](https://github.com/datadog/libdatadog/issues/2934)) - ([483deb8](https://github.com/datadog/libdatadog/commit/483deb870dfb935d10f7e16af52ebf354b00b327))
+
+
+
 ## [4.3.1](https://github.com/datadog/libdatadog/compare/libdd-trace-normalization-v4.3.0..libdd-trace-normalization-v4.3.1) - 2026-10-28
 
 ### Changed
