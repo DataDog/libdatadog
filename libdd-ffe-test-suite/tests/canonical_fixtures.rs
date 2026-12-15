@@ -218,6 +218,7 @@ fn reason_from_assignment(reason: AssignmentReason) -> &'static str {
         AssignmentReason::Split => "SPLIT",
         AssignmentReason::Default => "DEFAULT",
         AssignmentReason::Static => "STATIC",
+        AssignmentReason::Unknown => "UNKNOWN",
     }
 }
 

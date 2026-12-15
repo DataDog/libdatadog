@@ -142,6 +142,7 @@ fn canonical_dependent_flag_results_and_telemetry() {
                     AssignmentReason::TargetingMatch => "TARGETING_MATCH",
                     AssignmentReason::Split => "SPLIT",
                     AssignmentReason::Default => "DEFAULT",
+                    AssignmentReason::Unknown => "UNKNOWN",
                 },
                 None,
             ),
