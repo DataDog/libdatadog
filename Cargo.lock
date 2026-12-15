@@ -3410,7 +3410,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-process-utils"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "libc",
  "nix 0.29.0",
