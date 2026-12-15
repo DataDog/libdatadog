@@ -3973,7 +3973,7 @@ dependencies = [
 
 [[package]]
 name = "libdd-weak-waker"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "futures",
  "futures-util",
