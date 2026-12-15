@@ -22,7 +22,7 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "sync"] }
 tracing.workspace = true
 libdd-capabilities = { path = "../libdd-capabilities", version = "4.0.1" }
 libdd-types = { version = "0.1.0", path = "../libdd-types", default-features = false, features = ["std"] }
-libdd-regex = { version = "0.1.0", path = "../libdd-regex" }
+libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 libdd-weak-waker = { version = "0.1.0", path = "../libdd-weak-waker" }
 
 [features]

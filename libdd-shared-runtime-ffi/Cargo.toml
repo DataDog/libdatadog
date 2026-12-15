@@ -24,7 +24,7 @@ build_common = { path = "../build-common" }
 
 [dependencies]
 libdd-shared-runtime = { version = "8.0.0", path = "../libdd-shared-runtime" }
-libdd-regex = { version = "0.1.0", path = "../libdd-regex" }
+libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 tracing.workspace = true
 
 [dev-dependencies]

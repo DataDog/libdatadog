@@ -37,7 +37,7 @@ libdd-data-pipeline-core = { path = "../libdd-data-pipeline-core", version = "5.
 libdd-types = { version = "0.1.0", path = "../libdd-types", default-features = false, features = ["std"] }
 libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity" }
 libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false }
-libdd-regex = { version = "0.1.0", path = "../libdd-regex" }
+libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 libdd-shared-runtime = { version = "8.0.0", path = "../libdd-shared-runtime", default-features = false }
 libdd-telemetry = { version = "12.0.0", path = "../libdd-telemetry", default-features = false, features = ["std"], optional = true}
 libdd-trace-protobuf = { version = "5.1.1", path = "../libdd-trace-protobuf" }

@@ -14,7 +14,7 @@ libdd-remote-config = { version = "9.0.0", path = "../libdd-remote-config", defa
 libdd-types = { version = "0.1.0", path = "../libdd-types" }
 libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity" }
 libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false }
-libdd-regex = { version = "0.1.0", path = "../libdd-regex" }
+libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 libdd-data-pipeline = { version = "14.0.0", path = "../libdd-data-pipeline" }
 libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities" }
 http = { workspace = true, features = ["std"] }
