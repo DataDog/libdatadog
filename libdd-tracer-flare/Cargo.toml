@@ -16,7 +16,7 @@ libdd-remote-config = { version = "9.0.0", path = "../libdd-remote-config", defa
 libdd-types = { version = "1.0.0", path = "../libdd-types" }
 libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity" }
 libdd-networking = { path = "../libdd-networking", version = "1.0.0", features = ["http-client"] }
-libdd-trace-utils = { version = "16.0.0", path = "../libdd-trace-utils" }
+libdd-trace-utils = { version = "17.0.0", path = "../libdd-trace-utils" }
 http = { workspace = true, features = ["std"] }
 bytes = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["time"] }
