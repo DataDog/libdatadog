@@ -20,7 +20,7 @@ bench = false
 workspace = true
 
 [dependencies]
-libdd-trace-model = { version = "1.0.0", path = "../libdd-trace-model" }
+libdd-trace-model = { version = "1.1.0", path = "../libdd-trace-model" }
 
 [build-dependencies]
 proc-macro2.workspace = true
