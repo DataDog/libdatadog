@@ -377,6 +377,10 @@ fn add_spans_to_stats<T: libdd_trace_utils::span::TraceData>(
 
 /// Process traces for stats computation and update header tags accordingly.
 ///
+/// When `strict_sampling_drop` is `true`, drops every chunk with priority `<= 0`
+/// (see [`libdd_trace_utils::span::trace_utils::drop_chunks_strict`]); otherwise
+/// uses [`libdd_trace_utils::span::trace_utils::drop_chunks`].
+///
 /// If a telemetry client is provided and stats are enabled, dropped P0 counts
 /// will be sent to telemetry.
 ///
@@ -407,8 +411,7 @@ pub(crate) fn process_traces_for_stats<
         let _ = dropped_by_trace_filter;
 
         add_spans_to_stats(stats_concentrator, traces, client_computed_top_level);
-        // Once stats have been computed we can drop all chunks that are not going to be
-        // sampled by the agent
+        // Once stats have been computed, drop unsampled chunks.
         let dropped_p0_stats = if strict_sampling_drop {
             libdd_trace_utils::span::trace_utils::drop_chunks_strict(traces)
         } else {
@@ -493,8 +496,7 @@ pub(crate) fn process_traces_for_stats_v1<
             }
         }
         add_spans_to_stats_v1(stats_concentrator, traces);
-        // Once stats have been computed we can drop all chunks that are not going to be
-        // sampled by the agent
+        // Once stats have been computed, drop unsampled chunks.
         let dropped_p0_stats = if strict_sampling_drop {
             libdd_trace_utils::span::trace_utils_v1::drop_chunks_strict(traces)
         } else {

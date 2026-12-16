@@ -182,29 +182,12 @@ pub fn drop_chunks<T>(traces: &mut PooledChunks<T>) -> DroppedP0Stats
 where
     T: TraceData,
 {
-    drop_chunks_impl(traces, false)
-}
-
-/// Like [`drop_chunks`], but strict: every chunk whose sampling priority is `<= 0` is dropped,
-/// even if it contains an error span or single-span / analyzed-span sampled spans. Chunks with
-/// no priority or a positive priority are kept.
-pub fn drop_chunks_strict<T>(traces: &mut PooledChunks<T>) -> DroppedP0Stats
-where
-    T: TraceData,
-{
-    drop_chunks_impl(traces, true)
-}
-
-fn drop_chunks_impl<T>(traces: &mut PooledChunks<T>, strict: bool) -> DroppedP0Stats
-where
-    T: TraceData,
-{
     let mut dropped_p0_traces = 0;
     let mut dropped_p0_spans = 0;
 
     traces.retain_mut(|chunk| {
         // ErrorSampler
-        if !strict && chunk.iter().any(|s| s.error == 1) {
+        if chunk.iter().any(|s| s.error == 1) {
             // We send chunks containing an error
             return true;
         }
@@ -216,12 +199,6 @@ where
         if chunk_priority.is_none_or(|p| *p > 0.0) {
             // We send chunks with positive priority or no priority
             return true;
-        }
-
-        if strict {
-            dropped_p0_traces += 1;
-            dropped_p0_spans += chunk.len();
-            return false;
         }
 
         // SingleSpanSampler and AnalyzedSpansSampler
@@ -258,6 +235,34 @@ where
             drop
         });
         true
+    });
+
+    DroppedP0Stats {
+        dropped_p0_traces,
+        dropped_p0_spans,
+    }
+}
+
+/// Like [`drop_chunks`], but strict: every chunk whose sampling priority is `<= 0` is dropped,
+/// even if it contains an error span or single-span / analyzed-span sampled spans. Chunks with
+/// no priority or a positive priority are kept.
+pub fn drop_chunks_strict<T>(traces: &mut PooledChunks<T>) -> DroppedP0Stats
+where
+    T: TraceData,
+{
+    let mut dropped_p0_traces = 0;
+    let mut dropped_p0_spans = 0;
+
+    traces.retain_mut(|chunk| {
+        let chunk_priority = chunk
+            .iter()
+            .find_map(|s| s.metrics.get(SAMPLING_PRIORITY_KEY));
+        if chunk_priority.is_none_or(|p| *p > 0.0) {
+            return true;
+        }
+        dropped_p0_traces += 1;
+        dropped_p0_spans += chunk.len();
+        false
     });
 
     DroppedP0Stats {

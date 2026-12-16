@@ -74,22 +74,22 @@ pub fn drop_chunks<T: TraceData>(traces: &mut PooledTraceChunks<'_, T>) -> Dropp
 /// contains an error span or single-span / analyzed-span sampled spans. Chunks with no priority
 /// or a positive priority are kept.
 pub fn drop_chunks_strict<T: TraceData>(traces: &mut PooledTraceChunks<'_, T>) -> DroppedP0Stats {
-    let mut stats = DroppedP0Stats {
-        dropped_p0_traces: 0,
-        dropped_p0_spans: 0,
-    };
-    traces.retain_mut(|chunk| drop_non_positive_priority(chunk, &mut stats));
-    stats
-}
+    let mut dropped_p0_traces = 0;
+    let mut dropped_p0_spans = 0;
 
-/// Returns false (counting the chunk in `stats`) if `chunk` has a priority `<= 0`.
-fn drop_non_positive_priority<C: TraceChunkMut>(chunk: &mut C, stats: &mut DroppedP0Stats) -> bool {
-    if chunk.priority().is_none_or(|p| p > 0) {
-        return true;
+    traces.retain_mut(|chunk| {
+        if chunk.priority.is_none_or(|p| p > 0) {
+            return true;
+        }
+        dropped_p0_traces += 1;
+        dropped_p0_spans += chunk.spans.len();
+        false
+    });
+
+    DroppedP0Stats {
+        dropped_p0_traces,
+        dropped_p0_spans,
     }
-    stats.dropped_p0_traces += 1;
-    stats.dropped_p0_spans += chunk.spans().count();
-    false
 }
 
 /// Drops the spans of `chunk` the agent won't sample, returning false if the whole chunk should
