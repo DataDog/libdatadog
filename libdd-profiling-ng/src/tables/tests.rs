@@ -225,6 +225,10 @@ fn lock_directory_errors() {
         regions: 1,
         arena_bytes: 2,
     };
+    assert_eq!(
+        MapSharedStringTable::new(config, c"").unwrap_err(),
+        Error::InvalidInput
+    );
     let missing = c"/nonexistent-ddprof-lock-dir";
     assert_eq!(
         MapSharedStringTable::new(config, missing).unwrap_err(),

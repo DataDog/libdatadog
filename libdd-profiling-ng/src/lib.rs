@@ -5,6 +5,9 @@
 
 #![no_std]
 
+#[cfg(target_os = "android")]
+compile_error!("libdd-profiling-ng is not supported on Android");
+
 // The `alloc` crate backs `collections::alloc::Global`. Unit tests use it to
 // collect results, and std's test harness and panics.
 #[cfg(any(test, feature = "alloc"))]
@@ -15,6 +18,7 @@ extern crate std;
 pub mod collections;
 pub mod error;
 pub mod link;
+#[cfg(not(target_os = "android"))]
 pub mod tables;
 
 // Indices and counts are stored as `u32`; widening one to `usize` must never

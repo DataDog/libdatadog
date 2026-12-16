@@ -113,9 +113,9 @@ pub struct MapSharedTable<R: Record + ?Sized>(Handle<R>);
 impl<R: Record + ?Sized> MapSharedTable<R> {
     /// Reserves and creates a table holding only the zero value, at index 0.
     ///
-    /// `lock_dir` is where the process lock file is created and immediately
-    /// unlinked. The table never looks at environment variables such as
-    /// `TMPDIR`; the caller decides.
+    /// `lock_dir` is a nonempty path to the directory where the process lock
+    /// file is created and immediately unlinked. The table never looks at
+    /// environment variables such as `TMPDIR`; the caller decides.
     ///
     /// # Errors
     ///

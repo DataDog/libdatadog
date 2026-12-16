@@ -49,7 +49,7 @@ mod native {
 
     /// The longest lock path, including the terminating NUL.
     const PATH_BYTES: usize = 1024;
-    const PREFIX: &[u8] = b"/ddprof-intern-";
+    const FILENAME_PREFIX: &[u8] = b"ddprof-intern-";
 
     pub struct ProcessLock {
         /// The lock file's descriptor, or -1 for a table that is not shared
@@ -66,29 +66,17 @@ mod native {
         /// Creates and unlinks `<dir>/ddprof-intern-<pid>-<serial>`, keeping
         /// only its descriptor.
         pub fn new(dir: &CStr) -> Result<Self, Error> {
-            let dir = dir.to_bytes();
-            let mut path = [0_u8; PATH_BYTES];
-            // `<dir><PREFIX><pid: 8 hex>-<serial: 16 hex>`, then a NUL.
-            let pid_at = dir.len().saturating_add(PREFIX.len());
-            let serial_at = pid_at.saturating_add(8 + 1);
-            let end = serial_at.saturating_add(16);
-            if end >= PATH_BYTES {
-                return Err(Error::InvalidInput);
-            }
-            put(&mut path, 0, dir);
-            put(&mut path, dir.len(), PREFIX);
             // SAFETY: getpid has no arguments and cannot fail.
             let pid = u64::from(unsafe { libc::getpid() }.cast_unsigned());
-            put(&mut path, pid_at, &hex::<8>(pid));
-            put(&mut path, pid_at + 8, b"-");
+            let (mut path, serial_at) = lock_path(dir, pid)?;
 
-            // O_EXCL makes the name unique (and refuses an existing symlink);
-            // retry on a collision with a file left by another process.
+            // O_EXCL makes the name unique (and refuses an existing symlink).
+            // Retry collisions and signal interruptions with a fresh serial.
             for _ in 0..32 {
                 let serial = NEXT_FILE.fetch_add(1, Ordering::Relaxed);
                 put(&mut path, serial_at, &hex::<16>(serial));
-                // SAFETY: `path` is NUL-terminated: `end` is below its length
-                // and nothing writes there. The mode lets only the owner in.
+                // SAFETY: `lock_path` leaves a NUL byte after the serial.
+                // The mode lets only the owner in.
                 let fd = unsafe {
                     libc::open(
                         path.as_ptr().cast(),
@@ -105,7 +93,7 @@ mod native {
                     return Ok(lock);
                 }
                 match errno() {
-                    libc::EEXIST => {}
+                    libc::EEXIST | libc::EINTR => {}
                     // The directory cannot be written, or is on a read-only
                     // filesystem, which says the same thing to this caller.
                     libc::EACCES | libc::EPERM | libc::EROFS => {
@@ -122,36 +110,44 @@ mod native {
                     _ => return Err(Error::InvalidInput),
                 }
             }
-            // Every name collided with a file another process left: try again.
+            // Collisions or interruptions exhausted the retry budget.
             Err(Error::Busy)
         }
 
         pub fn try_acquire(&self) -> Result<(), LockError> {
-            if self.fd < 0 || self.set(libc::F_WRLCK) {
+            if self.fd < 0 {
                 return Ok(());
             }
-            match errno() {
-                libc::EACCES | libc::EAGAIN | libc::EINTR => Err(LockError::Busy),
-                _ => Err(LockError::Failed),
+            match self.set(libc::F_WRLCK) {
+                Ok(()) => Ok(()),
+                Err(libc::EACCES | libc::EAGAIN | libc::EINTR) => Err(LockError::Busy),
+                Err(_) => Err(LockError::Failed),
             }
         }
 
         pub fn release(&self) -> Result<(), LockError> {
-            if self.fd < 0 || self.set(libc::F_UNLCK) {
-                Ok(())
-            } else {
-                Err(LockError::Failed)
+            if self.fd < 0 {
+                return Ok(());
             }
+            // Retry signal interruptions before treating the lock state as unknown.
+            for _ in 0..8 {
+                match self.set(libc::F_UNLCK) {
+                    Ok(()) => return Ok(()),
+                    Err(libc::EINTR) => {}
+                    Err(_) => return Err(LockError::Failed),
+                }
+            }
+            Err(LockError::Failed)
         }
 
         /// Sets the lock on byte 0. `kind`'s type differs between platforms
         /// (`c_short` on macOS, `c_int` on Linux), as does `flock`'s field.
-        fn set(&self, kind: impl TryInto<libc::c_short>) -> bool {
+        fn set(&self, kind: impl TryInto<libc::c_short>) -> Result<(), libc::c_int> {
             // SAFETY: `flock` is plain integers, for which zero is valid.
             let mut range: libc::flock = unsafe { core::mem::zeroed() };
             let (Ok(kind), Ok(whence)) = (kind.try_into(), libc::c_short::try_from(libc::SEEK_SET))
             else {
-                return false;
+                return Err(libc::EINVAL);
             };
             range.l_type = kind;
             range.l_whence = whence;
@@ -159,7 +155,11 @@ mod native {
             // SAFETY: the descriptor is open and `range` is initialized.
             // F_SETLK never waits. F_OFD_SETLK would be wrong: a child
             // inheriting the descriptor would share the parent's lock.
-            unsafe { libc::fcntl(self.fd, libc::F_SETLK, &raw const range) == 0 }
+            if unsafe { libc::fcntl(self.fd, libc::F_SETLK, &raw const range) } == 0 {
+                Ok(())
+            } else {
+                Err(errno())
+            }
         }
     }
 
@@ -169,6 +169,45 @@ mod native {
                 // SAFETY: this lock owns the descriptor in this process.
                 unsafe { libc::close(self.fd) };
             }
+        }
+    }
+
+    /// Builds a lock path with space for the serial and trailing NUL. Returns
+    /// the path buffer and the offset where the serial must be written.
+    fn lock_path(dir: &CStr, pid: u64) -> Result<([u8; PATH_BYTES], usize), Error> {
+        let dir = dir.to_bytes();
+        if dir.is_empty() {
+            return Err(Error::InvalidInput);
+        }
+        let separator: &[u8] = if dir.ends_with(b"/") { b"" } else { b"/" };
+        let filename_at = dir.len().saturating_add(separator.len());
+        let pid_at = filename_at.saturating_add(FILENAME_PREFIX.len());
+        let serial_at = pid_at.saturating_add(8 + 1);
+        let end = serial_at.saturating_add(16);
+        if end >= PATH_BYTES {
+            return Err(Error::InvalidInput);
+        }
+        let mut path = [0_u8; PATH_BYTES];
+        put(&mut path, 0, dir);
+        put(&mut path, dir.len(), separator);
+        put(&mut path, filename_at, FILENAME_PREFIX);
+        put(&mut path, pid_at, &hex::<8>(pid));
+        put(&mut path, pid_at + 8, b"-");
+        Ok((path, serial_at))
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn lock_path_preserves_directory_separators() {
+        for (dir, expected) in [
+            (c"/", c"/ddprof-intern-00000001-0000000000000002"),
+            (c"tmp", c"tmp/ddprof-intern-00000001-0000000000000002"),
+            (c"/tmp/", c"/tmp/ddprof-intern-00000001-0000000000000002"),
+            (c"/tmp//", c"/tmp//ddprof-intern-00000001-0000000000000002"),
+        ] {
+            let (mut path, serial_at) = lock_path(dir, 1).unwrap();
+            put(&mut path, serial_at, &hex::<16>(2));
+            assert_eq!(CStr::from_bytes_until_nul(&path).unwrap(), expected);
         }
     }
 
