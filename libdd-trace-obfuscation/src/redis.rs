@@ -1135,10 +1135,22 @@ SET k ?"];
         }
     }
 
-    /// Where we differ from `redis_go_parity`: `(fn, input, our output, reason)`. The test fails
-    /// when an entry matches Go or no corpus line, so this list can only shrink. Empty: we match
-    /// Go on every case today. Add an entry only for a deliberate difference or a known gap.
-    const REDIS_GO_PARITY_EXCEPTIONS: &[(&str, &str, &str, &str)] = &[];
+    /// A corpus case where we deliberately return something other than Go.
+    struct RedisGoParityException {
+        /// The corpus `fn` of the case.
+        func: &'static str,
+        /// The corpus `in` of the case.
+        input: &'static str,
+        /// What we return instead of the corpus `out`.
+        ours: &'static str,
+        /// Why we differ from Go.
+        reason: &'static str,
+    }
+
+    /// Where we differ from `redis_go_parity`. The test fails when an entry matches Go or no
+    /// corpus line, so this list can only shrink. Empty: we match Go on every case today. Add an
+    /// entry only for a deliberate difference or a known gap.
+    const REDIS_GO_PARITY_EXCEPTIONS: &[RedisGoParityException] = &[];
 
     #[cfg_attr(miri, ignore = "pure redis string obfuscation; no unsafe in path")]
     #[test]
@@ -1155,19 +1167,20 @@ SET k ?"];
             };
             let exception = REDIS_GO_PARITY_EXCEPTIONS
                 .iter()
-                .position(|&(f, i, _, _)| f == func && i == input);
+                .position(|e| e.func == func && e.input == input);
             let want = match exception {
                 Some(e) => {
                     used[e] = true;
-                    let ours = REDIS_GO_PARITY_EXCEPTIONS[e].2;
-                    if ours == case.out {
+                    let exception = &REDIS_GO_PARITY_EXCEPTIONS[e];
+                    if exception.ours == case.out {
                         let _ = writeln!(
                             errors,
                             "redis_go_parity.jsonl:{line}: {func} {input:?}: exception matches \
-                             Go, remove it"
+                             Go, remove it (was: {})",
+                            exception.reason
                         );
                     }
-                    ours
+                    exception.ours
                 }
                 None => case.out.as_str(),
             };
@@ -1180,9 +1193,13 @@ SET k ?"];
                 );
             }
         }
-        for (&(func, input, _, _), used) in REDIS_GO_PARITY_EXCEPTIONS.iter().zip(used) {
+        for (exception, used) in REDIS_GO_PARITY_EXCEPTIONS.iter().zip(used) {
             if !used {
-                let _ = writeln!(errors, "{func} {input:?}: exception without a corpus line");
+                let _ = writeln!(
+                    errors,
+                    "{} {:?}: exception without a corpus line",
+                    exception.func, exception.input
+                );
             }
         }
         assert!(errors.is_empty(), "{errors}");
