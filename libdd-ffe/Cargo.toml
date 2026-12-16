@@ -16,7 +16,7 @@ description = "Feature Flagging and Experimentation"
 bench = false
 
 [dependencies]
-libdd-remote-config = { version = "9.0.0", path = "../libdd-remote-config", default-features = false, optional = true }
+libdd-remote-config = { version = "10.0.0", path = "../libdd-remote-config", default-features = false, optional = true }
 faststr = { workspace = true, features = ["serde"] }
 hashbrown.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
@@ -28,11 +28,11 @@ md5.workspace = true
 sha2 = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
 strum_macros = { workspace = true, optional = true }
-libdd-regex = { version = "0.1.0", path = "../libdd-regex", default-features = false, features = ["require-regex-full"] }
-libdd-types = { path = "../libdd-types", version = "0.1.0", default-features = false, features = ["std"] }
-libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity", optional = true }
-libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false }
-libdd-trace-normalization = { version = "4.3.1", path = "../libdd-trace-normalization", optional = true }
+libdd-regex = { version = "1.0.0", path = "../libdd-regex", default-features = false, features = ["require-regex-full"] }
+libdd-types = { path = "../libdd-types", version = "1.0.0", default-features = false, features = ["std"] }
+libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity", optional = true }
+libdd-networking = { path = "../libdd-networking", version = "1.0.0", default-features = false }
+libdd-trace-normalization = { version = "4.4.0", path = "../libdd-trace-normalization", optional = true }
 libdd-capabilities = { path = "../libdd-capabilities", version = "4.0.1", optional = true }
 http = { workspace = true, features = ["std"], optional = true }
 tokio = { workspace = true, features = ["time"], optional = true }
@@ -40,7 +40,7 @@ tokio = { workspace = true, features = ["time"], optional = true }
 semver.workspace = true
 thiserror.workspace = true
 lru = { workspace = true, default-features = true, optional = true }
-libdd-trace-protobuf = { version = "5.1.1", path = "../libdd-trace-protobuf", optional = true }
+libdd-trace-protobuf = { version = "5.2.0", path = "../libdd-trace-protobuf", optional = true }
 prost = { workspace = true, default-features = true, optional = true }
 pyo3 = { workspace = true, features = ["macros"], optional = true }
 
@@ -67,7 +67,7 @@ libdd-capabilities-impl = { path = "../libdd-capabilities-impl", default-feature
 
 [features]
 default = ["remote-config"]
-# CDN transport is provider-neutral and honors HTTP(S)_PROXY/NO_PROXY.
+# CDN transport is provider-neutral.
 cdn = ["dep:base64", "dep:libdd-trace-normalization", "dep:flate2", "dep:futures-util", "dep:http", "dep:http-body-util", "dep:httpdate", "dep:hyper", "dep:percent-encoding", "dep:tokio", "dep:tokio-util", "dep:url", "dep:fastrand", "libdd-networking/hyper-proxy", "tokio/macros", "tokio/rt"]
 # Select one TLS provider for CDN HTTPS requests.
 https = ["libdd-networking/https"]

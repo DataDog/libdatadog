@@ -97,7 +97,7 @@ tokio-util.workspace = true
 libdd-ffe-ffi = { path = "../libdd-ffe-ffi", default-features = false, optional = true }
 libdd-shared-runtime-ffi = { path = "../libdd-shared-runtime-ffi", default-features = false, optional = true }
 libdd-otel-thread-ctx-ffi = { path = "../libdd-otel-thread-ctx-ffi", default-features = false, optional = true }
-libdd-http-client-ffi = { path = "../libdd-http-client-ffi", default-features = false, features = ["hyper-backend", "https"], optional = true }
+libdd-http-client-ffi = { path = "../libdd-http-client-ffi", default-features = false, features = ["hyper-backend", "hyper-proxy", "https"], optional = true }
 libdd-trace-semantics-ffi = { path = "../libdd-trace-semantics-ffi", default-features = false, optional = true }
 
 [package.metadata.cargo-machete]

@@ -2,6 +2,19 @@
 
 
 
+## [1.3.0](https://github.com/datadog/libdatadog/compare/libdd-tinybytes-v1.2.0..libdd-tinybytes-v1.3.0) - 2026-12-15
+
+### Changed
+
+- Optimize v0.4 msgpack decoding and SpanConcentrator hot paths ([#2942](https://github.com/datadog/libdatadog/issues/2942)) - ([9cee53a](https://github.com/datadog/libdatadog/commit/9cee53a542d788707e3ac409a0084a0d88dc247f))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+### Fixed
+
+- Build bytes_string without serialization ([#2999](https://github.com/datadog/libdatadog/issues/2999)) - ([5035280](https://github.com/datadog/libdatadog/commit/5035280ee82576b850412b7e88dee3f52205c39f))
+
+
+
 ## [1.2.0](https://github.com/datadog/libdatadog/compare/libdd-tinybytes-v1.1.5..libdd-tinybytes-v1.2.0) - 2026-10-23
 
 ### Changed
