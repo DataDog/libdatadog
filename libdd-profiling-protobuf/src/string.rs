@@ -186,3 +186,67 @@ impl StringOffset {
         self.0 == 0
     }
 }
+
+/// Encodes a string table entry (`Record<&str, 6, NO_OPT_ZERO>`) in a single pass.
+///
+/// Produces byte-for-byte identical wire output to
+/// `Record::<&str, 6, NO_OPT_ZERO>::encode`.
+#[inline]
+pub fn encode_string_table_entry<W: Write>(s: &str, writer: &mut W) -> io::Result<()> {
+    const STRING_TAG: u8 = ((6u32 << 3) | (WireType::LengthDelimited as u32)) as u8;
+    let bytes = s.as_bytes();
+    // 1 tag + 1 length byte (<= 62 < 0x80) + up to 62 payload bytes <= 64.
+    if bytes.len() <= 62 {
+        let mut buf = [0u8; 64];
+        buf[0] = STRING_TAG;
+        buf[1] = bytes.len() as u8;
+        buf[2..2 + bytes.len()].copy_from_slice(bytes);
+        writer.write_all(&buf[..2 + bytes.len()])
+    } else {
+        let mut vbuf = [0u8; 10];
+        let len_bytes = varint::encode_to_slice(bytes.len() as u64, &mut vbuf);
+        let mut hdr = [0u8; 11];
+        hdr[0] = STRING_TAG;
+        hdr[1..1 + len_bytes].copy_from_slice(&vbuf[..len_bytes]);
+        writer.write_all(&hdr[..1 + len_bytes])?;
+        writer.write_all(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{NO_OPT_ZERO, Record};
+
+    #[test]
+    fn encode_string_table_entry_matches_record_encode() {
+        let s62 = "x".repeat(62);
+        let s63 = "x".repeat(63);
+        let s64 = "x".repeat(64);
+        let s127 = "x".repeat(127);
+        let s128 = "x".repeat(128);
+        let s200 = "y".repeat(200);
+        for s in [
+            "",
+            "a",
+            "worker-12345",
+            "héllo-🦀-世界",
+            s62.as_str(),
+            s63.as_str(),
+            s64.as_str(),
+            s127.as_str(),
+            s128.as_str(),
+            s200.as_str(),
+        ] {
+            let mut expected = Vec::new();
+            Record::<_, 6, NO_OPT_ZERO>::from(s)
+                .encode(&mut expected)
+                .unwrap();
+
+            let mut actual = Vec::new();
+            encode_string_table_entry(s, &mut actual).unwrap();
+
+            assert_eq!(expected, actual);
+        }
+    }
+}

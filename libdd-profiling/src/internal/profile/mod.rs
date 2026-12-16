@@ -717,7 +717,7 @@ impl Profile {
                     lineno: Record::from(item.line),
                 }),
             };
-            Record::<_, 4, NO_OPT_ZERO>::from(location).encode(writer)?;
+            location.encode_record(writer)?;
         }
 
         for (offset, item) in self.functions.into_iter().enumerate() {
@@ -732,7 +732,7 @@ impl Profile {
 
         let mut lender = self.strings.into_lending_iter();
         while let Some(item) = lender.next() {
-            Record::<_, 6, NO_OPT_ZERO>::from(item).encode(writer)?;
+            protobuf::encode_string_table_entry(item, writer)?;
         }
 
         let time_nanos = self
