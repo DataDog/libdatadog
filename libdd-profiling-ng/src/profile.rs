@@ -5,10 +5,71 @@
 //! values, kept in one format-neutral model that the encoders lower to pprof or
 //! OTLP.
 //!
-//! Samples are appended, never merged: adding one does no lookup. Strings,
-//! stacks, links and labels are interned, so a sample is a small fixed-size
-//! row. Encoders group equal samples when they serialize, as each format
-//! needs.
+//! Samples are appended without searching for or merging with earlier rows.
+//! [`Profile::add_sample`] checks that the supplied stack index resolves, and
+//! interns the sample's link and labels in the profile. It does not intern or
+//! walk the stack's frames. Encoders group equal samples during serialization.
+//!
+//! # Building a profile
+//!
+//! Choose tables, intern the sample type's name and unit, and pass the tables
+//! and sample types to [`Profile::try_new`]. Reuse IDs you already have and
+//! intern missing frame records as needed through the profile's table accessors.
+//! Intern the leaf-first list of locations to get a [`StackIndex`] you can reuse
+//! across samples.
+//!
+//! ```
+//! use libdd_profiling_ng::error::Error;
+//! use libdd_profiling_ng::profile::{Function, Profile, Sample, SampleType, SampleValue};
+//! use libdd_profiling_ng::tables::{
+//!     LocalFunctionTable, LocalLocationTable, LocalMappingTable, LocalStackTable,
+//!     LocalStringTable, Location,
+//! };
+//!
+//! # fn main() -> Result<(), Error> {
+//! let strings = LocalStringTable::new()?;
+//! let cpu = SampleType {
+//!     name: strings.intern("cpu-time")?,
+//!     unit: strings.intern("nanoseconds")?,
+//! };
+//! let mut profile = Profile::try_new(
+//!     strings,
+//!     LocalFunctionTable::new()?,
+//!     LocalMappingTable::new()?,
+//!     LocalLocationTable::new()?,
+//!     LocalStackTable::new()?,
+//!     &[cpu],
+//!     1_000,
+//! )?;
+//!
+//! let function = profile.functions().intern(Function {
+//!     name: profile.strings().intern("work")?,
+//!     filename: profile.strings().intern("worker.php")?,
+//!     ..Function::default()
+//! })?;
+//! // No mapping is needed for this frame; the default uses index 0.
+//! let leaf = profile.locations().intern(Location {
+//!     function,
+//!     line: 42,
+//!     ..Location::default()
+//! })?;
+//! let stack = profile.stacks().intern(&[leaf])?;
+//! let cpu_type = profile.sample_type_index(0).ok_or(Error::InvalidInput)?;
+//! profile.add_sample(Sample {
+//!     stack,
+//!     values: &[SampleValue {
+//!         sample_type: cpu_type,
+//!         value: 100,
+//!     }],
+//!     labels: &[],
+//!     link: Default::default(),
+//!     local_root_span_id: 0,
+//!     timestamp_ns: 1_100,
+//! })?;
+//! assert_eq!(profile.samples().len(), 1);
+//! # Ok(())
+//! # }
+//! ```
 //!
 //! # Locking
 //!
@@ -18,12 +79,11 @@
 //! What the profile refers to is pluggable, through traits, so each runtime
 //! picks its own granularity of sharing and locking. The profile reads five
 //! tables through [`Resolve`]: strings, functions, mappings, locations and
-//! stacks. A sample carries only a [`StackIndex`], so a runtime turns whatever
-//! it holds (a list of location indices, or a stack it interned earlier) into
-//! one through the stack table before adding the sample.
+//! stacks. A runtime can intern values through the same tables before or
+//! during collection; the profile itself only requires read access to them.
 //!
-//! Each table can be of any kind: a [`MapSharedTable`] is shared between threads
-//! and processes and locks internally, a [`ThreadTable`] is shared between
+//! Each table can be of any kind: on Unix, a `MapSharedTable` is shared between
+//! threads and processes and locks internally; a [`ThreadTable`] is shared between
 //! threads, and a local table has no locks and belongs to its profile. The tables are
 //! passed in, so a runtime can keep one for longer than any one profile, and
 //! reset it only when everything that refers to it has been reset: a stack
@@ -43,7 +103,6 @@
 //! >
 //! ```
 //!
-//! [`MapSharedTable`]: crate::tables::MapSharedTable
 //! [`ThreadTable`]: crate::tables::ThreadTable
 //!
 //! # Trace context
