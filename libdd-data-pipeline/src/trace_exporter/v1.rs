@@ -91,7 +91,7 @@ impl<
 
     /// Send chunks, giving up with an `Interrupted` error once the token is cancelled.
     #[cfg(not(target_arch = "wasm32"))]
-    async fn send_trace_chunks_cancellable_v1<T: TraceData>(
+    pub(super) async fn send_trace_chunks_cancellable_v1<T: TraceData>(
         &self,
         trace_chunks: PooledTraceChunks<'_, T>,
         cancellation_token: Option<&CancellationToken>,
@@ -317,6 +317,7 @@ impl<
             &mut header_tags,
             &self.client_side_stats.status,
             self.client_computed_top_level,
+            self.otlp.is_some(),
             &self.trace_filterer.load(),
             #[cfg(feature = "telemetry")]
             self.telemetry.load_full().as_deref(),
@@ -351,7 +352,7 @@ impl<
             // if client-side-stats is enabled, we have already dropped chunks after performing stat
             // computations otherwise drop here
             if !client_side_stats {
-                trace_utils_v1::drop_chunks(&mut traces);
+                trace_utils_v1::drop_chunks_strict(&mut traces);
             }
             if traces.is_empty() {
                 return Ok(AgentResponse::Unchanged);

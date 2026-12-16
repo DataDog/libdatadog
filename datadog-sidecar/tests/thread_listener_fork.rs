@@ -41,7 +41,9 @@ fn a_forked_worker_can_start_its_own_listener() {
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
                 blocking::ping(&mut child).unwrap();
-                // Inherited complete thanks to `before_fork`, so usable by the new master.
+                // Smoke check: the promoted child can get the default connector after
+                // `before_fork`. `libdd-networking/tests/prepare_for_fork.rs` covers the race on
+                // the default connector.
                 drop(libdd_networking::connector::Connector::default());
 
                 let child_path = shm_limiter_path();

@@ -41,6 +41,12 @@ pub use certificate_distrust::platform_verifier_with_distrust;
 #[cfg(feature = "hyper-proxy")]
 mod proxy;
 
+#[cfg(feature = "hyper-proxy")]
+pub use hyper_util::client::proxy::matcher::Matcher;
+
+#[cfg(feature = "hyper-proxy")]
+pub use proxy::proxy_url_routable;
+
 // Skipped under Miri: the certificate distrust tests exercise ring-backed
 // signature verification, whose FFI cannot execute there.
 #[cfg(all(test, feature = "https", not(feature = "use_webpki_roots"), not(miri)))]
@@ -67,17 +73,37 @@ pub(crate) fn force_lazy_statics() {
     // Also covers the one-time crypto provider installation: building the connector builds the
     // TLS configuration.
     #[cfg(feature = "http-client")]
-    LazyLock::force(&DEFAULT_CONNECTOR);
+    if crypto_provider_ready() {
+        LazyLock::force(&DEFAULT_CONNECTOR);
+    }
 
-    // Building the connector already forces the proxy matcher, but don't depend on that.
-    #[cfg(feature = "hyper-proxy")]
-    proxy::force_lazy_statics();
     // Otherwise only forced by the first certificate verification, i.e. mid-request.
     #[cfg(any(
         all(feature = "tls-core", not(feature = "use_webpki_roots")),
         feature = "tls-distrust"
     ))]
     certificate_distrust::force_lazy_statics();
+}
+
+/// Whether the default connector can be built now. With `tls-core` (including `fips`) and without
+/// `https`, the host installs the crypto provider. Building the connector before that would cache
+/// a plain-HTTP connector, or panic and poison it when rustls cannot pick a provider from its
+/// crate features.
+#[cfg(all(
+    feature = "http-client",
+    any(not(feature = "tls-core"), feature = "https")
+))]
+fn crypto_provider_ready() -> bool {
+    true
+}
+
+#[cfg(all(
+    feature = "http-client",
+    feature = "tls-core",
+    not(feature = "https")
+))]
+fn crypto_provider_ready() -> bool {
+    rustls::crypto::CryptoProvider::get_default().is_some()
 }
 
 #[cfg(feature = "http-client")]
@@ -92,7 +118,18 @@ impl Connector {
     /// Make sure this function is not called frequently. Fetching the root certificates is an
     /// expensive operation. Access the globally cached connector via Connector::default().
     fn new() -> Self {
-        // Load the root certificates once for both the direct connector and the proxy.
+        #[cfg(feature = "tls-core")]
+        let tls_config = https::build_tls_config().ok();
+
+        Self::direct(
+            #[cfg(feature = "tls-core")]
+            tls_config,
+        )
+    }
+
+    /// A connector routing connections through the proxies selected by `matcher`.
+    #[cfg(feature = "hyper-proxy")]
+    pub fn with_proxy(matcher: Matcher) -> Self {
         #[cfg(feature = "tls-core")]
         let tls_config = https::build_tls_config().ok();
 
@@ -101,14 +138,12 @@ impl Connector {
             tls_config.clone(),
         );
 
-        #[cfg(feature = "hyper-proxy")]
-        let direct = Connector::Proxy(Box::new(proxy::HttpProxyConnector::new(
+        Connector::Proxy(Box::new(proxy::HttpProxyConnector::new(
             direct,
+            matcher,
             #[cfg(feature = "tls-core")]
             tls_config,
-        )));
-
-        direct
+        )))
     }
 
     /// A direct connector using `tls_config`, or plain HTTP if no TLS configuration could be
@@ -331,12 +366,23 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     #[cfg(feature = "tls-core")]
-    /// Verify that building the connector loads the root certificates only once, also when the
-    /// direct connector is wrapped in the proxy connector.
+    /// Verify that building the connector loads the root certificates only once.
     fn test_new_builds_tls_config_once() {
         let built = || super::https::TLS_CONFIGS_BUILT.with(|built| built.get());
         let before = built();
         let _connector = super::Connector::new();
+        assert_eq!(built() - before, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[cfg(all(feature = "tls-core", feature = "hyper-proxy"))]
+    fn test_with_proxy_builds_tls_config_once() {
+        use super::Matcher;
+
+        let built = || super::https::TLS_CONFIGS_BUILT.with(|built| built.get());
+        let before = built();
+        let _connector = super::Connector::with_proxy(Matcher::builder().build());
         assert_eq!(built() - before, 1);
     }
 

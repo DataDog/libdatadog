@@ -2,6 +2,20 @@
 
 
 
+## [11.0.0](https://github.com/datadog/libdatadog/compare/libdd-sampling-v10.0.0..libdd-sampling-v11.0.0) - 2026-12-15
+
+### Added
+
+- Add a span sampler for DD_SPAN_SAMPLING_RULES ([#3062](https://github.com/datadog/libdatadog/issues/3062)) - ([573eb82](https://github.com/datadog/libdatadog/commit/573eb824ee8d87a33e93acb2701755554acb0fbe))
+
+### Changed
+
+- Remove if-let chain clippy lint skip for core owned crates ([#2759](https://github.com/datadog/libdatadog/issues/2759)) - ([b6ec984](https://github.com/datadog/libdatadog/commit/b6ec984212da57d8ec957e80865a9b386e3bcc2a))
+- Rename libdd-common to libdd-types ([#2930](https://github.com/datadog/libdatadog/issues/2930)) - ([293742f](https://github.com/datadog/libdatadog/commit/293742f96c434424b2c20ddce16a1993293da7a0))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+
+
 ## [10.0.0](https://github.com/datadog/libdatadog/compare/libdd-sampling-v9.0.0..libdd-sampling-v10.0.0) - 2026-10-28
 
 ### Changed

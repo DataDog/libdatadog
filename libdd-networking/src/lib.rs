@@ -10,15 +10,14 @@ extern crate alloc;
 #[cfg(all(feature = "reqwest", feature = "http-client"))]
 pub mod dump_server;
 pub mod endpoint;
-#[cfg(feature = "http-client")]
 pub mod http_common;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod connector;
 
 /// Initializes now every process-wide value this crate otherwise builds lazily on first use:
-/// the default `Connector` (which loads the root certificates), the proxy configuration read from
-/// the environment, and the set of distrusted certificate keys checked during TLS handshakes.
+/// the default `Connector` (which loads the root certificates) and the set of distrusted
+/// certificate keys checked during TLS handshakes.
 ///
 /// Call it in the parent right before `fork()` when other threads may be using this crate. Each
 /// of these values is guarded by a `Once`. If the fork happens while another thread runs one of
@@ -28,8 +27,13 @@ pub mod connector;
 /// none is left half-done for the child to inherit. An initialized value stays initialized, so
 /// later threads cannot reopen the window.
 ///
-/// The first call may take a few milliseconds while the root certificates load. Later calls
-/// return almost immediately.
+/// With `tls-core` (including `fips`) and without `https`, install the rustls crypto provider
+/// before calling this. Until then, this leaves the default `Connector` uninitialized, as it
+/// would otherwise cache a plain-HTTP connector or panic.
+///
+/// On Linux, when system roots are used, initialization can include synchronous certificate
+/// I/O. Neither initialization nor waiting for another thread has a timeout. Once initialization
+/// completes, later calls return without blocking.
 pub fn prepare_for_fork() {
     #[cfg(not(target_arch = "wasm32"))]
     connector::force_lazy_statics();

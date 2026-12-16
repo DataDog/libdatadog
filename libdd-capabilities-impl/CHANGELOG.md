@@ -2,6 +2,23 @@
 
 
 
+## [9.1.0](https://github.com/datadog/libdatadog/compare/libdd-capabilities-impl-v9.0.0..libdd-capabilities-impl-v9.1.0) - 2026-12-15
+
+### Added
+
+- Extract libdd-process-utils from libdd-common ([#2781](https://github.com/datadog/libdatadog/issues/2781)) - ([c0c8022](https://github.com/datadog/libdatadog/commit/c0c8022bc6cf29b149fd720675d8e1778fbe85b1))
+
+### Changed
+
+- Extract libdd-networking ([#2770](https://github.com/datadog/libdatadog/issues/2770)) - ([b5a4992](https://github.com/datadog/libdatadog/commit/b5a49924a1d8abaf2837753f46f85bc1791bd23b))
+- Networking env var contract ([#2943](https://github.com/datadog/libdatadog/issues/2943)) - ([574e790](https://github.com/datadog/libdatadog/commit/574e790885819b3ad3fc832b14b85c0195970f49))
+- Rename libdd-common to libdd-types ([#2930](https://github.com/datadog/libdatadog/issues/2930)) - ([293742f](https://github.com/datadog/libdatadog/commit/293742f96c434424b2c20ddce16a1993293da7a0))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+- Lint Saluki's crates for powerpc64-ibm-aix ([#2984](https://github.com/datadog/libdatadog/issues/2984)) - ([6db0058](https://github.com/datadog/libdatadog/commit/6db0058eb4c838055d3a24ab680576a4b1bcdb87))
+- Fix initial version so the crates can be published ([#2915](https://github.com/datadog/libdatadog/issues/2915)) - ([3e62b8e](https://github.com/datadog/libdatadog/commit/3e62b8e5440749c86dcbd8784506576e0e367ef7))
+
+
+
 ## [9.0.0](https://github.com/datadog/libdatadog/compare/libdd-capabilities-impl-v8.0.0..libdd-capabilities-impl-v9.0.0) - 2026-10-28
 
 ### Changed

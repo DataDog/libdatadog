@@ -7,10 +7,12 @@
 //! Its own test binary: the default connector is process-wide, and this test needs it
 //! uninitialized when it starts.
 
-// Root certificates are only loaded at connector construction, and from `SSL_CERT_FILE`, on Linux.
+// Root certificates are only loaded at connector construction, and from `SSL_CERT_FILE`, on
+// Linux. The gate on `https`/`fips`: without either, nothing installs a crypto provider, so
+// building the connector fails before it opens `SSL_CERT_FILE` and the test cannot pass.
 #![cfg(all(
     target_os = "linux",
-    feature = "tls-core",
+    any(feature = "https", feature = "fips"),
     not(feature = "use_webpki_roots"),
     not(miri)
 ))]

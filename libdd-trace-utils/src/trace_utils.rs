@@ -17,6 +17,8 @@ use http_body_util::BodyExt;
 use libdd_host_identity::azure_app_services;
 use libdd_trace_normalization::normalizer;
 use libdd_trace_protobuf::pb;
+#[cfg(feature = "send")]
+use libdd_types::Endpoint;
 use rmp::decode::read_array_len;
 use rmpv::decode::read_value;
 use rmpv::{Integer, Value};
@@ -346,7 +348,19 @@ pub(crate) fn cmp_send_data_payloads(a: &pb::TracerPayload, b: &pb::TracerPayloa
 }
 
 #[cfg(feature = "send")]
-pub fn coalesce_send_data(mut data: Vec<SendData>) -> Vec<SendData> {
+pub fn coalesce_send_data(data: Vec<SendData>) -> Vec<SendData> {
+    coalesce_send_data_with_chunk_env_version(data, |_| false)
+}
+
+/// Like [`coalesce_send_data`], but V1 payloads whose `env` / `app_version` differ also merge for
+/// the targets where `chunk_env_version_support` holds, see
+/// [`TracerPayloadCollection::append_with_chunk_env_version`].
+/// Only enable it for agents that read the `env` / `version` chunk attributes (7.87+).
+#[cfg(feature = "send")]
+pub fn coalesce_send_data_with_chunk_env_version(
+    mut data: Vec<SendData>,
+    chunk_env_version_support: impl Fn(&Endpoint) -> bool,
+) -> Vec<SendData> {
     let hashers = [RandomState::new(), RandomState::new()];
     data.sort_by_cached_key(|data| {
         (
@@ -367,7 +381,10 @@ pub fn coalesce_send_data(mut data: Vec<SendData>) -> Vec<SendData> {
                 // Note: dedup_by drops a, and retains b. Only drop a if the append actually
                 // merged its data into b; otherwise keep both entries (e.g. diverging V1
                 // tracer metadata) so a's traces aren't silently lost.
-                if b.tracer_payloads.append(&mut a.tracer_payloads) {
+                if b.tracer_payloads.append_with_chunk_env_version(
+                    &mut a.tracer_payloads,
+                    chunk_env_version_support(b.get_target()),
+                ) {
                     b.size += a.size;
                     return true;
                 }
@@ -1166,6 +1183,295 @@ mod tests {
         for send_data in &coalesced {
             assert_eq!(v1_runtime_id_and_chunks(send_data), ("", 2));
         }
+    }
+
+    fn bs(value: &str) -> BytesString {
+        BytesString::from_slice(value.as_bytes()).unwrap()
+    }
+
+    /// A V1 payload with `env` and `app_version`, whose span is named `"{env}/{app_version}"`.
+    fn v1_env_version_send_data(env: &str, app_version: &str) -> SendData {
+        let mut send_data = v1_send_data("A");
+        let TracerPayloadCollection::V1(payload) = &mut send_data.tracer_payloads else {
+            panic!("expected a V1 payload");
+        };
+        payload.env = bs(env);
+        payload.app_version = bs(app_version);
+        payload.chunks[0].spans[0].name = bs(&format!("{env}/{app_version}"));
+        send_data
+    }
+
+    fn v1_env_versions_send_data(env_versions: &[(&str, &str)]) -> Vec<SendData> {
+        env_versions
+            .iter()
+            .map(|(env, app_version)| v1_env_version_send_data(env, app_version))
+            .collect()
+    }
+
+    type EnvVersions<'a> = (
+        (&'a str, &'a str),
+        Vec<(&'a str, Option<&'a str>, Option<&'a str>)>,
+    );
+
+    /// The payload's `(env, app_version)`, then each chunk's first span name with the chunk's
+    /// `env` / `version` attributes, sorted.
+    fn v1_env_versions(payload: &v1::TracerPayloadBytes) -> EnvVersions<'_> {
+        let mut chunks: Vec<_> = payload
+            .chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    chunk.spans[0].name.as_str(),
+                    chunk
+                        .attributes
+                        .get("env")
+                        .and_then(v1::AttributeValue::as_str),
+                    chunk
+                        .attributes
+                        .get("version")
+                        .and_then(v1::AttributeValue::as_str),
+                )
+            })
+            .collect();
+        chunks.sort_unstable();
+        ((payload.env.as_str(), payload.app_version.as_str()), chunks)
+    }
+
+    fn v1_payload(send_data: &SendData) -> &v1::TracerPayloadBytes {
+        match &send_data.tracer_payloads {
+            TracerPayloadCollection::V1(payload) => payload,
+            _ => panic!("expected a V1 payload"),
+        }
+    }
+
+    const INTERLEAVED_ENV_VERSIONS: &[(&str, &str)] = &[
+        ("prod", "1"),
+        ("staging", "1"),
+        ("prod", "2"),
+        ("prod", "1"),
+    ];
+
+    #[test]
+    fn test_coalesce_v1_interleaved_env_version_with_chunk_overrides() {
+        let coalesced = coalesce_send_data_with_chunk_env_version(
+            v1_env_versions_send_data(INTERLEAVED_ENV_VERSIONS),
+            |_| true,
+        );
+        assert_eq!(coalesced.len(), 1);
+        let expected = (
+            ("prod", "1"),
+            vec![
+                ("prod/1", None, None),
+                ("prod/1", None, None),
+                ("prod/2", None, Some("2")),
+                ("staging/1", Some("staging"), None),
+            ],
+        );
+        assert_eq!(v1_env_versions(v1_payload(&coalesced[0])), expected);
+
+        // The chunk attributes are on the V1 wire.
+        let encoded = crate::msgpack_encoder::v1::to_vec_from_v1(v1_payload(&coalesced[0]));
+        let (decoded, _) = crate::msgpack_decoder::v1::from_bytes(encoded.into()).unwrap();
+        assert_eq!(v1_env_versions(&decoded), expected);
+    }
+
+    #[test]
+    fn test_coalesce_v1_env_version_without_chunk_overrides() {
+        for coalesced in [
+            coalesce_send_data(v1_env_versions_send_data(INTERLEAVED_ENV_VERSIONS)),
+            coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(INTERLEAVED_ENV_VERSIONS),
+                |_| false,
+            ),
+        ] {
+            let mut entries: Vec<_> = coalesced
+                .iter()
+                .map(|send_data| v1_env_versions(v1_payload(send_data)))
+                .collect();
+            entries.sort_unstable();
+            assert_eq!(
+                entries,
+                [
+                    (
+                        ("prod", "1"),
+                        vec![("prod/1", None, None), ("prod/1", None, None)]
+                    ),
+                    (("prod", "2"), vec![("prod/2", None, None)]),
+                    (("staging", "1"), vec![("staging/1", None, None)]),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn test_coalesce_v1_empty_env_is_never_inherited() {
+        for input in [[("", "1"), ("prod", "1")], [("prod", "1"), ("", "1")]] {
+            let coalesced = coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(&input),
+                |_| true,
+            );
+            assert_eq!(coalesced.len(), 1);
+            assert_eq!(
+                v1_env_versions(v1_payload(&coalesced[0])),
+                (
+                    ("", "1"),
+                    vec![("/1", None, None), ("prod/1", Some("prod"), None)]
+                )
+            );
+        }
+
+        // Neither payload can take the other's chunks: an empty value can't be stamped.
+        for input in [[("", "2"), ("prod", "")], [("prod", ""), ("", "2")]] {
+            let coalesced = coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(&input),
+                |_| true,
+            );
+            let mut entries: Vec<_> = coalesced
+                .iter()
+                .map(|send_data| v1_env_versions(v1_payload(send_data)))
+                .collect();
+            entries.sort_unstable();
+            assert_eq!(
+                entries,
+                [
+                    (("", "2"), vec![("/2", None, None)]),
+                    (("prod", ""), vec![("prod/", None, None)]),
+                ]
+            );
+        }
+
+        // Appending directly in the other direction is refused too.
+        let mut dest = v1_env_version_send_data("prod", "1").tracer_payloads;
+        let mut src = v1_env_version_send_data("", "1").tracer_payloads;
+        assert!(!dest.append_with_chunk_env_version(&mut src, true));
+        assert_eq!((dest.size(), src.size()), (1, 1));
+    }
+
+    #[test]
+    fn test_coalesce_v1_payload_with_empty_value_is_the_target() {
+        // Only ("b", "") can be the target, whatever the input order: an empty value can't be
+        // stamped on chunks, even when the other payload's env sorts first.
+        for input in [[("a", "1"), ("b", "")], [("b", ""), ("a", "1")]] {
+            let coalesced = coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(&input),
+                |_| true,
+            );
+            assert_eq!(coalesced.len(), 1, "{input:?}");
+            assert_eq!(
+                v1_env_versions(v1_payload(&coalesced[0])),
+                (
+                    ("b", ""),
+                    vec![("a/1", Some("a"), Some("1")), ("b/", None, None)]
+                ),
+                "{input:?}"
+            );
+        }
+
+        // Neither can be the target: each has an empty value where the other has a non-empty one.
+        for input in [[("a", ""), ("", "1")], [("", "1"), ("a", "")]] {
+            let coalesced = coalesce_send_data_with_chunk_env_version(
+                v1_env_versions_send_data(&input),
+                |_| true,
+            );
+            let mut entries: Vec<_> = coalesced
+                .iter()
+                .map(|send_data| v1_env_versions(v1_payload(send_data)))
+                .collect();
+            entries.sort_unstable();
+            assert_eq!(
+                entries,
+                [
+                    (("", "1"), vec![("/1", None, None)]),
+                    (("a", ""), vec![("a/", None, None)]),
+                ],
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_coalesce_v1_existing_chunk_env_kept() {
+        let with_chunk_env = |env: v1::AttributeValueBytes| {
+            let mut send_data = v1_env_version_send_data("staging", "1");
+            let TracerPayloadCollection::V1(payload) = &mut send_data.tracer_payloads else {
+                panic!("expected a V1 payload");
+            };
+            let mut chunk = v1::TraceChunk {
+                spans: vec![v1::Span {
+                    name: bs("canary"),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            };
+            chunk.attributes.insert(bs("env"), env);
+            payload.chunks.push(chunk);
+            vec![v1_env_version_send_data("prod", "1"), send_data]
+        };
+        let coalesced = coalesce_send_data_with_chunk_env_version(
+            with_chunk_env(v1::AttributeValue::String(bs("canary"))),
+            |_| true,
+        );
+        assert_eq!(coalesced.len(), 1);
+        assert_eq!(
+            v1_env_versions(v1_payload(&coalesced[0])),
+            (
+                ("prod", "1"),
+                vec![
+                    ("canary", Some("canary"), None),
+                    ("prod/1", None, None),
+                    ("staging/1", Some("staging"), None),
+                ]
+            )
+        );
+
+        // The agent ignores an empty or non-string chunk env, so that chunk would get "prod".
+        for env in [
+            v1::AttributeValue::String(bs("")),
+            v1::AttributeValue::Int(1),
+        ] {
+            let coalesced =
+                coalesce_send_data_with_chunk_env_version(with_chunk_env(env), |_| true);
+            assert_eq!(coalesced.len(), 2);
+        }
+    }
+
+    #[test]
+    fn test_coalesce_v1_env_and_runtime_id_differ() {
+        let data = [("A", "prod"), ("B", "staging")]
+            .into_iter()
+            .map(|(runtime_id, env)| {
+                let mut send_data = v1_send_data(runtime_id);
+                if let TracerPayloadCollection::V1(payload) = &mut send_data.tracer_payloads {
+                    payload.env = bs(env);
+                }
+                send_data
+            })
+            .collect();
+        let coalesced = coalesce_send_data_with_chunk_env_version(data, |_| true);
+        assert_eq!(coalesced.len(), 1);
+        let payload = v1_payload(&coalesced[0]);
+        assert_eq!(
+            (payload.runtime_id.as_str(), payload.env.as_str()),
+            ("", "prod")
+        );
+        let mut chunks: Vec<_> = payload
+            .chunks
+            .iter()
+            .map(|chunk| {
+                (
+                    chunk.spans[0]
+                        .attributes
+                        .get("runtime-id")
+                        .and_then(v1::AttributeValue::as_str),
+                    chunk
+                        .attributes
+                        .get("env")
+                        .and_then(v1::AttributeValue::as_str),
+                )
+            })
+            .collect();
+        chunks.sort_unstable();
+        assert_eq!(chunks, [(Some("A"), None), (Some("B"), Some("staging"))]);
     }
 
     #[test]

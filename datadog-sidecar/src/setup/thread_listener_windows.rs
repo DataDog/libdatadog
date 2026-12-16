@@ -157,6 +157,7 @@ fn run_listener_windows(
         drain_only_own_process: true,
         enable_cdn_fetching: false,
         allow_liveness_watch: false,
+        exit_on_failure: false,
     };
 
     crate::entry::enter_listener_loop_with_config(

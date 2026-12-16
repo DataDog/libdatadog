@@ -68,9 +68,12 @@ pub struct Config<'a> {
     /// If true, the receiver will collect stack traces for all threads in the crashing process
     /// (not just the crashing thread) using ptrace-based remote unwinding.
     pub collect_all_threads: bool,
-    /// If true, the collector will read OTel thread-level context (trace_id, span_id, etc.) from
-    /// each thread's TLS and include them in the crash report under `experimental`.
+    /// If true, the collector will read OTel thread-level contexts from all
+    /// threads and include them in the crash report. Requires `collect_all_threads`.
     pub collect_otel_thread_contexts: bool,
+    /// If true, the collector will read the OTel process-level context and
+    /// include it in the crash report. Does not require `collect_all_threads`.
+    pub collect_otel_process_context: bool,
     pub create_alt_stack: bool,
     pub demangle_names: bool,
     /// The endpoint to send the crash report to (can be a file://).
@@ -109,6 +112,7 @@ impl<'a> TryFrom<Config<'a>> for libdd_crashtracker::CrashtrackerConfiguration {
             .additional_files(additional_files)
             .collect_all_threads(value.collect_all_threads)
             .collect_otel_thread_contexts(value.collect_otel_thread_contexts)
+            .collect_otel_process_context(value.collect_otel_process_context)
             .create_alt_stack(value.create_alt_stack)
             .demangle_names(value.demangle_names)
             .resolve_frames(value.resolve_frames)
@@ -166,6 +170,7 @@ mod tests {
             additional_files: Slice::empty(),
             collect_all_threads: false,
             collect_otel_thread_contexts: false,
+            collect_otel_process_context: false,
             create_alt_stack: false,
             demangle_names: false,
             endpoint: EndpointConfig {

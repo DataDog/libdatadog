@@ -397,12 +397,19 @@ pub extern "C" fn ddog_sidecar_is_master_listener_active() -> bool {
 /// Call in the parent right before `fork()`. The parent-side counterpart of
 /// `ddog_sidecar_clear_inherited_listener`.
 ///
-/// If this process runs the master listener, initializes now the process-wide state its thread
-/// otherwise builds lazily while serving a request (such as the HTTP connector and its root
-/// certificates), waiting for any initialization that thread already started. Otherwise a fork
-/// landing mid-initialization leaves the child blocked forever the first time it needs that
-/// state, e.g. once it promotes itself to master. The first call may take a few milliseconds;
-/// later ones return almost immediately. A no-op when this process runs no master listener.
+/// If this process runs the master listener, initializes now the state its thread otherwise
+/// builds lazily while serving a request (such as the `libdd-networking` HTTP connector and its
+/// root certificates), waiting for any initialization that thread already started. Otherwise a
+/// fork landing mid-initialization leaves the child blocked forever the first time it needs
+/// that state, e.g. once it promotes itself to master. On Linux, initialization can include
+/// synchronous certificate I/O; neither it nor waiting for another thread has a timeout. A
+/// no-op when this process runs no master listener.
+///
+/// Call it before every fork whose child may clear and restart the listener, including forks
+/// done by native extensions of the host language; a fork that skips it can still inherit a
+/// half-initialized value. Do not register this as a `pthread_atfork` prepare handler: it
+/// takes the listener's mutex and can build or wait for the connector, which is not
+/// async-signal-safe.
 #[unsafe(no_mangle)]
 pub extern "C" fn ddog_sidecar_before_fork() {
     MasterListener::before_fork();
@@ -1849,17 +1856,12 @@ pub unsafe extern "C" fn ddog_send_traces_to_sidecar(
             }
         };
 
-        // Send traces to the sidecar via the shared memory handler
-        let mut size_hint = written;
-        if parameters.n_requests > 0 {
-            size_hint =
-                size_hint.max((parameters.buffer_size / parameters.n_requests + 1) as usize);
-        }
-
+        // Send traces to the sidecar via the shared memory handler: it charges the length sent
+        // to its budget of received payloads.
         let send_error = blocking::send_trace_v04_shm(
             &mut parameters.transport,
             shm,
-            size_hint,
+            written,
             check!(
                 (&parameters.tracer_headers_tags).try_into(),
                 "Failed to convert tracer headers tags"
@@ -1958,16 +1960,12 @@ pub unsafe extern "C" fn ddog_send_traces_to_sidecar_v1(
         }
     };
 
-    // Send traces to the sidecar via the shared memory handler
-    let mut size_hint = written;
-    if parameters.n_requests > 0 {
-        size_hint = size_hint.max((parameters.buffer_size / parameters.n_requests + 1) as usize);
-    }
-
+    // Send traces to the sidecar via the shared memory handler: it charges the length sent to its
+    // budget of received payloads.
     let send_error = blocking::send_trace_v1_shm(
         &mut parameters.transport,
         shm,
-        size_hint,
+        written,
         TracerGenericTags {
             client_computed_top_level: parameters.tracer_headers_tags.client_computed_top_level,
             client_computed_stats: parameters.tracer_headers_tags.client_computed_stats,
@@ -2186,6 +2184,69 @@ mod tests {
             observe_full_evaluation_data: true,
             features_json: CharSlice::empty(),
         }
+    }
+
+    /// The sidecar charges a trace payload the length sent with it: that is the length written,
+    /// whatever `n_requests`, or payloads a healthy agent would take are rejected.
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore)]
+    fn trace_payloads_are_sent_with_the_length_written() {
+        use crate::span::{ddog_new_chunk, ddog_new_span, ddog_set_span_name, ddog_v1_new_builder};
+        use datadog_sidecar::service::sidecar_interface::SidecarInterfaceRequest;
+        use libdd_ipc::SeqpacketConn;
+
+        let builder = || {
+            let mut builder = ddog_v1_new_builder();
+            // Safety: `chunk` and `span` were just returned and nothing was pushed since.
+            let chunk = unsafe { &mut *ddog_new_chunk(&mut builder, 0, 1) };
+            let span = unsafe { &mut *ddog_new_span(chunk) };
+            ddog_set_span_name(span, CharSlice::from("op"));
+            builder
+        };
+        let (conn, peer) = SeqpacketConn::socketpair().unwrap();
+        let mut parameters = SenderParameters {
+            tracer_headers_tags: TracerHeaderTags {
+                lang: CharSlice::from("php"),
+                lang_version: CharSlice::empty(),
+                lang_interpreter: CharSlice::empty(),
+                lang_vendor: CharSlice::empty(),
+                tracer_version: CharSlice::empty(),
+                container_id: CharSlice::empty(),
+                client_computed_top_level: false,
+                client_computed_stats: false,
+            },
+            transport: Box::new(SidecarTransport::from(conn)),
+            limit: 1 << 20,
+            // A flush every request: the payloads would have been padded to the whole buffer.
+            n_requests: 1,
+            buffer_size: 2 << 20,
+            url: CharSlice::empty(),
+        };
+        let sent_length = || {
+            let mut buf = vec![0; 1 << 16];
+            let (received, _) = peer.try_recv_raw(&mut buf).unwrap();
+            match libdd_ipc::codec::decode::<SidecarInterfaceRequest>(&buf[..received]).unwrap() {
+                SidecarInterfaceRequest::SendTraceV04Shm { len, .. }
+                | SidecarInterfaceRequest::SendTraceV1Shm { len, .. } => len,
+                other => panic!("not a trace payload: {other:?}"),
+            }
+        };
+
+        let mut traces = ddog_downgrade_v1_builder_to_v04_traces(builder(), true);
+        // Safety: `traces` and `parameters` are live and exclusively borrowed.
+        unsafe { ddog_send_traces_to_sidecar(&mut traces, &mut parameters) };
+        let written = msgpack_encoder::v04::to_vec_from_v04(&traces).len();
+        assert_eq!(sent_length(), written, "v0.4");
+        crate::span_v04::ddog_free_traces(traces);
+
+        let metadata = TracerMetadataV1 {
+            runtime_id: CharSlice::empty(),
+        };
+        // Safety: `parameters` is live and exclusively borrowed; the builder is consumed.
+        unsafe { ddog_send_traces_to_sidecar_v1(builder(), &mut parameters, &metadata) };
+        let sent = sent_length();
+        assert!(sent < 1 << 10, "V1: {sent} bytes sent for one span");
     }
 
     #[test]

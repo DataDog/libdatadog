@@ -74,6 +74,8 @@ macro_rules! write_const_msgpack_str {
 mod span_v04;
 mod span_v1;
 
+pub(crate) use span_v1::chunk_or_payload_value;
+
 #[inline(always)]
 fn to_writer<W: RmpWrite, T: TraceData, S: AsRef<[Span<T>]>>(
     writer: &mut W,
