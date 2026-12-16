@@ -11,6 +11,7 @@ use serde_json::Value;
 extern crate alloc;
 use alloc::borrow::Cow;
 
+mod json;
 mod serialization;
 
 /// Maximum visited value levels, including the root.
@@ -23,6 +24,8 @@ pub const MAX_RECORD_NODES: usize = 255;
 pub const MAX_TOTAL_NODES: usize = 10_000;
 /// Maximum retained byte length of an object property name.
 pub const MAX_KEY_LENGTH: usize = 4096;
+/// Maximum accepted JSON input size in bytes.
+pub const MAX_JSON_INPUT_BYTES: usize = 1024 * 1024;
 /// Maximum serialized schema output size in bytes.
 pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
@@ -147,16 +150,70 @@ impl SchemaOptions {
     }
 }
 
-/// Errors from schema serialization.
+/// Errors from JSON schema extraction and serialization.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
+    /// Input exceeded [`MAX_JSON_INPUT_BYTES`].
+    #[error("JSON input size {len} exceeds maximum allowed {limit} bytes")]
+    InputTooLarge { len: usize, limit: usize },
+    /// Invalid JSON syntax, unsupported number, or trailing data.
+    #[error("invalid JSON input: {0}")]
+    InvalidJson(#[source] serde_json::Error),
     /// Serialized schema exceeded [`MAX_OUTPUT_BYTES`].
     #[error("serialized schema exceeds maximum allowed {limit} bytes")]
     OutputTooLarge { limit: usize },
     /// Failed to serialize the extracted schema.
     #[error("could not serialize schema: {0}")]
     Serialization(#[source] serde_json::Error),
+}
+
+/// Stream JSON text directly into a [`Schema`], borrowing unescaped keys.
+///
+/// # Errors
+///
+/// Fails if input exceeds [`MAX_JSON_INPUT_BYTES`], is invalid JSON, or has trailing data.
+pub fn extract_schema_from_json(input: &str) -> Result<Schema<'_>, serde_json::Error> {
+    json::parse(input, SchemaOptions::default())
+}
+
+/// Parse JSON text and return its schema as compact JSON.
+///
+/// # Errors
+///
+/// Returns [`SchemaError`] on invalid JSON or when input/output size limits are exceeded.
+///
+/// # Examples
+///
+/// ```
+/// use libdd_api_security::extract_schema_json;
+/// assert_eq!(
+///     extract_schema_json(r#"["a", "b"]"#)?,
+///     r#"[[[8]],{"len":2}]"#
+/// );
+/// # Ok::<(), libdd_api_security::SchemaError>(())
+/// ```
+pub fn extract_schema_json(input: &str) -> Result<String, SchemaError> {
+    extract_schema_json_with_options(input, SchemaOptions::default())
+}
+
+/// Like [`extract_schema_json`], applying [`SchemaOptions`] before deduplication.
+///
+/// # Errors
+///
+/// Returns the same [`SchemaError`] variants as [`extract_schema_json`].
+pub fn extract_schema_json_with_options(
+    input: &str,
+    options: SchemaOptions,
+) -> Result<String, SchemaError> {
+    if input.len() > MAX_JSON_INPUT_BYTES {
+        return Err(SchemaError::InputTooLarge {
+            len: input.len(),
+            limit: MAX_JSON_INPUT_BYTES,
+        });
+    }
+    let schema = json::parse(input, options).map_err(SchemaError::InvalidJson)?;
+    schema.to_json()
 }
 
 fn extract_at_depth<'a>(
