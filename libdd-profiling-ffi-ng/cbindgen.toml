@@ -19,6 +19,15 @@ usize_is_size_t = true
 # declarations an extern "C" block.
 cpp_compat = true
 style = "type"
+# Mirror Rust's Unix-only exports in the generated C and C++ declarations.
+after_includes = """
+#if !defined(_WIN32) && (defined(__unix__) || defined(__APPLE__))
+#define DDOG_PROF_NG_HAS_FORKABLE_TABLES 1
+#endif
+"""
+
+[defines]
+"unix" = "DDOG_PROF_NG_HAS_FORKABLE_TABLES"
 
 [export]
 prefix = ""

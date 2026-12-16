@@ -823,6 +823,41 @@ fn stacks_come_in_through_every_entry_point_and_agree() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn busy_stack_intern_keeps_locations_and_clears_output() {
+    let stacks = make_stacks(Kind::Threaded);
+    let locations = make_locations(Kind::Local);
+    let functions = make_functions(Kind::Local);
+    let pair = ddog_prof_Line {
+        function: ddog_prof_FunctionIndex(0),
+        line: 42,
+    };
+    let mut out = ddog_prof_StackIndex(u32::MAX);
+    // SAFETY: the handles are live, and the same thread finishes the
+    // preparation before dropping the stack table.
+    unsafe {
+        assert_eq!(ddog_prof_StackTable_prepare_fork(stacks), Status::Ok);
+        let status = ddog_prof_StackTable_intern_function_lines(
+            stacks,
+            locations,
+            functions,
+            &raw const pair,
+            1,
+            &raw mut out,
+        );
+        assert_eq!(ddog_prof_StackTable_after_fork_parent(stacks), Status::Ok);
+        assert_eq!(status, Status::Busy);
+        assert_eq!(out, ddog_prof_StackIndex(0));
+        assert_eq!((*locations).table.len(), 2, "location was interned");
+        assert_eq!((*stacks).table.len(), 1, "only the empty stack remains");
+
+        ddog_prof_FunctionTable_drop(functions);
+        ddog_prof_LocationTable_drop(locations);
+        ddog_prof_StackTable_drop(stacks);
+    }
+}
+
 /// The C fork hooks take a threaded table's thread lock: interning a new
 /// string is `Busy` between `prepare_fork` and `after_fork_parent`. (They
 /// once did nothing for this kind, which let a child inherit a held lock.)

@@ -22,11 +22,11 @@
 //! - **Indices are checked against the tables they point into.** A location's function and mapping,
 //!   a stack's locations, and the functions of `(function, line)` pairs must each be an index the
 //!   table handed out, or the call fails with `NotFound` and interns nothing.
-//! - **`Busy` changes nothing.** A shared table's writers take its locks without waiting, so an
-//!   intern can fail with `Busy` while another thread (or, for a forkable table, process) is
-//!   writing. Retrying soon usually succeeds. A caller that must not wait, such as a sampler, drops
-//!   what it was adding, or uses an index it interned earlier, such as a placeholder string or
-//!   function passed to a `with_reserved` constructor.
+//! - **`Busy` is retryable.** A shared table's writers use bounded attempts to take its locks, so
+//!   an intern can fail with `Busy` while another thread (or, for a forkable table, process) is
+//!   writing. Operations that intern multiple records can leave earlier inserts in place on error,
+//!   including `Busy`. A caller that must not wait, such as a sampler, can skip what it was adding
+//!   or use an index it interned earlier, such as a placeholder string or function.
 //! - **No panics.** Every exported function checks its pointers and returns a
 //!   [`status::ddog_prof_Status`]. Allocation is fallible. The functions carry an
 //!   `allow(ffi-panic-boundary)` comment because this crate is `no_std`: the check that no panic

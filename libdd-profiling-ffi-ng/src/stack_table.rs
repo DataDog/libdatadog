@@ -258,7 +258,8 @@ pub(crate) unsafe fn intern_checked(
 /// they were passed.
 ///
 /// Fails with `NotFound`, and interns nothing, if a function is not one
-/// `functions` handed out.
+/// `functions` handed out. On other errors, including `Busy`, some or all
+/// locations may remain interned, but no stack index is returned.
 ///
 /// # Safety
 ///

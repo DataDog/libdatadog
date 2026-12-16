@@ -20,7 +20,12 @@ done
 for std in c++17 c++20; do
   echo '#include <datadog/profiling_ng.h>' | "$cxx" -std=$std -Wall -Wextra -Werror -I$include -x c++ -fsyntax-only -
 done
-echo "header OK as C and C++"
+windows_header=$(echo '#include <datadog/profiling_ng.h>' | "$cc" -D_WIN32 -I$include -x c -E -P -)
+if grep -q '_new_forkable(' <<<"$windows_header"; then
+  echo "header exposes Unix-only constructors on Windows" >&2
+  exit 1
+fi
+echo "header OK as C and C++; forkable constructors hidden on Windows"
 
 case "$(uname -s)" in
   Darwin) export RUSTFLAGS="-C link-arg=-lSystem"; libs=() ;;

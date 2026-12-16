@@ -15,6 +15,10 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#if !defined(_WIN32) && (defined(__unix__) || defined(__APPLE__))
+#define DDOG_PROF_NG_HAS_FORKABLE_TABLES 1
+#endif
+
 
 /**
  * `Ok` is 0, and all other values are errors. More codes will be added, so
@@ -219,6 +223,7 @@ typedef struct {
 extern "C" {
 #endif // __cplusplus
 
+#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Creates a function table that is safe from several threads **and** across
  * `fork`.
@@ -237,6 +242,7 @@ extern "C" {
 ddog_prof_Status ddog_prof_FunctionTable_new_forkable(uint8_t regions,
                                                       const char *lock_dir,
                                                       ddog_prof_FunctionTable **out);
+#endif
 
 /**
  * Creates a function table that is safe from several threads of **one
@@ -345,6 +351,7 @@ ddog_prof_Status ddog_prof_FunctionTable_after_fork_child(const ddog_prof_Functi
  */
 void ddog_prof_FunctionTable_drop(ddog_prof_FunctionTable *table);
 
+#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Creates a location table that is safe from several threads **and** across
  * `fork`.
@@ -363,6 +370,7 @@ void ddog_prof_FunctionTable_drop(ddog_prof_FunctionTable *table);
 ddog_prof_Status ddog_prof_LocationTable_new_forkable(uint8_t regions,
                                                       const char *lock_dir,
                                                       ddog_prof_LocationTable **out);
+#endif
 
 /**
  * Creates a location table that is safe from several threads of **one
@@ -476,6 +484,7 @@ ddog_prof_Status ddog_prof_LocationTable_after_fork_child(const ddog_prof_Locati
  */
 void ddog_prof_LocationTable_drop(ddog_prof_LocationTable *table);
 
+#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Creates a mapping table that is safe from several threads **and** across
  * `fork`.
@@ -494,6 +503,7 @@ void ddog_prof_LocationTable_drop(ddog_prof_LocationTable *table);
 ddog_prof_Status ddog_prof_MappingTable_new_forkable(uint8_t regions,
                                                      const char *lock_dir,
                                                      ddog_prof_MappingTable **out);
+#endif
 
 /**
  * Creates a mapping table that is safe from several threads of **one
@@ -601,6 +611,7 @@ ddog_prof_Status ddog_prof_MappingTable_after_fork_child(const ddog_prof_Mapping
  */
 void ddog_prof_MappingTable_drop(ddog_prof_MappingTable *table);
 
+#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Creates a stack table that is safe from several threads **and** across
  * `fork`.
@@ -620,6 +631,7 @@ ddog_prof_Status ddog_prof_StackTable_new_forkable(uint8_t regions,
                                                    size_t arena_bytes,
                                                    const char *lock_dir,
                                                    ddog_prof_StackTable **out);
+#endif
 
 /**
  * Creates a stack table that is safe from several threads of **one
@@ -695,7 +707,8 @@ ddog_prof_Status ddog_prof_StackTable_intern(const ddog_prof_StackTable *stacks,
  * they were passed.
  *
  * Fails with `NotFound`, and interns nothing, if a function is not one
- * `functions` handed out.
+ * `functions` handed out. On other errors, including `Busy`, some or all
+ * locations may remain interned, but no stack index is returned.
  *
  * # Safety
  *
@@ -780,6 +793,7 @@ void ddog_prof_StackTable_drop(ddog_prof_StackTable *table);
  */
 const char *ddog_prof_Status_message(int32_t status);
 
+#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Creates a string table that is safe from several threads **and** across
  * `fork`.
@@ -799,6 +813,7 @@ ddog_prof_Status ddog_prof_StringTable_new_forkable(uint8_t regions,
                                                     size_t arena_bytes,
                                                     const char *lock_dir,
                                                     ddog_prof_StringTable **out);
+#endif
 
 /**
  * Creates a string table that is safe from several threads of **one
