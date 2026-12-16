@@ -318,8 +318,8 @@ impl MasterListener {
     ///
     /// The listener thread builds process-wide state lazily, on first request: the
     /// `libdd-networking` statics (e.g. the HTTP connector and its root certificates), the
-    /// `libdd-host-identity` entity headers, the sidecar's [`Config`](crate::config::Config) and
-    /// its log filter and writer. A fork during one of those initializers leaves the child holding
+    /// `libdd-host-identity` entity headers, the sidecar's [`Config`] and its log filter and
+    /// writer. A fork during one of those initializers leaves the child holding
     /// its `Once`, with no thread to finish it, so a promoted child blocks forever. This forces
     /// that state now, so the child inherits it complete.
     ///

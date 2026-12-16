@@ -13,8 +13,12 @@
     not(miri)
 ))]
 
+// The crate lints require `alloc`/`core` imports over their `std` aliases; `alloc`
+// needs an explicit `extern crate` in integration tests.
+extern crate alloc;
+
+use alloc::ffi::CString;
 use core::time::Duration;
-use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
