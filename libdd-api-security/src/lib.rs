@@ -113,6 +113,7 @@ pub fn extract_schema(input: &Value) -> Schema<'_> {
 }
 
 /// Normalization options applied before array deduplication.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SchemaOptions {
     /// Emit integers as [`ScalarType::Float`].
@@ -121,7 +122,33 @@ pub struct SchemaOptions {
     pub array_length_limit: Option<usize>,
 }
 
+impl SchemaOptions {
+    /// Create default schema normalization options.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            numbers_as_float: false,
+            array_length_limit: None,
+        }
+    }
+
+    /// Emit integers as [`ScalarType::Float`].
+    #[must_use]
+    pub const fn with_numbers_as_float(mut self, enabled: bool) -> Self {
+        self.numbers_as_float = enabled;
+        self
+    }
+
+    /// Cap reported array lengths without changing truncation flags.
+    #[must_use]
+    pub const fn with_array_length_limit(mut self, limit: Option<usize>) -> Self {
+        self.array_length_limit = limit;
+        self
+    }
+}
+
 /// Errors from schema serialization.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
     /// Serialized schema exceeded [`MAX_OUTPUT_BYTES`].
