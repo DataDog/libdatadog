@@ -39,7 +39,7 @@ pub struct Profile {
     /// Set on a profile returned by `reset_and_return_previous` to the start
     /// of the profile replacing it, so serializing it later doesn't extend
     /// its window past the rotation.
-    end_time: Option<Instant>,
+    end_time: Option<ProfileTime>,
     endpoints: Endpoints,
     experimental_omit_local_root_span_id_when_serializing: bool,
     functions: FxIndexSet<Function>,
@@ -53,7 +53,7 @@ pub struct Profile {
     sample_types: Box<[api::SampleType]>,
     sample_type_overrides: HashMap<api::SampleType, OwnedValueType>,
     stack_traces: FxIndexSet<StackTrace>,
-    start_time: StartTime,
+    start_time: ProfileTime,
     strings: StringTable,
     string_storage: Option<Arc<Mutex<ManagedStringStorage>>>,
     string_storage_cached_profile_id: Option<CachedProfileId>,
@@ -61,13 +61,13 @@ pub struct Profile {
     upscaling_rules: UpscalingRules,
 }
 
-/// When the profile started.
-#[derive(Clone, Copy, Debug)]
-enum StartTime {
-    /// Read by the profile at creation or reset. It's kept on the monotonic
-    /// clock and converted to system time when serializing, so a system time
-    /// change while the profile is open (such as an NTP sync after boot)
-    /// doesn't change the profile's duration.
+/// A profile's start or end time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ProfileTime {
+    /// Read by the profile itself, at creation, reset or rotation. It's kept
+    /// on the monotonic clock and converted to system time when serializing,
+    /// so a system time change while the profile is open (such as an NTP sync
+    /// after boot) doesn't change the profile's duration.
     Monotonic(Instant),
     /// Provided by the caller, and serialized as is.
     System(SystemTime),
@@ -538,9 +538,7 @@ impl Profile {
         .context("failed to initialize new profile")?;
 
         std::mem::swap(&mut *self, &mut profile);
-        if let StartTime::Monotonic(rotated_at) = self.start_time {
-            profile.end_time.get_or_insert(rotated_at);
-        }
+        profile.end_time.get_or_insert(self.start_time);
         Ok(profile)
     }
 
@@ -785,7 +783,7 @@ impl Profile {
     }
 
     pub fn set_start_time(&mut self, start_time: SystemTime) -> anyhow::Result<()> {
-        self.start_time = StartTime::System(start_time);
+        self.start_time = ProfileTime::System(start_time);
         Ok(())
     }
 
@@ -800,15 +798,13 @@ impl Profile {
     ) -> (SystemTime, SystemTime) {
         // If the system time can't go back that far, use the current time
         // rather than a made-up one.
-        let to_system = |time: Instant| {
-            system_now
+        let to_system = |time: ProfileTime| match time {
+            ProfileTime::System(time) => time,
+            ProfileTime::Monotonic(time) => system_now
                 .checked_sub(now.saturating_duration_since(time))
-                .unwrap_or(system_now)
+                .unwrap_or(system_now),
         };
-        let start = match self.start_time {
-            StartTime::System(start) => start,
-            StartTime::Monotonic(start) => to_system(start),
-        };
+        let start = to_system(self.start_time);
         let end = end_time
             .or_else(|| self.end_time.map(to_system))
             .unwrap_or(system_now);
@@ -1098,7 +1094,7 @@ impl Profile {
         string_storage: Option<Arc<Mutex<ManagedStringStorage>>>,
         profiles_dictionary_translator: Option<ProfilesDictionaryTranslator>,
     ) -> io::Result<Self> {
-        let start_time = StartTime::Monotonic(Instant::now());
+        let start_time = ProfileTime::Monotonic(Instant::now());
         let mut profile = Self {
             profiles_dictionary_translator,
             active_samples: Default::default(),
@@ -1748,8 +1744,8 @@ mod api_tests {
 
     fn monotonic_start(profile: &Profile) -> Instant {
         match profile.start_time {
-            StartTime::Monotonic(start) => start,
-            StartTime::System(_) => panic!("a new profile reads its own start time"),
+            ProfileTime::Monotonic(start) => start,
+            ProfileTime::System(_) => panic!("a new profile reads its own start time"),
         }
     }
 
@@ -1761,7 +1757,7 @@ mod api_tests {
 
         let prev = profile.reset_and_return_previous()?;
         let rotated_at = monotonic_start(&profile);
-        assert_eq!(prev.end_time, Some(rotated_at));
+        assert_eq!(prev.end_time, Some(ProfileTime::Monotonic(rotated_at)));
 
         // Serialized 30 seconds after the rotation: it still ends at the
         // rotation, where the next profile starts.
@@ -1785,7 +1781,10 @@ mod api_tests {
 
         let prev_again = prev.reset_and_return_previous()?;
         assert_eq!(prev.end_time, None);
-        assert_eq!(prev_again.end_time, Some(first_rotation));
+        assert_eq!(
+            prev_again.end_time,
+            Some(ProfileTime::Monotonic(first_rotation))
+        );
         Ok(())
     }
 
