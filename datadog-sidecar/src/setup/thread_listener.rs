@@ -333,7 +333,8 @@ impl MasterListener {
             // The listener thread reads ENV_CONFIG lazily (at startup and per request); the
             // Config passed to MasterListener::start is ignored by run_listener.
             let _ = Config::get();
-            // Session configuration builds the log filter and writer lazily, on the listener thread.
+            // Session configuration builds the log filter and writer lazily, on the listener
+            // thread.
             crate::log::force_lazy_statics();
         }
     }
