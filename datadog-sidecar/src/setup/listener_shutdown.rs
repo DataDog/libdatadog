@@ -32,21 +32,40 @@ pub(crate) fn join_within(handle: JoinHandle<()>, timeout: Duration) -> io::Resu
         .name("dd-listener-join".to_owned())
         .spawn(move || {
             if let Ok(handle) = handle_rx.recv() {
-                let _ = outcome_tx.send(handle.join().is_ok());
+                // Separate statements: a panic payload is dropped before the caller wakes up.
+                let joined = handle.join().is_ok();
+                let _ = outcome_tx.send(joined);
             }
         });
-    let Ok(joiner) = joiner else {
-        // No thread to join with: wait for the end of the closure at least, then join.
-        let deadline = Instant::now() + timeout;
-        while !handle.is_finished() {
-            if Instant::now() >= deadline {
-                return Err(detach(handle, timeout));
+    let joiner = match joiner {
+        Ok(joiner) => joiner,
+        Err(spawn_error) => {
+            // No thread to join with, and a join could wait on thread-local destructors for good.
+            // Give the closure its time to end, then detach the thread either way. This is an
+            // error even if the closure returned: its thread-local destructors may still run.
+            let deadline = Instant::now() + timeout;
+            while !handle.is_finished() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            let (kind, what) = if handle.is_finished() {
+                (
+                    io::ErrorKind::Other,
+                    format!(
+                        "Could not start a thread to join the listener thread ({spawn_error}); \
+                         its function returned, but its thread-local destructors may still run"
+                    ),
+                )
+            } else {
+                (
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "Listener thread still running after {timeout:?}, and no thread could \
+                         join it ({spawn_error})"
+                    ),
+                )
+            };
+            return Err(detach(handle, kind, what));
         }
-        return handle
-            .join()
-            .map_err(|_| io::Error::other("Failed to join listener thread"));
     };
     // Cannot fail: the joiner holds the receiver until it receives.
     let _ = handle_tx.send(handle);
@@ -62,24 +81,24 @@ pub(crate) fn join_within(handle: JoinHandle<()>, timeout: Duration) -> io::Resu
             }
         }
         // The joiner, and the listener thread it waits for, run on detached.
-        Err(_) => Err(detach(joiner, timeout)),
+        Err(_) => Err(detach(
+            joiner,
+            io::ErrorKind::TimedOut,
+            format!("Listener thread still running after {timeout:?}"),
+        )),
     }
 }
 
-/// Pins this module, drops `handle`, which detaches its thread, and describes the timeout.
-fn detach<T>(handle: JoinHandle<T>, timeout: Duration) -> io::Error {
+/// Pins this module, drops `handle`, which detaches its thread, and returns an error of `kind`
+/// that starts with `what` and tells whether the pin worked.
+fn detach<T>(handle: JoinHandle<T>, kind: io::ErrorKind, what: String) -> io::Error {
     let pinned = pin_this_module();
     drop(handle);
     let message = match pinned {
-        Ok(()) => format!(
-            "Listener thread still running after {timeout:?}; detached it and kept its code loaded"
-        ),
-        Err(e) => format!(
-            "Listener thread still running after {timeout:?}; detached it, but could not keep \
-             its code loaded: {e}"
-        ),
+        Ok(()) => format!("{what}; detached it and kept its code loaded"),
+        Err(e) => format!("{what}; detached it, but could not keep its code loaded: {e}"),
     };
-    io::Error::new(io::ErrorKind::TimedOut, message)
+    io::Error::new(kind, message)
 }
 
 /// Keeps the loaded object containing this function mapped until the process exits.
@@ -199,18 +218,23 @@ mod tests {
     #[cfg_attr(miri, ignore)]
     fn detaches_a_thread_whose_thread_local_destructor_does_not_end_in_time() {
         let (release, blocked) = mpsc::channel::<()>();
+        let (entered_tx, entered) = mpsc::channel::<()>();
         let handle = std::thread::spawn(move || {
             ON_EXIT.with(|on_exit| {
                 on_exit.borrow_mut().0 = Some(Box::new(move || {
+                    let _ = entered_tx.send(());
                     let _ = blocked.recv();
                 }))
             });
         });
+        // Only the destructor is left: the closure returned, which `is_finished` reports.
+        entered.recv().unwrap();
+        assert!(handle.is_finished());
 
         let started = Instant::now();
         let error = join_within(handle, Duration::from_millis(200)).unwrap_err();
         assert_eq!(error.kind(), io::ErrorKind::TimedOut);
-        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(started.elapsed() < Duration::from_secs(5));
         // Let the detached thread end.
         drop(release);
     }

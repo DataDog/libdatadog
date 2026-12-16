@@ -166,6 +166,25 @@ impl Connector {
     }
 }
 
+/// Installs the process-wide rustls crypto provider that the connectors use, unless one is set.
+///
+/// rustls keeps that provider in a `OnceLock` of its own, which a `fork()` during the install would
+/// leave blocked in the child. A host that starts threads which may build connectors, and that
+/// may fork, can call this first, on the thread that forks: no later install can then race a fork.
+///
+/// Only the `https` feature (ring) installs a provider. In the other builds, it does nothing:
+/// - With `fips`, the host must install its FIPS provider before any TLS use. A host that does so
+///   before it starts those threads closes the same window. Otherwise rustls installs a provider
+///   from its crate features on the first thread that builds a TLS configuration, and that install
+///   can race a fork.
+/// - With `tls-core` alone, the host must also install a provider: without one, building a TLS
+///   configuration fails, and nothing is installed.
+/// - Without `tls-core`, there is no TLS and so no provider.
+pub fn install_crypto_provider() {
+    #[cfg(feature = "tls-core")]
+    https::ensure_crypto_provider_initialized();
+}
+
 #[cfg(feature = "tls-core")]
 pub(crate) mod https {
     #[cfg(feature = "use_webpki_roots")]
@@ -176,7 +195,7 @@ pub(crate) mod https {
     /// Ensures the rustls default CryptoProvider is installed (ring for non-FIPS).
     /// In FIPS mode, the caller must install the FIPS provider before any TLS use.
     #[cfg(feature = "https")]
-    fn ensure_crypto_provider_initialized() {
+    pub(super) fn ensure_crypto_provider_initialized() {
         // Not a `Once`: like `DEFAULT_CONNECTOR`, a fork during its initialization would leave
         // the child blocked on it. Installing is idempotent: if another thread installed a
         // provider first, `install_default` only reports that one is already set. rustls's own
@@ -190,7 +209,7 @@ pub(crate) mod https {
     /// In FIPS mode, the caller must install the FIPS-compliant crypto provider
     /// (e.g., aws-lc-rs FIPS) before any TLS connections are established.
     #[cfg(not(feature = "https"))]
-    fn ensure_crypto_provider_initialized() {}
+    pub(super) fn ensure_crypto_provider_initialized() {}
 
     #[cfg(any(feature = "https", feature = "fips"))]
     fn require_crypto_provider() -> anyhow::Result<()> {
@@ -308,24 +327,86 @@ pub(crate) mod https {
             assert!(alloc::sync::Arc::ptr_eq(&installed, current));
         }
 
+        /// `install_crypto_provider` leaves a process-wide provider installed.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn test_install_crypto_provider_installs_one() {
+            super::super::install_crypto_provider();
+            assert!(rustls::crypto::CryptoProvider::get_default().is_some());
+        }
+
         /// Every client gets a session store of its own, not the one of the cached
-        /// configuration, whose mutex a `fork()` could leave held in the child.
+        /// configuration, whose mutex a `fork()` could leave held in the child. A client resumes
+        /// its own sessions, but not those of another client.
         #[test]
         #[cfg(feature = "reqwest")]
         #[cfg_attr(miri, ignore)]
         fn test_cached_tls_configs_get_a_session_store_of_their_own() {
-            // The cached configuration stores no sessions, which its `Debug` output tells apart.
+            use alloc::sync::Arc;
+            use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+            use rustls::{
+                ClientConfig, ClientConnection, HandshakeKind, RootCertStore, ServerConfig,
+                ServerConnection,
+            };
+
+            /// Runs a handshake in memory, including the session tickets sent after it.
+            fn handshake(client: &Arc<ClientConfig>, server: &Arc<ServerConfig>) -> HandshakeKind {
+                let name = ServerName::try_from("localhost").unwrap();
+                let mut client = ClientConnection::new(client.clone(), name).unwrap();
+                let mut server = ServerConnection::new(server.clone()).unwrap();
+                for _ in 0..8 {
+                    let mut bytes = Vec::new();
+                    while client.wants_write() {
+                        client.write_tls(&mut bytes).unwrap();
+                    }
+                    let mut unread = &bytes[..];
+                    while !unread.is_empty() {
+                        server.read_tls(&mut unread).unwrap();
+                    }
+                    server.process_new_packets().unwrap();
+                    let mut bytes = Vec::new();
+                    while server.wants_write() {
+                        server.write_tls(&mut bytes).unwrap();
+                    }
+                    let mut unread = &bytes[..];
+                    while !unread.is_empty() {
+                        client.read_tls(&mut unread).unwrap();
+                    }
+                    client.process_new_packets().unwrap();
+                }
+                client.handshake_kind().expect("the handshake completed")
+            }
+
+            super::ensure_crypto_provider_initialized();
+            let rcgen::CertifiedKey { cert, key_pair } =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pair.serialize_der()));
+            let server = Arc::new(
+                ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(vec![cert.der().clone()], key)
+                    .unwrap(),
+            );
+            let mut roots = RootCertStore::empty();
+            roots.add(cert.der().clone()).unwrap();
+
             let cell = super::super::NonBlockingCell::new();
             let build = || {
-                let mut config = super::build_tls_config()?;
-                config.resumption = rustls::client::Resumption::disabled();
-                Ok(config)
+                Ok(ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth())
             };
-            let config = super::cached_with_own_session_store(&cell, build).unwrap();
-            let store = |config: &rustls::ClientConfig| format!("{:?}", config.resumption);
-            let cached = cell.get().expect("the configuration is cached");
-            assert!(store(cached).contains("NoClientSessionStorage"));
-            assert!(!store(&config).contains("NoClientSessionStorage"));
+            let first = Arc::new(super::cached_with_own_session_store(&cell, build).unwrap());
+            let cached = || -> anyhow::Result<ClientConfig> { unreachable!("built once") };
+            let second = Arc::new(super::cached_with_own_session_store(&cell, cached).unwrap());
+
+            assert_eq!(handshake(&first, &server), HandshakeKind::Full);
+            assert_eq!(handshake(&first, &server), HandshakeKind::Resumed);
+            assert_eq!(
+                handshake(&second, &server),
+                HandshakeKind::Full,
+                "resumed a session of another client"
+            );
         }
     }
 }
@@ -438,7 +519,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    #[cfg(all(feature = "reqwest", feature = "tls-core"))]
+    #[cfg(all(feature = "reqwest", feature = "https"))]
     /// Verify that the reqwest client builder reuses one TLS configuration instead of loading the
     /// root certificates for every client.
     fn test_reqwest_client_builder_reuses_the_tls_config() {
