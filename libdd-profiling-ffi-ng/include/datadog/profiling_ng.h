@@ -1381,7 +1381,6 @@ ddog_prof_Status ddog_prof_Profile_encode_pprof(const ddog_prof_Profile *profile
                                                 const ddog_prof_EncodeOptions *encode,
                                                 ddog_prof_Request **out);
 
-#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Encodes the profile, which ends at `end_ns` (Unix nanoseconds), as an
  * OTLP/HTTP profiles request.
@@ -1405,6 +1404,7 @@ ddog_prof_Status ddog_prof_Profile_otlp_request(const ddog_prof_Profile *profile
                                                 const ddog_prof_EncodeOptions *encode,
                                                 ddog_prof_Request **out);
 
+#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Creates a stack table that is safe from several threads **and** across
  * `fork`.
