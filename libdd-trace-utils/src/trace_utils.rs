@@ -355,7 +355,8 @@ pub fn coalesce_send_data(data: Vec<SendData>) -> Vec<SendData> {
 /// Like [`coalesce_send_data`], but V1 payloads whose `env` / `app_version` differ also merge for
 /// the targets where `chunk_env_version_support` holds, see
 /// [`TracerPayloadCollection::append_with_chunk_env_version`].
-/// Only enable it for agents that read the `env` / `version` chunk attributes (7.87+).
+/// Only enable it for agents that read the `env` / `version` chunk attributes: those advertising
+/// `v1_chunk_env_version` in `/info`.
 #[cfg(feature = "send")]
 pub fn coalesce_send_data_with_chunk_env_version(
     mut data: Vec<SendData>,

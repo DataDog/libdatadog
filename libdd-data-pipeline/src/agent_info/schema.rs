@@ -34,6 +34,9 @@ pub struct AgentInfoStruct {
     pub span_meta_structs: Option<bool>,
     /// Whether the agent accepts the native v0.4 `span_events` field
     pub span_events: Option<bool>,
+    /// Whether the agent samples and computes stats for V1 chunks by their `env` / `version`
+    /// attributes, preferring them over the payload-level values
+    pub v1_chunk_env_version: Option<bool>,
     pub long_running_spans: Option<bool>,
     pub evp_proxy_allowed_headers: Option<Vec<String>>,
     /// Configuration of the agent
