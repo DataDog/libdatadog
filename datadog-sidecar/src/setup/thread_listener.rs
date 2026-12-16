@@ -241,11 +241,25 @@ impl MasterListener {
     /// `LISTENER_JOIN_TIMEOUT` (10 seconds) for it to exit. A thread still running after that is
     /// detached with its code kept loaded, and an error is returned, so that a stuck listener
     /// cannot block the host's shutdown forever.
+    ///
+    /// In a process that inherited the listener through `fork()`, it returns an error at once
+    /// and changes nothing: [`Self::clear_inherited_state`] handles that state.
     pub fn shutdown() -> io::Result<()> {
         let listener_mutex = MASTER_LISTENER.get_or_init(|| Mutex::new(None));
         let mut listener_guard = listener_mutex
             .lock()
             .map_err(|e| io::Error::other(format!("Failed to acquire listener lock: {}", e)))?;
+
+        // Inherited across a fork: the thread does not exist here, and the bound files belong to
+        // the parent, which still listens on them. Leave it all to `clear_inherited_state`.
+        if listener_guard
+            .as_ref()
+            .is_some_and(|master| master.owner_pid != std::process::id())
+        {
+            return Err(io::Error::other(
+                "The master listener belongs to the parent process; call clear_inherited_state",
+            ));
+        }
 
         if let Some(mut master) = listener_guard.take() {
             if let Some(tx) = master.shutdown_tx.take() {
@@ -1112,5 +1126,48 @@ mod tests {
         }
         let status = rerun(EARLY_FAILURE_TEST).status().unwrap();
         assert_eq!(status.code(), Some(0));
+    }
+
+    /// A forked child inherits the parent's `MasterListener`, whose thread does not exist in the
+    /// child and whose bound files the parent still listens on. Its `shutdown()` must leave them.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn shutdown_leaves_a_listener_inherited_from_the_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("parent.sock");
+        std::fs::write(&socket, b"").unwrap();
+        // Stands in for the parent's thread: from the child, it never finishes.
+        let (release, blocked) = std::sync::mpsc::channel::<()>();
+        let thread = std::thread::spawn(move || {
+            let _ = blocked.recv();
+        });
+        let mut slot = MASTER_LISTENER
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap();
+        assert!(
+            slot.is_none(),
+            "another listener is registered in this test process"
+        );
+        *slot = Some(MasterListener {
+            shutdown_tx: None,
+            thread_handle: Some(thread),
+            listener: None,
+            bound_files: vec![socket.clone()],
+            owner_pid: std::process::id().wrapping_add(1),
+        });
+        drop(slot);
+
+        let started = Instant::now();
+        assert!(MasterListener::shutdown().is_err());
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "waited for the parent's thread"
+        );
+        assert!(
+            socket.exists(),
+            "removed a file the parent still listens on"
+        );
+        drop(release);
     }
 }

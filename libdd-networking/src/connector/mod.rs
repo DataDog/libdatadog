@@ -268,15 +268,26 @@ pub(crate) mod https {
     #[cfg(feature = "reqwest")]
     static REQWEST_TLS_CONFIG: super::NonBlockingCell<ClientConfig> = super::NonBlockingCell::new();
 
-    /// A clone of the TLS configuration of the reqwest client builder, which [`build_tls_config`]
-    /// builds once instead of loading the root certificates for every client. A failure is not
-    /// cached: the next call tries again, for example once CA certificates are installed. Clones
-    /// share the verifier and the session cache.
+    /// The TLS configuration of a reqwest client builder, which [`build_tls_config`] builds once
+    /// instead of loading the root certificates for every client. A failure is not cached: the
+    /// next call tries again, for example once CA certificates are installed.
     #[cfg(feature = "reqwest")]
     pub(crate) fn cached_tls_config() -> anyhow::Result<ClientConfig> {
-        REQWEST_TLS_CONFIG
-            .get_or_try_init(|| build_tls_config().map(Box::new))
-            .cloned()
+        cached_with_own_session_store(&REQWEST_TLS_CONFIG, build_tls_config)
+    }
+
+    /// A clone of the configuration in `cell`, built by `build` on first use, with a session store
+    /// of its own. Clones share the verifier, which holds the root certificates, but not the
+    /// session store: that is a mutex, which a `fork()` could leave held in the child, and every
+    /// client had a store of its own before the configuration was cached.
+    #[cfg(feature = "reqwest")]
+    fn cached_with_own_session_store(
+        cell: &super::NonBlockingCell<ClientConfig>,
+        build: impl FnOnce() -> anyhow::Result<ClientConfig>,
+    ) -> anyhow::Result<ClientConfig> {
+        let mut config = cell.get_or_try_init(|| build().map(Box::new))?.clone();
+        config.resumption = rustls::client::Resumption::default();
+        Ok(config)
     }
 
     #[cfg(all(test, feature = "https"))]
@@ -295,6 +306,26 @@ pub(crate) mod https {
             let current = rustls::crypto::CryptoProvider::get_default()
                 .expect("a provider is still installed");
             assert!(alloc::sync::Arc::ptr_eq(&installed, current));
+        }
+
+        /// Every client gets a session store of its own, not the one of the cached
+        /// configuration, whose mutex a `fork()` could leave held in the child.
+        #[test]
+        #[cfg(feature = "reqwest")]
+        #[cfg_attr(miri, ignore)]
+        fn test_cached_tls_configs_get_a_session_store_of_their_own() {
+            // The cached configuration stores no sessions, which its `Debug` output tells apart.
+            let cell = super::super::NonBlockingCell::new();
+            let build = || {
+                let mut config = super::build_tls_config()?;
+                config.resumption = rustls::client::Resumption::disabled();
+                Ok(config)
+            };
+            let config = super::cached_with_own_session_store(&cell, build).unwrap();
+            let store = |config: &rustls::ClientConfig| format!("{:?}", config.resumption);
+            let cached = cell.get().expect("the configuration is cached");
+            assert!(store(cached).contains("NoClientSessionStorage"));
+            assert!(!store(&config).contains("NoClientSessionStorage"));
         }
     }
 }

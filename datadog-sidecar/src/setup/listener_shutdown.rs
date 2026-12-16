@@ -4,6 +4,7 @@
 //! Bounded shutdown of the thread of an in-process (thread mode) master listener.
 
 use std::io;
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -13,36 +14,72 @@ use std::time::{Duration, Instant};
 /// seconds. This is twice the flush budget of a failed listener (`entry::FAILED_FLUSH_TIMEOUT`).
 pub(crate) const LISTENER_JOIN_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// Joins `handle` if its thread ends within `timeout`.
+/// Joins `handle` if its thread ends within `timeout`, thread-local destructors included.
 ///
 /// Otherwise the thread is detached and an error is returned, instead of blocking the host's
 /// shutdown forever, for example on a lock that a `fork()` left held. Before detaching, the module
 /// containing this code is pinned for the rest of the process: the host may unload it right after
 /// (PHP unloads its extensions after their module shutdown), and the detached thread must never
 /// run code that is no longer mapped.
+///
+/// The standard library has no join with a timeout, and `JoinHandle::is_finished` turns true
+/// before the thread-local destructors of the thread run, which `JoinHandle::join` then waits for.
+/// So a helper thread joins, and only the wait for its outcome is bounded.
 pub(crate) fn join_within(handle: JoinHandle<()>, timeout: Duration) -> io::Result<()> {
-    let deadline = Instant::now() + timeout;
-    while !handle.is_finished() {
-        if Instant::now() >= deadline {
-            let pinned = pin_this_module();
-            drop(handle);
-            let message = match pinned {
-                Ok(()) => format!(
-                    "Listener thread still running after {timeout:?}; detached it and kept its code \
-                     loaded"
-                ),
-                Err(e) => format!(
-                    "Listener thread still running after {timeout:?}; detached it, but could not \
-                     keep its code loaded: {e}"
-                ),
-            };
-            return Err(io::Error::new(io::ErrorKind::TimedOut, message));
+    let (handle_tx, handle_rx) = mpsc::sync_channel::<JoinHandle<()>>(1);
+    let (outcome_tx, outcome_rx) = mpsc::sync_channel::<bool>(1);
+    let joiner = std::thread::Builder::new()
+        .name("dd-listener-join".to_owned())
+        .spawn(move || {
+            if let Ok(handle) = handle_rx.recv() {
+                let _ = outcome_tx.send(handle.join().is_ok());
+            }
+        });
+    let Ok(joiner) = joiner else {
+        // No thread to join with: wait for the end of the closure at least, then join.
+        let deadline = Instant::now() + timeout;
+        while !handle.is_finished() {
+            if Instant::now() >= deadline {
+                return Err(detach(handle, timeout));
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
-        std::thread::sleep(Duration::from_millis(10));
+        return handle
+            .join()
+            .map_err(|_| io::Error::other("Failed to join listener thread"));
+    };
+    // Cannot fail: the joiner holds the receiver until it receives.
+    let _ = handle_tx.send(handle);
+    match outcome_rx.recv_timeout(timeout) {
+        Ok(joined) => {
+            // The joiner only returns now. Joining it keeps the host from unloading this code
+            // while the joiner still runs it.
+            let _ = joiner.join();
+            if joined {
+                Ok(())
+            } else {
+                Err(io::Error::other("Failed to join listener thread"))
+            }
+        }
+        // The joiner, and the listener thread it waits for, run on detached.
+        Err(_) => Err(detach(joiner, timeout)),
     }
-    handle
-        .join()
-        .map_err(|_| io::Error::other("Failed to join listener thread"))
+}
+
+/// Pins this module, drops `handle`, which detaches its thread, and describes the timeout.
+fn detach<T>(handle: JoinHandle<T>, timeout: Duration) -> io::Error {
+    let pinned = pin_this_module();
+    drop(handle);
+    let message = match pinned {
+        Ok(()) => format!(
+            "Listener thread still running after {timeout:?}; detached it and kept its code loaded"
+        ),
+        Err(e) => format!(
+            "Listener thread still running after {timeout:?}; detached it, but could not keep \
+             its code loaded: {e}"
+        ),
+    };
+    io::Error::new(io::ErrorKind::TimedOut, message)
 }
 
 /// Keeps the loaded object containing this function mapped until the process exits.
@@ -106,7 +143,9 @@ fn pin_this_module() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::mpsc;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     #[cfg_attr(miri, ignore)]
@@ -140,5 +179,57 @@ mod tests {
             .unwrap();
         let error = join_within(handle, Duration::from_secs(10)).unwrap_err();
         assert_ne!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    /// Runs `on_drop` when the thread that stored it ends, after its closure returned.
+    struct OnThreadExit(Option<Box<dyn FnOnce()>>);
+    impl Drop for OnThreadExit {
+        fn drop(&mut self) {
+            if let Some(on_drop) = self.0.take() {
+                on_drop();
+            }
+        }
+    }
+    thread_local! {
+        static ON_EXIT: RefCell<OnThreadExit> = const { RefCell::new(OnThreadExit(None)) };
+    }
+
+    /// `is_finished` turns true before thread-local destructors run: the timeout must cover them.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn detaches_a_thread_whose_thread_local_destructor_does_not_end_in_time() {
+        let (release, blocked) = mpsc::channel::<()>();
+        let handle = std::thread::spawn(move || {
+            ON_EXIT.with(|on_exit| {
+                on_exit.borrow_mut().0 = Some(Box::new(move || {
+                    let _ = blocked.recv();
+                }))
+            });
+        });
+
+        let started = Instant::now();
+        let error = join_within(handle, Duration::from_millis(200)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Let the detached thread end.
+        drop(release);
+    }
+
+    /// A join that succeeds returns once the thread-local destructors of the thread ran.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn joins_a_thread_once_its_thread_local_destructors_ran() {
+        let destructed = Arc::new(AtomicBool::new(false));
+        let flag = destructed.clone();
+        let handle = std::thread::spawn(move || {
+            ON_EXIT.with(|on_exit| {
+                on_exit.borrow_mut().0 = Some(Box::new(move || {
+                    std::thread::sleep(Duration::from_millis(100));
+                    flag.store(true, Ordering::SeqCst);
+                }))
+            });
+        });
+        join_within(handle, Duration::from_secs(10)).unwrap();
+        assert!(destructed.load(Ordering::SeqCst));
     }
 }

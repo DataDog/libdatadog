@@ -2905,6 +2905,7 @@ dependencies = [
  "nix 0.29.0",
  "num-derive",
  "num-traits",
+ "once_cell",
  "os_info",
  "page_size",
  "portable-atomic",
