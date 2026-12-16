@@ -158,10 +158,9 @@ fn applies_representation_options_before_deduplication() {
             value: &input,
             reads: &reads,
         },
-        SchemaOptions {
-            numbers_as_float: true,
-            array_length_limit: Some(256),
-        },
+        SchemaOptions::new()
+            .with_numbers_as_float(true)
+            .with_array_length_limit(Some(256)),
     )
     .unwrap();
     assert_eq!(
