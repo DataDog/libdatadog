@@ -249,7 +249,9 @@ pub unsafe extern "C" fn ddog_prof_Profile_intern_location(
 /// Each pair becomes a location with no mapping and no address, and the stack
 /// of those is interned. Equal stacks get the same index however they were
 /// passed. Fails with `NotFound`, and interns nothing, if a function is not
-/// one the profile's function table handed out.
+/// one the profile's function table handed out. On other errors, including
+/// `Busy`, some or all locations may remain interned, but no stack index is
+/// returned.
 ///
 /// # Safety
 ///

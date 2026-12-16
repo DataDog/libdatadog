@@ -482,7 +482,6 @@ ddog_prof_Status ddog_prof_FunctionTable_after_fork_child(const ddog_prof_Functi
  */
 void ddog_prof_FunctionTable_drop(ddog_prof_FunctionTable *table);
 
-#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Create a link from u64 parts.
  *
@@ -493,6 +492,7 @@ ddog_prof_Link ddog_prof_Link_from_parts(uint64_t trace_id_high,
                                          uint64_t trace_id_low,
                                          uint64_t span_id);
 
+#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Creates a location table that is safe from several threads **and** across
  * `fork`.
@@ -752,7 +752,6 @@ ddog_prof_Status ddog_prof_MappingTable_after_fork_child(const ddog_prof_Mapping
  */
 void ddog_prof_MappingTable_drop(ddog_prof_MappingTable *table);
 
-#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Creates a profile that **takes ownership** of the five table handles.
  *
@@ -837,7 +836,9 @@ ddog_prof_Status ddog_prof_Profile_intern_location(ddog_prof_Profile *profile,
  * Each pair becomes a location with no mapping and no address, and the stack
  * of those is interned. Equal stacks get the same index however they were
  * passed. Fails with `NotFound`, and interns nothing, if a function is not
- * one the profile's function table handed out.
+ * one the profile's function table handed out. On other errors, including
+ * `Busy`, some or all locations may remain interned, but no stack index is
+ * returned.
  *
  * # Safety
  *
@@ -968,6 +969,7 @@ ddog_prof_Status ddog_prof_Profile_sample_count(const ddog_prof_Profile *profile
  */
 void ddog_prof_Profile_drop(ddog_prof_Profile *profile);
 
+#if defined(DDOG_PROF_NG_HAS_FORKABLE_TABLES)
 /**
  * Creates a stack table that is safe from several threads **and** across
  * `fork`.
