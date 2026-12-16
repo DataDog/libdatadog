@@ -24,7 +24,7 @@ harness = false
 path = "benches/main.rs"
 
 [features]
-default = ["collector", "receiver", "collector_windows", "otel-thread-ctx"]
+default = ["collector", "receiver", "collector_windows", "otel-ctx"]
 # Enables the in-process collection of crash-info
 collector = []
 # Enables the use of this library to receiver crash-info from a suitable collector
@@ -34,8 +34,8 @@ collector_windows = []
 generate-unit-test-files = []
 # Enables benchmark functionality
 benchmarking = ["generate-unit-test-files"]
-# Enables reading OTel thread context from the crashing process
-otel-thread-ctx = ["dep:libdd-otel-thread-ctx"]
+# Enables reading OTel context (thread + process) from the crashing process
+otel-ctx = ["dep:libdd-otel-thread-ctx"]
 # Enables C++ bindings via cxx
 cxx = ["dep:cxx", "dep:cxx-build"]
 
@@ -48,7 +48,7 @@ page_size.workspace = true
 [target.'cfg(target_os = "linux")'.dependencies]
 libdd-gotter = { version = "1.1.0", path = "../libdd-gotter" }
 libdd-libunwind-sys.workspace = true
-libdd-otel-thread-ctx = { version = "2.0.0", path = "../libdd-otel-thread-ctx", default-features = false, features = ["owned-context"], optional = true }
+libdd-otel-thread-ctx = { version = "2.1.0", path = "../libdd-otel-thread-ctx", default-features = false, features = ["owned-context"], optional = true }
 
 [dependencies]
 anyhow.workspace = true
@@ -56,15 +56,16 @@ chrono = { workspace = true, features = ["std", "clock", "serde"] }
 cxx = { workspace = true, default-features = true, optional = true }
 errno = { workspace = true, default-features = true }
 libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities" }
-libdd-capabilities-impl = { version = "9.0.0", path = "../libdd-capabilities-impl" }
-libdd-types = { version = "0.1.0", path = "../libdd-types" }
-libdd-env = { version = "0.1.0", path = "../libdd-env" }
-libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity" }
-libdd-networking = { path = "../libdd-networking", version = "0.1.0", features = ["hyper-proxy"] }
-libdd-process-utils = { version = "0.1.0", path = "../libdd-process-utils" }
-libdd-telemetry = { version = "12.0.0", path = "../libdd-telemetry" }
-libdd-trace-model = { version = "1.0.0", path = "../libdd-trace-model" }
-libdd-trace-utils = { version = "16.0.0", path = "../libdd-trace-utils", default-features = false, features = ["send"] }
+libdd-capabilities-impl = { version = "9.1.0", path = "../libdd-capabilities-impl" }
+libdd-types = { version = "1.0.0", path = "../libdd-types" }
+libdd-env = { version = "1.0.0", path = "../libdd-env" }
+libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity" }
+libdd-networking = { path = "../libdd-networking", version = "1.0.0", features = ["hyper-proxy"] }
+libdd-process-utils = { version = "1.0.0", path = "../libdd-process-utils" }
+libdd-telemetry = { version = "13.0.0", path = "../libdd-telemetry" }
+libdd-trace-model = { version = "1.1.0", path = "../libdd-trace-model" }
+libdd-trace-protobuf = { version = "5.2.0", path = "../libdd-trace-protobuf" }
+libdd-trace-utils = { version = "17.0.0", path = "../libdd-trace-utils", default-features = false, features = ["send"] }
 http = { workspace = true, features = ["std"] }
 libc.workspace = true
 nix = { workspace = true, features = ["poll", "signal", "socket"] }
@@ -74,6 +75,7 @@ num-traits.workspace = true
 # so os_info's own `serde` default feature is unnecessary.
 os_info.workspace = true
 portable-atomic = { workspace = true, default-features = true, features = ["serde"] }
+prost = { workspace = true, features = ["std"] }
 rand = { workspace = true, default-features = true }
 schemars = { workspace = true, default-features = true }
 serde = { workspace = true, features = ["derive"] }

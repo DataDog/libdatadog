@@ -174,3 +174,20 @@ pub trait SamplingData {
     where
         F: Fn(&S, &Self::Properties<'_>) -> T;
 }
+
+/// A trait for accessing the span data needed for span sampling decisions.
+///
+/// Implemented for each span format, so callers of
+/// [`SpanSampler::sample`](crate::SpanSampler::sample) don't depend on it.
+pub trait SpanSamplingData {
+    /// The type that implements `SpanProperties`.
+    type Properties<'a>: SpanProperties
+    where
+        Self: 'a;
+
+    /// Returns the properties the span sampling rules match.
+    fn properties(&self) -> Self::Properties<'_>;
+
+    /// Returns the span id, which the sampler hashes to apply a rule's sample rate.
+    fn span_id(&self) -> u64;
+}

@@ -2,6 +2,34 @@
 
 
 
+## [10.0.0](https://github.com/datadog/libdatadog/compare/libdd-remote-config-v9.0.0..libdd-remote-config-v10.0.0) - 2026-12-15
+
+### Added
+
+- Extract host identity modules into libdd-host-identity ([#2862](https://github.com/datadog/libdatadog/issues/2862)) - ([3f992e6](https://github.com/datadog/libdatadog/commit/3f992e63a3156a3b16100f624e5352a0afd008e4))
+- Parse data_streams_enabled from APM_TRACING lib_config ([#2853](https://github.com/datadog/libdatadog/issues/2853)) - ([fff8662](https://github.com/datadog/libdatadog/commit/fff86629e36b42e78eb4fcb19897728ccd8702e3))
+- Explicitly report RC payload processing failures ([#2662](https://github.com/datadog/libdatadog/issues/2662)) - ([4dd6e9e](https://github.com/datadog/libdatadog/commit/4dd6e9e3a3cf526de358886671df7a39208f710e))
+- Register dependent flag variant-key capability ([#2745](https://github.com/datadog/libdatadog/issues/2745)) - ([dd8a304](https://github.com/datadog/libdatadog/commit/dd8a3040490937e8cedb09afcfc563860712fd0e))
+- Add libdd-regex crate with the regex engine facade ([#2783](https://github.com/datadog/libdatadog/issues/2783)) - ([863dd1d](https://github.com/datadog/libdatadog/commit/863dd1deba35a6415026c185a6e2d0fb9f008858))
+
+### Changed
+
+- Remove if-let chain clippy lint skip for core owned crates ([#2759](https://github.com/datadog/libdatadog/issues/2759)) - ([b6ec984](https://github.com/datadog/libdatadog/commit/b6ec984212da57d8ec957e80865a9b386e3bcc2a))
+- Extract libdd-networking ([#2770](https://github.com/datadog/libdatadog/issues/2770)) - ([b5a4992](https://github.com/datadog/libdatadog/commit/b5a49924a1d8abaf2837753f46f85bc1791bd23b))
+- Rename libdd-common to libdd-types ([#2930](https://github.com/datadog/libdatadog/issues/2930)) - ([293742f](https://github.com/datadog/libdatadog/commit/293742f96c434424b2c20ddce16a1993293da7a0))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+- Decouple libdd-networking from libdd-host-identity ([#2864](https://github.com/datadog/libdatadog/issues/2864)) - ([7aec360](https://github.com/datadog/libdatadog/commit/7aec36023e0ea3e2272757da721ccb5d25aa79db))
+- Fix initial version so the crates can be published ([#2915](https://github.com/datadog/libdatadog/issues/2915)) - ([3e62b8e](https://github.com/datadog/libdatadog/commit/3e62b8e5440749c86dcbd8784506576e0e367ef7))
+
+### Fixed
+
+- Accept same-chain payloads in DC switch recovery ([#2968](https://github.com/datadog/libdatadog/issues/2968)) - ([e58e452](https://github.com/datadog/libdatadog/commit/e58e45201127b0805bc38d85cf3d33f2785d31ed))
+- Remove old files after old index; fix leak ([#2880](https://github.com/datadog/libdatadog/issues/2880)) - ([1404314](https://github.com/datadog/libdatadog/commit/14043147f524f5c7649112b9ede7e6f492e96959))
+- Recover from a DC switch in the agentless fetcher ([#2851](https://github.com/datadog/libdatadog/issues/2851)) - ([40e30f2](https://github.com/datadog/libdatadog/commit/40e30f24162b60bda2013494bcdaf70300eaac4f))
+- Fix ENOENT and wrong version/apply state being reported ([#2778](https://github.com/datadog/libdatadog/issues/2778)) - ([e0e572d](https://github.com/datadog/libdatadog/commit/e0e572dc3e66fffbdc15d4d97f5f1f52820d8ea4))
+
+
+
 ## [9.0.0](https://github.com/datadog/libdatadog/compare/libdd-remote-config-v8.0.0..libdd-remote-config-v9.0.0) - 2026-10-28
 
 ### Changed

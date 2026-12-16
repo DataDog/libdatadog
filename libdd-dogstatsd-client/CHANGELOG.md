@@ -2,6 +2,22 @@
 
 
 
+## [11.0.0](https://github.com/datadog/libdatadog/compare/libdd-dogstatsd-client-v10.0.0..libdd-dogstatsd-client-v11.0.0) - 2026-12-15
+
+### Added
+
+- Extract libdd-process-utils from libdd-common ([#2781](https://github.com/datadog/libdatadog/issues/2781)) - ([c0c8022](https://github.com/datadog/libdatadog/commit/c0c8022bc6cf29b149fd720675d8e1778fbe85b1))
+
+### Changed
+
+- Remove if-let chain clippy lint skip for core owned crates ([#2759](https://github.com/datadog/libdatadog/issues/2759)) - ([b6ec984](https://github.com/datadog/libdatadog/commit/b6ec984212da57d8ec957e80865a9b386e3bcc2a))
+- Extract libdd-networking ([#2770](https://github.com/datadog/libdatadog/issues/2770)) - ([b5a4992](https://github.com/datadog/libdatadog/commit/b5a49924a1d8abaf2837753f46f85bc1791bd23b))
+- Rename libdd-common to libdd-types ([#2930](https://github.com/datadog/libdatadog/issues/2930)) - ([293742f](https://github.com/datadog/libdatadog/commit/293742f96c434424b2c20ddce16a1993293da7a0))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+- Fix initial version so the crates can be published ([#2915](https://github.com/datadog/libdatadog/issues/2915)) - ([3e62b8e](https://github.com/datadog/libdatadog/commit/3e62b8e5440749c86dcbd8784506576e0e367ef7))
+
+
+
 ## [10.0.0](https://github.com/datadog/libdatadog/compare/libdd-dogstatsd-client-v9.0.0..libdd-dogstatsd-client-v10.0.0) - 2026-10-28
 
 ### Changed

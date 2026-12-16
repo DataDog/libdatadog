@@ -3,7 +3,7 @@
 
 [package]
 name = "libdd-host-identity"
-version = "0.1.0"
+version = "1.0.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -26,8 +26,8 @@ features = [
 
 [dependencies]
 http = { workspace = true, features = ["std"] }
-libdd-regex = { version = "0.1.0", path = "../libdd-regex" }
-libdd-env = { version = "0.1.0", path = "../libdd-env" }
+libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
+libdd-env = { version = "1.0.0", path = "../libdd-env" }
 
 [dev-dependencies]
 indexmap = { workspace = true, default-features = true }

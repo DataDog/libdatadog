@@ -74,6 +74,10 @@ add_executable(telemetry_metrics telemetry_metrics.c)
 target_link_libraries(telemetry_metrics PRIVATE Datadog::Profiling)
 set_vcruntime_link_type(telemetry_metrics ${VCRUNTIME_LINK_TYPE})
 
+add_executable(telemetry_shared_runtime telemetry_shared_runtime.c)
+target_link_libraries(telemetry_shared_runtime PRIVATE Datadog::Profiling)
+set_vcruntime_link_type(telemetry_shared_runtime ${VCRUNTIME_LINK_TYPE})
+
 if(NOT WIN32)
   add_executable(crashtracking crashtracking.c)
   target_link_libraries(crashtracking PRIVATE Datadog::Profiling)
@@ -116,6 +120,15 @@ set_vcruntime_link_type(ffe ${VCRUNTIME_LINK_TYPE})
 add_executable(http_client http_client.c)
 target_link_libraries(http_client PRIVATE Datadog::Profiling)
 set_vcruntime_link_type(http_client ${VCRUNTIME_LINK_TYPE})
+
+add_executable(trace_semantics trace_semantics.c)
+target_link_libraries(trace_semantics PRIVATE Datadog::Profiling)
+set_vcruntime_link_type(trace_semantics ${VCRUNTIME_LINK_TYPE})
+if(NOT MSVC)
+  # Check that the trace semantics header builds as strict C11 (no compiler extensions).
+  set_target_properties(trace_semantics PROPERTIES
+    C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+endif()
 
 if(MSVC)
   target_compile_definitions(ffe PRIVATE _CRT_SECURE_NO_WARNINGS)

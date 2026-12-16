@@ -27,7 +27,7 @@ https = [
   "rustls?/tls12",
   "dep:rustls-platform-verifier",
 ]
-reqwest-backend = ["dep:reqwest", "reqwest?/hickory-dns", "reqwest?/multipart"]
+reqwest-backend = ["dep:reqwest", "dep:http", "reqwest?/hickory-dns", "reqwest?/multipart"]
 hyper-backend = [
     "dep:libdd-types",
     "dep:libdd-networking",
@@ -36,7 +36,7 @@ hyper-backend = [
     "dep:hyper-util",
     "dep:http-body-util",
 ]
-# Honor HTTPS_PROXY/NO_PROXY environment variables in the hyper backend.
+# Proxy support (`HttpClientBuilder::proxy`) in the hyper backend.
 hyper-proxy = ["hyper-backend", "libdd-networking?/hyper-proxy"]
 fips = [
   "dep:reqwest",
@@ -54,10 +54,11 @@ thiserror = { workspace = true, default-features = true }
 fastrand = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "time"] }
 reqwest = { workspace = true, optional = true }
+http = { workspace = true, features = ["std"], optional = true }
 rustls = { workspace = true, optional = true }
 rustls-platform-verifier = { workspace = true, optional = true }
-libdd-types = { version = "0.1.0", path = "../libdd-types", default-features = false, features = ["std"], optional = true }
-libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false, optional = true }
+libdd-types = { version = "1.0.0", path = "../libdd-types", default-features = false, features = ["std"], optional = true }
+libdd-networking = { path = "../libdd-networking", version = "1.0.0", default-features = false, optional = true }
 hyper = { workspace = true, optional = true, features = ["http1", "client"] }
 hyper-util = { workspace = true, optional = true, features = ["http1", "client", "client-legacy", "tokio"] }
 http-body-util = { workspace = true, optional = true }

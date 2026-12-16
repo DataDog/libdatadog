@@ -10,7 +10,6 @@ extern crate alloc;
 #[cfg(all(feature = "reqwest", feature = "http-client"))]
 pub mod dump_server;
 pub mod endpoint;
-#[cfg(feature = "http-client")]
 pub mod http_common;
 
 #[cfg(not(target_arch = "wasm32"))]

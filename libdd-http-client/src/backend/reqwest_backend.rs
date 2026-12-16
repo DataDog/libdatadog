@@ -29,6 +29,26 @@ impl super::Backend for ReqwestBackend {
         }
         let base_url_is_https = is_https_url(client_config.base_url());
 
+        // Without `no_proxy()`, reqwest reads the proxy environment variables
+        // and system proxy settings.
+        let proxy_config = client_config.proxy();
+        if proxy_config.is_empty() {
+            builder = builder.no_proxy();
+        } else {
+            // One proxy per scheme: reqwest takes `Proxy-Authorization` from the
+            // first configured proxy with credentials matching the destination,
+            // not from the one it connects through, so overlapping proxies would
+            // send one proxy's credentials to another.
+            let no_proxy = reqwest::NoProxy::from_string(&proxy_config.no_proxy_joined());
+            let all = proxy_config.all_proxy();
+            if let Some(url) = proxy_config.http_proxy().or(all) {
+                builder = add_proxy(builder, url, |url| reqwest::Proxy::http(url), &no_proxy)?;
+            }
+            if let Some(url) = proxy_config.https_proxy().or(all) {
+                builder = add_proxy(builder, url, |url| reqwest::Proxy::https(url), &no_proxy)?;
+            }
+        }
+
         // Route reqwest HTTPS through the shared TLS configuration so the
         // compromised-key distrust check and the selected crypto provider apply
         // (see `crate::tls`). Without this, reqwest would build its own platform
@@ -172,6 +192,39 @@ impl super::Backend for ReqwestBackend {
     }
 }
 
+/// Adds the proxy at `url` to `builder`, honoring the `no_proxy` bypass entries.
+/// The error never echoes the URL, which may carry credentials.
+fn add_proxy(
+    builder: reqwest::ClientBuilder,
+    url: &str,
+    proxy: impl FnOnce(&str) -> reqwest::Result<reqwest::Proxy>,
+    no_proxy: &Option<reqwest::NoProxy>,
+) -> Result<reqwest::ClientBuilder, HttpClientError> {
+    if !proxy_url_routable(url) {
+        return Err(HttpClientError::InvalidConfig(
+            "invalid proxy URL: the transport cannot route through it".to_owned(),
+        ));
+    }
+    let proxy = proxy(url)
+        .map_err(|e| HttpClientError::InvalidConfig(error_chain(&e)))?
+        .no_proxy(no_proxy.clone());
+    Ok(builder.proxy(proxy))
+}
+
+/// Whether reqwest actually routes through the proxy at `url`. reqwest hands
+/// the normalized URL (`user:@` becomes `user@`) to hyper-util's matcher,
+/// which re-parses it as an `http::Uri` and drops userinfo without a `:`; a
+/// URL it cannot parse (e.g. `{` in the host, which `url` accepts) or a
+/// username without a password silently connects directly.
+fn proxy_url_routable(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && (url.username().is_empty() || url.password().is_some())
+            && url.as_str().parse::<http::Uri>().is_ok()
+    })
+}
+
 /// Convert our `MultipartPart` list into a `reqwest::multipart::Form`.
 fn build_multipart_form(
     parts: Vec<crate::request::MultipartPart>,
@@ -258,6 +311,38 @@ mod tests {
             matches!(error, HttpClientError::InvalidConfig(ref message) if message.contains("scheme")),
             "unexpected error: {error}"
         );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn proxy_urls_reqwest_cannot_route_through_are_rejected() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let build = |url: &str| {
+            crate::HttpClient::builder()
+                .base_url("http://localhost:8126".to_owned())
+                .timeout(Duration::from_secs(5))
+                .proxy(crate::ProxyConfig::all(url))
+                .build()
+        };
+        for url in [
+            "http://user@127.0.0.1:1",
+            "http://user:@127.0.0.1:1",
+            "http://pro{xy:3128",
+            "socks5://127.0.0.1:1080",
+            "not a url",
+        ] {
+            assert!(
+                matches!(build(url), Err(HttpClientError::InvalidConfig(ref message)) if !message.contains(url)),
+                "expected non-disclosing InvalidConfig for {url}"
+            );
+        }
+        for url in [
+            "http://user:pass@127.0.0.1:1",
+            "http://:pass@127.0.0.1:1",
+            "http://127.0.0.1:1",
+        ] {
+            assert!(build(url).is_ok(), "rejected {url}");
+        }
     }
 
     #[tokio::test]
