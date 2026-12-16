@@ -36,9 +36,10 @@ pub struct Profile {
     /// this should probably use the dictionary directly.
     profiles_dictionary_translator: Option<ProfilesDictionaryTranslator>,
     active_samples: AtomicU64,
-    /// Set on a profile returned by `reset_and_return_previous` to the start
-    /// of the profile replacing it, so serializing it later doesn't extend
-    /// its window past the rotation.
+    /// Set by the caller, or on a profile returned by `reset_and_return_previous`
+    /// to the start of the profile replacing it, so serializing it later
+    /// doesn't extend its window past the rotation. None ends the profile when
+    /// it's serialized.
     end_time: Option<ProfileTime>,
     endpoints: Endpoints,
     experimental_omit_local_root_span_id_when_serializing: bool,
@@ -542,21 +543,17 @@ impl Profile {
         Ok(profile)
     }
 
-    /// Serialize the aggregated profile, adding the end time and duration.
-    /// # Arguments
-    /// * `end_time` - Optional end time of the profile. Passing None uses the rotation time for a
-    ///   profile returned by `reset_and_return_previous`, otherwise the current time.
-    /// * `duration` - Optional duration of the profile. Passing None uses the end time minus the
-    ///   start time, or zero if the end time is earlier.
+    /// Serialize the aggregated profile, adding the start time and duration.
     ///
-    /// Times the profile read itself (its start, unless the caller set it, and its rotation time)
-    /// are kept on the monotonic clock and converted to system time with one reading of both
-    /// clocks, so system time changes while the profile is open don't affect them.
-    pub fn serialize_into_compressed_pprof(
-        self,
-        end_time: Option<SystemTime>,
-        duration: Option<Duration>,
-    ) -> anyhow::Result<EncodedProfile> {
+    /// The start time is the one set with `set_start_time`, otherwise the time the profile was
+    /// created or reset. The end time is the one set with `set_end_time`, otherwise the rotation
+    /// time for a profile returned by `reset_and_return_previous`, otherwise the current time.
+    /// The duration is the end time minus the start time, or zero if the end time is earlier.
+    ///
+    /// Times the profile read itself are kept on the monotonic clock and converted to system time
+    /// with one reading of both clocks, so system time changes while the profile is open don't
+    /// affect them.
+    pub fn serialize_into_compressed_pprof(self) -> anyhow::Result<EncodedProfile> {
         // On 2023-08-23, we analyzed the uploaded tarball size per language.
         // These tarballs include 1 or more profiles, but for most languages
         // using libdatadog (all?) there is only 1 profile, so this is a good
@@ -581,7 +578,7 @@ impl Profile {
         )
         .context("failed to create compressor")?;
 
-        let mut encoded_profile = self.encode(&mut compressor, end_time, duration)?;
+        let mut encoded_profile = self.encode(&mut compressor)?;
         encoded_profile.buffer = compressor.finish()?;
         Ok(encoded_profile)
     }
@@ -604,21 +601,15 @@ impl Profile {
 
     /// Encodes the profile. Note that the buffer will be empty. The caller
     /// needs to flush/finish the writer, then fill/replace the buffer.
-    fn encode<W: io::Write>(
-        mut self,
-        writer: &mut W,
-        end_time: Option<SystemTime>,
-        duration: Option<Duration>,
-    ) -> anyhow::Result<EncodedProfile> {
-        let (start, end) = self.start_and_end(end_time, Instant::now(), SystemTime::now());
+    fn encode<W: io::Write>(mut self, writer: &mut W) -> anyhow::Result<EncodedProfile> {
+        let (start, end) = self.start_and_end(Instant::now(), SystemTime::now());
         let endpoints_stats = std::mem::take(&mut self.endpoints.stats);
-        let duration_nanos = duration
-            .unwrap_or_else(|| {
-                end.duration_since(start).unwrap_or({
-                    // Let's not throw away the whole profile just because the clocks were wrong.
-                    // todo: log that the clock went backward (or programmer mistake).
-                    Duration::ZERO
-                })
+        let duration_nanos = end
+            .duration_since(start)
+            .unwrap_or({
+                // Let's not throw away the whole profile just because the clocks were wrong.
+                // todo: log that the clock went backward (or programmer mistake).
+                Duration::ZERO
             })
             .as_nanos()
             .min(i64::MAX as u128) as i64;
@@ -787,15 +778,20 @@ impl Profile {
         Ok(())
     }
 
+    pub fn set_end_time(&mut self, end_time: SystemTime) -> anyhow::Result<()> {
+        self.end_time = Some(ProfileTime::System(end_time));
+        Ok(())
+    }
+
+    pub fn with_end_time(mut self, end_time: SystemTime) -> anyhow::Result<Self> {
+        self.set_end_time(end_time)?;
+        Ok(self)
+    }
+
     /// Returns the start and end times to serialize. `now` and `system_now` are
     /// one reading of the monotonic clock and the system time, through which
     /// every time the profile read itself is converted to system time.
-    fn start_and_end(
-        &self,
-        end_time: Option<SystemTime>,
-        now: Instant,
-        system_now: SystemTime,
-    ) -> (SystemTime, SystemTime) {
+    fn start_and_end(&self, now: Instant, system_now: SystemTime) -> (SystemTime, SystemTime) {
         // If the system time can't go back that far, use the current time
         // rather than a made-up one.
         let to_system = |time: ProfileTime| match time {
@@ -805,9 +801,7 @@ impl Profile {
                 .unwrap_or(system_now),
         };
         let start = to_system(self.start_time);
-        let end = end_time
-            .or_else(|| self.end_time.map(to_system))
-            .unwrap_or(system_now);
+        let end = self.end_time.map(to_system).unwrap_or(system_now);
         (start, end)
     }
 
@@ -1723,23 +1717,25 @@ mod api_tests {
         let open_for = Duration::from_secs(10);
         let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
 
-        let (start, end) = profile.start_and_end(None, opened + open_for, system_now);
+        let (start, end) = profile.start_and_end(opened + open_for, system_now);
         assert_eq!(end, system_now);
         assert_eq!(start, system_now - open_for);
     }
 
     #[test]
-    fn provided_end_time_is_kept() {
+    fn provided_end_time_is_kept() -> anyhow::Result<()> {
         let sample_types = [api::SampleType::WallTime];
-        let profile = Profile::new(&sample_types, None);
+        let mut profile = Profile::new(&sample_types, None);
         let opened = monotonic_start(&profile);
         let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
         let end = system_now - Duration::from_secs(5);
+        profile.set_end_time(end)?;
 
         let (start, encoded_end) =
-            profile.start_and_end(Some(end), opened + Duration::from_secs(10), system_now);
+            profile.start_and_end(opened + Duration::from_secs(10), system_now);
         assert_eq!(encoded_end, end);
         assert_eq!(start, system_now - Duration::from_secs(10));
+        Ok(())
     }
 
     fn monotonic_start(profile: &Profile) -> Instant {
@@ -1763,8 +1759,8 @@ mod api_tests {
         // rotation, where the next profile starts.
         let now = rotated_at + Duration::from_secs(30);
         let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
-        let (start, end) = prev.start_and_end(None, now, system_now);
-        let (next_start, _) = profile.start_and_end(None, now, system_now);
+        let (start, end) = prev.start_and_end(now, system_now);
+        let (next_start, _) = profile.start_and_end(now, system_now);
         assert_eq!(end, system_now - Duration::from_secs(30));
         assert_eq!(end, next_start);
         assert_eq!(end.duration_since(start)?, rotated_at - opened);
@@ -1792,11 +1788,12 @@ mod api_tests {
     fn provided_end_time_overrides_rotation_time() -> anyhow::Result<()> {
         let sample_types = [api::SampleType::WallTime];
         let mut profile = Profile::new(&sample_types, None);
-        let prev = profile.reset_and_return_previous()?;
+        let mut prev = profile.reset_and_return_previous()?;
         let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
         let end = system_now - Duration::from_secs(5);
+        prev.set_end_time(end)?;
 
-        let (_, encoded_end) = prev.start_and_end(Some(end), Instant::now(), system_now);
+        let (_, encoded_end) = prev.start_and_end(Instant::now(), system_now);
         assert_eq!(encoded_end, end);
         Ok(())
     }
@@ -1808,7 +1805,7 @@ mod api_tests {
         assert_eq!(profile.end_time, None);
 
         let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
-        let (_, end) = profile.start_and_end(None, Instant::now(), system_now);
+        let (_, end) = profile.start_and_end(Instant::now(), system_now);
         assert_eq!(end, system_now);
     }
 
@@ -1819,7 +1816,7 @@ mod api_tests {
         let open_for = Duration::from_millis(10);
         std::thread::sleep(open_for);
 
-        let encoded = profile.serialize_into_compressed_pprof(None, None)?;
+        let encoded = profile.serialize_into_compressed_pprof()?;
         let duration = encoded.end.duration_since(encoded.start)?;
         assert!(duration >= open_for, "duration is {duration:?}");
 
@@ -1837,7 +1834,7 @@ mod api_tests {
         let mut profile = Profile::new(&sample_types, None);
         profile.set_start_time(start)?;
 
-        let encoded = profile.serialize_into_compressed_pprof(None, None)?;
+        let encoded = profile.serialize_into_compressed_pprof()?;
         assert_eq!(encoded.start, start);
         Ok(())
     }
@@ -1849,7 +1846,7 @@ mod api_tests {
         let profile: Profile = Profile::new(&sample_types, None);
 
         let encoded_profile = profile
-            .serialize_into_compressed_pprof(None, None)
+            .serialize_into_compressed_pprof()
             .expect("Unable to encode/serialize the profile");
 
         let endpoints_stats = encoded_profile.endpoints_stats;
@@ -1870,7 +1867,7 @@ mod api_tests {
         profile.add_endpoint_count(Cow::from(second_endpoint), 1)?;
 
         let encoded_profile = profile
-            .serialize_into_compressed_pprof(None, None)
+            .serialize_into_compressed_pprof()
             .expect("Unable to encode/serialize the profile");
 
         let endpoints_stats = encoded_profile.endpoints_stats;
@@ -3398,7 +3395,7 @@ mod api_tests {
         // fail.
         profile.locations.clear();
 
-        let result = profile.serialize_into_compressed_pprof(None, None);
+        let result = profile.serialize_into_compressed_pprof();
 
         match result {
             Ok(_) => panic!(
@@ -3453,7 +3450,7 @@ mod api_tests {
         // a label set id, but the label sets table no longer contains that id.
         profile.label_sets.clear();
 
-        let result = profile.serialize_into_compressed_pprof(None, None);
+        let result = profile.serialize_into_compressed_pprof();
 
         let err = match result {
             Ok(_) => panic!(
@@ -3583,7 +3580,7 @@ mod api_tests {
     #[test]
     fn unresolved_custom_sample_type_slot_is_rejected_on_serialize() {
         let profile = Profile::new(&[api::SampleType::Custom1], None);
-        let result = profile.serialize_into_compressed_pprof(None, None);
+        let result = profile.serialize_into_compressed_pprof();
         assert!(
             result.is_err(),
             "expected serialization to fail for unresolved custom sample type slot"

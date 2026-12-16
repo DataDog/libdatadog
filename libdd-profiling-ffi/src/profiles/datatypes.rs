@@ -12,7 +12,6 @@ use libdd_types_ffi::slice::{AsBytes, ByteSlice, CharSlice, Slice};
 use libdd_types_ffi::{Error, Handle, Timespec, ToInner, wrap_with_ffi_result};
 use std::num::NonZeroI64;
 use std::str::Utf8Error;
-use std::time::SystemTime;
 
 /// Represents a profile. Do not access its member for any reason, only use
 /// the C API functions on this struct.
@@ -983,9 +982,10 @@ pub unsafe extern "C" fn ddog_prof_Profile_serialize(
             if let Some(start_time) = start_time {
                 old_profile.set_start_time(start_time.into())?;
             }
-
-            let end_time = end_time.map(SystemTime::from);
-            old_profile.serialize_into_compressed_pprof(end_time, None)
+            if let Some(end_time) = end_time {
+                old_profile.set_end_time(end_time.into())?;
+            }
+            old_profile.serialize_into_compressed_pprof()
         })()
         .context("ddog_prof_Profile_serialize failed")
         .into()
@@ -1036,6 +1036,7 @@ mod tests {
     use libdd_profiling::profiles::datatypes::{
         Function2 as DictionaryFunction2, FunctionId2, Mapping2 as DictionaryMapping2, MappingId2,
     };
+    use std::time::SystemTime;
 
     #[test]
     fn encoded_profile_from_bytes_owns_copy_and_preserves_metadata() {

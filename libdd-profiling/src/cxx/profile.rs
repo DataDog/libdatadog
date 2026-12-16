@@ -274,10 +274,8 @@ impl Profile {
         let result = (|| -> anyhow::Result<Box<EncodedProfile>> {
             // Reset the profile and get the old one to serialize.
             let old_profile = self.inner.reset_and_return_previous()?;
-            // Let the profile pick its end time: the rotation time, which is
-            // also the start of the new profile. It reads the clocks once, so
-            // its start and end come from the same source.
-            let encoded = old_profile.serialize_into_compressed_pprof(None, None)?;
+            // The old profile ends at the rotation time, where the new one starts.
+            let encoded = old_profile.serialize_into_compressed_pprof()?;
             Ok(Box::new(EncodedProfile { inner: encoded }))
         })();
         EncodedProfileResult::from_result(Operation::SerializeProfile, result)
