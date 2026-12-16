@@ -397,6 +397,78 @@ fn set_shard(wire: &mut FlagsConfiguration, from: u64, to: u64) {
 }
 
 #[test]
+fn invalid_shard_counts_and_bounds_are_flag_scoped_errors() {
+    let overflow = u64::from(u32::MAX) + 1;
+    for (total, from, to) in [
+        (0, None, None),
+        (overflow, None, None),
+        (100, Some(overflow), None),
+        (100, None, Some(overflow)),
+        (100, Some(overflow), Some(overflow)),
+    ] {
+        let mut wire = fixture();
+        wire.flags
+            .insert("healthy".into(), wire.flags["test-flag"].clone());
+        set_shard(&mut wire, 0, 100);
+        let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+        let Some(partition_key::Kind::ShardMd5(shard)) = &mut allocation.partition_key[0].kind
+        else {
+            panic!("expected MD5 partition");
+        };
+        shard.total_shards = total;
+        allocation.splits[0].ranges[0] = wire::PartitionRange { from, to };
+        let config = compile(&wire);
+        assert!(matches!(
+            config.eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now()
+            ),
+            Err(EvaluationError::FlagConfigurationInvalid)
+        ));
+        let healthy = config
+            .eval_flag(
+                "healthy",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(healthy.value, AssignmentValue::Boolean(true));
+    }
+}
+
+#[test]
+fn uint32_shard_boundaries_keep_their_half_open_comparison() {
+    let max = u64::from(u32::MAX);
+    for (total, from, to, expected) in [
+        (max, 0, max, true),
+        (max, max, max, false),
+        (100, 0, max, true),
+        (100, max, max, false),
+    ] {
+        let mut wire = fixture();
+        set_shard(&mut wire, from, to);
+        let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+        let Some(partition_key::Kind::ShardMd5(shard)) = &mut allocation.partition_key[0].kind
+        else {
+            panic!("expected MD5 partition");
+        };
+        shard.total_shards = total;
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(expected));
+    }
+}
+
+#[test]
 fn md5_sharding_does_not_add_a_separator_to_the_protobuf_salt() {
     // The protocol hashes salt + subject: md5("saltsubject") % 100 == 33.
     // The JSON evaluator's legacy salt + "-" + subject would produce 78.
@@ -717,14 +789,91 @@ fn condition_visits_consume_the_shared_response_budget() {
 
 #[test]
 fn full_range_shards_still_require_a_targeting_key() {
-    let subject = EvaluationContext::new(
-        None,
-        Arc::new(HashMap::from([("country".into(), "US".into())])),
-    );
-    assert!(matches!(
-        compile(&fixture()).eval_flag("test-flag", &subject, ExpectedFlagType::Boolean, Utc::now()),
-        Err(EvaluationError::TargetingKeyMissing)
-    ));
+    for (from, to) in [(Some(0), Some(100)), (Some(0), None), (None, Some(100))] {
+        let mut wire = fixture();
+        set_shard(&mut wire, 0, 100);
+        wire.flags.get_mut("test-flag").unwrap().allocations[0].splits[0].ranges[0] =
+            wire::PartitionRange { from, to };
+        let config = compile(&wire);
+        for key in [None, Some("".into())] {
+            let subject = EvaluationContext::new(
+                key.clone(),
+                Arc::new(HashMap::from([("country".into(), "US".into())])),
+            );
+            let result =
+                config.eval_flag("test-flag", &subject, ExpectedFlagType::Boolean, Utc::now());
+            if key.is_none() {
+                assert!(matches!(result, Err(EvaluationError::TargetingKeyMissing)));
+            } else {
+                assert_eq!(result.unwrap().value, AssignmentValue::Boolean(true));
+            }
+        }
+    }
+}
+
+#[test]
+fn unconstrained_shard_dimensions_do_not_require_a_targeting_key() {
+    for dimension_count in [1, 2] {
+        let mut wire = fixture();
+        set_shard(&mut wire, 0, 100);
+        let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+        allocation.partition_key = vec![allocation.partition_key[0].clone(); dimension_count];
+        allocation.splits[0].ranges = vec![wire::PartitionRange::default(); dimension_count];
+        let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();
+        let roundtrip = UniversalFlagConfig::from_json(flags.to_json().to_vec()).unwrap();
+        for flags in [flags, roundtrip] {
+            let config = Configuration::from_server_response(flags);
+            for key in [None, Some("".into())] {
+                let subject = EvaluationContext::new(
+                    key,
+                    Arc::new(HashMap::from([("country".into(), "US".into())])),
+                );
+                let result = config
+                    .eval_flag("test-flag", &subject, ExpectedFlagType::Boolean, Utc::now())
+                    .unwrap();
+                assert_eq!(result.value, AssignmentValue::Boolean(true));
+                assert_eq!(result.allocation_key.as_str(), "allocation");
+            }
+        }
+    }
+}
+
+#[test]
+fn unconstrained_dimensions_do_not_remove_other_shard_constraints() {
+    for unbounded_index in [0, 1] {
+        let mut wire = fixture();
+        set_shard(&mut wire, 33, 34);
+        let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+        allocation
+            .partition_key
+            .push(allocation.partition_key[0].clone());
+        allocation.splits[0].ranges = vec![
+            wire::PartitionRange {
+                from: Some(33),
+                to: Some(34)
+            };
+            2
+        ];
+        allocation.splits[0].ranges[unbounded_index] = wire::PartitionRange::default();
+        let config = compile(&wire);
+        let missing = EvaluationContext::new(
+            None,
+            Arc::new(HashMap::from([("country".into(), "US".into())])),
+        );
+        assert!(matches!(
+            config.eval_flag("test-flag", &missing, ExpectedFlagType::Boolean, Utc::now()),
+            Err(EvaluationError::TargetingKeyMissing)
+        ));
+        let result = config
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(true));
+    }
 }
 
 #[test]
@@ -754,7 +903,13 @@ fn shard_partition_keys_are_charged_to_the_response_budget() {
     let key = allocation.partition_key[0].clone();
     allocation.partition_key = vec![key; 100];
     let mut split = allocation.splits[0].clone();
-    split.ranges = vec![wire::PartitionRange::default(); 100];
+    split.ranges = vec![
+        wire::PartitionRange {
+            from: Some(0),
+            to: None
+        };
+        100
+    ];
     allocation.splits = vec![split; 100];
     assert!(matches!(
         UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()),

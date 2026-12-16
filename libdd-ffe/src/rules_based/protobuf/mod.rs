@@ -273,18 +273,27 @@ impl FlagsConfiguration {
                             return Err(Reject::Unsupported);
                         }
                         let total =
-                            u32::try_from(shard.total_shards).map_err(|_| Reject::Unsupported)?;
-                        let from = range.from.unwrap_or(0);
-                        // Match the half-open range check: inverted ranges are empty and
-                        // ranges past total_shards cover the remaining buckets.
+                            u32::try_from(shard.total_shards).map_err(|_| Reject::Malformed)?;
+                        let from = range
+                            .from
+                            .map(u32::try_from)
+                            .transpose()
+                            .map_err(|_| Reject::Malformed)?;
                         let to = range
                             .to
-                            .unwrap_or(shard.total_shards)
-                            .min(shard.total_shards);
+                            .map(u32::try_from)
+                            .transpose()
+                            .map_err(|_| Reject::Malformed)?;
                         if total == 0 {
                             return Err(Reject::Malformed);
                         }
-                        let from = from.min(to);
+                        if from.is_none() && to.is_none() {
+                            continue;
+                        }
+                        // Match the half-open range check: inverted ranges are empty and
+                        // ranges past total_shards cover the remaining buckets.
+                        let to = to.unwrap_or(total).min(total);
+                        let from = from.unwrap_or(0).min(to);
                         empty |= from == to;
                         // Each emitted shard is a nested JSON object with a range array.
                         budget.charge(SHARD_JSON_COST)?;

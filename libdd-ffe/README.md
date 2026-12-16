@@ -285,10 +285,14 @@ Unknown feature levels and unknown condition/partition variants also invalidate
 only their flag. Rejected flags are logged at debug level with their flag key and a
 cause (`Unsupported`, `Malformed`, or `Limit`), never with input values.
 
-Partition ranges use the protobuf half-open comparison: empty or inverted ranges
-never match, shard ranges past `total_shards` cover the remaining buckets, a time
-start after year 9999 is never reached, and a time end after year 9999 is open. MD5
-partition keys always require a targeting key, even when the shard range is full.
+MD5 shard counts and bounds must fit `u32`; invalid values reject the containing
+flag. Partition ranges use the protobuf half-open comparison: empty or inverted
+ranges never match, representable shard bounds past `total_shards` cover the
+remaining buckets, a time start after year 9999 is never reached, and a time end
+after year 9999 is open. A selected MD5 dimension with both bounds absent imposes
+no constraint and needs no targeting key. When reached, nonempty MD5 constraints
+with either bound present require a targeting key, including bounded full-range
+shards.
 
 `get_flags_configuration()`/`to_json()` output from protobuf ingestion contains
 libdd-ffe JSON extensions: `saltIncludesSeparator`, `endAtExclusive`, and
