@@ -221,6 +221,10 @@ fn an_uncancelled_token_does_not_disturb_a_send() {
     assert_eq!(response.status(), 200);
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~320-396s via Connector::default()); cancel token FFI is covered by cancel::tests"
+)]
 #[test]
 fn the_token_is_still_usable_after_a_cancelled_send() {
     let client = Cfg::new("http://localhost").build().expect("client");

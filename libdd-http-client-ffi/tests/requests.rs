@@ -129,6 +129,10 @@ fn an_absolute_url_ignores_the_base_url() {
     mock.assert();
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~290s via Connector::default()); covered by client::tests::an_absolute_url_with_another_scheme_than_the_base_is_an_invalid_argument"
+)]
 #[test]
 fn an_absolute_url_with_another_scheme_than_the_base_is_an_invalid_argument() {
     let error = offline_client()
@@ -216,6 +220,10 @@ fn request_headers_replace_default_headers_case_insensitively() {
     mock.assert();
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~320-386s via Connector::default()); FFI header slice handling is covered by request::tests"
+)]
 #[test]
 fn an_invalid_header_name_is_rejected() {
     let error = offline_client()
@@ -226,6 +234,10 @@ fn an_invalid_header_name_is_rejected() {
     assert_eq!(error.code, HttpClientErrorCode::InvalidArgument);
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~322-393s via Connector::default()); retry behavior has no unsafe in path"
+)]
 #[test]
 fn a_malformed_request_is_not_retried() {
     let client = Cfg::new("http://localhost")
@@ -243,6 +255,10 @@ fn a_malformed_request_is_not_retried() {
     assert!(started.elapsed() < std::time::Duration::from_secs(4));
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~291s via Connector::default()); URL parsing has no unsafe in path"
+)]
 #[test]
 fn a_malformed_absolute_url_is_an_invalid_argument() {
     let error = offline_client()
@@ -366,6 +382,10 @@ fn a_default_content_type_still_applies_without_multipart() {
     mock.assert();
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~257-433s via Connector::default()); FFI slice handling is covered by request::tests"
+)]
 #[test]
 fn a_body_and_multipart_parts_are_mutually_exclusive() {
     let error = offline_client()
@@ -380,6 +400,10 @@ fn a_body_and_multipart_parts_are_mutually_exclusive() {
     assert_eq!(error.code, HttpClientErrorCode::InvalidArgument);
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~318-387s via Connector::default()); null-client FFI check is covered by client::tests::send_rejects_a_null_client"
+)]
 #[test]
 fn send_rejects_null_pointers() {
     let client = offline_client();
@@ -410,6 +434,10 @@ fn send_rejects_null_pointers() {
     }
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~290s via Connector::default()); non-UTF-8 CharSlice handling is covered by request::tests and client::tests"
+)]
 #[test]
 fn send_rejects_a_url_that_is_not_utf8() {
     let client = offline_client();

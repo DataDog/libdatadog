@@ -788,6 +788,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure tokio Semaphore budget accounting over 16*MAX_PAYLOADS permits; no unsafe in path (~472-559s under miri)"
+    )]
     #[test]
     // Test scenario: a payload in memory holds no mapping, so it costs its size alone, however
     // small: many more than MAX_PAYLOADS fit.

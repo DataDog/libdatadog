@@ -7,6 +7,10 @@ use common::*;
 use httpmock::prelude::*;
 use libdd_http_client_ffi::HttpClientErrorCode;
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~288s); building HttpClient loads OS root certs via Connector::default()"
+)]
 #[test]
 fn new_succeeds_for_a_tcp_config_without_connecting() {
     // Nothing listens here: building a client must not connect.
@@ -14,6 +18,10 @@ fn new_succeeds_for_a_tcp_config_without_connecting() {
     assert!(client.is_ok(), "{:?}", client.err());
 }
 
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~182-436s); building HttpClient loads OS root certs via Connector::default()"
+)]
 #[test]
 fn new_accepts_every_optional_setting() {
     let mut cfg = Cfg::new("http://localhost:8126")
@@ -25,6 +33,10 @@ fn new_accepts_every_optional_setting() {
 }
 
 #[cfg(feature = "https")]
+#[cfg_attr(
+    miri,
+    ignore = "prohibitively slow under miri (~320-396s); building HttpClient loads OS root certs via Connector::default()"
+)]
 #[test]
 fn new_succeeds_for_an_https_base_url_without_a_preinstalled_crypto_provider() {
     let client = Cfg::new("https://localhost:8443").build();
