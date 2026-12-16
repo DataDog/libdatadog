@@ -125,19 +125,19 @@ jobs:
           fi
       # Forked PRs get no id-token permission, so on failure the upload below
       # runs with an empty key and is itself continue-on-error.
-      - name: Get Datadog credentials via dd-sts
-        id: dd-sts
+      - name: Get Datadog credentials via datadog-wif
+        id: dd-wif
         if: always()
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2 # v1.0.5
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: public-datadog-libdatadog
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
       - name: Upload coverage to Datadog
         if: always()
         continue-on-error: true
         uses: DataDog/coverage-upload-github-action@d2cf302a39c05e0ad22063360a2bf6ce0cc4906c # v1
         with:
-          api_key: ${{ steps.dd-sts.outputs.api_key }}
+          api_key: ${{ steps.dd-wif.outputs.api_key }}
           files: lcov-*.info
           format: lcov
       - name: sccache statistics
