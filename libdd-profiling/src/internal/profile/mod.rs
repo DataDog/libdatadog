@@ -36,6 +36,10 @@ pub struct Profile {
     /// this should probably use the dictionary directly.
     profiles_dictionary_translator: Option<ProfilesDictionaryTranslator>,
     active_samples: AtomicU64,
+    /// Set on a profile returned by `reset_and_return_previous` to the start
+    /// of the profile replacing it, so serializing it later doesn't extend
+    /// its window past the rotation.
+    end_time: Option<Instant>,
     endpoints: Endpoints,
     experimental_omit_local_root_span_id_when_serializing: bool,
     functions: FxIndexSet<Function>,
@@ -503,7 +507,10 @@ impl Profile {
     }
 
     /// Resets all data except the sample types and period.
-    /// Returns the previous Profile on success.
+    /// Returns the previous Profile on success. Its end time is the start time
+    /// of the new profile, so the two windows are contiguous even if the
+    /// previous profile is serialized later. If the previous profile was
+    /// itself returned by an earlier rotation, it keeps that end time.
     #[inline]
     pub fn reset_and_return_previous(&mut self) -> anyhow::Result<Profile> {
         let current_active_samples = self.sample_block()?;
@@ -531,16 +538,22 @@ impl Profile {
         .context("failed to initialize new profile")?;
 
         std::mem::swap(&mut *self, &mut profile);
+        if let StartTime::Monotonic(rotated_at) = self.start_time {
+            profile.end_time.get_or_insert(rotated_at);
+        }
         Ok(profile)
     }
 
     /// Serialize the aggregated profile, adding the end time and duration.
     /// # Arguments
-    /// * `end_time` - Optional end time of the profile. Passing None will use the current time.
+    /// * `end_time` - Optional end time of the profile. Passing None uses the rotation time for a
+    ///   profile returned by `reset_and_return_previous`, otherwise the current time.
     /// * `duration` - Optional duration of the profile. Passing None uses the end time minus the
-    ///   start time, or zero if the end time is earlier. Unless the caller set the start time, the
-    ///   start time is the current time minus the monotonic time elapsed since the profile started,
-    ///   so system time changes while the profile is open don't affect it.
+    ///   start time, or zero if the end time is earlier.
+    ///
+    /// Times the profile read itself (its start, unless the caller set it, and its rotation time)
+    /// are kept on the monotonic clock and converted to system time with one reading of both
+    /// clocks, so system time changes while the profile is open don't affect them.
     pub fn serialize_into_compressed_pprof(
         self,
         end_time: Option<SystemTime>,
@@ -785,15 +798,21 @@ impl Profile {
         now: Instant,
         system_now: SystemTime,
     ) -> (SystemTime, SystemTime) {
+        // If the system time can't go back that far, use the current time
+        // rather than a made-up one.
+        let to_system = |time: Instant| {
+            system_now
+                .checked_sub(now.saturating_duration_since(time))
+                .unwrap_or(system_now)
+        };
         let start = match self.start_time {
             StartTime::System(start) => start,
-            // If the system time can't go back that far, report a zero duration
-            // rather than a made-up start.
-            StartTime::Monotonic(start) => system_now
-                .checked_sub(now.saturating_duration_since(start))
-                .unwrap_or(system_now),
+            StartTime::Monotonic(start) => to_system(start),
         };
-        (start, end_time.unwrap_or(system_now))
+        let end = end_time
+            .or_else(|| self.end_time.map(to_system))
+            .unwrap_or(system_now);
+        (start, end)
     }
 
     pub fn with_start_time(mut self, start_time: SystemTime) -> anyhow::Result<Self> {
@@ -1083,6 +1102,7 @@ impl Profile {
         let mut profile = Self {
             profiles_dictionary_translator,
             active_samples: Default::default(),
+            end_time: None,
             endpoints: Default::default(),
             experimental_omit_local_root_span_id_when_serializing: false,
             functions: Default::default(),
@@ -1699,9 +1719,7 @@ mod api_tests {
     fn system_time_change_while_open_keeps_duration() {
         let sample_types = [api::SampleType::WallTime];
         let profile = Profile::new(&sample_types, None);
-        let StartTime::Monotonic(opened) = profile.start_time else {
-            panic!("a new profile reads its own start time");
-        };
+        let opened = monotonic_start(&profile);
         // The profile is open for 10 seconds and serialized when the system
         // time is in 2026. The profile doesn't read the system time when it
         // opens, so what it read then (1970 on a host that syncs NTP after
@@ -1718,9 +1736,7 @@ mod api_tests {
     fn provided_end_time_is_kept() {
         let sample_types = [api::SampleType::WallTime];
         let profile = Profile::new(&sample_types, None);
-        let StartTime::Monotonic(opened) = profile.start_time else {
-            panic!("a new profile reads its own start time");
-        };
+        let opened = monotonic_start(&profile);
         let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
         let end = system_now - Duration::from_secs(5);
 
@@ -1728,6 +1744,73 @@ mod api_tests {
             profile.start_and_end(Some(end), opened + Duration::from_secs(10), system_now);
         assert_eq!(encoded_end, end);
         assert_eq!(start, system_now - Duration::from_secs(10));
+    }
+
+    fn monotonic_start(profile: &Profile) -> Instant {
+        match profile.start_time {
+            StartTime::Monotonic(start) => start,
+            StartTime::System(_) => panic!("a new profile reads its own start time"),
+        }
+    }
+
+    #[test]
+    fn rotated_profile_ends_at_rotation_time() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let mut profile = Profile::new(&sample_types, None);
+        let opened = monotonic_start(&profile);
+
+        let prev = profile.reset_and_return_previous()?;
+        let rotated_at = monotonic_start(&profile);
+        assert_eq!(prev.end_time, Some(rotated_at));
+
+        // Serialized 30 seconds after the rotation: it still ends at the
+        // rotation, where the next profile starts.
+        let now = rotated_at + Duration::from_secs(30);
+        let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
+        let (start, end) = prev.start_and_end(None, now, system_now);
+        let (next_start, _) = profile.start_and_end(None, now, system_now);
+        assert_eq!(end, system_now - Duration::from_secs(30));
+        assert_eq!(end, next_start);
+        assert_eq!(end.duration_since(start)?, rotated_at - opened);
+        Ok(())
+    }
+
+    #[test]
+    fn rotating_a_rotated_profile_keeps_the_first_rotation_time() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let mut profile = Profile::new(&sample_types, None);
+
+        let mut prev = profile.reset_and_return_previous()?;
+        let first_rotation = monotonic_start(&profile);
+
+        let prev_again = prev.reset_and_return_previous()?;
+        assert_eq!(prev.end_time, None);
+        assert_eq!(prev_again.end_time, Some(first_rotation));
+        Ok(())
+    }
+
+    #[test]
+    fn provided_end_time_overrides_rotation_time() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let mut profile = Profile::new(&sample_types, None);
+        let prev = profile.reset_and_return_previous()?;
+        let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
+        let end = system_now - Duration::from_secs(5);
+
+        let (_, encoded_end) = prev.start_and_end(Some(end), Instant::now(), system_now);
+        assert_eq!(encoded_end, end);
+        Ok(())
+    }
+
+    #[test]
+    fn never_rotated_profile_ends_now() {
+        let sample_types = [api::SampleType::WallTime];
+        let profile = Profile::new(&sample_types, None);
+        assert_eq!(profile.end_time, None);
+
+        let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
+        let (_, end) = profile.start_and_end(None, Instant::now(), system_now);
+        assert_eq!(end, system_now);
     }
 
     #[test]
