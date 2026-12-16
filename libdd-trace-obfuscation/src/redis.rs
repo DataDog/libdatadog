@@ -292,10 +292,23 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
                 args = obfuscate_redis_args_step(args, i + 3, 2);
             }
         }
-        b"EVAL" | b"EVAL_RO" | b"EVALSHA" | b"EVALSHA_RO" | b"FCALL" | b"FCALL_RO"
-            // Obfuscate all arguments after the keys.
+        b"EVAL" | b"EVAL_RO" => {
+            // Obfuscate the script, which can embed values, then the arguments after the keys,
+            // as for EVALSHA.
             // • EVAL script numkeys [key [key ...]] [arg [arg ...]]
             // • EVAL_RO script numkeys [key [key ...]] [arg [arg ...]]
+            args[0] = "?";
+            // Like Go's strconv.Atoi, which the Agent uses to parse numkeys.
+            if args.get(1).is_some_and(|numkeys| numkeys.parse::<i64>().is_err()) {
+                // numkeys isn't a number, likely because an unquoted script was split on its
+                // spaces: fail closed by obfuscating everything.
+                args.truncate(1);
+            } else if args.len() >= 3 {
+                args = obfuscate_redis_script_args(args);
+            }
+        }
+        b"EVALSHA" | b"EVALSHA_RO" | b"FCALL" | b"FCALL_RO"
+            // Obfuscate all arguments after the keys.
             // • EVALSHA sha1 numkeys [key [key ...]] [arg [arg ...]]
             // • EVALSHA_RO sha1 numkeys [key [key ...]] [arg [arg ...]]
             // • FCALL function numkeys [key [key ...]] [arg [arg ...]]
@@ -317,14 +330,25 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             }
         }
         b"SENTINEL" => {
-            // Obfuscate every value of the SET and CONFIG SET sub-commands.
+            // Obfuscate every value of the SET, CONFIG SET and DEBUG sub-commands.
             // • SENTINEL SET master-name option value [option value ...]
             // • SENTINEL CONFIG SET parameter value [parameter value ...]
+            // • SENTINEL DEBUG [parameter value [parameter value ...]]
             if args[0].eq_ignore_ascii_case("SET")
                 || (args[0].eq_ignore_ascii_case("CONFIG")
                     && args.get(1).is_some_and(|arg| arg.eq_ignore_ascii_case("SET")))
             {
                 args = obfuscate_redis_args_step(args, 2, 2);
+            } else if args[0].eq_ignore_ascii_case("DEBUG") {
+                args = obfuscate_redis_args_step(args, 1, 2);
+            }
+        }
+        b"SCRIPT" => {
+            // Obfuscate the script of the LOAD sub-command, which can embed values. Everything
+            // after LOAD is masked, in case an unquoted script was split on its spaces.
+            // • SCRIPT LOAD script
+            if args[0].eq_ignore_ascii_case("LOAD") {
+                args = obfuscate_redis_args_from(args, 1);
             }
         }
         b"BITFIELD" => {
@@ -448,9 +472,22 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             }
         }
         b"FUNCTION" => {
-            // Obfuscate the serialized value of the RESTORE sub-command.
+            // Obfuscate the library code of the LOAD sub-command, which can embed values, and
+            // the serialized value of the RESTORE sub-command. Everything after LOAD [REPLACE]
+            // is masked, in case unquoted code was split on its spaces.
+            // • FUNCTION LOAD [REPLACE] function-code
             // • FUNCTION RESTORE serialized-value [FLUSH|APPEND|REPLACE]
-            if args[0].eq_ignore_ascii_case("RESTORE") {
+            if args[0].eq_ignore_ascii_case("LOAD") {
+                let start = if args
+                    .get(1)
+                    .is_some_and(|arg| arg.eq_ignore_ascii_case("REPLACE"))
+                {
+                    2 // skip REPLACE
+                } else {
+                    1
+                };
+                args = obfuscate_redis_args_from(args, start);
+            } else if args[0].eq_ignore_ascii_case("RESTORE") {
                 args = obfuscate_redis_args_n(args, 1);
             }
         }
@@ -803,6 +840,9 @@ mod tests {
     [test_quantize_redis_string_truncation_then_cmd] ["GET k1\nDE...\nGET k2"] ["GET GET"];
     [test_quantize_redis_string_truncation_complex] ["GET k1\nDE...\nGET k2\nHDEL k3 a\nGET k4\nDEL k5"] ["GET GET HDEL ..."];
     [test_quantize_redis_string_unknown] ["UNKNOWN 123"] ["UNKNOWN"];
+    [test_quantize_redis_string_auth] ["AUTH default s3cret"] ["AUTH"];
+    [test_quantize_redis_string_script_load] [r#"SCRIPT LOAD "return redis.call('get', KEYS[1])""#] ["SCRIPT LOAD"];
+    [test_quantize_redis_string_eval_unquoted_script] ["EVAL return redis.call('set', KEYS[1], 'hunter2') 1 user:1"] ["EVAL"];
     [fuzzing_3286489773] ["ꭺ"] ["Ꭺ"];
     [fuzzing_2812552373] ["\t"] ["\t"];
     [fuzzing_crlf] ["\r\n"] ["\r"];
@@ -823,16 +863,21 @@ mod tests {
     [test_obfuscate_redis_string_migrate_basic] ["MIGRATE host port key destination-db timeout"] ["MIGRATE ?"];
     [test_obfuscate_redis_string_migrate_with_flags] ["MIGRATE host port key destination-db timeout COPY REPLACE"] ["MIGRATE ?"];
     [test_obfuscate_redis_string_migrate_with_keys] [r#"MIGRATE host port "" destination-db timeout KEYS key1 key2 key3"#] ["MIGRATE ?"];
+    [test_obfuscate_redis_string_migrate_auth] [r#"MIGRATE 10.0.0.1 6379 "" 0 5000 AUTH s3cret KEYS key1 key2"#] ["MIGRATE ?"];
+    [test_obfuscate_redis_string_migrate_auth2_lowercase] ["migrate 10.0.0.1 6379 key 0 5000 copy replace auth2 admin s3cret"] ["migrate ?"];
     [test_obfuscate_redis_string_migrate_no_args] ["MIGRATE"] ["MIGRATE"];
     [test_obfuscate_redis_string_hello_version] ["HELLO 3"] ["HELLO ?"];
     [test_obfuscate_redis_string_hello_auth] ["HELLO 3 AUTH username password"] ["HELLO ?"];
     [test_obfuscate_redis_string_hello_auth_setname] ["HELLO 3 AUTH username password SETNAME clientname"] ["HELLO ?"];
+    [test_obfuscate_redis_string_hello_setname] ["HELLO 3 SETNAME myapp"] ["HELLO ?"];
+    [test_obfuscate_redis_string_hello_auth_lowercase] ["hello 2 auth default s3cret"] ["hello ?"];
     [test_obfuscate_redis_string_hello_no_args] ["HELLO"] ["HELLO"];
     [test_obfuscate_redis_string_acl_setuser] ["ACL SETUSER alice on >password ~* &* +@all"] ["ACL SETUSER ?"];
     [test_obfuscate_redis_string_acl_setuser_complex] ["ACL SETUSER bob on >mysecretpassword ~keys:* resetchannels &channel:* +@all -@dangerous"] ["ACL SETUSER ?"];
     [test_obfuscate_redis_string_acl_getuser] ["ACL GETUSER alice"] ["ACL GETUSER ?"];
     [test_obfuscate_redis_string_acl_deluser] ["ACL DELUSER alice"] ["ACL DELUSER ?"];
     [test_obfuscate_redis_string_acl_deluser_multi] ["ACL DELUSER alice bob charlie"] ["ACL DELUSER ?"];
+    [test_obfuscate_redis_string_acl_dryrun] ["ACL DRYRUN alice SET user:1 alice@example.com"] ["ACL DRYRUN ?"];
     [test_obfuscate_redis_string_acl_list] ["ACL LIST"] ["ACL LIST"];
     [test_obfuscate_redis_string_acl_whoami] ["ACL WHOAMI"] ["ACL WHOAMI"];
     [test_obfuscate_redis_string_acl_no_args] ["ACL"] ["ACL"];
@@ -848,6 +893,8 @@ mod tests {
     [test_obfuscate_redis_string_13] ["ZRANK key member"] ["ZRANK key ?"];
     [test_obfuscate_redis_string_14] ["ZREVRANK key member"] ["ZREVRANK key ?"];
     [test_obfuscate_redis_string_15] ["ZSCORE key member"] ["ZSCORE key ?"];
+    [test_obfuscate_redis_string_zrank_withscore] ["ZRANK leaderboard alice@example.com WITHSCORE"] ["ZRANK leaderboard ? WITHSCORE"];
+    [test_obfuscate_redis_string_zrevrank_withscore_lowercase] ["zrevrank leaderboard alice@example.com withscore"] ["zrevrank leaderboard ? withscore"];
     [test_obfuscate_redis_string_16] ["BITFIELD key GET type offset SET type offset value INCRBY type"] ["BITFIELD key GET type offset SET type offset ? INCRBY type"];
     [test_obfuscate_redis_string_17] ["BITFIELD key SET type offset value INCRBY type"] ["BITFIELD key SET type offset ? INCRBY type"];
     [test_obfuscate_redis_string_18] ["BITFIELD key GET type offset INCRBY type"] ["BITFIELD key GET type offset INCRBY type"];
@@ -881,6 +928,7 @@ mod tests {
     [test_obfuscate_redis_string_46] ["ZINCRBY key increment member"] ["ZINCRBY key increment ?"];
     [test_obfuscate_redis_string_47] ["SMOVE source destination member"] ["SMOVE source destination ?"];
     [test_obfuscate_redis_string_48] ["RESTORE key ttl serialized-value [REPLACE]"] ["RESTORE key ttl ? [REPLACE]"];
+    [test_obfuscate_redis_string_restore_all_options] ["RESTORE key 0 serialized-value REPLACE ABSTTL IDLETIME 100 FREQ 5"] ["RESTORE key 0 ? REPLACE ABSTTL IDLETIME 100 FREQ 5"];
     [test_obfuscate_redis_string_49] ["LINSERT key BEFORE pivot value"] ["LINSERT key BEFORE pivot ?"];
     [test_obfuscate_redis_string_50] ["LINSERT key AFTER pivot value"] ["LINSERT key AFTER pivot ?"];
     [test_obfuscate_redis_string_51] ["HMSET key field value field value"] ["HMSET key field ? field ?"];
@@ -935,6 +983,9 @@ SET k ?"];
     [test_obfuscate_redis_string_sentinel_config_get] ["SENTINEL CONFIG GET sentinel-pass"] ["SENTINEL CONFIG GET sentinel-pass"];
     [test_obfuscate_redis_string_sentinel_other] ["SENTINEL GET-MASTER-ADDR-BY-NAME mymaster"] ["SENTINEL GET-MASTER-ADDR-BY-NAME mymaster"];
     [test_obfuscate_redis_string_sentinel_config_only] ["SENTINEL CONFIG"] ["SENTINEL CONFIG"];
+    [test_obfuscate_redis_string_sentinel_debug] ["SENTINEL DEBUG ping-period 1000 ask-period 500"] ["SENTINEL DEBUG ping-period ? ask-period ?"];
+    [test_obfuscate_redis_string_sentinel_debug_lowercase] ["sentinel debug info-period 10000"] ["sentinel debug info-period ?"];
+    [test_obfuscate_redis_string_sentinel_debug_no_params] ["SENTINEL DEBUG"] ["SENTINEL DEBUG"];
     [test_obfuscate_redis_string_publish] ["PUBLISH channel message"] ["PUBLISH channel ?"];
     [test_obfuscate_redis_string_spublish_lowercase] ["spublish channel message"] ["spublish channel ?"];
     [test_obfuscate_redis_string_publish_no_message] ["PUBLISH channel"] ["PUBLISH channel"];
@@ -957,18 +1008,28 @@ SET k ?"];
     [test_obfuscate_redis_string_hsetex_options] ["hsetex key fnx ex 60 fields 2 f1 v1 f2 v2"] ["hsetex key fnx ex 60 fields 2 f1 ? f2 ?"];
     [test_obfuscate_redis_string_hsetex_key_named_fields] ["HSETEX fields KEEPTTL FIELDS 1 field value"] ["HSETEX fields KEEPTTL FIELDS 1 field ?"];
     [test_obfuscate_redis_string_hsetex_no_value] ["HSETEX key FIELDS 1 field"] ["HSETEX key FIELDS 1 field"];
-    [test_obfuscate_redis_string_eval] [r#"EVAL "return redis.call('set', KEYS[1], ARGV[1])" 1 key value"#] [r#"EVAL "return redis.call('set', KEYS[1], ARGV[1])" 1 key ?"#];
+    [test_obfuscate_redis_string_hsetex_fxx_pxat] ["HSETEX key FXX PXAT 1767225600000 FIELDS 1 field value"] ["HSETEX key FXX PXAT 1767225600000 FIELDS 1 field ?"];
+    [test_obfuscate_redis_string_eval] [r#"EVAL "return redis.call('set', KEYS[1], ARGV[1])" 1 key value"#] ["EVAL ? 1 key ?"];
     [test_obfuscate_redis_string_evalsha] ["EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 a1 a2"] ["EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 ?"];
     [test_obfuscate_redis_string_fcall_lowercase] ["fcall myfunc 0 a1 a2"] ["fcall myfunc 0 ?"];
     [test_obfuscate_redis_string_fcall_ro] ["FCALL_RO myfunc 1 key arg"] ["FCALL_RO myfunc 1 key ?"];
-    [test_obfuscate_redis_string_eval_ro] ["EVAL_RO script 1 key arg"] ["EVAL_RO script 1 key ?"];
+    [test_obfuscate_redis_string_eval_ro] ["EVAL_RO script 1 key arg"] ["EVAL_RO ? 1 key ?"];
     [test_obfuscate_redis_string_evalsha_ro] ["EVALSHA_RO sha 1 key arg"] ["EVALSHA_RO sha 1 key ?"];
-    [test_obfuscate_redis_string_eval_no_args] ["EVAL script 2 k1 k2"] ["EVAL script 2 k1 k2"];
-    [test_obfuscate_redis_string_eval_huge_numkeys] ["EVAL script 9223372036854775807 k1 k2"] ["EVAL script 9223372036854775807 k1 k2"];
-    [test_obfuscate_redis_string_eval_overflowing_numkeys] ["EVAL script 99999999999999999999 k1 k2"] ["EVAL script 99999999999999999999 ?"];
-    [test_obfuscate_redis_string_eval_invalid_numkeys] ["EVAL script notanumber k1 a1"] ["EVAL script notanumber ?"];
-    [test_obfuscate_redis_string_eval_negative_numkeys] ["EVAL script -1 a1"] ["EVAL script -1 ?"];
-    [test_obfuscate_redis_string_eval_no_keys] ["EVAL script 1"] ["EVAL script 1"];
+    [test_obfuscate_redis_string_eval_no_args] ["EVAL script 2 k1 k2"] ["EVAL ? 2 k1 k2"];
+    [test_obfuscate_redis_string_eval_huge_numkeys] ["EVAL script 9223372036854775807 k1 k2"] ["EVAL ? 9223372036854775807 k1 k2"];
+    [test_obfuscate_redis_string_eval_overflowing_numkeys] ["EVAL script 99999999999999999999 k1 k2"] ["EVAL ?"];
+    [test_obfuscate_redis_string_eval_invalid_numkeys] ["EVAL script notanumber k1 a1"] ["EVAL ?"];
+    [test_obfuscate_redis_string_eval_negative_numkeys] ["EVAL script -1 a1"] ["EVAL ? -1 ?"];
+    [test_obfuscate_redis_string_eval_no_keys] ["EVAL script 1"] ["EVAL ? 1"];
+    [test_obfuscate_redis_string_eval_script_values] [r#"EVAL "return redis.call('set', 'api-token', 'hunter2')" 0"#] ["EVAL ? 0"];
+    [test_obfuscate_redis_string_eval_unquoted_script] ["EVAL return redis.call('set', KEYS[1], 'hunter2') 1 user:1"] ["EVAL ?"];
+    [test_obfuscate_redis_string_eval_ro_lowercase] [r#"eval_ro "return redis.call('get', KEYS[1])" 1 user:1"#] ["eval_ro ? 1 user:1"];
+    [test_obfuscate_redis_string_eval_no_numkeys] [r#"EVAL "return 1""#] ["EVAL ?"];
+    [test_obfuscate_redis_string_evalsha_invalid_numkeys] ["EVALSHA sha notanumber k1 a1"] ["EVALSHA sha notanumber ?"];
+    [test_obfuscate_redis_string_script_load] [r#"SCRIPT LOAD "return redis.call('set', KEYS[1], 'hunter2')""#] ["SCRIPT LOAD ?"];
+    [test_obfuscate_redis_string_script_load_unquoted_lowercase] ["script load return redis.call('get', KEYS[1])"] ["script load ?"];
+    [test_obfuscate_redis_string_script_load_no_script] ["SCRIPT LOAD"] ["SCRIPT LOAD"];
+    [test_obfuscate_redis_string_script_exists] ["SCRIPT EXISTS 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e"] ["SCRIPT EXISTS 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e"];
     [test_obfuscate_redis_string_bitfield_multi_set] ["BITFIELD key SET i8 0 100 SET i8 8 200"] ["BITFIELD key SET i8 0 ? SET i8 8 ?"];
     [test_obfuscate_redis_string_bitfield_mixed] ["BITFIELD key set i8 0 100 INCRBY i8 0 5 OVERFLOW SAT SET u4 4 7 GET u4 4"] ["BITFIELD key set i8 0 ? INCRBY i8 0 5 OVERFLOW SAT SET u4 4 ? GET u4 4"];
     [test_obfuscate_redis_string_bitfield_value_named_set] ["BITFIELD key SET i8 0 SET"] ["BITFIELD key SET i8 0 ?"];
@@ -1002,6 +1063,15 @@ SET k ?"];
     [test_obfuscate_redis_string_delex_ifne_lowercase] ["delex key ifne value"] ["delex key ifne ?"];
     [test_obfuscate_redis_string_delex_ifdeq] ["DELEX key IFDEQ 4b0d1c0e2f7a9b33"] ["DELEX key IFDEQ ?"];
     [test_obfuscate_redis_string_delex_key_named_ifeq] ["DELEX ifeq IFNE value"] ["DELEX ifeq IFNE ?"];
+    [test_obfuscate_redis_string_set_ifne] ["SET key value IFNE other-value"] ["SET key ? IFNE ?"];
+    [test_obfuscate_redis_string_set_ifdne_pxat_lowercase] ["set key value ifdne 7d1c4e2b9a3f6e80 pxat 1767225600000"] ["set key ? ifdne ? pxat 1767225600000"];
+    [test_obfuscate_redis_string_set_nx_get_keepttl] ["SET key value NX GET KEEPTTL"] ["SET key ? NX GET KEEPTTL"];
+    [test_obfuscate_redis_string_delex_lock_ifeq] ["DELEX lock IFEQ owner-123"] ["DELEX lock IFEQ ?"];
+    [test_obfuscate_redis_string_delex_lock_ifdeq] ["DELEX lock IFDEQ 7d1c4e2b9a3f6e80"] ["DELEX lock IFDEQ ?"];
+    [test_obfuscate_redis_string_delex_lock_ifdne_lowercase] ["delex lock ifdne 7d1c4e2b9a3f6e80"] ["delex lock ifdne ?"];
+    [test_obfuscate_redis_string_delex_lock] ["DELEX lock"] ["DELEX lock"];
+    [test_obfuscate_redis_string_getex] ["GETEX key EX 60"] ["GETEX key EX 60"];
+    [test_obfuscate_redis_string_increx] ["INCREX counter BYINT 5 SATURATE LBOUND 0 UBOUND 100 EX 60 ENX"] ["INCREX counter BYINT 5 SATURATE LBOUND 0 UBOUND 100 EX 60 ENX"];
     [test_obfuscate_redis_string_msetex] ["MSETEX 2 k1 v1 k2 v2 NX EX 60"] ["MSETEX 2 k1 ? k2 ? NX EX 60"];
     [test_obfuscate_redis_string_msetex_keepttl] ["msetex 1 key value keepttl"] ["msetex 1 key ? keepttl"];
     [test_obfuscate_redis_string_msetex_zero_numkeys] ["MSETEX 0 k1 v1"] ["MSETEX 0 ?"];
@@ -1027,6 +1097,14 @@ SET k ?"];
     [test_obfuscate_redis_string_sexpiretime] ["SEXPIRETIME key MEMBERS 1 m1"] ["SEXPIRETIME key MEMBERS 1 ?"];
     [test_obfuscate_redis_string_spexpiretime] ["SPEXPIRETIME key MEMBERS 1 m1"] ["SPEXPIRETIME key MEMBERS 1 ?"];
     [test_obfuscate_redis_string_sttl_no_members_count] ["STTL key MEMBERS"] ["STTL key MEMBERS"];
+    [test_obfuscate_redis_string_sexpireat_gt] ["SEXPIREAT key 1767225600 GT MEMBERS 1 alice@example.com"] ["SEXPIREAT key 1767225600 GT MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_spexpire_xx_lowercase] ["spexpire key 60000 xx members 2 alice bob"] ["spexpire key 60000 xx members 2 ?"];
+    [test_obfuscate_redis_string_spexpireat_lt] ["SPEXPIREAT key 1767225600000 LT MEMBERS 1 alice"] ["SPEXPIREAT key 1767225600000 LT MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_spersist_members] ["SPERSIST key MEMBERS 2 alice bob"] ["SPERSIST key MEMBERS 2 ?"];
+    [test_obfuscate_redis_string_sttl_member] ["STTL key MEMBERS 1 alice"] ["STTL key MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_spttl_member] ["SPTTL key MEMBERS 1 alice"] ["SPTTL key MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_sexpiretime_member] ["SEXPIRETIME key MEMBERS 1 alice"] ["SEXPIRETIME key MEMBERS 1 ?"];
+    [test_obfuscate_redis_string_spexpiretime_member] ["SPEXPIRETIME key MEMBERS 1 alice"] ["SPEXPIRETIME key MEMBERS 1 ?"];
     [test_obfuscate_redis_string_zmovemember] ["ZMOVEMEMBER src dst XX MEMBERS 2 m1 m2"] ["ZMOVEMEMBER src dst XX MEMBERS 2 ?"];
     [test_obfuscate_redis_string_zmovemember_dst_named_members] ["ZMOVEMEMBER src members MEMBERS 1 m1"] ["ZMOVEMEMBER src members MEMBERS 1 ?"];
     [test_obfuscate_redis_string_arset] ["ARSET key 0 v1 v2"] ["ARSET key 0 ?"];
@@ -1044,11 +1122,16 @@ SET k ?"];
     [test_obfuscate_redis_string_restore_asking] ["RESTORE-ASKING key 0 serialized REPLACE ABSTTL"] ["RESTORE-ASKING key 0 ? REPLACE ABSTTL"];
     [test_obfuscate_redis_string_function_restore] ["FUNCTION RESTORE serialized REPLACE"] ["FUNCTION RESTORE ? REPLACE"];
     [test_obfuscate_redis_string_function_list] ["FUNCTION LIST LIBRARYNAME mylib"] ["FUNCTION LIST LIBRARYNAME mylib"];
+    [test_obfuscate_redis_string_function_load] ["FUNCTION LOAD \"#!lua name=mylib\nredis.register_function('token', function() return 'hunter2' end)\""] ["FUNCTION LOAD ?"];
+    [test_obfuscate_redis_string_function_load_replace_lowercase] ["function load replace \"#!lua name=mylib\nredis.register_function('f', function() return 1 end)\""] ["function load replace ?"];
+    [test_obfuscate_redis_string_function_load_replace_no_code] ["FUNCTION LOAD REPLACE"] ["FUNCTION LOAD REPLACE"];
+    [test_obfuscate_redis_string_function_delete] ["FUNCTION DELETE mylib"] ["FUNCTION DELETE mylib"];
     [test_obfuscate_redis_string_module_load] ["MODULE LOAD /path/to/module.so arg1 arg2"] ["MODULE LOAD /path/to/module.so ?"];
     [test_obfuscate_redis_string_module_load_no_args] ["MODULE LOAD /path/to/module.so"] ["MODULE LOAD /path/to/module.so"];
     [test_obfuscate_redis_string_module_loadex] ["MODULE LOADEX /path/to/module.so CONFIG name1 value1 CONFIG name2 value2 ARGS arg1 arg2"] ["MODULE LOADEX /path/to/module.so CONFIG name1 ? CONFIG name2 ? ARGS ?"];
     [test_obfuscate_redis_string_module_loadex_args_only] ["module loadex /path/to/module.so args arg1"] ["module loadex /path/to/module.so args ?"];
     [test_obfuscate_redis_string_module_loadex_unknown_token] ["MODULE LOADEX /path/to/module.so arg1 arg2"] ["MODULE LOADEX /path/to/module.so ?"];
+    [test_obfuscate_redis_string_module_loadex_args] ["MODULE LOADEX /path/to/module.so ARGS secret1 secret2"] ["MODULE LOADEX /path/to/module.so ARGS ?"];
     [test_obfuscate_redis_string_module_unload] ["MODULE UNLOAD mymodule"] ["MODULE UNLOAD mymodule"];
     [test_obfuscate_redis_string_echo] ["ECHO message"] ["ECHO ?"];
     [test_obfuscate_redis_string_ping] ["PING message"] ["PING ?"];
@@ -1080,6 +1163,7 @@ SET k ?"];
     [test_obfuscate_all_redis_args_15] ["config key"] ["config ?"];
     [test_obfuscate_all_redis_args_16] ["CONFIG get key"] ["CONFIG get ?"];
     [test_obfuscate_all_redis_args_17] ["bitfield key SET key value incrby 3"] ["bitfield ? SET ? incrby ?"];
+    [test_obfuscate_all_redis_args_eval_unquoted_script] ["EVAL return redis.call('set', KEYS[1], 'hunter2') 1 user:1"] ["EVAL ?"];
     [test_obfuscate_fuzzing_unicode] ["\u{00b}ჸ"] ["ჸ"];
     [test_obfuscate_fuzzing_whitespaces] ["ჸ\n\tჸ"] ["ჸ ?"];
     )]
