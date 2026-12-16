@@ -479,7 +479,7 @@ pub struct Config {
 ///
 /// [`Error::InvalidInput`] if the slices differ in length. Errors from `make`
 /// and `intern` are returned unchanged, including [`Error::Full`] if the table
-/// runs out of capacity. On error, `indices` is all zeros.
+/// runs out of capacity. The caller must ignore `indices` on error.
 fn with_reserved_in<R: Record + ?Sized, T, V>(
     make: impl FnOnce() -> Result<T, Error>,
     intern: impl Fn(&T, R::Key<'_>) -> Result<Index<R>, Error>,
@@ -487,23 +487,12 @@ fn with_reserved_in<R: Record + ?Sized, T, V>(
     indices: &mut [Index<R>],
     key: impl Fn(&V) -> R::Key<'_>,
 ) -> Result<T, Error> {
-    for index in indices.iter_mut() {
-        *index = Index::ZERO;
-    }
     if reserved.len() != indices.len() {
         return Err(Error::InvalidInput);
     }
     let table = make()?;
     for (index, value) in indices.iter_mut().zip(reserved) {
-        match intern(&table, key(value)) {
-            Ok(interned) => *index = interned,
-            Err(error) => {
-                for index in indices.iter_mut() {
-                    *index = Index::ZERO;
-                }
-                return Err(error);
-            }
-        }
+        *index = intern(&table, key(value))?;
     }
     Ok(table)
 }

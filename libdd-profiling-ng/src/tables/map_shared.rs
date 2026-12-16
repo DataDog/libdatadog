@@ -26,8 +26,9 @@ impl MapSharedTable<str> {
     /// # Errors
     ///
     /// [`Error::InvalidInput`] if `reserved` and `indices` differ in length or
-    /// the table cannot hold `reserved`; otherwise as for [`Self::new`]. On
-    /// error `indices` is all zeros.
+    /// a string exceeds 65,535 bytes. [`Error::Full`] if the table runs out of
+    /// indices or arena space. Otherwise as for [`Self::new`]. Ignore `indices`
+    /// on error.
     pub fn with_reserved<S: AsRef<str>>(
         config: Config,
         lock_dir: &CStr,
@@ -66,7 +67,9 @@ impl MapSharedTable<Function> {
     ///
     /// # Errors
     ///
-    /// As for [`MapSharedStringTable::with_reserved`].
+    /// [`Error::InvalidInput`] if `reserved` and `indices` differ in length.
+    /// [`Error::Full`] if the table runs out of indices. Otherwise as for
+    /// [`Self::new`]. Ignore `indices` on error.
     pub fn with_reserved(
         config: Config,
         lock_dir: &CStr,

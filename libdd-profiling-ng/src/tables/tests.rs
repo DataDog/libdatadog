@@ -562,7 +562,7 @@ fn strings_with_reserved_write_their_indices() {
 }
 
 #[test]
-fn reserved_errors_leave_zero_indices() {
+fn reserved_constructor_rejects_invalid_input() {
     let config = Config {
         regions: 1,
         arena_bytes: 1 << 12,
@@ -573,17 +573,14 @@ fn reserved_errors_leave_zero_indices() {
         Some(Error::InvalidInput),
         "lengths differ"
     );
-    assert_eq!(indices, [StringIndex::ZERO; 2]);
 
     let long = "x".repeat(usize::from(u16::MAX) + 1);
-    let mut indices = [Index::new(7); 2];
     assert_eq!(
         MapSharedStringTable::with_reserved(config, &lock_dir(), &["fits", &long], &mut indices)
             .err(),
         Some(Error::InvalidInput),
         "too long"
     );
-    assert_eq!(indices, [StringIndex::ZERO; 2]);
 }
 
 #[test]
