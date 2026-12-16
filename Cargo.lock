@@ -3367,6 +3367,7 @@ dependencies = [
  "bytes",
  "futures",
  "hex",
+ "hickory-resolver",
  "http 1.1.0",
  "http-body",
  "http-body-util",

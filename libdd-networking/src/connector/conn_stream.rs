@@ -104,8 +104,10 @@ mod wrapped {
 
 pub type ConnStreamError = Box<dyn core::error::Error + Send + Sync>;
 
-use hyper_util::client::legacy::connect::{self, HttpConnector};
+use hyper_util::client::legacy::connect;
 use hyper_util::rt::TokioIo;
+
+use super::HttpConnector;
 use tower_service::Service;
 
 impl ConnStream {
