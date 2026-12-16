@@ -228,7 +228,7 @@ fn usage_service(service: Option<String>) -> Option<String> {
     normalize_service(&mut normalized);
     let accepted = normalized != FALLBACK_SERVICE && !normalized.is_empty();
     if !accepted {
-        log::debug!(
+        tracing::debug!(
             "Feature Flags: service {service:?} has an empty normalized name; DD-Service header not sent"
         );
     }
@@ -458,7 +458,7 @@ mod tests {
             let logs = crate::test_logging::captured_logs();
             if header.is_none() {
                 assert_eq!(logs.len(), 1, "{service:?}");
-                assert_eq!(logs[0].level, log::Level::Debug);
+                assert_eq!(logs[0].level, tracing::Level::DEBUG);
                 assert_eq!(
                     logs[0].message,
                     format!(

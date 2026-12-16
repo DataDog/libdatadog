@@ -102,10 +102,12 @@ pub fn get_assignment(
     now: DateTime<Utc>,
 ) -> Result<Assignment, EvaluationError> {
     let Some(config) = configuration else {
-        log::trace!(
+        tracing::trace!(
             flag_key,
-            targeting_key = subject.targeting_key();
-            "returning default assignment because of: {}", EvaluationError::ConfigurationMissing);
+            targeting_key = subject.targeting_key().map(Str::as_str),
+            "returning default assignment because of: {}",
+            EvaluationError::ConfigurationMissing
+        );
         return Err(EvaluationError::ConfigurationMissing);
     };
 
@@ -157,18 +159,20 @@ impl Configuration {
         let trace = self.eval_flag_with_trace_impl(flag_key, context, expected_type, now, options);
         match &trace.result {
             Ok(assignment) => {
-                log::trace!(
+                tracing::trace!(
                     flag_key,
-                    targeting_key = context.targeting_key(),
-                    assignment:? = assignment.value;
-                    "evaluated a flag");
+                    targeting_key = context.targeting_key().map(Str::as_str),
+                    assignment = ?assignment.value,
+                    "evaluated a flag"
+                );
             }
 
             Err(err) => {
-                log::trace!(
+                tracing::trace!(
                     flag_key,
-                    targeting_key = context.targeting_key();
-                    "returning default assignment because of: {err}");
+                    targeting_key = context.targeting_key().map(Str::as_str),
+                    "returning default assignment because of: {err}"
+                );
             }
         }
 
@@ -538,7 +542,7 @@ impl EvaluationSession<'_> {
                     // The checked value is an integer in 0..=255, so this conversion is lossless.
                     depth as u16
                 } else {
-                    log::debug!(
+                    tracing::debug!(
                         "Invalid evaluatorParams.maxDependencyDepth; using default of {DEFAULT_MAX_DEPENDENCY_DEPTH}"
                     );
                     DEFAULT_MAX_DEPENDENCY_DEPTH

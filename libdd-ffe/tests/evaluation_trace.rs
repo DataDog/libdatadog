@@ -1,7 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! A separate test binary isolates trace capture from the telemetry unit-test logger.
+//! A separate test binary isolates trace capture from the telemetry unit-test subscriber.
 
 use std::sync::Mutex;
 
@@ -11,44 +11,71 @@ use libdd_ffe::rules_based::{
     ExperimentationOptOutMode, UniversalFlagConfig,
 };
 use serde_json::{Value, json};
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Level, Metadata};
 
-struct TraceLogger(Mutex<Vec<(String, String)>>);
+static TRACES: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+static DIAGNOSTICS: Mutex<Vec<(Level, String)>> = Mutex::new(Vec::new());
 
-static LOGGER: TraceLogger = TraceLogger(Mutex::new(Vec::new()));
-static DIAGNOSTICS: Mutex<Vec<(log::Level, String)>> = Mutex::new(Vec::new());
+#[derive(Default)]
+struct Fields {
+    message: String,
+    flag_key: Option<String>,
+}
 
-impl log::Log for TraceLogger {
-    fn enabled(&self, _metadata: &log::Metadata<'_>) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata())
-            && record.target() == "libdd_ffe::rules_based::eval::eval_assignment"
-        {
-            if record.level() != log::Level::Trace {
-                DIAGNOSTICS
-                    .lock()
-                    .unwrap()
-                    .push((record.level(), record.args().to_string()));
-                return;
-            }
-            self.0.lock().unwrap().push((
-                record.args().to_string(),
-                record
-                    .key_values()
-                    .get("flag_key".into())
-                    .unwrap()
-                    .to_string(),
-            ));
+impl Visit for Fields {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        match field.name() {
+            "flag_key" => self.flag_key = Some(value.to_owned()),
+            "message" => self.message = value.to_owned(),
+            _ => {}
         }
     }
 
-    fn flush(&self) {}
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.message = format!("{value:?}");
+        }
+    }
+}
+
+struct TraceSubscriber;
+
+impl tracing::Subscriber for TraceSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        metadata.target() == "libdd_ffe::rules_based::eval::eval_assignment"
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        let level = *event.metadata().level();
+        if level != Level::TRACE {
+            DIAGNOSTICS.lock().unwrap().push((level, fields.message));
+            return;
+        }
+        TRACES
+            .lock()
+            .unwrap()
+            .push((fields.message, fields.flag_key.unwrap()));
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
 }
 
 fn assert_one_log(flag_key: &str, succeeded: bool) {
-    let messages = std::mem::take(&mut *LOGGER.0.lock().unwrap());
+    let messages = std::mem::take(&mut *TRACES.lock().unwrap());
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert_eq!(messages[0].1, flag_key);
     let prefix = if succeeded {
@@ -74,8 +101,7 @@ fn flag(conditions: Vec<Value>) -> Value {
 #[cfg_attr(miri, ignore = "no unsafe in path; evaluation and log tracing logic")]
 #[test]
 fn trace_and_assignment_apis_log_each_root_once_including_early_errors() {
-    log::set_logger(&LOGGER).unwrap();
-    log::set_max_level(log::LevelFilter::Trace);
+    tracing::subscriber::set_global_default(TraceSubscriber).unwrap();
     let dependency =
         |key: &str| json!({"flagEvaluation": {"key": key}, "operator": "ONE_OF", "value": ["on"]});
     let config = Configuration::from_server_response(
@@ -179,7 +205,7 @@ fn trace_and_assignment_apis_log_each_root_once_including_early_errors() {
             assert_eq!(
                 std::mem::take(&mut *DIAGNOSTICS.lock().unwrap()),
                 [(
-                    log::Level::Debug,
+                    Level::DEBUG,
                     "Invalid evaluatorParams.maxDependencyDepth; using default of 10".into()
                 )]
             );

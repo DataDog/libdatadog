@@ -23,7 +23,6 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 chrono = { workspace = true, features = ["now", "serde"] }
 derive_more = { workspace = true, features = ["from", "into"] }
-log = { workspace = true, features = ["kv", "kv_serde"] }
 md5.workspace = true
 sha2 = { workspace = true, optional = true }
 strum = { workspace = true, optional = true }
@@ -39,6 +38,7 @@ tokio = { workspace = true, features = ["time"], optional = true }
 # Uses semver::Version::parse in runtime code; parse is available without std (alloc fallback).
 semver.workspace = true
 thiserror.workspace = true
+tracing = { workspace = true, features = ["std"] }
 lru = { workspace = true, default-features = true, optional = true }
 libdd-trace-protobuf = { version = "5.2.0", path = "../libdd-trace-protobuf", optional = true }
 prost = { workspace = true, default-features = true, optional = true }

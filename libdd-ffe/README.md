@@ -40,7 +40,10 @@ provider. Set `CdnConfig.proxy` to route requests through a proxy. Implement
 `ConfigurationSink` to publish accepted configuration; return `ApplyError` if
 publication fails so the ETag stays at the last accepted version. `failed` and
 `confirmed` report stale and recovered delivery without deleting the last good
-configuration.
+configuration. `failed` receives a `FetchFailure`, such as `HttpStatus(503)`,
+`TimedOut` or `MalformedJson`, that an SDK can log or report in telemetry. The
+crate logs through `tracing`; the fetcher logs each kind of failure once at warn
+level.
 
 ```rust,ignore
 use libdd_ffe::cdn::{CdnConfig, CdnEndpoint, CdnFetcher};

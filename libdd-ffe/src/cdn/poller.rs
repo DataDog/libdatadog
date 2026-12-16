@@ -4,7 +4,7 @@
 use super::transport::{
     MAX_RESPONSE_BODY_BYTES, PollResponse, Transport, TransportFailure, decode_response_body,
 };
-use super::{CdnEndpoint, ConfigurationSink};
+use super::{CdnEndpoint, ConfigurationSink, FetchFailure};
 use crate::rules_based::{Configuration, UniversalFlagConfig};
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
@@ -151,8 +151,9 @@ fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum PollOutcome {
     Success,
-    Retryable(Duration),
-    Stop,
+    /// Retried within the poll; the duration is the server's minimum delay.
+    Retryable(FetchFailure, Duration),
+    Stop(FetchFailure),
     Cancelled,
 }
 
@@ -197,13 +198,13 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
             match poll.await {
                 Ok(PollOutcome::Cancelled) => return,
                 Ok(PollOutcome::Success) => self.sink.confirmed(),
-                Ok(PollOutcome::Retryable(delay)) => {
-                    self.sink.failed();
+                Ok(PollOutcome::Retryable(failure, delay)) => {
+                    self.sink.failed(failure);
                     next_poll_delay = next_poll_delay.max(delay);
                 }
-                Ok(PollOutcome::Stop) => self.sink.failed(),
+                Ok(PollOutcome::Stop(failure)) => self.sink.failed(failure),
                 Err(_) => {
-                    self.sink.failed();
+                    self.sink.failed(FetchFailure::Internal);
                     self.warn(
                         WarningCategory::UnexpectedException,
                         "Feature Flags agentless polling failed unexpectedly; polling continues",
@@ -221,7 +222,7 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
     async fn poll(&mut self, cancellation: &CancellationToken) -> PollOutcome {
         for attempt in 1..=MAX_POLL_ATTEMPTS {
             let outcome = self.poll_once(cancellation).await;
-            let PollOutcome::Retryable(retry_after) = outcome else {
+            let PollOutcome::Retryable(_, retry_after) = outcome else {
                 return outcome;
             };
             if attempt == MAX_POLL_ATTEMPTS {
@@ -235,7 +236,7 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
                 _ = tokio::time::sleep(delay) => {}
             }
         }
-        PollOutcome::Stop
+        PollOutcome::Stop(FetchFailure::Internal)
     }
 
     async fn poll_once(&mut self, cancellation: &CancellationToken) -> PollOutcome {
@@ -262,21 +263,35 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
                     WarningCategory::Request,
                     "Feature Flags agentless request could not be built",
                 );
-                PollOutcome::Stop
+                PollOutcome::Stop(FetchFailure::InvalidRequest)
             }
             Err(TransportFailure::ResponseTooLarge) => {
                 self.warn(
                     WarningCategory::MalformedPayload,
                     "Feature Flags agentless response exceeds the 10 MiB limit; keeping the last known configuration",
                 );
-                PollOutcome::Stop
+                PollOutcome::Stop(FetchFailure::ResponseTooLarge)
             }
-            Err(_) => {
+            Err(TransportFailure::ResponseBody) => {
+                self.warn(
+                    WarningCategory::Request,
+                    "Feature Flags agentless response body was truncated; keeping the last known configuration",
+                );
+                PollOutcome::Retryable(FetchFailure::TruncatedBody, Duration::ZERO)
+            }
+            Err(TransportFailure::TimedOut) => {
+                self.warn(
+                    WarningCategory::Request,
+                    "Feature Flags agentless request timed out; keeping the last known configuration",
+                );
+                PollOutcome::Retryable(FetchFailure::TimedOut, Duration::ZERO)
+            }
+            Err(TransportFailure::Request) => {
                 self.warn(
                     WarningCategory::Request,
                     "Feature Flags agentless request failed; keeping the last known configuration",
                 );
-                PollOutcome::Retryable(Duration::ZERO)
+                PollOutcome::Retryable(FetchFailure::Request, Duration::ZERO)
             }
         }
     }
@@ -284,13 +299,13 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
     fn process_response(&mut self, response: PollResponse) -> PollOutcome {
         match response.status {
             304 if self.state.etag().is_some() => return PollOutcome::Success,
-            304 => return PollOutcome::Stop,
-            401 | 403 => {
+            304 => return PollOutcome::Stop(FetchFailure::HttpStatus(304)),
+            status @ (401 | 403) => {
                 self.warn(
                     WarningCategory::Authentication,
                     "Feature Flags agentless endpoint rejected authentication; verify endpoint authentication",
                 );
-                return PollOutcome::Stop;
+                return PollOutcome::Stop(FetchFailure::Authentication(status));
             }
             200 => {}
             status if is_retryable_status(status) => {
@@ -299,6 +314,7 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
                     &format!("Feature Flags agentless endpoint returned retryable HTTP {status}"),
                 );
                 return PollOutcome::Retryable(
+                    FetchFailure::HttpStatus(status),
                     response
                         .retry_after
                         .as_deref()
@@ -311,7 +327,7 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
                     WarningCategory::UnexpectedHttp,
                     &format!("Feature Flags agentless endpoint returned unexpected HTTP {status}"),
                 );
-                return PollOutcome::Stop;
+                return PollOutcome::Stop(FetchFailure::HttpStatus(status));
             }
         }
 
@@ -326,36 +342,28 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
                     WarningCategory::MalformedPayload,
                     "Feature Flags agentless decoded response exceeds the 10 MiB limit; keeping the last known configuration",
                 );
-                return PollOutcome::Stop;
+                return PollOutcome::Stop(FetchFailure::ResponseTooLarge);
             }
             Err(_) => {
                 self.warn(
                     WarningCategory::MalformedPayload,
                     "Feature Flags agentless endpoint returned an invalid response body",
                 );
-                return PollOutcome::Stop;
+                return PollOutcome::Stop(FetchFailure::TruncatedBody);
             }
         };
 
         // The managed endpoint returns a JSON:API resource, not a bare UFC.
         // Validate its type before handing the original attributes bytes to
         // the shared evaluator; malformed resources must not advance the ETag.
-        let configuration = match serde_json::from_slice::<JsonObject<ConfigurationResponse<'_>>>(
-            &body,
-        )
-        .and_then(|JsonObject(response)| {
-            serde_json::from_str::<JsonObject<ServerConfiguration>>(
-                response.data.attributes.get(),
-            )?;
-            UniversalFlagConfig::from_json(response.data.attributes.get().as_bytes().to_vec())
-        }) {
-            Ok(configuration) => Configuration::from_server_response(configuration),
-            Err(_) => {
+        let configuration = match parse_configuration(&body) {
+            Ok(configuration) => configuration,
+            Err(failure) => {
                 self.warn(
                     WarningCategory::MalformedPayload,
                     "Feature Flags agentless endpoint returned malformed configuration",
                 );
-                return PollOutcome::Stop;
+                return PollOutcome::Stop(failure);
             }
         };
 
@@ -364,7 +372,7 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
                 WarningCategory::ApplyFailure,
                 "Feature Flags agentless configuration could not be applied",
             );
-            return PollOutcome::Stop;
+            return PollOutcome::Stop(FetchFailure::ApplyFailed);
         }
 
         // The response has now been parsed and applied. A blank or absent
@@ -375,9 +383,27 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
 
     fn warn(&self, category: WarningCategory, message: &str) {
         if self.state.warnings.take(category) {
-            log::warn!("{message}");
+            tracing::warn!("{message}");
         }
     }
+}
+
+fn parse_configuration(body: &[u8]) -> Result<Configuration, FetchFailure> {
+    // Syntax and EOF errors mean the bytes are not JSON; data errors mean the
+    // JSON does not have the expected shape.
+    let envelope_failure = |error: serde_json::Error| match error.classify() {
+        serde_json::error::Category::Data => FetchFailure::InvalidEnvelope,
+        _ => FetchFailure::MalformedJson,
+    };
+    let JsonObject(response) =
+        serde_json::from_slice::<JsonObject<ConfigurationResponse<'_>>>(body)
+            .map_err(envelope_failure)?;
+    let attributes = response.data.attributes.get();
+    serde_json::from_str::<JsonObject<ServerConfiguration>>(attributes)
+        .map_err(envelope_failure)?;
+    let configuration = UniversalFlagConfig::from_json(attributes.as_bytes().to_vec())
+        .map_err(|_| FetchFailure::InvalidConfiguration)?;
+    Ok(Configuration::from_server_response(configuration))
 }
 
 fn retry_after(value: &str, now: SystemTime) -> Option<Duration> {
@@ -443,6 +469,7 @@ mod tests {
     struct TestSink {
         fail: AtomicBool,
         applications: AtomicUsize,
+        failures: Mutex<Vec<FetchFailure>>,
     }
 
     struct QueueTransport {
@@ -496,6 +523,10 @@ mod tests {
                 Ok(())
             }
         }
+
+        fn failed(&self, failure: FetchFailure) {
+            lock_unpoisoned(&self.failures).push(failure);
+        }
     }
 
     fn test_poller(fail_apply: bool) -> Poller<UnusedTransport, TestSink> {
@@ -508,6 +539,7 @@ mod tests {
             sink: TestSink {
                 fail: AtomicBool::new(fail_apply),
                 applications: AtomicUsize::new(0),
+                failures: Mutex::default(),
             },
             state: Arc::new(PollState::default()),
             retry_delay,
@@ -572,7 +604,7 @@ mod tests {
 
         assert_eq!(
             poller.process_response(response(200, Some("new"), EMPTY_CONFIG)),
-            PollOutcome::Stop
+            PollOutcome::Stop(FetchFailure::ApplyFailed)
         );
         assert_eq!(poller.state.etag().as_deref(), Some("old"));
 
@@ -585,7 +617,7 @@ mod tests {
 
         assert_eq!(
             poller.process_response(response(200, Some("ignored"), b"not-json")),
-            PollOutcome::Stop
+            PollOutcome::Stop(FetchFailure::MalformedJson)
         );
         assert_eq!(poller.state.etag().as_deref(), Some("new"));
     }
@@ -614,7 +646,7 @@ mod tests {
                     Some("rejected"),
                     &serde_json::to_vec(&malformed).unwrap()
                 )),
-                PollOutcome::Stop
+                PollOutcome::Stop(FetchFailure::InvalidEnvelope)
             );
             assert_eq!(poller.state.etag().as_deref(), Some("accepted"));
             assert_eq!(poller.sink.applications.load(Ordering::Relaxed), 1);
@@ -647,7 +679,7 @@ mod tests {
                     Some("malformed"),
                     &serde_json::to_vec(&malformed).unwrap()
                 )),
-                PollOutcome::Stop,
+                PollOutcome::Stop(FetchFailure::InvalidEnvelope),
                 "{malformed}"
             );
             assert_eq!(poller.state.etag().as_deref(), Some("accepted"));
@@ -701,7 +733,10 @@ mod tests {
         body.extend_from_slice(b"not gzip");
         let mut update = response(200, Some("rejected"), &body);
         update.content_encoding = Some("gzip".into());
-        assert_eq!(poller.process_response(update), PollOutcome::Stop);
+        assert_eq!(
+            poller.process_response(update),
+            PollOutcome::Stop(FetchFailure::TruncatedBody)
+        );
         assert_eq!(poller.state.etag().as_deref(), Some("new"));
         assert_eq!(poller.sink.applications.load(Ordering::Relaxed), 1);
     }
@@ -732,7 +767,7 @@ mod tests {
                     Some("rejected"),
                     &serde_json::to_vec(&payload).unwrap()
                 )),
-                PollOutcome::Stop
+                PollOutcome::Stop(FetchFailure::InvalidEnvelope)
             );
             assert_eq!(poller.state.etag().as_deref(), Some("accepted"));
             assert_eq!(poller.sink.applications.load(Ordering::Relaxed), 1);
@@ -779,7 +814,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         assert_eq!(
             poller.poll(&CancellationToken::new()).await,
-            PollOutcome::Retryable(Duration::from_secs(100))
+            PollOutcome::Retryable(FetchFailure::HttpStatus(429), Duration::from_secs(100))
         );
         assert_eq!(started.elapsed(), Duration::from_secs(15));
         assert_eq!(poller.transport.calls.load(Ordering::Relaxed), 3);
@@ -843,6 +878,7 @@ mod tests {
             TestSink {
                 fail: AtomicBool::new(false),
                 applications: AtomicUsize::new(0),
+                failures: Mutex::default(),
             },
             Arc::new(PollState::default()),
         )
@@ -860,7 +896,7 @@ mod tests {
         assert_eq!(poller.state.etag().as_deref(), Some("current"));
         assert_eq!(
             poller.process_response(response(401, None, EMPTY_CONFIG)),
-            PollOutcome::Stop
+            PollOutcome::Stop(FetchFailure::Authentication(401))
         );
         assert_eq!(poller.state.etag().as_deref(), Some("current"));
     }
@@ -871,7 +907,7 @@ mod tests {
         let mut poller = test_poller(false);
         assert_eq!(
             poller.process_response(response(304, None, b"")),
-            PollOutcome::Stop
+            PollOutcome::Stop(FetchFailure::HttpStatus(304))
         );
         assert_eq!(poller.sink.applications.load(Ordering::Relaxed), 0);
     }
@@ -906,6 +942,7 @@ mod tests {
             sink: TestSink {
                 fail: AtomicBool::new(false),
                 applications: AtomicUsize::new(0),
+                failures: Mutex::default(),
             },
             state: Arc::clone(&state),
             retry_delay: no_retry_delay,
@@ -934,6 +971,7 @@ mod tests {
             sink: TestSink {
                 fail: AtomicBool::new(false),
                 applications: AtomicUsize::new(0),
+                failures: Mutex::default(),
             },
             state: Arc::new(PollState::default()),
             retry_delay: no_retry_delay,
@@ -943,5 +981,135 @@ mod tests {
 
         assert_eq!(poller.poll(&cancellation).await, PollOutcome::Cancelled);
         assert_eq!(poller.transport.calls.load(Ordering::Relaxed), 0);
+    }
+
+    fn gzip_response(body: &[u8]) -> PollResponse {
+        let mut response = response(200, Some("rejected"), body);
+        response.content_encoding = Some("gzip".into());
+        response
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; safe async retry/poll logic")]
+    #[tokio::test(start_paused = true)]
+    async fn each_failed_poll_reaches_the_sink_with_its_failure() {
+        let invalid_configuration = br#"{"data": {
+            "type": "universal-flag-configuration",
+            "attributes": {"format": "SERVER", "flags": 7}
+        }}"#;
+        let wrong_type = br#"{"data": {"type": "other-resource", "attributes": {}}}"#;
+        // Retryable failures are reported once, after the last attempt.
+        let retried = |result: fn() -> Result<PollResponse, TransportFailure>| {
+            std::iter::repeat_with(result)
+                .take(MAX_POLL_ATTEMPTS)
+                .collect::<Vec<_>>()
+        };
+        let once = |result| vec![result];
+        let cases = [
+            (
+                "unbuildable request",
+                once(Err(TransportFailure::BuildRequest)),
+                FetchFailure::InvalidRequest,
+            ),
+            (
+                "timeout",
+                retried(|| Err(TransportFailure::TimedOut)),
+                FetchFailure::TimedOut,
+            ),
+            (
+                "connection failure",
+                retried(|| Err(TransportFailure::Request)),
+                FetchFailure::Request,
+            ),
+            (
+                "truncated body",
+                retried(|| Err(TransportFailure::ResponseBody)),
+                FetchFailure::TruncatedBody,
+            ),
+            (
+                "oversized body",
+                once(Err(TransportFailure::ResponseTooLarge)),
+                FetchFailure::ResponseTooLarge,
+            ),
+            (
+                "HTTP 503",
+                retried(|| Ok(response(503, None, b""))),
+                FetchFailure::HttpStatus(503),
+            ),
+            (
+                "HTTP 404",
+                once(Ok(response(404, None, b""))),
+                FetchFailure::HttpStatus(404),
+            ),
+            (
+                "HTTP 401",
+                once(Ok(response(401, None, b""))),
+                FetchFailure::Authentication(401),
+            ),
+            (
+                "HTTP 403",
+                once(Ok(response(403, None, b""))),
+                FetchFailure::Authentication(403),
+            ),
+            (
+                "304 without an accepted ETag",
+                once(Ok(response(304, None, b""))),
+                FetchFailure::HttpStatus(304),
+            ),
+            (
+                "invalid gzip",
+                once(Ok(gzip_response(b"not gzip"))),
+                FetchFailure::TruncatedBody,
+            ),
+            (
+                "truncated JSON",
+                once(Ok(response(200, None, &EMPTY_CONFIG[..40]))),
+                FetchFailure::MalformedJson,
+            ),
+            (
+                "not JSON",
+                once(Ok(response(200, None, b"<html>"))),
+                FetchFailure::MalformedJson,
+            ),
+            (
+                "bare UFC",
+                once(Ok(response(200, None, br#"{"flags": {}}"#))),
+                FetchFailure::InvalidEnvelope,
+            ),
+            (
+                "wrong resource type",
+                once(Ok(response(200, None, wrong_type))),
+                FetchFailure::InvalidEnvelope,
+            ),
+            (
+                "invalid flags",
+                once(Ok(response(200, None, invalid_configuration))),
+                FetchFailure::InvalidConfiguration,
+            ),
+        ];
+        for (name, results, expected) in cases {
+            assert_eq!(poll_failures(results, false).await, [expected], "{name}");
+        }
+        assert_eq!(
+            poll_failures([Ok(response(200, None, EMPTY_CONFIG))], true).await,
+            [FetchFailure::ApplyFailed]
+        );
+    }
+
+    /// Runs one poll and returns the failures reported to the sink.
+    async fn poll_failures(
+        results: impl IntoIterator<Item = Result<PollResponse, TransportFailure>>,
+        fail_apply: bool,
+    ) -> Vec<FetchFailure> {
+        let mut poller = retry_test_poller(QueueTransport::new(results));
+        poller.retry_delay = no_retry_delay;
+        poller.sink.fail.store(fail_apply, Ordering::Relaxed);
+        let cancellation = CancellationToken::new();
+        let stop = cancellation.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            stop.cancel();
+        });
+        poller.run(cancellation).await;
+        std::mem::take(&mut *lock_unpoisoned(&poller.sink.failures))
     }
 }

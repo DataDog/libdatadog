@@ -600,7 +600,7 @@ where
     pub fn take_batches(&self) -> Vec<(D, FfeFlagEvaluationBatch)> {
         let mut state = lock_or_recover(&self.state);
         if state.dropped_overflow > 0 {
-            log::warn!(
+            tracing::warn!(
                 "ffe flagevaluation coalescer dropped {} pending bucket(s) after cardinality cap",
                 state.dropped_overflow
             );
@@ -697,7 +697,7 @@ where
     D: Eq + Hash,
 {
     let Some(pending) = state.destinations.get_mut(destination) else {
-        log::warn!("ffe flagevaluation coalescer missing pending destination; dropping event");
+        tracing::warn!("ffe flagevaluation coalescer missing pending destination; dropping event");
         return false;
     };
 
