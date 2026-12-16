@@ -411,11 +411,7 @@ impl<
             // if client-side-stats is enabled, we have already dropped chunks after performing stat
             // computations otherwise drop here
             if !client_side_stats {
-                if self.otlp.is_some() {
-                    libdd_trace_utils::span::trace_utils::drop_chunks_strict(&mut traces);
-                } else {
-                    libdd_trace_utils::span::trace_utils::drop_chunks(&mut traces);
-                }
+                libdd_trace_utils::span::trace_utils::drop_chunks_strict(&mut traces);
             }
             if traces.is_empty() {
                 return Ok(AgentResponse::Unchanged);
