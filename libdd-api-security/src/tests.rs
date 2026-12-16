@@ -2,7 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    Field, MAX_KEY_LENGTH, ScalarType, Schema, extract_schema, insert_variant, truncate_key,
+    Field, MAX_ARRAY_NODES, MAX_CONTAINER_DEPTH, MAX_RECORD_NODES, ScalarType, Schema,
+    extract_schema, insert_variant,
 };
 use alloc::borrow::Cow;
 use serde_json::{Map, Value, json};
@@ -522,76 +523,6 @@ fn scalar_wire_schemas_use_numeric_type_codes() {
 }
 
 #[test]
-fn serialized_len_within_matches_serde_json_output() {
-    let cases = [
-        Schema::Scalar(ScalarType::Unknown),
-        Schema::Scalar(ScalarType::Float),
-        array_schema(vec![], 0),
-        Schema::Array {
-            variants: vec![
-                Schema::Scalar(ScalarType::Boolean),
-                Schema::Scalar(ScalarType::Float),
-            ],
-            len: 123_456,
-            truncated: true,
-        },
-        object_schema(vec![]),
-        Schema::Object {
-            fields: vec![
-                Field {
-                    name: Cow::Borrowed("quote\"slash\\\x08\t\n\x0c\r\x00\x1f\x7fé漢字😀"),
-                    schema: array_schema(vec![Schema::Scalar(ScalarType::String)], 10),
-                },
-                Field {
-                    name: Cow::Borrowed("plain"),
-                    schema: Schema::Scalar(ScalarType::Integer),
-                },
-            ],
-            truncated: true,
-        },
-    ];
-
-    for schema in &cases {
-        let encoded = serde_json::to_string(schema);
-        assert!(encoded.is_ok(), "serialization failed: {encoded:?}");
-        if let Ok(encoded) = encoded {
-            let exact = encoded.len();
-            assert_eq!(schema.serialized_len_within(exact), Some(exact));
-            assert_eq!(schema.serialized_len_within(exact - 1), None);
-        }
-    }
-}
-
-#[test]
-fn truncate_key_respects_utf8_boundaries_and_preserves_cow() {
-    let exact = "a".repeat(MAX_KEY_LENGTH);
-    let borrowed = truncate_key(Cow::Borrowed(&exact));
-    assert!(matches!(borrowed, Cow::Borrowed(s) if s.len() == MAX_KEY_LENGTH));
-
-    let over_ascii = "a".repeat(MAX_KEY_LENGTH + 50);
-    let borrowed_over = truncate_key(Cow::Borrowed(&over_ascii));
-    assert!(matches!(borrowed_over, Cow::Borrowed(s) if s.len() == MAX_KEY_LENGTH));
-
-    let owned_over = truncate_key(Cow::Owned(over_ascii));
-    assert!(matches!(owned_over, Cow::Owned(ref s) if s.len() == MAX_KEY_LENGTH));
-
-    for (prefix_len, ch, expected_len) in [
-        (MAX_KEY_LENGTH - 1, 'é', MAX_KEY_LENGTH - 1),
-        (MAX_KEY_LENGTH - 2, '漢', MAX_KEY_LENGTH - 2),
-        (MAX_KEY_LENGTH - 3, '😀', MAX_KEY_LENGTH - 3),
-        (MAX_KEY_LENGTH - 4, '😀', MAX_KEY_LENGTH),
-    ] {
-        let mut key = "x".repeat(prefix_len);
-        key.push(ch);
-        key.push('z');
-        let truncated_b = truncate_key(Cow::Borrowed(&key));
-        assert!(matches!(truncated_b, Cow::Borrowed(s) if s.len() == expected_len));
-        let truncated_o = truncate_key(Cow::Owned(key));
-        assert!(matches!(truncated_o, Cow::Owned(ref s) if s.len() == expected_len));
-    }
-}
-
-#[test]
 fn incremental_array_dedup_matches_sort_and_dedup() {
     let inputs = [
         Schema::Scalar(ScalarType::Float),
@@ -611,4 +542,69 @@ fn incremental_array_dedup_matches_sort_and_dedup() {
     reference.sort_unstable();
     reference.dedup();
     assert_eq!(incremental, reference);
+}
+
+#[test]
+fn large_payload_truncates_to_exact_limit_bounds() {
+    let mut large_array = Vec::with_capacity(1_000);
+    for i in 0..MAX_ARRAY_NODES {
+        large_array.push(json!(i));
+    }
+    // Tail elements past MAX_ARRAY_NODES use different types to ensure none leak into variants.
+    for i in MAX_ARRAY_NODES..1_000 {
+        large_array.push(if i % 2 == 0 {
+            json!("tail_string")
+        } else {
+            json!({"tail_nested": true})
+        });
+    }
+
+    let mut entries = Map::new();
+    entries.insert(String::from("a_large_array"), Value::Array(large_array));
+    entries.insert(
+        String::from("b_deep"),
+        nest_objects(json!("deep_leaf"), MAX_CONTAINER_DEPTH + 12),
+    );
+    for index in 0..998 {
+        entries.insert(format!("c_{index:04}"), json!(index));
+    }
+    assert_eq!(entries.len(), 1_000);
+
+    let input = Value::Object(entries);
+    let schema = extract_schema(&input);
+
+    let mut expected_fields = Vec::with_capacity(MAX_RECORD_NODES);
+    expected_fields.push(Field {
+        name: Cow::Borrowed("a_large_array"),
+        schema: Schema::Array {
+            variants: vec![Schema::Scalar(ScalarType::Integer)],
+            len: 1_000,
+            truncated: true,
+        },
+    });
+    expected_fields.push(Field {
+        name: Cow::Borrowed("b_deep"),
+        schema: nest_object_schemas(object_schema(vec![]), MAX_CONTAINER_DEPTH - 2),
+    });
+    for index in 0..(MAX_RECORD_NODES - 2) {
+        expected_fields.push(Field {
+            name: Cow::Owned(format!("c_{index:04}")),
+            schema: Schema::Scalar(ScalarType::Integer),
+        });
+    }
+    let expected = Schema::Object {
+        fields: expected_fields,
+        truncated: true,
+    };
+
+    assert_eq!(schema, expected);
+    let encoded = schema.to_json();
+    assert!(encoded.is_ok(), "to_json failed: {encoded:?}");
+    if let Ok(json) = encoded {
+        assert!(json.contains("\"len\":1000"));
+        assert!(json.contains("\"truncated\":true"));
+        assert!(json.contains("\"c_0252\""));
+        assert!(!json.contains("\"c_0253\""));
+        assert!(!json.contains("tail_nested"));
+    }
 }

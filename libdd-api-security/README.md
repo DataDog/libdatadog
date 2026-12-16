@@ -31,10 +31,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `extract_schema(&Value)` extracts a `Schema` borrowing keys from a parsed
   `serde_json::Value`.
 
-Serialize `Schema` with `Schema::to_json()` for `MAX_OUTPUT_BYTES`-bounded
-JSON, or directly with Serde. `SchemaOptions` configures `numbers_as_float`
-(represent integers as floating-point types) and `array_length_limit` (cap
-reported array lengths without changing truncation flags).
+Serialize `Schema` with `Schema::to_json()` for compact JSON, or directly with
+Serde. `SchemaOptions` configures `numbers_as_float` (represent integers as
+floating-point types) and `array_length_limit` (cap reported array lengths
+without changing truncation flags).
 
 ## Limits and semantics
 
@@ -43,20 +43,16 @@ reported array lengths without changing truncation flags).
 | `MAX_CONTAINER_DEPTH` | `18` | Visited value levels including the root; level 18 selects no children |
 | `MAX_ARRAY_NODES` | `10` | Array elements selected per container before deduplication |
 | `MAX_RECORD_NODES` | `255` | Object entries selected per container, including skipped empty or omitted entries |
-| `MAX_TOTAL_NODES` | `10_000` | Total value nodes visited across one extraction |
-| `MAX_KEY_LENGTH` | `4096` B | Property names longer than this are truncated on a UTF-8 boundary before deduplication |
-| `MAX_OUTPUT_BYTES` | `256 KiB` | Maximum serialized schema size for `Schema::to_json` |
 
-- **Truncation:** Set when container size limits or `MAX_TOTAL_NODES` are
-  exceeded; depth exhaustion alone does not set truncation flags.
+- **Truncation:** Set when container size limits are exceeded; depth exhaustion
+  alone does not set truncation flags.
 - **Ordering and duplicates:** Selection precedes canonical sorting. Selected
-  duplicate keys (including keys that collide after truncation) keep their first
-  value. Parsed `serde_json::Map` inputs follow their own iteration order and
-  cannot recover duplicates lost during parsing.
+  duplicate keys keep their first value. Parsed `serde_json::Map` inputs follow
+  their own iteration order and cannot recover duplicates lost during parsing.
 - **Deduplication:** Array lengths and truncation flags participate in equality,
   ordering, and array variant deduplication.
-- **Time:** Limits bound visited nodes, key length, and serialized output size,
-  not execution time.
+- **Time:** Limits bound container depth and per-container selection, not
+  execution time.
 
 ## Validation
 

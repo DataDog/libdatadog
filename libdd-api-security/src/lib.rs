@@ -13,18 +13,13 @@ use alloc::borrow::Cow;
 
 mod serialization;
 
-/// Maximum visited value levels, including the root.
+/// Maximum visited value levels, including the root (matches `libddwaf`'s `extract_schema`).
 pub const MAX_CONTAINER_DEPTH: usize = 18;
-/// Maximum array elements selected before deduplication.
+/// Maximum array elements selected before deduplication (matches `libddwaf`'s `extract_schema`).
 pub const MAX_ARRAY_NODES: usize = 10;
-/// Maximum object entries selected, including skipped empty keys.
+/// Maximum object entries selected, including skipped empty keys (matches `libddwaf`'s
+/// `extract_schema`).
 pub const MAX_RECORD_NODES: usize = 255;
-/// Maximum total value nodes visited across a single extraction.
-pub const MAX_TOTAL_NODES: usize = 10_000;
-/// Maximum retained byte length of an object property name.
-pub const MAX_KEY_LENGTH: usize = 4096;
-/// Maximum serialized schema output size in bytes.
-pub const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 /// Scalar value type, serialized as its numeric schema code.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -68,13 +63,13 @@ pub enum Schema<'a> {
         variants: Vec<Self>,
         /// Original array length (capped by [`SchemaOptions::array_length_limit`]).
         len: usize,
-        /// True if input exceeded [`MAX_ARRAY_NODES`] or [`MAX_TOTAL_NODES`].
+        /// True if input exceeded [`MAX_ARRAY_NODES`].
         truncated: bool,
     },
     Object {
         /// Sorted non-empty fields.
         fields: Vec<Field<'a>>,
-        /// True if input exceeded [`MAX_RECORD_NODES`] or [`MAX_TOTAL_NODES`].
+        /// True if input exceeded [`MAX_RECORD_NODES`].
         truncated: bool,
     },
 }
@@ -82,7 +77,6 @@ pub enum Schema<'a> {
 /// Object property name and value schema.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Field<'a> {
-    /// Property name, truncated to [`MAX_KEY_LENGTH`] bytes on a UTF-8 boundary.
     pub name: Cow<'a, str>,
     pub schema: Schema<'a>,
 }
@@ -108,8 +102,7 @@ pub struct Field<'a> {
 /// ```
 #[must_use]
 pub fn extract_schema(input: &Value) -> Schema<'_> {
-    let mut remaining_nodes = MAX_TOTAL_NODES - 1;
-    extract_at_depth(input, MAX_CONTAINER_DEPTH, &mut remaining_nodes)
+    extract_at_depth(input, MAX_CONTAINER_DEPTH)
 }
 
 /// Normalization options applied before array deduplication.
@@ -151,19 +144,12 @@ impl SchemaOptions {
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
-    /// Serialized schema exceeded [`MAX_OUTPUT_BYTES`].
-    #[error("serialized schema exceeds maximum allowed {limit} bytes")]
-    OutputTooLarge { limit: usize },
     /// Failed to serialize the extracted schema.
     #[error("could not serialize schema: {0}")]
     Serialization(#[source] serde_json::Error),
 }
 
-fn extract_at_depth<'a>(
-    input: &'a Value,
-    remaining_depth: usize,
-    remaining_nodes: &mut usize,
-) -> Schema<'a> {
+fn extract_at_depth(input: &Value, remaining_depth: usize) -> Schema<'_> {
     match input {
         Value::Null => Schema::Scalar(ScalarType::Null),
         Value::Bool(_) => Schema::Scalar(ScalarType::Boolean),
@@ -179,19 +165,10 @@ fn extract_at_depth<'a>(
                 0
             };
             let mut variants = Vec::new();
-            let mut budget_truncated = false;
             for value in values.iter().take(limit) {
-                if *remaining_nodes == 0 {
-                    budget_truncated = true;
-                    break;
-                }
-                *remaining_nodes -= 1;
-                insert_variant(
-                    &mut variants,
-                    extract_at_depth(value, remaining_depth - 1, remaining_nodes),
-                );
+                insert_variant(&mut variants, extract_at_depth(value, remaining_depth - 1));
             }
-            Schema::array(variants, values.len(), None, budget_truncated)
+            Schema::array(variants, values.len(), None)
         }
         Value::Object(object) => {
             let limit = if remaining_depth > 1 {
@@ -199,39 +176,18 @@ fn extract_at_depth<'a>(
             } else {
                 0
             };
-            let mut fields = Vec::with_capacity(object.len().min(limit).min(*remaining_nodes));
-            let mut budget_truncated = false;
+            let mut fields = Vec::with_capacity(object.len().min(limit));
             // Select before skipping empty keys so they still consume quota.
             for (name, value) in object.iter().take(limit) {
-                if *remaining_nodes == 0 {
-                    budget_truncated = true;
-                    break;
-                }
-                *remaining_nodes -= 1;
                 if name.is_empty() {
                     continue;
                 }
                 fields.push(Field {
-                    name: truncate_key(Cow::Borrowed(name)),
-                    schema: extract_at_depth(value, remaining_depth - 1, remaining_nodes),
+                    name: Cow::Borrowed(name),
+                    schema: extract_at_depth(value, remaining_depth - 1),
                 });
             }
-            Schema::record(fields, object.len(), budget_truncated)
-        }
-    }
-}
-
-pub(crate) fn truncate_key(name: Cow<'_, str>) -> Cow<'_, str> {
-    if name.len() <= MAX_KEY_LENGTH {
-        return name;
-    }
-    let end = name.floor_char_boundary(MAX_KEY_LENGTH);
-    match name {
-        Cow::Borrowed(s) => Cow::Borrowed(s.get(..end).unwrap_or(s)),
-        Cow::Owned(mut s) => {
-            s.truncate(end);
-            s.shrink_to_fit();
-            Cow::Owned(s)
+            Schema::record(fields, object.len())
         }
     }
 }
@@ -254,35 +210,24 @@ pub(crate) fn insert_variant<'a>(variants: &mut Vec<Schema<'a>>, value: Schema<'
 }
 
 impl<'a> Schema<'a> {
-    /// Serialize this schema as compact JSON within [`MAX_OUTPUT_BYTES`].
+    /// Serialize this schema as compact JSON.
     ///
     /// # Errors
     ///
-    /// Returns [`SchemaError::OutputTooLarge`] if the output exceeds [`MAX_OUTPUT_BYTES`], or
-    /// [`SchemaError::Serialization`] if encoding fails.
+    /// Returns [`SchemaError::Serialization`] if encoding fails.
     pub fn to_json(&self) -> Result<String, SchemaError> {
-        if self.serialized_len_within(MAX_OUTPUT_BYTES).is_none() {
-            return Err(SchemaError::OutputTooLarge {
-                limit: MAX_OUTPUT_BYTES,
-            });
-        }
         serde_json::to_string(self).map_err(SchemaError::Serialization)
     }
 
-    fn array(
-        variants: Vec<Self>,
-        len: usize,
-        length_limit: Option<usize>,
-        budget_truncated: bool,
-    ) -> Self {
+    fn array(variants: Vec<Self>, len: usize, length_limit: Option<usize>) -> Self {
         Self::Array {
             variants,
             len: length_limit.map_or(len, |limit| len.min(limit)),
-            truncated: len > MAX_ARRAY_NODES || budget_truncated,
+            truncated: len > MAX_ARRAY_NODES,
         }
     }
 
-    fn record(mut fields: Vec<Field<'a>>, len: usize, budget_truncated: bool) -> Self {
+    fn record(mut fields: Vec<Field<'a>>, len: usize) -> Self {
         if !fields.is_sorted_by(|left, right| left.name < right.name) {
             // Stable sorting preserves the first selected duplicate key.
             fields.sort_by(|left, right| left.name.cmp(&right.name));
@@ -290,7 +235,7 @@ impl<'a> Schema<'a> {
         }
         Self::Object {
             fields,
-            truncated: len > MAX_RECORD_NODES || budget_truncated,
+            truncated: len > MAX_RECORD_NODES,
         }
     }
 }
