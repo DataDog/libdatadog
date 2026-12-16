@@ -112,17 +112,19 @@ impl Observations {
             mut aggregated_data,
             timestamped_data,
             obs_len,
-            ..
+            timestamped_samples_count,
         }) = self.inner
         else {
             return Ok(());
         };
 
-        let mut ts_iter = timestamped_data.try_into_iter()?;
-        let mut values = Vec::new();
-        values.try_reserve_exact(obs_len.len())?;
-        while let Some((sample, ts)) = ts_iter.next_into(&mut values) {
-            f(sample, Some(ts), &mut values)?;
+        if timestamped_samples_count > 0 {
+            let mut ts_iter = timestamped_data.try_into_iter()?;
+            let mut values = Vec::new();
+            values.try_reserve_exact(obs_len.len())?;
+            while let Some((sample, ts)) = ts_iter.next_into(&mut values) {
+                f(sample, Some(ts), &mut values)?;
+            }
         }
 
         for (sample, observation) in &mut aggregated_data.data {
