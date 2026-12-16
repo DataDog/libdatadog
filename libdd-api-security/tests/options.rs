@@ -7,10 +7,9 @@ use libdd_api_security::{SchemaOptions, extract_schema_json, extract_schema_json
 use serde_json::{Value, json};
 
 const fn options() -> SchemaOptions {
-    SchemaOptions {
-        numbers_as_float: true,
-        array_length_limit: Some(256),
-    }
+    SchemaOptions::new()
+        .with_numbers_as_float(true)
+        .with_array_length_limit(Some(256))
 }
 
 fn extract(input: &str) -> Value {
@@ -76,10 +75,7 @@ fn length_limit_is_metadata_only_and_preserves_truncation() {
     }
     let value = extract_schema_json_with_options(
         "[true,false]",
-        SchemaOptions {
-            array_length_limit: Some(0),
-            ..SchemaOptions::default()
-        },
+        SchemaOptions::new().with_array_length_limit(Some(0)),
     )
     .unwrap();
     assert_eq!(value, r#"[[[2]],{"len":0}]"#);

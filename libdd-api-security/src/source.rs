@@ -9,6 +9,7 @@ use crate::{
 };
 
 /// Value kind and original container length.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug)]
 pub enum SourceKind {
     Scalar(ScalarType),
