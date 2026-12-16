@@ -36,6 +36,10 @@ pub struct Profile {
     /// this should probably use the dictionary directly.
     profiles_dictionary_translator: Option<ProfilesDictionaryTranslator>,
     active_samples: AtomicU64,
+    /// Set on a profile returned by `reset_and_return_previous` to the start
+    /// time of the profile replacing it, so serializing it later doesn't
+    /// extend its window past the rotation.
+    end_time: Option<SystemTime>,
     endpoints: Endpoints,
     experimental_omit_local_root_span_id_when_serializing: bool,
     functions: FxIndexSet<Function>,
@@ -491,7 +495,10 @@ impl Profile {
     }
 
     /// Resets all data except the sample types and period.
-    /// Returns the previous Profile on success.
+    /// Returns the previous Profile on success. Its end time is set to the
+    /// start time of the new profile, so the two windows are contiguous even
+    /// if the previous profile is serialized later. If the previous profile
+    /// was itself returned by an earlier rotation, it keeps that end time.
     #[inline]
     pub fn reset_and_return_previous(&mut self) -> anyhow::Result<Profile> {
         let current_active_samples = self.sample_block()?;
@@ -519,12 +526,14 @@ impl Profile {
         .context("failed to initialize new profile")?;
 
         std::mem::swap(&mut *self, &mut profile);
+        profile.end_time.get_or_insert(self.start_time);
         Ok(profile)
     }
 
     /// Serialize the aggregated profile, adding the end time and duration.
     /// # Arguments
-    /// * `end_time` - Optional end time of the profile. Passing None will use the current time.
+    /// * `end_time` - Optional end time of the profile. Passing None will use the rotation time for
+    ///   a profile returned by `reset_and_return_previous`, otherwise the current time.
     /// * `duration` - Optional duration of the profile. Passing None will try to calculate the
     ///   duration based on the end time minus the start time, but under anomalous conditions this
     ///   may fail as system clocks can be adjusted. The programmer may also accidentally pass an
@@ -587,7 +596,7 @@ impl Profile {
         end_time: Option<SystemTime>,
         duration: Option<Duration>,
     ) -> anyhow::Result<EncodedProfile> {
-        let end = end_time.unwrap_or_else(SystemTime::now);
+        let end = end_time.or(self.end_time).unwrap_or_else(SystemTime::now);
         let start = self.start_time;
         let endpoints_stats = std::mem::take(&mut self.endpoints.stats);
         let duration_nanos = duration
@@ -1053,6 +1062,7 @@ impl Profile {
         let mut profile = Self {
             profiles_dictionary_translator,
             active_samples: Default::default(),
+            end_time: None,
             endpoints: Default::default(),
             experimental_omit_local_root_span_id_when_serializing: false,
             functions: Default::default(),
@@ -1494,6 +1504,86 @@ mod api_tests {
 
         assert_eq!(profile.period, Some(period));
         assert_eq!(prev.period, Some(period));
+    }
+
+    fn nanos_since_epoch(time: SystemTime) -> i64 {
+        let nanos = time
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .expect("time to be after the epoch")
+            .as_nanos();
+        i64::try_from(nanos).expect("time to fit in i64 nanoseconds")
+    }
+
+    #[test]
+    fn reset_and_return_previous_ends_at_rotation_time() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let mut profile = Profile::new(&sample_types, None);
+        let original_start = profile.start_time;
+
+        let prev = profile.reset_and_return_previous()?;
+        let rotation_time = profile.start_time;
+
+        // Serializing later must not stretch the previous profile's window.
+        std::thread::sleep(Duration::from_millis(50));
+        let encoded = prev.serialize_into_compressed_pprof(None, None)?;
+
+        assert_eq!(encoded.start, original_start);
+        assert_eq!(encoded.end, rotation_time);
+
+        let pprof = crate::pprof::test_utils::deserialize_compressed_pprof(&encoded.buffer)?;
+        let expected_duration = rotation_time.duration_since(original_start)?;
+        assert_eq!(pprof.time_nanos, nanos_since_epoch(original_start));
+        assert_eq!(
+            pprof.duration_nanos,
+            i64::try_from(expected_duration.as_nanos())?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rotating_a_rotated_profile_keeps_the_first_rotation_time() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let mut profile = Profile::new(&sample_types, None);
+        let original_start = profile.start_time;
+
+        let mut prev = profile.reset_and_return_previous()?;
+        let first_rotation_time = profile.start_time;
+
+        std::thread::sleep(Duration::from_millis(50));
+        let prev_again = prev.reset_and_return_previous()?;
+        assert!(prev.start_time > first_rotation_time);
+
+        let encoded = prev_again.serialize_into_compressed_pprof(None, None)?;
+        assert_eq!(encoded.start, original_start);
+        assert_eq!(encoded.end, first_rotation_time);
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_end_time_overrides_rotation_time() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let mut profile = Profile::new(&sample_types, None);
+        let original_start = profile.start_time;
+
+        let prev = profile.reset_and_return_previous()?;
+        let explicit_end = profile.start_time + Duration::from_secs(5);
+        let encoded = prev.serialize_into_compressed_pprof(Some(explicit_end), None)?;
+
+        assert_eq!(encoded.start, original_start);
+        assert_eq!(encoded.end, explicit_end);
+        Ok(())
+    }
+
+    #[test]
+    fn never_rotated_profile_ends_at_serialization_time() -> anyhow::Result<()> {
+        let sample_types = [api::SampleType::WallTime];
+        let profile = Profile::new(&sample_types, None);
+
+        let before_serialize = SystemTime::now();
+        let encoded = profile.serialize_into_compressed_pprof(None, None)?;
+
+        assert!(encoded.end >= before_serialize);
+        Ok(())
     }
 
     #[test]
