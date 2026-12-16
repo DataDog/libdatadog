@@ -248,8 +248,32 @@ fn values_and_keys_are_dropped_once() {
     let (_, old) = map.try_insert(5, Counted(drops.clone())).unwrap();
     drop(old);
     assert_eq!(drops.get(), 1);
-    drop(map);
+    map.clear();
     assert_eq!(drops.get(), 101);
+    map.try_insert(5, Counted(drops.clone())).unwrap();
+    drop(map);
+    assert_eq!(drops.get(), 102);
+}
+
+#[test]
+fn clear_reuses_allocations_and_restarts_indices() {
+    let alloc = Tracking::default();
+    let mut map = Map::<u32, u32>::new_in(&alloc);
+    for key in 0..100 {
+        map.try_insert(key, key).unwrap();
+    }
+    let capacity = map.capacity();
+    let allocations = alloc.allocations.get();
+    alloc.budget.set(Some(0));
+
+    map.clear();
+    assert!(map.is_empty());
+    assert_eq!(map.capacity(), capacity);
+    assert_eq!(map.get(&25), None);
+    for (index, key) in (0..100).rev().enumerate() {
+        assert_eq!(map.try_insert(key, key), Ok((index, None)));
+    }
+    assert_eq!(alloc.allocations.get(), allocations);
 }
 
 #[test]

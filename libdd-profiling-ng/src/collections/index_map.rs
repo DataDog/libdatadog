@@ -7,7 +7,8 @@
 //! Entries live in one dense array in insertion order, and the table's
 //! buckets hold `u32` indexes into it. Each key therefore has a stable index,
 //! `0..len` in the order keys were first inserted, which is what serializers
-//! need to assign sequential indices. Entries are never removed.
+//! need to assign sequential indices. Entries are never removed individually;
+//! clearing the entire map invalidates its indices.
 //!
 //! Every allocation is fallible: operations that may allocate return
 //! [`AllocError`] instead of aborting, and leave the map unchanged when they
@@ -50,7 +51,7 @@ struct Slot<K, V> {
     value: V,
 }
 
-/// A hash map with stable insertion-order indexes and no removal.
+/// A hash map with insertion-order indexes, stable until cleared.
 ///
 /// At most `u32::MAX` entries fit, because the table stores `u32` indexes.
 pub struct IndexMap<K, V, A: Allocator, S = DefaultHashBuilder> {
@@ -166,6 +167,13 @@ impl<K, V, A: Allocator, S> IndexMap<K, V, A, S> {
         &self,
     ) -> impl ExactSizeIterator<Item = &V> + DoubleEndedIterator + FusedIterator {
         self.slots.as_slice().iter().map(|slot| &slot.value)
+    }
+
+    /// Drops all entries without freeing the map's allocations. This
+    /// invalidates existing indices; new insertions reuse them from zero.
+    pub fn clear(&mut self) {
+        self.table.view_mut(self.slots.len).clear();
+        self.slots.clear();
     }
 
     /// Makes room for at least `additional` more entries, so that inserting
@@ -705,17 +713,22 @@ impl<T> Slots<T> {
         Some((slot, &mut self.len))
     }
 
+    /// Drops the elements without freeing the buffer.
+    fn clear(&mut self) {
+        let elements: *mut [T] = self.as_mut_slice();
+        self.len = 0;
+        // SAFETY: the elements are initialized and, with `len` reset, are
+        // dropped only here.
+        unsafe { ptr::drop_in_place(elements) };
+    }
+
     /// Drops the elements and frees the buffer.
     ///
     /// # Safety
     ///
     /// `alloc` must be the allocator the buffer grew with.
     unsafe fn free<A: Allocator>(&mut self, alloc: &A) {
-        let elements: *mut [T] = self.as_mut_slice();
-        self.len = 0;
-        // SAFETY: the elements are initialized and, with `len` reset, are
-        // dropped only here.
-        unsafe { ptr::drop_in_place(elements) };
+        self.clear();
         if self.cap != 0
             && let Ok(layout) = Layout::array::<T>(self.cap)
         {

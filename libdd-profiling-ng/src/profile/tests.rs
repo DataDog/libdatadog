@@ -218,12 +218,25 @@ fn exercise(
     );
     assert_eq!(profile.samples().len(), 4);
 
-    // Reset keeps the tables: the same stack index is still good.
+    let link = Link::from_parts(1, 2, 3);
+    profile
+        .add_sample(Sample {
+            link,
+            ..sample(stack, &both, 0)
+        })
+        .unwrap();
+    assert_eq!(profile.link_at(1), link);
+    let link_capacity = profile.log.links.capacity();
+
+    // Reset keeps the supplied tables and only the empty link.
     profile.reset(2_000).unwrap();
     assert_eq!(profile.samples().count(), 0);
     assert_eq!(profile.start_ns(), 2_000);
+    assert_eq!(profile.log.links.capacity(), link_capacity);
+    assert_eq!(profile.log.links.get_index(0), Some(&Link::default()));
+    assert_eq!(profile.log.links.len(), 1);
     profile.add_sample(sample(stack, &both, 0)).unwrap();
-    assert_eq!(profile.samples().count(), 1);
+    assert_eq!(profile.samples().next().unwrap().key.link, 0);
 }
 
 #[cfg_attr(

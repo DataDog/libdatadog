@@ -457,8 +457,8 @@ where
     /// [`Error::NotFound`] if the stack is not one the stack table handed out;
     /// otherwise see [`Error`]. Naming a type twice is a caller bug:
     /// release builds skip that check, and the sample's value for the type is
-    /// then one of the duplicates. On an error the log is unchanged, though
-    /// the sample's labels may have been interned.
+    /// then one of the duplicates. On error, no sample is appended, but its
+    /// link and some of its labels and label string values may remain interned.
     pub fn add_sample(&mut self, sample: Sample<'_>) -> Result<(), Error> {
         self.add(&sample, sample.labels.iter().copied().map(Ok))
     }
@@ -655,22 +655,27 @@ where
     }
 
     /// Drops every sample and endpoint, keeping the configuration, and
-    /// starts a new period at `start_ns`.
+    /// starts a new period at `start_ns`. Link indices from the old period
+    /// are invalidated.
     ///
     /// # Errors
     ///
-    /// [`Error::OutOfMemory`] if the empty link cannot be re-added; the profile is then empty but
-    /// unusable until a reset succeeds.
+    /// # Errors
+    ///
+    /// Reset reuses the existing link table capacity, so it does not allocate
+    /// and cannot fail for a successfully constructed profile.
     pub fn reset(&mut self, start_ns: i64) -> Result<(), Error> {
         self.log.labels = IndexSet::new_in(Global);
-        self.log.links = IndexSet::new_in(Global);
         self.log.rows.clear();
+        self.log.links.clear();
         self.log.values.clear();
         self.log.row_labels.clear();
         self.log.own_strings = IndexSet::new_in(Global);
         self.log.endpoints = IndexMap::new_in(Global);
         self.log.endpoint_counts = IndexMap::new_in(Global);
         self.log.start_ns = start_ns;
+        // The old period held at least the empty link, and clear kept its
+        // capacity, so reinserting it does not allocate.
         self.reserve_zero_entries()
     }
 

@@ -5,8 +5,8 @@
 //!
 //! Each key has a stable index, `0..len` in the order keys were first
 //! inserted, which makes the set an interner: the index is the key's index, and
-//! [`IndexSet::get_index`] resolves an index back to its key. Keys are never
-//! removed, and every allocation is fallible.
+//! [`IndexSet::get_index`] resolves an index back to its key. Clearing the set
+//! invalidates all indices. Every allocation is fallible.
 
 use crate::collections::alloc::{AllocError, Allocator};
 use crate::collections::index_map::{self, DefaultHashBuilder, Equivalent, IndexMap};
@@ -77,6 +77,12 @@ impl<K, A: Allocator, S> IndexSet<K, A, S> {
     /// The keys, in insertion order.
     pub fn iter(&self) -> Iter<'_, K> {
         Iter(self.map.iter())
+    }
+
+    /// Drops all keys without freeing the set's allocations. This
+    /// invalidates existing indices; new insertions reuse them from zero.
+    pub fn clear(&mut self) {
+        self.map.clear();
     }
 
     /// Makes room for at least `additional` more keys.
