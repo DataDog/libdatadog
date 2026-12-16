@@ -3,14 +3,12 @@
 
 use core::convert::Infallible;
 use core::fmt;
-use core::time::Duration;
 
-use thiserror::Error;
-
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "http-client"))]
 pub type HttpClient = GenericHttpClient<crate::connector::Connector>;
 
-// --- Portable types (available on all platforms including wasm) ---
+// --- Portable types (available on all platforms including wasm, without the `http-client`
+// feature) ---
 
 #[derive(Debug, Clone, Copy)]
 pub enum ErrorKind {
@@ -24,7 +22,7 @@ pub enum ErrorKind {
     Other,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub struct ClientError {
     source: anyhow::Error,
     kind: ErrorKind,
@@ -39,6 +37,12 @@ impl core::fmt::Display for ClientError {
 impl ClientError {
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+}
+
+impl core::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(self.source.as_ref())
     }
 }
 
@@ -75,11 +79,12 @@ impl core::error::Error for Error {}
 
 // --- Native-only code (hyper, Body, client builders, etc.) ---
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "http-client"))]
 mod native {
     use super::*;
     use core::error::Error as _;
     use core::task::Poll;
+    use core::time::Duration;
 
     use crate::connector::Connector;
     use http_body_util::BodyExt;
@@ -171,20 +176,30 @@ mod native {
     ///
     /// This is in general not a problem if we use the client once every tens of seconds.
     pub fn new_client_periodic() -> GenericHttpClient<Connector> {
+        new_client_periodic_with(Connector::default())
+    }
+
+    /// [`new_client_periodic`] over the given connector.
+    pub fn new_client_periodic_with(connector: Connector) -> GenericHttpClient<Connector> {
         client_builder()
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(PERIODIC_POOL_IDLE_TIMEOUT)
             .pool_max_idle_per_host(POOL_MAX_IDLE)
-            .build(Connector::default())
+            .build(connector)
     }
 
     /// Create a new default configuration hyper client.
     ///
     /// It will keep connections open for a longer time and reuse them.
     pub fn new_default_client() -> GenericHttpClient<Connector> {
+        new_default_client_with(Connector::default())
+    }
+
+    /// [`new_default_client`] over the given connector.
+    pub fn new_default_client_with(connector: Connector) -> GenericHttpClient<Connector> {
         client_builder()
             .pool_max_idle_per_host(POOL_MAX_IDLE)
-            .build(Connector::default())
+            .build(connector)
     }
 
     pub fn into_response(response: hyper::Response<Incoming>) -> HttpResponse {
@@ -355,5 +370,5 @@ mod native {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "http-client"))]
 pub use native::*;

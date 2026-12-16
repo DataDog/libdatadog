@@ -176,7 +176,27 @@ impl CrashInfoBuilder {
         let data_schema_version = CrashInfo::current_schema_version().to_string();
         let (error, incomplete_error) = self.error.build()?;
         let otel_process_context = self.otel_process_context;
-        let otel_thread_contexts = self.otel_thread_contexts.unwrap_or_default();
+        let mut otel_thread_contexts = self.otel_thread_contexts.unwrap_or_default();
+
+        // Resolve thread context attribute key indices using the process
+        // context's threadlocal.attribute_key_map, if both are available.
+        // During collection the key field holds the numeric index as a string;
+        // here we replace it with the real key name from the map.
+        if let Some(key_map) = otel_process_context
+            .as_ref()
+            .and_then(OtelProcessContext::threadlocal_attribute_key_map)
+        {
+            for thread_ctx in &mut otel_thread_contexts {
+                for attr in &mut thread_ctx.attributes {
+                    if let Ok(idx) = attr.key.parse::<usize>()
+                        && let Some(name) = key_map.get(idx)
+                    {
+                        attr.key = name.clone();
+                    }
+                }
+            }
+        }
+
         let mut experimental = self.experimental;
         if otel_process_context.is_some() {
             experimental

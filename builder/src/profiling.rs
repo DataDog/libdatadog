@@ -68,6 +68,8 @@ impl Profiling {
         headers.push("otel-thread-ctx.h");
         #[cfg(feature = "http-client")]
         headers.push("http-client.h");
+        #[cfg(feature = "trace-semantics")]
+        headers.push("trace-semantics.h");
 
         let mut origin_path: PathBuf = [&self.source_include, "dummy.h"].iter().collect();
         let mut target_path: PathBuf = [&self.target_include, "dummy.h"].iter().collect();

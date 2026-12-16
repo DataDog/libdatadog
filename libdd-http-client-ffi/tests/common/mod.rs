@@ -42,6 +42,8 @@ pub struct Cfg {
     pub periodic: bool,
     pub max_retries: u32,
     pub retry_initial_delay_ms: u64,
+    pub proxy_url: String,
+    pub no_proxy: String,
 }
 
 impl Cfg {
@@ -54,6 +56,8 @@ impl Cfg {
             periodic: false,
             max_retries: 0,
             retry_initial_delay_ms: 0,
+            proxy_url: String::new(),
+            no_proxy: String::new(),
         }
     }
 
@@ -73,6 +77,16 @@ impl Cfg {
 
     pub fn unix_socket(mut self, path: &std::path::Path) -> Self {
         self.unix_socket_path = path.to_string_lossy().into_owned();
+        self
+    }
+
+    pub fn proxy(mut self, url: &str) -> Self {
+        self.proxy_url = url.into();
+        self
+    }
+
+    pub fn no_proxy(mut self, entries: &str) -> Self {
+        self.no_proxy = entries.into();
         self
     }
 
@@ -107,6 +121,8 @@ impl Cfg {
             periodic: self.periodic,
             max_retries: self.max_retries,
             retry_initial_delay_ms: self.retry_initial_delay_ms,
+            proxy_url: CharSlice::from(self.proxy_url.as_str()),
+            no_proxy: CharSlice::from(self.no_proxy.as_str()),
         };
         let mut out: Option<Box<HttpClient>> = None;
         let error = unsafe {
