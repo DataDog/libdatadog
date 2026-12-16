@@ -48,7 +48,8 @@ jobs:
             exit 1
           fi
           if [ -n "$dead" ]; then
-            echo "::error::Workflow(s) failed to start on $SHA:"
-            echo "$dead"
+            while IFS= read -r line; do
+              echo "::error::Workflow failed to start on $SHA: $line"
+            done <<< "$dead"
             exit 1
           fi
