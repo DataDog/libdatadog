@@ -97,6 +97,8 @@ libdd-crashtracker-ffi = { path = "../libdd-crashtracker-ffi", default-features 
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading"] }
 
 [dev-dependencies]
+# tests/thread_listener_fork.rs uses Connector::default() directly
+libdd-networking = { path = "../libdd-networking", default-features = false, features = ["http-client"] }
 rmpv.workspace = true
 tokio = { workspace = true, features = ["test-util", "macros"] }
 libc.workspace = true

@@ -316,27 +316,25 @@ impl MasterListener {
     /// Prepare this process for `fork()`; the parent-side counterpart of
     /// [`Self::clear_inherited_state`].
     ///
-    /// The listener thread builds some process-wide state lazily, the first time a request needs
-    /// it: the `libdd-networking` statics this build enables (e.g. the HTTP connector, which
-    /// loads the root certificates), the entity headers of `libdd-host-identity`, and the
-    /// sidecar's [`Config`](crate::config::Config). A fork that lands while such an initializer
-    /// runs leaves the child holding its `Once` in a running state, with no thread to finish it,
-    /// so a child that later promotes itself to master blocks on it forever. This forces that
-    /// state now, waiting for any initialization the listener thread already started, so the
-    /// child inherits it complete.
+    /// The listener thread builds process-wide state lazily, on first request: the
+    /// `libdd-networking` statics (e.g. the HTTP connector and its root certificates), the
+    /// `libdd-host-identity` entity headers, the sidecar's [`Config`](crate::config::Config) and
+    /// its log filter and writer. A fork during one of those initializers leaves the child holding
+    /// its `Once`, with no thread to finish it, so a promoted child blocks forever. This forces
+    /// that state now, so the child inherits it complete.
     ///
-    /// A no-op unless this process runs the master listener. Without the master listener, other
-    /// threads can still build the same `libdd-networking` state (e.g. a standalone telemetry
-    /// worker); such a host should call `libdd_networking::prepare_for_fork()` directly before
-    /// `fork()`.
+    /// A no-op unless this process runs the master listener.
     pub fn before_fork() {
         if Self::is_active() {
             libdd_networking::prepare_for_fork();
-            // The listener's agent requests also build the entity headers lazily.
+            // The listener's agent requests also build the entity headers lazily; consuming the
+            // whole iterator forces CONTAINER_ID, ENTITY_ID and DD_EXTERNAL_ENV.
             let _ = libdd_host_identity::entity_id::get_entity_headers().count();
-            // `run_listener` reads the config from the environment lazily; `MasterListener::start`
-            // callers pass it explicitly, so force it here for both paths.
+            // The listener thread reads ENV_CONFIG lazily (at startup and per request); the
+            // Config passed to MasterListener::start is ignored by run_listener.
             let _ = Config::get();
+            // Session configuration builds the log filter and writer lazily, on the listener thread.
+            crate::log::force_lazy_statics();
         }
     }
 

@@ -2,14 +2,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Check that `prepare_for_fork` keeps a child forked mid-initialization of the default connector
-//! from inheriting it half-built.
-//!
-//! Its own test binary: the default connector is process-wide, and this test needs it
-//! uninitialized when it starts.
+//! from inheriting it half-built; its own binary, as the connector is process-wide.
 
-// Root certificates are only loaded at connector construction, and from `SSL_CERT_FILE`, on
-// Linux. The gate on `https`/`fips`: without either, nothing installs a crypto provider, so
-// building the connector fails before it opens `SSL_CERT_FILE` and the test cannot pass.
+// Roots load from `SSL_CERT_FILE` on Linux only, and need a crypto provider (`https`/`fips`):
+// without either, building the connector fails before it opens `SSL_CERT_FILE`.
 #![cfg(all(
     target_os = "linux",
     any(feature = "https", feature = "fips"),
@@ -17,10 +13,8 @@
     not(miri)
 ))]
 
-extern crate alloc;
-
-use alloc::ffi::CString;
 use core::time::Duration;
+use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -29,9 +23,6 @@ use std::time::Instant;
 
 use libdd_networking::connector::Connector;
 
-/// Another thread is stuck building the default connector when the process forks. Without
-/// `prepare_for_fork`, the child inherits the connector's `LazyLock` mid-initialization and blocks
-/// forever on its first use.
 #[test]
 fn child_forked_while_the_default_connector_is_built_can_use_it() {
     // Point the root certificates at a FIFO: building the connector blocks reading it until this
@@ -70,9 +61,8 @@ fn child_forked_while_the_default_connector_is_built_can_use_it() {
         }
     };
 
-    // Let the build finish only once `prepare_for_fork` below is (very likely) waiting on it.
-    // Without that wait, the fork would land mid-initialization. An empty roots file just makes
-    // the connector fall back to plain HTTP.
+    // Let the build finish only once `prepare_for_fork` below is (very likely) waiting on it;
+    // an empty roots file just makes the connector fall back to plain HTTP.
     let finisher = std::thread::spawn(move || {
         std::thread::sleep(Duration::from_millis(200));
         drop(writer);

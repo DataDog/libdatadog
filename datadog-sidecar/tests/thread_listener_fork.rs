@@ -41,9 +41,8 @@ fn a_forked_worker_can_start_its_own_listener() {
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
                 blocking::ping(&mut child).unwrap();
-                // Smoke check: the promoted child can get the default connector after
-                // `before_fork`. `libdd-networking/tests/prepare_for_fork.rs` covers the race on
-                // the default connector.
+                // Smoke check: the promoted child can build the default connector; the race
+                // itself is covered by libdd-networking/tests/prepare_for_fork.rs.
                 drop(libdd_networking::connector::Connector::default());
 
                 let child_path = shm_limiter_path();

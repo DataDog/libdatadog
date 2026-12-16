@@ -512,6 +512,14 @@ pub(crate) static MULTI_LOG_FILTER: LazyLock<MultiEnvFilter> =
     LazyLock::new(MultiEnvFilter::default);
 pub(crate) static MULTI_LOG_WRITER: LazyLock<MultiWriter> = LazyLock::new(MultiWriter::default);
 
+/// Forces [`MULTI_LOG_FILTER`] and [`MULTI_LOG_WRITER`], which session configuration otherwise
+/// builds lazily. See `MasterListener::before_fork`.
+#[cfg(unix)]
+pub(crate) fn force_lazy_statics() {
+    LazyLock::force(&MULTI_LOG_FILTER);
+    LazyLock::force(&MULTI_LOG_WRITER);
+}
+
 static PERMANENT_MIN_LOG_LEVEL: OnceLock<TemporarilyRetainedMapGuard<String, EnvFilter>> =
     OnceLock::new();
 const APPSEC_SIDECAR_LOG_PATH: &str = "<sidecar log>";
