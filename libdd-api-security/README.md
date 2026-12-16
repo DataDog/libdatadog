@@ -36,6 +36,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `extract_schema_json(&str)` and `extract_schema_json_with_options(&str, SchemaOptions)`
   parse JSON text and return compact schema JSON, returning `SchemaError`
   (`InputTooLarge`, `InvalidJson`, `OutputTooLarge`, `Serialization`).
+- `extract_schema_from_source(&S, SchemaOptions)` lazily traverses a
+  caller-owned value tree through `SchemaSource` and `SourceKind`, requesting
+  only selected children.
 
 Serialize `Schema` with `Schema::to_json()` for `MAX_OUTPUT_BYTES`-bounded
 JSON, or directly with Serde. `SchemaOptions` configures `numbers_as_float`
@@ -66,8 +69,10 @@ strings.
   cannot recover duplicates lost during parsing.
 - **Deduplication:** Array lengths and truncation flags participate in equality,
   ordering, and array variant deduplication.
-- **Validation:** JSON text entry points syntax-check the full document,
-  including discarded tails.
+- **Validation and adapters:** JSON text entry points syntax-check the full
+  document, including discarded tails. `SchemaSource` adapters read only
+  selected children, propagate visited errors unchanged, own cycle detection,
+  and must keep container sizes and entry order stable during a call.
 - **Time:** Limits bound input size, visited nodes, key length, and serialized
   output size, not execution time.
 
