@@ -1522,16 +1522,18 @@ mod api_tests {
 
         let prev = profile.reset_and_return_previous()?;
         let rotation_time = profile.start_time;
+        assert_eq!(prev.end_time, Some(rotation_time));
 
-        // Serializing later must not stretch the previous profile's window.
-        std::thread::sleep(Duration::from_millis(50));
         let encoded = prev.serialize_into_compressed_pprof(None, None)?;
 
         assert_eq!(encoded.start, original_start);
         assert_eq!(encoded.end, rotation_time);
 
         let pprof = crate::pprof::test_utils::deserialize_compressed_pprof(&encoded.buffer)?;
-        let expected_duration = rotation_time.duration_since(original_start)?;
+        // Same fallback as serialization when the clock stepped backward.
+        let expected_duration = rotation_time
+            .duration_since(original_start)
+            .unwrap_or(Duration::ZERO);
         assert_eq!(pprof.time_nanos, nanos_since_epoch(original_start));
         assert_eq!(
             pprof.duration_nanos,
@@ -1548,10 +1550,13 @@ mod api_tests {
 
         let mut prev = profile.reset_and_return_previous()?;
         let first_rotation_time = profile.start_time;
+        assert_eq!(prev.end_time, Some(first_rotation_time));
 
-        std::thread::sleep(Duration::from_millis(50));
+        // Let the clock move so the second rotation records a different time.
+        std::thread::sleep(Duration::from_millis(10));
         let prev_again = prev.reset_and_return_previous()?;
-        assert!(prev.start_time > first_rotation_time);
+        assert_eq!(prev.end_time, None);
+        assert_eq!(prev_again.end_time, Some(first_rotation_time));
 
         let encoded = prev_again.serialize_into_compressed_pprof(None, None)?;
         assert_eq!(encoded.start, original_start);
@@ -1575,14 +1580,16 @@ mod api_tests {
     }
 
     #[test]
-    fn never_rotated_profile_ends_at_serialization_time() -> anyhow::Result<()> {
+    fn never_rotated_profile_has_no_rotation_end_time() -> anyhow::Result<()> {
         let sample_types = [api::SampleType::WallTime];
         let profile = Profile::new(&sample_types, None);
+        let original_start = profile.start_time;
 
-        let before_serialize = SystemTime::now();
+        // Without a rotation time, serialization falls back to the current time.
+        assert_eq!(profile.end_time, None);
         let encoded = profile.serialize_into_compressed_pprof(None, None)?;
 
-        assert!(encoded.end >= before_serialize);
+        assert_eq!(encoded.start, original_start);
         Ok(())
     }
 

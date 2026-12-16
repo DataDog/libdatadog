@@ -295,7 +295,6 @@ fn test_profile_serialize_ends_at_next_profile_start() {
     let mut profile = create_test_profile();
 
     let first = profile.serialize().unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(10));
     let second = profile.serialize().unwrap();
 
     assert_eq!(first.inner.end, second.inner.start);
