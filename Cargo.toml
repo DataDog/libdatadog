@@ -74,6 +74,7 @@ members = [
   "libdd-sampling",
   "libdd-trace-model",
   "libdd-trace-semantics",
+  "libdd-trace-semantics-ffi",
   "libdd-networking",
   "libdd-weak-waker",
 ]

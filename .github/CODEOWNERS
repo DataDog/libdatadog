@@ -78,6 +78,7 @@ libdd-trace-normalization            @DataDog/agent-apm @DataDog/apm-common-comp
 libdd-trace-obfuscation              @DataDog/agent-apm @DataDog/apm-common-components-core
 libdd-trace-protobuf                 @DataDog/serverless @DataDog/apm-common-components-core-reviewers
 libdd-trace-semantics/               @DataDog/agent-apm @DataDog/apm-common-components-core
+libdd-trace-semantics-ffi/           @DataDog/agent-apm @DataDog/apm-common-components-core
 libdd-trace-stats                    @DataDog/apm-common-components-core
 libdd-trace-utils                    @DataDog/apm-common-components-core
 libdd-tracer-flare                   @DataDog/apm-common-components-core
@@ -272,6 +273,7 @@ libdd-trace-obfuscation/CHANGELOG.md         @DataDog/apm-common-components-core
 libdd-trace-obfuscation/Cargo.toml           @DataDog/apm-common-components-core @DataDog/libdatadog-release
 libdd-trace-protobuf/CHANGELOG.md            @DataDog/serverless @DataDog/libdatadog-release @DataDog/apm-common-components-core-reviewers
 libdd-trace-protobuf/Cargo.toml              @DataDog/serverless @DataDog/libdatadog-release @DataDog/apm-common-components-core-reviewers
+libdd-trace-semantics-ffi/Cargo.toml         @DataDog/agent-apm @DataDog/apm-common-components-core @DataDog/libdatadog-release
 libdd-trace-semantics/Cargo.toml             @DataDog/agent-apm @DataDog/apm-common-components-core @DataDog/libdatadog-release
 libdd-trace-utils/CHANGELOG.md               @DataDog/apm-common-components-core @DataDog/libdatadog-release
 libdd-trace-utils/Cargo.toml                 @DataDog/apm-common-components-core @DataDog/libdatadog-release
