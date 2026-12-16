@@ -61,12 +61,12 @@ pub struct Profile {
 #[derive(Clone, Copy, Debug)]
 enum StartTime {
     /// Read by the profile at creation or reset. It's kept on the monotonic
-    /// clock and converted to wall time when serializing, so a wall clock
+    /// clock and converted to system time when serializing, so a system time
     /// change while the profile is open (such as an NTP sync after boot)
     /// doesn't change the profile's duration.
     Monotonic(Instant),
     /// Provided by the caller, and serialized as is.
-    Wall(SystemTime),
+    System(SystemTime),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -540,7 +540,7 @@ impl Profile {
     /// * `duration` - Optional duration of the profile. Passing None uses the end time minus the
     ///   start time, or zero if the end time is earlier. Unless the caller set the start time, the
     ///   start time is the current time minus the monotonic time elapsed since the profile started,
-    ///   so wall clock changes while the profile is open don't affect it.
+    ///   so system time changes while the profile is open don't affect it.
     pub fn serialize_into_compressed_pprof(
         self,
         end_time: Option<SystemTime>,
@@ -772,28 +772,28 @@ impl Profile {
     }
 
     pub fn set_start_time(&mut self, start_time: SystemTime) -> anyhow::Result<()> {
-        self.start_time = StartTime::Wall(start_time);
+        self.start_time = StartTime::System(start_time);
         Ok(())
     }
 
-    /// Returns the start and end times to serialize. `now` and `wall_now` are
-    /// one reading of the monotonic and the wall clock, through which every
-    /// time the profile read itself is converted to wall time.
+    /// Returns the start and end times to serialize. `now` and `system_now` are
+    /// one reading of the monotonic clock and the system time, through which
+    /// every time the profile read itself is converted to system time.
     fn start_and_end(
         &self,
         end_time: Option<SystemTime>,
         now: Instant,
-        wall_now: SystemTime,
+        system_now: SystemTime,
     ) -> (SystemTime, SystemTime) {
         let start = match self.start_time {
-            StartTime::Wall(start) => start,
-            // If the wall time can't go back that far, report a zero duration
+            StartTime::System(start) => start,
+            // If the system time can't go back that far, report a zero duration
             // rather than a made-up start.
-            StartTime::Monotonic(start) => wall_now
+            StartTime::Monotonic(start) => system_now
                 .checked_sub(now.saturating_duration_since(start))
-                .unwrap_or(wall_now),
+                .unwrap_or(system_now),
         };
-        (start, end_time.unwrap_or(wall_now))
+        (start, end_time.unwrap_or(system_now))
     }
 
     pub fn with_start_time(mut self, start_time: SystemTime) -> anyhow::Result<Self> {
@@ -1696,22 +1696,22 @@ mod api_tests {
     }
 
     #[test]
-    fn wall_clock_change_while_open_keeps_duration() {
+    fn system_time_change_while_open_keeps_duration() {
         let sample_types = [api::SampleType::WallTime];
         let profile = Profile::new(&sample_types, None);
         let StartTime::Monotonic(opened) = profile.start_time else {
             panic!("a new profile reads its own start time");
         };
-        // The profile is open for 10 seconds and serialized when the wall
-        // clock reads 2026. The profile doesn't read the wall clock when it
+        // The profile is open for 10 seconds and serialized when the system
+        // time is in 2026. The profile doesn't read the system time when it
         // opens, so what it read then (1970 on a host that syncs NTP after
         // booting) can't affect the duration.
         let open_for = Duration::from_secs(10);
-        let wall_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
+        let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
 
-        let (start, end) = profile.start_and_end(None, opened + open_for, wall_now);
-        assert_eq!(end, wall_now);
-        assert_eq!(start, wall_now - open_for);
+        let (start, end) = profile.start_and_end(None, opened + open_for, system_now);
+        assert_eq!(end, system_now);
+        assert_eq!(start, system_now - open_for);
     }
 
     #[test]
@@ -1721,13 +1721,13 @@ mod api_tests {
         let StartTime::Monotonic(opened) = profile.start_time else {
             panic!("a new profile reads its own start time");
         };
-        let wall_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
-        let end = wall_now - Duration::from_secs(5);
+        let system_now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_796_913_000);
+        let end = system_now - Duration::from_secs(5);
 
         let (start, encoded_end) =
-            profile.start_and_end(Some(end), opened + Duration::from_secs(10), wall_now);
+            profile.start_and_end(Some(end), opened + Duration::from_secs(10), system_now);
         assert_eq!(encoded_end, end);
-        assert_eq!(start, wall_now - Duration::from_secs(10));
+        assert_eq!(start, system_now - Duration::from_secs(10));
     }
 
     #[test]

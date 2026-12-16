@@ -275,7 +275,7 @@ impl Profile {
             // Reset the profile and get the old one to serialize.
             let old_profile = self.inner.reset_and_return_previous()?;
             // Let the profile read the end time, so that it reads the clocks
-            // once and its start and end come from the same reading.
+            // once and its start and end come from the same source.
             let encoded = old_profile.serialize_into_compressed_pprof(None, None)?;
             Ok(Box::new(EncodedProfile { inner: encoded }))
         })();
