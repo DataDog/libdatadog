@@ -3386,7 +3386,6 @@ dependencies = [
  "rustls-platform-verifier",
  "rustls-webpki",
  "tempfile",
- "thiserror 2.0.17",
  "tokio",
  "tokio-rustls",
  "tools",
