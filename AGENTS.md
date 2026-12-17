@@ -105,7 +105,9 @@ and opens a mirror PR titled `<original title> 🪩 #<N>`. Both PRs get the
 `external` label. The mirror branch is disposable: re-running the script
 deletes and rebuilds it from scratch.
 
-* `--sha` is required for a real run and must match the PR head at run time.
+* `--sha` is required for a real run. It must be the **full 40-character** hash of
+  the commit that was reviewed, and it must equal the PR head at run time;
+  abbreviated hashes are rejected because several commits can share a prefix.
   Commits pushed after your review abort the run instead of being mirrored.
 * `--dry-run` prints the plan, including the current head SHA and warnings
   for commits that change CI files. It needs no `--sha`.
