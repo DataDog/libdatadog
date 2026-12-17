@@ -269,13 +269,14 @@ attribute-based sharding. These are not silently omitted or treated as a
 non-match. This is not full browser evaluator parity.
 
 Condition expansion is bounded to 64 levels, 4096 visits per flag, 128 disjunctive
-rules per expression, and 4096 retained conditions per flag. Expansion uses
+rules per expression, and 4096 retained conditions per flag (counting an empty
+rule as one). Expansion uses
 condition references rather than copying leaf values, and consecutive splits
 with the same time window share their targeting rules. Exceeding a flag limit
 invalidates that flag. A response-wide accounting budget also bounds condition
 visits, copied data (including referenced strings and repeated membership values),
-and emitted shard objects. Its allowance is 64 times the input size, with a 1 MiB
-minimum and 64 MiB maximum. The budget bounds expansion work and copied data; it is
+and emitted rule and shard objects. Its allowance is 64 times the input size,
+with a 1 MiB minimum and 64 MiB maximum. The budget bounds expansion work and copied data; it is
 not a peak-memory bound, and transient ingestion memory can be several times the
 budget. Protobuf decoding runs before the budget applies, so callers should cap the
 response size. Exhausting this budget rejects the entire

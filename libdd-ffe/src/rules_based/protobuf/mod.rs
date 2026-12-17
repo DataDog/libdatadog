@@ -51,6 +51,7 @@ const MAX_CONDITIONS: usize = 4096;
 const MIN_RESPONSE_BUDGET: usize = 1024 * 1024;
 const MAX_RESPONSE_BUDGET: usize = 64 * 1024 * 1024;
 const SHARD_JSON_COST: usize = 256;
+const RULE_JSON_COST: usize = 256;
 
 // Account for referenced text before copying it out of the protobuf tables. Charges
 // approximate JSON escaping and Value overhead; they bound work, not peak memory.
@@ -364,16 +365,21 @@ impl FlagsConfiguration {
                 groups.push((start, end, vec![value]));
             }
         }
+        // Empty rules still become JSON objects in every time group. Check the
+        // complete retained expansion before emitting any group so a per-flag
+        // limit remains isolated from healthy sibling flags.
+        let conditions_per_group = rules.iter().map(|rule| rule.len().max(1)).sum::<usize>();
+        flag_budget.expanded_conditions = flag_budget
+            .expanded_conditions
+            .saturating_add(conditions_per_group.saturating_mul(groups.len()));
+        if flag_budget.expanded_conditions > MAX_CONDITIONS {
+            return Err(Reject::Limit);
+        }
         let mut allocations = Vec::new();
         for (start, end, splits) in groups {
-            flag_budget.expanded_conditions = flag_budget
-                .expanded_conditions
-                .saturating_add(rules.iter().map(Vec::len).sum::<usize>());
-            if flag_budget.expanded_conditions > MAX_CONDITIONS {
-                return Err(Reject::Limit);
-            }
             budget.text(&allocation.key)?;
             budget.charge(256)?;
+            budget.charge(rules.len().saturating_mul(RULE_JSON_COST))?;
             let rules = rules
                 .iter()
                 .map(|conditions| {

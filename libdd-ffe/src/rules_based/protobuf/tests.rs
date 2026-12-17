@@ -887,6 +887,100 @@ fn split_groups_keep_their_time_windows_and_original_order() {
     }
 }
 
+fn empty_rule_time_groups(rule_count: usize, group_count: usize) -> FlagsConfiguration {
+    let mut wire = fixture();
+    wire.conditions = vec![
+        wire::Condition {
+            kind: Some(condition::Kind::All(wire::ConditionOperands {
+                condition_indexes: vec![],
+            })),
+        },
+        wire::Condition {
+            kind: Some(condition::Kind::Any(wire::ConditionOperands {
+                condition_indexes: vec![0; rule_count],
+            })),
+        },
+    ];
+    let flag = wire.flags.get_mut("test-flag").unwrap();
+    flag.allocations.truncate(1);
+    let allocation = &mut flag.allocations[0];
+    allocation.targeting_condition_index = Some(1);
+    allocation.partition_key = vec![wire::PartitionKey {
+        kind: Some(partition_key::Kind::Time(wire::TimePartitionKey {})),
+    }];
+    let template = allocation.splits[0].clone();
+    allocation.splits = (0..group_count)
+        .map(|index| {
+            let mut split = template.clone();
+            split.ranges = vec![wire::PartitionRange {
+                from: Some(1000 + u64::try_from(index % 2).unwrap()),
+                to: None,
+            }];
+            split
+        })
+        .collect();
+    wire
+}
+
+#[test]
+fn repeated_empty_rules_reject_only_the_oversized_flag() {
+    let mut wire = empty_rule_time_groups(MAX_RULES, 800);
+    wire.flags
+        .insert("healthy".into(), fixture().flags["test-flag"].clone());
+    // Keep the healthy sibling independent of the oversized targeting rules.
+    wire.flags.get_mut("healthy").unwrap().allocations[0].targeting_condition_index = None;
+    let config = compile(&wire);
+    assert_invalid_flag(&config, "test-flag");
+    assert!(
+        config
+            .eval_flag(
+                "healthy",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now()
+            )
+            .is_ok()
+    );
+}
+
+#[test]
+fn implicit_empty_rules_consume_the_retained_condition_limit() {
+    let wire = empty_rule_time_groups(1, 1);
+    let flag = &wire.flags["test-flag"];
+    let mut allocation = flag.allocations[0].clone();
+    allocation.targeting_condition_index = None;
+    let mut flag_budget = FlagBudget {
+        visits: 0,
+        expanded_conditions: MAX_CONDITIONS - 1,
+    };
+    let mut budget = ResponseBudget::new(0);
+    assert!(
+        wire.allocation(flag, &allocation, &mut flag_budget, &mut budget)
+            .is_ok()
+    );
+    assert_eq!(flag_budget.expanded_conditions, MAX_CONDITIONS);
+    assert_eq!(
+        wire.allocation(flag, &allocation, &mut flag_budget, &mut budget)
+            .unwrap_err(),
+        Reject::Limit
+    );
+    assert!(!budget.exceeded);
+}
+
+#[test]
+fn emitted_empty_rules_consume_the_aggregate_response_budget() {
+    let mut wire = empty_rule_time_groups(MAX_RULES, 16);
+    // Each flag is individually inside the retained-condition and response
+    // limits, but their emitted rule objects together exceed the response limit.
+    assert!(UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).is_ok());
+    wire.flags
+        .insert("second".into(), wire.flags["test-flag"].clone());
+    assert!(matches!(
+        UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()),
+        Err(ProtobufConfigurationError::ResourceLimit)
+    ));
+}
+
 #[test]
 fn explicit_reasons_override_the_json_evaluators_inferred_reasons() {
     for (country, reason, expected) in [
