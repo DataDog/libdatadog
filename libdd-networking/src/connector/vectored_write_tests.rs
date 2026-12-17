@@ -8,18 +8,18 @@
 use super::*;
 use crate::http_common::{self, Body};
 use bytes::Bytes;
+use core::hash::{Hash, Hasher};
 use core::time::Duration;
 use hyper::{Request, rt::Write as _};
+use std::collections::hash_map::DefaultHasher;
 use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0100_0000_01b3;
-
-fn fnv(mut hash: u64, data: &[u8]) -> u64 {
-    for b in data {
-        hash = (hash ^ u64::from(*b)).wrapping_mul(FNV_PRIME);
-    }
-    hash
+/// Hash of a whole body. `DefaultHasher::new()` always starts from the same state, so the test
+/// and the server (same process) get the same value for the same bytes.
+fn hash_of(body: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// `count` chunks of `size` bytes with a position dependent pattern.
@@ -36,8 +36,8 @@ fn chunks(count: usize, size: usize) -> Vec<Bytes> {
 }
 
 fn expected(chunks: &[Bytes]) -> (usize, u64) {
-    let len = chunks.iter().map(Bytes::len).sum();
-    (len, chunks.iter().fold(FNV_OFFSET, |h, c| fnv(h, c)))
+    let body = chunks.concat();
+    (body.len(), hash_of(&body))
 }
 
 /// A body made of one frame per chunk, with the length declared by the caller's
@@ -58,7 +58,7 @@ fn request(url: &str, chunks: Vec<Bytes>) -> Request<Body> {
         .unwrap()
 }
 
-/// Answers `200` with `"<received length>:<fnv hash>"`, reading the body with `read_delay`
+/// Answers `200` with `"<received length>:<hash>"`, reading the body with `read_delay`
 /// between 16 KiB reads.
 async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, read_delay: Duration) {
     let mut head = Vec::new();
@@ -73,19 +73,22 @@ async fn serve_one<S: AsyncRead + AsyncWrite + Unpin>(mut stream: S, read_delay:
         .trim()
         .parse()
         .unwrap();
-    let (mut received, mut hash) = (0usize, FNV_OFFSET);
+    let mut received = Vec::with_capacity(len);
     let mut buf = vec![0u8; 16 * 1024];
-    while received < len {
-        let want = (len - received).min(buf.len());
+    while received.len() < len {
+        let want = (len - received.len()).min(buf.len());
         let n = stream.read(&mut buf[..want]).await.unwrap();
-        assert!(n > 0, "connection closed after {received} of {len} bytes");
-        hash = fnv(hash, &buf[..n]);
-        received += n;
+        assert!(
+            n > 0,
+            "connection closed after {} of {len} bytes",
+            received.len()
+        );
+        received.extend_from_slice(&buf[..n]);
         if !read_delay.is_zero() {
             tokio::time::sleep(read_delay).await;
         }
     }
-    let body = format!("{received}:{hash}");
+    let body = format!("{}:{}", received.len(), hash_of(&received));
     let response = format!(
         "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
         body.len()
