@@ -116,10 +116,12 @@ jobs:
 
           PUBLICATION_ORDER="$(./scripts/publication-order.sh --format=json "${CRATES[@]}")"
           mapfile -t TAGS < <(echo "$PUBLICATION_ORDER" | jq -r '.[] | "\(.name)-v\(.version)"')
-          echo "tags<<EOF" >> $GITHUB_OUTPUT
-          printf '%s\n' "${TAGS[@]}" >> $GITHUB_OUTPUT
-          echo "EOF" >> $GITHUB_OUTPUT
-          echo "skip=false" >> $GITHUB_OUTPUT
+          {
+            echo "tags<<EOF"
+            printf '%s\n' "${TAGS[@]}"
+            echo "EOF"
+            echo "skip=false"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Publish crates
         if: ${{ steps.crates.outputs.skip != 'true' }}
