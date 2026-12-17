@@ -94,12 +94,10 @@ async fn test_multipart_replaces_an_existing_content_type() {
 }
 
 /// Requests received by a [`raw_server`]: the lower-cased request head and the body.
-#[cfg(feature = "hyper-backend")]
 type Received = (String, Vec<u8>);
 
 /// A raw HTTP server that records every request completely. The first `drop_first` connections
 /// are closed without a response, to make the client retry.
-#[cfg(feature = "hyper-backend")]
 fn raw_server(drop_first: usize) -> (String, std::sync::mpsc::Receiver<Received>) {
     use std::io::{Read, Write};
 
@@ -150,72 +148,87 @@ fn raw_server(drop_first: usize) -> (String, std::sync::mpsc::Receiver<Received>
     (url, rx)
 }
 
-#[cfg(feature = "hyper-backend")]
-fn large_multipart_request(url: &str) -> (HttpRequest, Vec<u8>) {
-    let big = bytes::Bytes::from(
-        (0..300_000u32)
-            .map(|i| (i % 251) as u8)
-            .collect::<Vec<u8>>(),
-    );
-    let parts = vec![
-        MultipartPart::new("metadata", br#"{"case_id":"123"}"#.as_slice())
-            .with_content_type("application/json"),
-        MultipartPart::new("file", big)
-            .with_filename("data.bin")
-            .with_content_type("application/octet-stream"),
-        MultipartPart::new("empty", bytes::Bytes::new()),
-    ];
-    let expected = libdd_types::multipart::MultipartFormData::encode(
-        parts
-            .iter()
-            .map(|p| {
-                let mut part = libdd_types::multipart::MultipartPart::new(
-                    p.name().to_owned(),
-                    p.data().clone(),
-                );
-                if let Some(f) = p.filename() {
-                    part = part.filename(f);
-                }
-                if let Some(ct) = p.content_type() {
-                    part = part.content_type(ct);
-                }
-                part
-            })
-            .collect(),
-    )
-    .into_body();
-    let mut req = HttpRequest::new(HttpMethod::Post, format!("{url}/upload"));
-    for part in parts {
-        req = req.with_multipart_part(part);
-    }
-    (req, expected)
+/// A request with a small JSON part, a 300 kB binary part and an empty part, and the data of the
+/// parts that must show up verbatim in the body.
+fn large_multipart_request(url: &str) -> (HttpRequest, Vec<Vec<u8>>) {
+    let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
+    let metadata = br#"{"case_id":"123"}"#.to_vec();
+    let req = HttpRequest::new(HttpMethod::Post, format!("{url}/upload"))
+        .with_multipart_part(
+            MultipartPart::new("metadata", metadata.clone()).with_content_type("application/json"),
+        )
+        .with_multipart_part(
+            MultipartPart::new("file", big.clone())
+                .with_filename("data.bin")
+                .with_content_type("application/octet-stream"),
+        )
+        .with_multipart_part(MultipartPart::new("empty", Vec::new()));
+    (req, vec![metadata, big])
 }
 
-#[cfg(feature = "hyper-backend")]
+fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Checks what the server received, independently of the backend (the boundary and the exact
+/// framing differ between backends): an exact `Content-Length` and no chunked encoding, a
+/// well-formed multipart body for the boundary announced in `Content-Type`, and every part's
+/// data present verbatim and in order.
+fn assert_multipart_received(head: &str, body: &[u8], part_data: &[Vec<u8>]) {
+    assert!(
+        head.contains(&format!("content-length: {}", body.len())),
+        "head: {head}"
+    );
+    assert!(!head.contains("transfer-encoding"), "head: {head}");
+
+    let boundary = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-type: multipart/form-data; boundary="))
+        .expect("multipart content-type")
+        .trim();
+    // The head is lower-cased by the server: the boundary must be compared case-insensitively.
+    let body_lower = body.to_ascii_lowercase();
+    let opening = format!("--{boundary}\r\n");
+    let closing = format!("--{boundary}--\r\n");
+    assert!(body_lower.starts_with(opening.as_bytes()));
+    assert!(body_lower.ends_with(closing.as_bytes()));
+    // Three parts: three opening delimiters, then the closing one.
+    assert_eq!(
+        body_lower
+            .windows(opening.len())
+            .filter(|w| *w == opening.as_bytes())
+            .count(),
+        3
+    );
+
+    let mut from = 0;
+    for data in part_data {
+        let at = find(&body[from..], data).expect("part data present, in order");
+        from += at + data.len();
+    }
+}
+
 #[cfg_attr(miri, ignore)]
 #[tokio::test]
 async fn test_multipart_body_has_a_content_length_and_arrives_intact() {
     ensure_crypto_provider();
     let (url, received) = raw_server(0);
     let client = HttpClient::new(url.clone(), Duration::from_secs(10)).unwrap();
-    let (req, expected) = large_multipart_request(&url);
+    let (req, part_data) = large_multipart_request(&url);
 
     let response = client.send(req).await.unwrap();
     assert_eq!(response.status_code(), 200);
 
     let (head, body) = received.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(head.contains(&format!("content-length: {}", expected.len())));
-    assert!(!head.contains("transfer-encoding"), "head: {head}");
-    assert!(head.contains("content-type: multipart/form-data; boundary="));
-    assert_eq!(body, expected);
+    assert_multipart_received(&head, &body, &part_data);
 }
 
-#[cfg(feature = "hyper-backend")]
 #[cfg_attr(miri, ignore)]
 #[tokio::test]
 async fn test_multipart_body_is_rebuilt_on_each_retry() {
     ensure_crypto_provider();
-    // The first two connections are dropped: the third attempt must send the full payload.
+    // The first two connections are closed without an answer: the third attempt must still send
+    // the complete payload.
     let (url, received) = raw_server(2);
     let client = HttpClient::builder()
         .base_url(url.clone())
@@ -228,12 +241,11 @@ async fn test_multipart_body_is_rebuilt_on_each_retry() {
         )
         .build()
         .unwrap();
-    let (req, expected) = large_multipart_request(&url);
+    let (req, part_data) = large_multipart_request(&url);
 
     let response = client.send(req).await.unwrap();
     assert_eq!(response.status_code(), 200);
 
     let (head, body) = received.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert!(head.contains(&format!("content-length: {}", expected.len())));
-    assert_eq!(body, expected);
+    assert_multipart_received(&head, &body, &part_data);
 }
