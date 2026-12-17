@@ -117,6 +117,45 @@ fn malformed_protobuf_and_timestamp_have_sanitized_errors() {
 }
 
 #[test]
+fn invalid_protobuf_regex_diagnostics_do_not_log_rule_values() {
+    for negate in [false, true] {
+        let mut wire = fixture();
+        wire.flags
+            .insert("healthy".into(), wire.flags["test-flag"].clone());
+        wire.regexes = vec!["private-regex-canary[".into()];
+        let index = u32::try_from(wire.conditions.len()).unwrap();
+        wire.conditions.push(wire::Condition {
+            kind: Some(condition::Kind::Regex(wire::RegexCondition {
+                attribute_index: country_attribute(&wire),
+                regex_index: 0,
+                negate,
+            })),
+        });
+        wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index =
+            Some(index);
+        crate::test_logging::start_log_capture();
+        let config = compile(&wire);
+        assert_invalid_flag(&config, "test-flag");
+        assert!(
+            config
+                .eval_flag(
+                    "healthy",
+                    &context("US"),
+                    ExpectedFlagType::Boolean,
+                    Utc::now()
+                )
+                .is_ok()
+        );
+        let logs = crate::test_logging::captured_logs();
+        assert!(logs.iter().any(|record| record.level == log::Level::Warn));
+        assert!(
+            logs.iter()
+                .all(|record| !record.message.contains("private-regex-canary"))
+        );
+    }
+}
+
+#[test]
 fn integer_and_json_variations_keep_their_types() {
     let mut wire = fixture();
     let template = wire.flags["test-flag"].clone();

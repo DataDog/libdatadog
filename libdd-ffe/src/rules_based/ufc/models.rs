@@ -434,10 +434,8 @@ impl TryFrom<ConditionWire> for Condition {
                 };
                 let regex = match Regex::new(&regex_string) {
                     Ok(regex) => regex,
-                    Err(err) => {
-                        log::warn!(
-                            "failed to parse condition: failed to compile regex {regex_string:?}: {err:?}"
-                        );
+                    Err(_) => {
+                        log::warn!("failed to parse condition: failed to compile regex");
                         return Err(EvaluationError::ConfigurationParseError);
                     }
                 };
@@ -462,10 +460,7 @@ impl TryFrom<ConditionWire> for Condition {
                 // numeric comparison only
                 let Some(condition_value) = condition.value.singleton().and_then(|v| v.as_number())
                 else {
-                    log::warn!(
-                        "failed to parse condition: comparison value is not a number: {:?}",
-                        condition.value
-                    );
+                    log::warn!("failed to parse condition: comparison value is not a number");
                     return Err(EvaluationError::ConfigurationParseError);
                 };
                 ConditionCheck::Comparison {
@@ -479,8 +474,7 @@ impl TryFrom<ConditionWire> for Condition {
                     ConditionValue::Multiple(v) => v,
                     _ => {
                         log::warn!(
-                            "failed to parse condition: membership condition with non-array value: {:?}",
-                            condition.value
+                            "failed to parse condition: membership condition with non-array value"
                         );
                         return Err(EvaluationError::ConfigurationParseError);
                     }
@@ -526,10 +520,7 @@ impl TryFrom<ConditionWire> for Condition {
                     }
                 };
                 let comparand = ExtendedVersion::parse(&semver_string).ok_or_else(|| {
-                    log::warn!(
-                        "failed to parse condition: invalid semver {:?}",
-                        semver_string
-                    );
+                    log::warn!("failed to parse condition: invalid semver");
                     EvaluationError::ConfigurationParseError
                 })?;
                 ConditionCheck::SemverComparison {
@@ -859,6 +850,33 @@ impl ShardRange {
 #[cfg(test)]
 mod tests {
     use super::{Feature, FeatureValue, TryParse, UniversalFlagConfigWire};
+
+    #[test]
+    fn invalid_condition_diagnostics_do_not_log_rule_values() {
+        for (operator, value) in [
+            ("MATCHES", serde_json::json!("private-condition-canary[")),
+            (
+                "NOT_MATCHES",
+                serde_json::json!("private-condition-canary["),
+            ),
+            ("GT", serde_json::json!("private-condition-canary")),
+            ("ONE_OF", serde_json::json!("private-condition-canary")),
+            ("SEMVER_EQ", serde_json::json!("private-condition-canary")),
+        ] {
+            let condition: super::ConditionWire = serde_json::from_value(serde_json::json!({
+                "attribute":"country", "operator":operator, "value":value,
+            }))
+            .unwrap();
+            crate::test_logging::start_log_capture();
+            assert!(super::Condition::try_from(condition).is_err());
+            let logs = crate::test_logging::captured_logs();
+            assert!(logs.iter().any(|record| record.level == log::Level::Warn));
+            assert!(
+                logs.iter()
+                    .all(|record| !record.message.contains("private-condition-canary"))
+            );
+        }
+    }
 
     #[test]
     fn protobuf_json_extensions_do_not_reject_previously_ignored_values() {
