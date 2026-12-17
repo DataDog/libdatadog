@@ -176,7 +176,7 @@ pub(crate) struct AllocationWire {
     pub end_at_exclusive: bool,
     pub key: Str,
     #[serde(default)]
-    pub rules: Option<Box<[RuleWire]>>,
+    pub rules: Option<Box<[RuleWire<ConditionWire>]>>,
     #[serde(default)]
     pub start_at: Option<Timestamp>,
     #[serde(default)]
@@ -195,8 +195,24 @@ fn default_do_log() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
-pub(crate) struct RuleWire {
-    pub conditions: Vec<Condition>,
+pub(crate) struct RuleWire<C = Condition> {
+    pub conditions: Vec<C>,
+}
+
+// Dropped after one configuration is compiled. Cache failures too, so invalid
+// flags cannot repeatedly compile the same pattern.
+pub(super) type RegexCache = HashMap<Str, Option<Arc<Regex>>>;
+
+impl RuleWire<ConditionWire> {
+    pub(super) fn compile(self, regexes: &mut RegexCache) -> Result<RuleWire, EvaluationError> {
+        Ok(RuleWire {
+            conditions: self
+                .conditions
+                .into_iter()
+                .map(|condition| Condition::compile(condition, regexes))
+                .collect::<Result<_, _>>()?,
+        })
+    }
 }
 
 /// `Condition` is a check that given user `attribute` matches the condition `value` under the given
@@ -223,7 +239,7 @@ pub(crate) enum ConditionCheck {
         expected_match: bool,
         // Compile user-supplied regexes during ingestion so a failure rejects only the containing
         // flag before evaluation.
-        regex: Regex,
+        regex: Arc<Regex>,
     },
     Membership {
         expected_membership: bool,
@@ -394,6 +410,15 @@ impl TryFrom<ConditionWire> for Condition {
     type Error = EvaluationError;
 
     fn try_from(condition: ConditionWire) -> Result<Self, Self::Error> {
+        Self::compile(condition, &mut RegexCache::new())
+    }
+}
+
+impl Condition {
+    fn compile(
+        condition: ConditionWire,
+        regexes: &mut RegexCache,
+    ) -> Result<Self, EvaluationError> {
         if let Some(reference) = condition.flag_evaluation {
             if condition.attribute.is_some() || reference.key.is_empty() {
                 return Err(EvaluationError::ConfigurationParseError);
@@ -432,13 +457,14 @@ impl TryFrom<ConditionWire> for Condition {
                         return Err(EvaluationError::ConfigurationParseError);
                     }
                 };
-                let regex = match Regex::new(&regex_string) {
-                    Ok(regex) => regex,
-                    Err(_) => {
+                let regex = regexes
+                    .entry(regex_string)
+                    .or_insert_with_key(|pattern| Regex::new(pattern).ok().map(Arc::new))
+                    .clone()
+                    .ok_or_else(|| {
                         log::warn!("failed to parse condition: failed to compile regex");
-                        return Err(EvaluationError::ConfigurationParseError);
-                    }
-                };
+                        EvaluationError::ConfigurationParseError
+                    })?;
 
                 ConditionCheck::Regex {
                     expected_match,

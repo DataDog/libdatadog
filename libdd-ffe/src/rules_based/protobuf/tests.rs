@@ -156,6 +156,106 @@ fn invalid_protobuf_regex_diagnostics_do_not_log_rule_values() {
 }
 
 #[test]
+fn shared_protobuf_regexes_compile_once_per_configuration() {
+    use crate::rules_based::ufc::ConditionCheck;
+
+    fn regexes(flags: &UniversalFlagConfig) -> Vec<&Arc<libdd_regex::Regex>> {
+        flags
+            .compiled
+            .flags
+            .values()
+            .flat_map(|flag| &flag.as_ref().unwrap().allocations)
+            .flat_map(|allocation| &allocation.rules)
+            .flat_map(|rule| &rule.conditions)
+            .filter_map(|condition| match &condition.check {
+                ConditionCheck::Regex { regex, .. } => Some(regex),
+                _ => None,
+            })
+            .collect()
+    }
+
+    let mut wire = fixture();
+    let attribute_index = country_attribute(&wire);
+    // Duplicate table entries must also share compilation by pattern text.
+    wire.regexes = vec![r"\w{100}".into(); 2];
+    wire.conditions[0].kind = Some(condition::Kind::Regex(wire::RegexCondition {
+        attribute_index,
+        regex_index: 0,
+        negate: false,
+    }));
+    let negated = u32::try_from(wire.conditions.len()).unwrap();
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::Regex(wire::RegexCondition {
+            attribute_index,
+            regex_index: 1,
+            negate: true,
+        })),
+    });
+    let repeated = u32::try_from(wire.conditions.len()).unwrap();
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::All(wire::ConditionOperands {
+            condition_indexes: vec![0; 1500],
+        })),
+    });
+    wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index =
+        Some(repeated);
+    let mut sibling = wire.flags["test-flag"].clone();
+    let allocation = &mut sibling.allocations[0];
+    allocation.targeting_condition_index = Some(negated);
+    allocation.partition_key = vec![wire::PartitionKey {
+        kind: Some(partition_key::Kind::Time(wire::TimePartitionKey {})),
+    }];
+    let split = allocation.splits[0].clone();
+    allocation.splits = [1000, 1001]
+        .into_iter()
+        .map(|from| {
+            let mut split = split.clone();
+            split.ranges = vec![wire::PartitionRange {
+                from: Some(from),
+                to: None,
+            }];
+            split
+        })
+        .collect();
+    wire.flags.insert("negated".into(), sibling);
+
+    let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();
+    let shared = regexes(&flags);
+    assert_eq!(shared.len(), 1502);
+    assert!(shared.iter().all(|regex| Arc::ptr_eq(shared[0], regex)));
+    let roundtrip = UniversalFlagConfig::from_json(flags.to_json().to_vec()).unwrap();
+    let reloaded = regexes(&roundtrip);
+    assert_eq!(reloaded.len(), shared.len());
+    assert!(reloaded.iter().all(|regex| Arc::ptr_eq(reloaded[0], regex)));
+    // A new configuration owns a fresh cache; no compiled state leaks between loads.
+    assert!(!Arc::ptr_eq(shared[0], reloaded[0]));
+    assert_eq!(flags.to_json(), roundtrip.to_json());
+
+    for flags in [flags, roundtrip] {
+        let config = Configuration::from_server_response(flags);
+        for (key, country, expected) in [
+            ("test-flag", "x".repeat(100), true),
+            ("test-flag", "US".into(), false),
+            ("negated", "US".into(), true),
+            ("negated", "x".repeat(100), false),
+        ] {
+            assert_eq!(
+                config
+                    .eval_flag(
+                        key,
+                        &context(&country),
+                        ExpectedFlagType::Boolean,
+                        Utc::now()
+                    )
+                    .unwrap()
+                    .value,
+                AssignmentValue::Boolean(expected)
+            );
+        }
+    }
+}
+
+#[test]
 fn integer_and_json_variations_keep_their_types() {
     let mut wire = fixture();
     let template = wire.flags["test-flag"].clone();
