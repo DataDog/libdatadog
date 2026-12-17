@@ -1,0 +1,171 @@
+# Publishes the crates of a release proposal to crates.io, replacing the
+# libddprof-build GitLab `publish_cargo_crates` job (SSM token) with trusted
+# publishing: the job's GitHub OIDC identity is exchanged for a short-lived
+# publish-only token, and no crates.io secret is stored anywhere.
+#
+# Trigger: pushing the squash-merge of a release proposal PR to an ephemeral
+# `release/<crates>/<timestamp>` branch (or a hotfix branch, which is its own
+# ephemeral branch). The `release/*/*` pattern cannot match the FFI release
+# branches (`release/vX.Y.Z`, one segment) nor the testing prefixes
+# (`release-testing/**`), so those never run this workflow.
+#
+# crates.io trusted-publisher registration (per crate) must reference:
+# owner `DataDog`, repository `libdatadog`, workflow filename `publish-crates.yml`,
+# environment `crates-io-publish`. The environment doubles as the manual gate
+# that the GitLab job's `when: manual` provided: configure required reviewers
+# on the `crates-io-publish` environment in repository settings.
+
+name: "Release - Publish crates to crates.io"
+
+on: # yamllint disable-line rule:truthy
+  push:
+    branches:
+      - release/*/*
+      - hotfix/*/*
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Validate and package without publishing"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  # One release at a time, same as the ongoing-proposal guard.
+  group: publish-crates
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  publish:
+    # Only release-proposal merges carry a proposal commit title; other pushes
+    # to hotfix branches (regular fix commits) must not publish anything.
+    if: >-
+      ${{
+        github.event_name != 'push' ||
+        contains(github.event.head_commit.message, 'chore(release): proposal')
+      }}
+    runs-on: ubuntu-latest
+    # Required reviewers on this environment are the publish approval gate.
+    environment: crates-io-publish
+    permissions:
+      contents: write # create <crate>-v<version> tags and the merge-back PR
+      id-token: write # mint the trusted-publishing token from the job OIDC identity
+    env:
+      LIBDATADOG_COMMIT_SHA: ${{ github.sha }}
+      LIBDATADOG_COMMIT_BRANCH: ${{ github.ref_name }}
+      LIBDATADOG_COMMIT_TITLE: ${{ github.event.head_commit.message }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Get Datadog credentials via dd-sts
+        id: dd-sts
+        continue-on-error: true
+        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2 # v1.0.5
+        with:
+          policy: public-datadog-libdatadog
+
+      - name: Exclude from Green CI
+        continue-on-error: true
+        env:
+          DATADOG_SITE: datadoghq.com
+          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+        run: ./scripts/exclude-from-green-ci.sh
+
+      - name: Read stable version from ci-toolchain.toml
+        id: stable-version
+        run: echo "version=$(grep -Po '^stable = "\K[^"]+' ci-toolchain.toml)" >> $GITHUB_OUTPUT
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c #stable
+        with:
+          toolchain: ${{ steps.stable-version.outputs.version }}
+
+      - name: Install cargo nextest
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # 2.90.17
+        with:
+          tool: nextest@0.9.96
+
+      # Mint the 30-minute publish-only token. The whole publish run (throttle
+      # and per-crate processing included) must fit in that window; if a very
+      # large batch cannot, re-run the exchange for the remaining crates.
+      - name: Get crates.io token via trusted publishing
+        id: crates-auth
+        if: ${{ inputs.dry_run != true }}
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Resolve crates to publish
+        id: crates
+        run: |
+          set -euo pipefail
+          # Compare the pushed proposal merge against the branch point, like
+          # the GitLab job compared LIBDATADOG_COMMIT_BEFORE_SHA..LIBDATADOG_COMMIT_SHA.
+          # github.event.before is all zeros on a new branch or force push:
+          # fall back to the merge-base with main (the ephemeral branch point).
+          git fetch origin main
+          BASE="${{ github.event.before }}"
+          if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
+             || ! git cat-file -e "$BASE" 2>/dev/null; then
+            BASE="$(git merge-base origin/main HEAD)"
+          fi
+          echo "Comparing crate versions: $BASE..$GITHUB_SHA"
+
+          GIT_VERSION_BASE="$BASE" GIT_VERSION_HEAD="$GITHUB_SHA" \
+            mapfile -t CRATES < <(./scripts/crates-to-package.sh)
+          if [ "${#CRATES[@]}" -eq 0 ]; then
+            echo "No crates had a version bump vs $BASE; nothing to publish."
+            echo "skip=true" >> $GITHUB_OUTPUT
+            exit 0
+          fi
+          echo "Changed crates: ${CRATES[*]}"
+
+          PUBLICATION_ORDER="$(./scripts/publication-order.sh --format=json "${CRATES[@]}")"
+          mapfile -t TAGS < <(echo "$PUBLICATION_ORDER" | jq -r '.[] | "\(.name)-v\(.version)"')
+          echo "tags<<EOF" >> $GITHUB_OUTPUT
+          printf '%s\n' "${TAGS[@]}" >> $GITHUB_OUTPUT
+          echo "EOF" >> $GITHUB_OUTPUT
+          echo "skip=false" >> $GITHUB_OUTPUT
+
+      - name: Publish crates
+        if: ${{ steps.crates.outputs.skip != 'true' }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          # The fallback only exists so --dry-run runs (which never contact
+          # the publish endpoint) pass the script's token-presence check.
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token || 'unused-in-dry-run' }}
+        run: |
+          set -euo pipefail
+          DRY_RUN_FLAG=""
+          if [ "${{ inputs.dry_run }}" = "true" ]; then
+            echo "Running in DRY-RUN mode: crates will be validated but not published."
+            DRY_RUN_FLAG="--dry-run"
+          fi
+          mapfile -t TAGS <<< "${{ steps.crates.outputs.tags }}"
+          # shellcheck disable=SC2086
+          ./scripts/publish-crates.sh --add-tag "$GITHUB_SHA" $DRY_RUN_FLAG "${TAGS[@]}"
+
+      # Hotfixes never merge back to main (their branch is long-lived).
+      - name: Open merge-back PR
+        if: >-
+          ${{
+            steps.crates.outputs.skip != 'true' &&
+            !startsWith(github.ref_name, 'hotfix/')
+          }}
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          FROM_COMMIT_TITLE="$(printf '%s\n' "$LIBDATADOG_COMMIT_TITLE" | sed 's/^chore(release): //')"
+          DRY_RUN_FLAG=""
+          [ "${{ inputs.dry_run }}" = "true" ] && DRY_RUN_FLAG="--dry-run"
+          # shellcheck disable=SC2086
+          ./scripts/create_pr_to_merge_release_branch.sh \
+            --head "$LIBDATADOG_COMMIT_BRANCH" \
+            --base main \
+            --title "chore(release): merge release branch to main" \
+            --body "$FROM_COMMIT_TITLE" \
+            --draft \
+            $DRY_RUN_FLAG
