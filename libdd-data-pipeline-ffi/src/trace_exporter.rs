@@ -1633,19 +1633,6 @@ mod tests {
     }
 
     #[test]
-    fn exporter_set_telemetry_handle_null_exporter_test() {
-        unsafe {
-            let error = ddog_trace_exporter_set_telemetry_handle(None, None);
-            assert_eq!(error.as_ref().unwrap().code, ErrorCode::InvalidArgument);
-            ddog_trace_exporter_error_free(error);
-        }
-    }
-
-    #[cfg_attr(
-        miri,
-        ignore = "prohibitively slow under miri (~225-377s due to TLS root cert loading in Connector::default()); null-exporter FFI check is covered by exporter_set_telemetry_handle_null_exporter_test"
-    )]
-    #[test]
     fn exporter_set_telemetry_handle_test() {
         unsafe {
             // The worker is never spawned: building the handle is enough to
@@ -1672,6 +1659,11 @@ mod tests {
                 Some(cfg.as_mut()),
                 CharSlice::from("http://localhost"),
             );
+            assert_eq!(error, None);
+            // Log output skips the /info fetcher, whose first request loads
+            // the OS root certs through `Connector::default()` — too slow
+            // under miri.
+            let error = ddog_trace_exporter_config_set_output_to_log(Some(cfg.as_mut()), 0);
             assert_eq!(error, None);
 
             let mut ptr: MaybeUninit<Box<TraceExporter>> = MaybeUninit::uninit();

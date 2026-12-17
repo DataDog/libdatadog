@@ -222,7 +222,7 @@ fn request_headers_replace_default_headers_case_insensitively() {
 
 #[cfg_attr(
     miri,
-    ignore = "prohibitively slow under miri (~320-386s via Connector::default()); FFI header slice handling is covered by request::tests"
+    ignore = "prohibitively slow under miri (~320-386s via Connector::default()); FFI header slice handling is covered by lifecycle::one_offline_client_covers_the_miri_lifecycle_and_slice_handling"
 )]
 #[test]
 fn an_invalid_header_name_is_rejected() {
@@ -384,7 +384,7 @@ fn a_default_content_type_still_applies_without_multipart() {
 
 #[cfg_attr(
     miri,
-    ignore = "prohibitively slow under miri (~257-433s via Connector::default()); FFI slice handling is covered by request::tests"
+    ignore = "prohibitively slow under miri (~257-433s via Connector::default()); FFI slice handling is covered by lifecycle::one_offline_client_covers_the_miri_lifecycle_and_slice_handling"
 )]
 #[test]
 fn a_body_and_multipart_parts_are_mutually_exclusive() {
@@ -402,7 +402,7 @@ fn a_body_and_multipart_parts_are_mutually_exclusive() {
 
 #[cfg_attr(
     miri,
-    ignore = "prohibitively slow under miri (~318-387s via Connector::default()); null-client FFI check is covered by client::tests::send_rejects_a_null_client"
+    ignore = "prohibitively slow under miri (~318-387s via Connector::default()); null-client FFI check is covered by client::tests::send_rejects_a_null_client, null request/out by lifecycle::one_offline_client_covers_the_miri_lifecycle_and_slice_handling"
 )]
 #[test]
 fn send_rejects_null_pointers() {
@@ -436,7 +436,7 @@ fn send_rejects_null_pointers() {
 
 #[cfg_attr(
     miri,
-    ignore = "prohibitively slow under miri (~290s via Connector::default()); non-UTF-8 CharSlice handling is covered by request::tests and client::tests"
+    ignore = "prohibitively slow under miri (~290s via Connector::default()); non-UTF-8 URL sends are covered by lifecycle::one_offline_client_covers_the_miri_lifecycle_and_slice_handling"
 )]
 #[test]
 fn send_rejects_a_url_that_is_not_utf8() {

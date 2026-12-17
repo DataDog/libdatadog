@@ -223,7 +223,7 @@ fn an_uncancelled_token_does_not_disturb_a_send() {
 
 #[cfg_attr(
     miri,
-    ignore = "prohibitively slow under miri (~320-396s via Connector::default()); cancel token FFI is covered by cancel::tests"
+    ignore = "prohibitively slow under miri (~320-396s via Connector::default()); token-through-send FFI is covered by lifecycle::one_offline_client_covers_the_miri_lifecycle_and_slice_handling"
 )]
 #[test]
 fn the_token_is_still_usable_after_a_cancelled_send() {
