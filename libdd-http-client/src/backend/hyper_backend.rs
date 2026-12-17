@@ -144,7 +144,11 @@ fn build_body(request: &mut HttpRequest) -> Result<(Body, Option<String>), HttpC
                 .collect();
         let form = libdd_types::multipart::MultipartFormData::encode(parts);
         let ct = form.content_type();
-        Ok((Body::from_bytes(form.into_body().into()), Some(ct)))
+        let length = form.content_length();
+        Ok((
+            Body::boxed(ChunkedBody::new(form.into_chunks(), length)),
+            Some(ct),
+        ))
     } else if !request.body.is_empty() {
         let body = std::mem::take(&mut request.body);
         Ok((Body::from_bytes(body), None))
@@ -153,10 +157,52 @@ fn build_body(request: &mut HttpRequest) -> Result<(Body, Option<String>), HttpC
     }
 }
 
+/// A body sent as one frame per chunk, without merging them. Its exact length is reported so
+/// hyper sends `Content-Length` instead of chunked encoding.
+struct ChunkedBody {
+    chunks: std::vec::IntoIter<bytes::Bytes>,
+    remaining: u64,
+}
+
+impl ChunkedBody {
+    fn new(chunks: Vec<bytes::Bytes>, length: usize) -> Self {
+        Self {
+            chunks: chunks.into_iter(),
+            remaining: u64::try_from(length).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+impl hyper::body::Body for ChunkedBody {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let next = self.chunks.next();
+        if let Some(chunk) = &next {
+            self.remaining = self
+                .remaining
+                .saturating_sub(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        }
+        std::task::Poll::Ready(next.map(|chunk| Ok(hyper::body::Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.chunks.len() == 0
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.remaining)
+    }
+}
+
 fn convert_multipart_part(
     p: crate::request::MultipartPart,
 ) -> libdd_types::multipart::MultipartPart {
-    let mut part = libdd_types::multipart::MultipartPart::new(p.name, p.data.to_vec());
+    let mut part = libdd_types::multipart::MultipartPart::new(p.name, p.data);
     if let Some(f) = p.filename {
         part = part.filename(f);
     }

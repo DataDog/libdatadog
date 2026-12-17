@@ -3943,6 +3943,7 @@ version = "1.0.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "bytes",
  "const_format",
  "hex",
  "http 1.1.0",
