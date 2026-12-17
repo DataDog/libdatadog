@@ -94,10 +94,17 @@ struct FlagBudget {
     expanded_conditions: usize,
 }
 
+#[derive(Debug)]
+struct ExpandedRules {
+    rules: Vec<Vec<u32>>,
+    has_dependencies: bool,
+}
+
 impl UniversalFlagConfig {
     /// Decode portable protobuf rules using the existing evaluator's supported operations.
     /// Invalid or unsupported flags remain flag-scoped errors; valid siblings are retained.
     /// Aggregate resource-budget exhaustion rejects the entire response.
+    /// Expansions that would change dependency short-circuiting are unsupported.
     pub fn from_protobuf(bytes: &[u8]) -> Result<Self, ProtobufConfigurationError> {
         let config =
             FlagsConfiguration::decode(bytes).map_err(ProtobufConfigurationError::Decode)?;
@@ -246,7 +253,7 @@ impl FlagsConfiguration {
         budget: &mut ResponseBudget,
     ) -> Checked<Vec<Value>> {
         let rules = match allocation.targeting_condition_index {
-            Some(index) => self.rules(index, 0, &mut flag_budget.visits, budget)?,
+            Some(index) => self.rules(index, 0, &mut flag_budget.visits, budget)?.rules,
             None => vec![Vec::new()],
         };
         if rules.is_empty() {
@@ -401,7 +408,7 @@ impl FlagsConfiguration {
         depth: usize,
         visits: &mut usize,
         budget: &mut ResponseBudget,
-    ) -> Checked<Vec<Vec<u32>>> {
+    ) -> Checked<ExpandedRules> {
         *visits += 1;
         if depth >= MAX_DEPTH || *visits > MAX_CONDITIONS {
             return Err(Reject::Limit);
@@ -414,24 +421,37 @@ impl FlagsConfiguration {
         if let condition::Kind::All(operands) | condition::Kind::Any(operands) = kind {
             let all = matches!(kind, condition::Kind::All(_));
             let mut result = if all { vec![Vec::new()] } else { Vec::new() };
+            let mut has_dependencies = false;
             for child in &operands.condition_indexes {
-                let children = self.rules(*child, depth + 1, visits, budget)?;
+                let ExpandedRules {
+                    rules: children,
+                    has_dependencies: child_has_dependencies,
+                } = self.rules(*child, depth + 1, visits, budget)?;
+                let left_has_dependencies = has_dependencies;
+                has_dependencies |= child_has_dependencies;
                 if all {
                     if children.is_empty() {
-                        return Ok(Vec::new());
+                        // A later false operand cannot erase a dependency already reached.
+                        if left_has_dependencies {
+                            return Err(Reject::Unsupported);
+                        }
+                        return Ok(ExpandedRules {
+                            rules: Vec::new(),
+                            has_dependencies: false,
+                        });
                     }
-                    let size = result
-                        .iter()
-                        .map(Vec::len)
-                        .sum::<usize>()
+                    let left_conditions = result.iter().map(Vec::len).sum::<usize>();
+                    let right_conditions = children.iter().map(Vec::len).sum::<usize>();
+                    // Distributing a suffix across alternatives can visit previously skipped
+                    // dependencies. Duplicating a dependent prefix also changes its lifecycle.
+                    if (result.len() > 1 && right_conditions > 0 && has_dependencies)
+                        || (children.len() > 1 && left_conditions > 0 && left_has_dependencies)
+                    {
+                        return Err(Reject::Unsupported);
+                    }
+                    let size = left_conditions
                         .saturating_mul(children.len())
-                        .saturating_add(
-                            children
-                                .iter()
-                                .map(Vec::len)
-                                .sum::<usize>()
-                                .saturating_mul(result.len()),
-                        );
+                        .saturating_add(right_conditions.saturating_mul(result.len()));
                     if result.len().saturating_mul(children.len()) > MAX_RULES
                         || size > MAX_CONDITIONS
                     {
@@ -470,9 +490,15 @@ impl FlagsConfiguration {
                     result.extend(children);
                 }
             }
-            return Ok(result);
+            return Ok(ExpandedRules {
+                rules: result,
+                has_dependencies,
+            });
         }
-        Ok(vec![vec![index]])
+        Ok(ExpandedRules {
+            rules: vec![vec![index]],
+            has_dependencies: matches!(kind, condition::Kind::FlagEvaluationStringMembership(_)),
+        })
     }
 
     fn condition(&self, index: u32, budget: &mut ResponseBudget) -> Checked<Value> {

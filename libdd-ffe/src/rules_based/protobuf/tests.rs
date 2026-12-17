@@ -245,6 +245,197 @@ fn empty_boolean_groups_preserve_their_truth_values() {
     }
 }
 
+fn dependency_fixture() -> FlagsConfiguration {
+    let mut wire = fixture();
+    wire.flags
+        .insert("healthy".into(), wire.flags["test-flag"].clone());
+    let country = wire.conditions[0].clone();
+    let Some(condition::Kind::StringMembership(mut opposite)) = country.kind.clone() else {
+        panic!("fixture must contain a country membership condition");
+    };
+    opposite.negate = !opposite.negate;
+    let dependency_key = u32::try_from(wire.strings.len()).unwrap();
+    wire.strings.push("dependency".into());
+    let variant_key = u32::try_from(wire.strings.len()).unwrap();
+    wire.strings.push("on".into());
+    // The three leaves are country=US, dependency variant=on, and country!=US.
+    wire.conditions = vec![
+        country,
+        wire::Condition {
+            kind: Some(condition::Kind::FlagEvaluationStringMembership(
+                wire::FlagEvaluationStringMembershipCondition {
+                    flag_key_string_index: dependency_key,
+                    variant_key_string_indexes: vec![variant_key],
+                    negate: false,
+                },
+            )),
+        },
+        wire::Condition {
+            kind: Some(condition::Kind::StringMembership(opposite)),
+        },
+    ];
+    wire
+}
+
+#[test]
+fn dependency_distribution_rejects_only_the_affected_flag() {
+    for dependency_exists in [false, true] {
+        let mut wire = dependency_fixture();
+        if dependency_exists {
+            let mut dependency = wire.flags["healthy"].clone();
+            dependency.allocations[0].targeting_condition_index = None;
+            wire.flags.insert("dependency".into(), dependency);
+        }
+        wire.conditions.extend([
+            wire::Condition {
+                kind: Some(condition::Kind::Any(wire::ConditionOperands {
+                    condition_indexes: vec![0, 1],
+                })),
+            },
+            wire::Condition {
+                kind: Some(condition::Kind::All(wire::ConditionOperands {
+                    condition_indexes: vec![3, 2],
+                })),
+            },
+        ]);
+        wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index = Some(4);
+        let config = compile(&wire);
+        assert_invalid_flag(&config, "test-flag");
+        assert!(
+            config
+                .eval_flag(
+                    "healthy",
+                    &context("US"),
+                    ExpectedFlagType::Boolean,
+                    Utc::now()
+                )
+                .is_ok()
+        );
+    }
+}
+
+#[test]
+fn dependency_rewrites_cannot_duplicate_or_eliminate_evaluations() {
+    for (operands, conjunction) in [
+        (vec![0, 2], vec![1, 3]),
+        (vec![0, 2], vec![3, 1]),
+        (vec![], vec![1, 3]),
+    ] {
+        let mut wire = dependency_fixture();
+        wire.conditions.extend([
+            wire::Condition {
+                kind: Some(condition::Kind::Any(wire::ConditionOperands {
+                    condition_indexes: operands,
+                })),
+            },
+            wire::Condition {
+                kind: Some(condition::Kind::All(wire::ConditionOperands {
+                    condition_indexes: conjunction,
+                })),
+            },
+        ]);
+        wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index = Some(4);
+        assert_invalid_flag(&compile(&wire), "test-flag");
+    }
+}
+
+#[test]
+fn direct_dependency_groups_preserve_short_circuiting() {
+    for (all, country, expected, reaches_dependency) in
+        [(true, "FR", false, "US"), (false, "US", true, "FR")]
+    {
+        let mut wire = dependency_fixture();
+        let operands = wire::ConditionOperands {
+            condition_indexes: vec![0, 1],
+        };
+        wire.conditions.push(wire::Condition {
+            kind: Some(if all {
+                condition::Kind::All(operands)
+            } else {
+                condition::Kind::Any(operands)
+            }),
+        });
+        wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index = Some(3);
+        let config = compile(&wire);
+        let result = config
+            .eval_flag(
+                "test-flag",
+                &context(country),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(expected));
+        assert!(matches!(
+            config.eval_flag(
+                "test-flag",
+                &context(reaches_dependency),
+                ExpectedFlagType::Boolean,
+                Utc::now()
+            ),
+            Err(EvaluationError::DependencyEvaluationFailed { .. })
+        ));
+        let mut dependency = wire.flags["healthy"].clone();
+        dependency.allocations[0].targeting_condition_index = None;
+        wire.flags.insert("dependency".into(), dependency);
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context(reaches_dependency),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(true));
+    }
+}
+
+#[test]
+fn pure_prefixes_and_identity_groups_preserve_dependency_short_circuiting() {
+    for (disjunction, conjunction, country, expected, reaches_dependency) in [
+        (vec![2, 1], vec![0, 3], "FR", false, "US"),
+        (vec![0, 1], vec![3, 4], "US", true, "FR"),
+        (vec![0, 1], vec![4, 3], "US", true, "FR"),
+    ] {
+        let mut wire = dependency_fixture();
+        wire.conditions.extend([
+            wire::Condition {
+                kind: Some(condition::Kind::Any(wire::ConditionOperands {
+                    condition_indexes: disjunction,
+                })),
+            },
+            wire::Condition {
+                kind: Some(condition::Kind::All(wire::ConditionOperands::default())),
+            },
+            wire::Condition {
+                kind: Some(condition::Kind::All(wire::ConditionOperands {
+                    condition_indexes: conjunction,
+                })),
+            },
+        ]);
+        wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index = Some(5);
+        let config = compile(&wire);
+        let result = config
+            .eval_flag(
+                "test-flag",
+                &context(country),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.value, AssignmentValue::Boolean(expected));
+        assert!(matches!(
+            config.eval_flag(
+                "test-flag",
+                &context(reaches_dependency),
+                ExpectedFlagType::Boolean,
+                Utc::now()
+            ),
+            Err(EvaluationError::DependencyEvaluationFailed { .. })
+        ));
+    }
+}
+
 #[test]
 fn optional_privacy_and_retrieval_state_do_not_create_global_effects() {
     let mut wire = fixture();
@@ -411,6 +602,7 @@ fn false_conjunction_stops_before_unreachable_operands() {
             &mut ResponseBudget::new(wire.encoded_len())
         )
         .unwrap()
+        .rules
         .is_empty()
     );
     assert_eq!(visits, 2);
