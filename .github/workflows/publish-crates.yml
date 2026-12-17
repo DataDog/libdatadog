@@ -1,19 +1,13 @@
-# Publishes the crates of a release proposal to crates.io, replacing the
-# libddprof-build GitLab `publish_cargo_crates` job (SSM token) with trusted
-# publishing: the job's GitHub OIDC identity is exchanged for a short-lived
-# publish-only token, and no crates.io secret is stored anywhere.
+# Replaces the libddprof-build GitLab `publish_cargo_crates` job: the job's
+# GitHub OIDC identity is exchanged for a short-lived publish-only token, so
+# no crates.io secret is stored anywhere.
 #
-# Trigger: pushing the squash-merge of a release proposal PR to an ephemeral
-# `release/<crates>/<timestamp>` branch (or a hotfix branch, which is its own
-# ephemeral branch). The `release/*/*` pattern cannot match the FFI release
-# branches (`release/vX.Y.Z`, one segment) nor the testing prefixes
-# (`release-testing/**`), so those never run this workflow.
+# crates.io trusted-publisher registration (per crate) must reference: owner
+# `DataDog`, repository `libdatadog`, workflow filename `publish-crates.yml`,
+# environment `crates-io-publish`.
 #
-# crates.io trusted-publisher registration (per crate) must reference:
-# owner `DataDog`, repository `libdatadog`, workflow filename `publish-crates.yml`,
-# environment `crates-io-publish`. The environment doubles as the manual gate
-# that the GitLab job's `when: manual` provided: configure required reviewers
-# on the `crates-io-publish` environment in repository settings.
+# The `release/*/*` pattern excludes the FFI release branches (`release/vX.Y.Z`,
+# one segment) and the `release-testing/**` prefixes: those never run this.
 
 name: "Release - Publish crates to crates.io"
 
@@ -31,7 +25,6 @@ on: # yamllint disable-line rule:truthy
         default: false
 
 concurrency:
-  # One release at a time, same as the ongoing-proposal guard.
   group: publish-crates
   cancel-in-progress: false
 
@@ -39,8 +32,8 @@ permissions: {}
 
 jobs:
   publish:
-    # Only release-proposal merges carry a proposal commit title; other pushes
-    # to hotfix branches (regular fix commits) must not publish anything.
+    # Only proposal merges carry a proposal commit title; regular fix pushes
+    # to hotfix branches must not publish anything.
     if: >-
       ${{
         github.event_name != 'push' ||
@@ -50,8 +43,8 @@ jobs:
     # Required reviewers on this environment are the publish approval gate.
     environment: crates-io-publish
     permissions:
-      contents: write # create <crate>-v<version> tags and the merge-back PR
-      id-token: write # mint the trusted-publishing token from the job OIDC identity
+      contents: write
+      id-token: write
     env:
       LIBDATADOG_COMMIT_SHA: ${{ github.sha }}
       LIBDATADOG_COMMIT_BRANCH: ${{ github.ref_name }}
@@ -89,9 +82,8 @@ jobs:
         with:
           tool: nextest@0.9.96
 
-      # Mint the 30-minute publish-only token. The whole publish run (throttle
-      # and per-crate processing included) must fit in that window; if a very
-      # large batch cannot, re-run the exchange for the remaining crates.
+      # The minted token is valid for 30 minutes; the whole publish run must
+      # fit in that window or a fresh token must be minted for the remainder.
       - name: Get crates.io token via trusted publishing
         id: crates-auth
         if: ${{ inputs.dry_run != true }}
@@ -99,14 +91,14 @@ jobs:
 
       - name: Resolve crates to publish
         id: crates
+        env:
+          PUSH_BASE: ${{ github.event.before }}
         run: |
           set -euo pipefail
-          # Compare the pushed proposal merge against the branch point, like
-          # the GitLab job compared LIBDATADOG_COMMIT_BEFORE_SHA..LIBDATADOG_COMMIT_SHA.
-          # github.event.before is all zeros on a new branch or force push:
-          # fall back to the merge-base with main (the ephemeral branch point).
+          # github.event.before is all zeros on a new branch or force push;
+          # the merge-base with main is the ephemeral branch point.
           git fetch origin main
-          BASE="${{ github.event.before }}"
+          BASE="$PUSH_BASE"
           if [ -z "$BASE" ] || [ "$BASE" = "0000000000000000000000000000000000000000" ] \
              || ! git cat-file -e "$BASE" 2>/dev/null; then
             BASE="$(git merge-base origin/main HEAD)"
@@ -133,21 +125,27 @@ jobs:
         if: ${{ steps.crates.outputs.skip != 'true' }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
-          # The fallback only exists so --dry-run runs (which never contact
-          # the publish endpoint) pass the script's token-presence check.
+          # Dry runs never contact the publish endpoint; the dummy only passes
+          # the script's token-presence check.
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token || 'unused-in-dry-run' }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          # Env, not run-block interpolation: the tags derive from the pushed
+          # branch's Cargo.toml, so interpolating them into the script would
+          # allow manifest content to inject shell syntax.
+          TAGS: ${{ steps.crates.outputs.tags }}
         run: |
           set -euo pipefail
+          # The auth action does not mask its own output.
+          echo "::add-mask::$CARGO_REGISTRY_TOKEN"
+          mapfile -t TAGS <<< "$TAGS"
           DRY_RUN_FLAG=""
-          if [ "${{ inputs.dry_run }}" = "true" ]; then
+          if [ "$DRY_RUN" = "true" ]; then
             echo "Running in DRY-RUN mode: crates will be validated but not published."
             DRY_RUN_FLAG="--dry-run"
           fi
-          mapfile -t TAGS <<< "${{ steps.crates.outputs.tags }}"
-          # shellcheck disable=SC2086
           ./scripts/publish-crates.sh --add-tag "$GITHUB_SHA" $DRY_RUN_FLAG "${TAGS[@]}"
 
-      # Hotfixes never merge back to main (their branch is long-lived).
+      # Hotfix branches are long-lived and never merge back to main.
       - name: Open merge-back PR
         if: >-
           ${{
@@ -156,12 +154,12 @@ jobs:
           }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           FROM_COMMIT_TITLE="$(printf '%s\n' "$LIBDATADOG_COMMIT_TITLE" | sed 's/^chore(release): //')"
           DRY_RUN_FLAG=""
-          [ "${{ inputs.dry_run }}" = "true" ] && DRY_RUN_FLAG="--dry-run"
-          # shellcheck disable=SC2086
+          [ "$DRY_RUN" = "true" ] && DRY_RUN_FLAG="--dry-run"
           ./scripts/create_pr_to_merge_release_branch.sh \
             --head "$LIBDATADOG_COMMIT_BRANCH" \
             --base main \

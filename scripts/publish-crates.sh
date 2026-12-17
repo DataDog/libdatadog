@@ -47,10 +47,6 @@ Rust $PACKAGE_CHECK_TOOLCHAIN), then validates and tests each crate. Crates are 
 one by one, in the given order, only once every check has passed. A real publication
 also stops if the packaging check cannot run at all.
 
-The registry token is normally a trusted-publishing token minted from the CI's
-OIDC identity (30 minutes of validity from mint): the whole publish run, throttle
-included, must fit in that window or a fresh token must be minted for the rest.
-
 Environment Variables:
     CARGO_REGISTRY_TOKEN    Token for publishing to crates.io (required unless --token provided)
 
@@ -165,12 +161,8 @@ set_ownership() {
     local crate=$1
     local username=$2
 
-    # Trusted-publishing tokens are publish-only: they cannot manage owners
-    # (`cargo owner` needs a change-owners scoped token). Ownership is therefore
-    # opt-in via CARGO_OWNER_TOKEN; every already-released crate has
-    # github:datadog:libdatadog-owners, and a brand-new crate needs a manual
-    # first publish + owner add regardless (trusted publishing cannot create
-    # a crate).
+    # Trusted-publishing tokens are publish-only; ownership changes need a
+    # change-owners scoped token (CARGO_OWNER_TOKEN).
     if [[ ${#CARGO_OWNER_TOKEN} -eq 0 ]]; then
         echo "Skipping ownership operations (CARGO_OWNER_TOKEN not set)" >&2
         return 0

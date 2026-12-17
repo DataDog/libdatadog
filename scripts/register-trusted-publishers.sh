@@ -5,14 +5,12 @@
 
 # Registers crates.io Trusted Publishing configurations so that the
 # publish-crates.yml GitHub Actions workflow can publish without any stored
-# crates.io token.
+# crates.io token: one configuration per crate, via
+# POST /api/v1/trusted_publishing/github_configs.
 #
-# One configuration per crate, via POST /api/v1/trusted_publishing/github_configs.
-# The API is authenticated with a regular crates.io API token whose scopes
-# include `trusted-publishing`, held by an owner of every target crate
-# (team github:datadog:libdatadog-owners). The token never leaves this run.
-#
-# A crate must already exist on crates.io: trusted publishing cannot create
+# Authenticated with a regular crates.io API token whose scopes include
+# `trusted-publishing`, held by an owner of every target crate (team
+# github:datadog:libdatadog-owners). Trusted publishing cannot create
 # crates, only publish new versions of existing ones.
 
 set -euo pipefail
@@ -68,18 +66,21 @@ api_call() {
     local -a args=(curl -sS --max-time 15 -X "$method"
         -H "User-Agent: $CRATES_IO_UA"
         -H "Content-Type: application/json")
+    [ -n "$body" ] && args+=(-d "$body")
+    crates_io_throttle
     if [ "$authenticated" = "1" ]; then
         if [[ ${#CRATES_TOKEN} -eq 0 ]]; then
             echo "❌ CRATES_TOKEN is not set (needs a trusted-publishing scoped API token)" >&2
             exit 1
         fi
-        # Raw Authorization header, no Bearer prefix: that is how the
-        # crates.io API expects its tokens.
-        args+=(-H "Authorization: $CRATES_TOKEN")
+        # Raw Authorization header, no Bearer prefix: that is how the crates.io
+        # API expects its tokens. On stdin (-H @-) so it never appears in
+        # curl's argv.
+        printf 'Authorization: %s\n' "$CRATES_TOKEN" \
+            | curl "${args[@]}" -H @- "${CRATES_IO_API}${path}"
+    else
+        curl "${args[@]}" "${CRATES_IO_API}${path}"
     fi
-    [ -n "$body" ] && args+=(-d "$body")
-    crates_io_throttle
-    curl "${args[@]}" "${CRATES_IO_API}${path}"
 }
 
 verify_crate() {
