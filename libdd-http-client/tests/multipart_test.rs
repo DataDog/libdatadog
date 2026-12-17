@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use httpmock::prelude::*;
-use libdd_http_client::{HttpClient, HttpMethod, HttpRequest, MultipartPart};
+use libdd_http_client::{
+    HttpClient, HttpClientError, HttpMethod, HttpRequest, MultipartPart, RetryConfig,
+};
 use std::time::Duration;
 
 fn ensure_crypto_provider() {
@@ -93,67 +95,12 @@ async fn test_multipart_replaces_an_existing_content_type() {
     mock.assert_calls_async(2).await;
 }
 
-/// Requests received by a [`raw_server`]: the lower-cased request head and the body.
-type Received = (String, Vec<u8>);
-
-/// A raw HTTP server that records every request completely. The first `drop_first` connections
-/// are closed without a response, to make the client retry.
-fn raw_server(drop_first: usize) -> (String, std::sync::mpsc::Receiver<Received>) {
-    use std::io::{Read, Write};
-
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for (index, stream) in listener.incoming().flatten().enumerate() {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let mut stream = stream;
-                if index < drop_first {
-                    return;
-                }
-                let mut data = Vec::new();
-                let mut buf = vec![0u8; 64 * 1024];
-                let (head_end, content_length) = loop {
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    data.extend_from_slice(&buf[..n]);
-                    if let Some(pos) = data.windows(4).position(|w| w == b"\r\n\r\n") {
-                        let head = String::from_utf8_lossy(&data[..pos]).to_ascii_lowercase();
-                        let length = head
-                            .lines()
-                            .find_map(|l| l.strip_prefix("content-length:"))
-                            .map_or(0, |v| v.trim().parse::<usize>().unwrap());
-                        break (pos + 4, length);
-                    }
-                };
-                while data.len() < head_end + content_length {
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    if n == 0 {
-                        return;
-                    }
-                    data.extend_from_slice(&buf[..n]);
-                }
-                let head = String::from_utf8_lossy(&data[..head_end]).to_ascii_lowercase();
-                let body = data[head_end..head_end + content_length].to_vec();
-                let _ = stream.write_all(
-                    b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
-                );
-                let _ = tx.send((head, body));
-            });
-        }
-    });
-    (url, rx)
-}
-
 /// A request with a small JSON part, a 300 kB binary part and an empty part, and the data of the
 /// parts that must show up verbatim in the body.
-fn large_multipart_request(url: &str) -> (HttpRequest, Vec<Vec<u8>>) {
+fn large_multipart_request(url: String) -> (HttpRequest, Vec<Vec<u8>>) {
     let big: Vec<u8> = (0..300_000u32).map(|i| (i % 251) as u8).collect();
     let metadata = br#"{"case_id":"123"}"#.to_vec();
-    let req = HttpRequest::new(HttpMethod::Post, format!("{url}/upload"))
+    let req = HttpRequest::new(HttpMethod::Post, url)
         .with_multipart_part(
             MultipartPart::new("metadata", metadata.clone()).with_content_type("application/json"),
         )
@@ -170,82 +117,108 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Checks what the server received, independently of the backend (the boundary and the exact
-/// framing differ between backends): an exact `Content-Length` and no chunked encoding, a
-/// well-formed multipart body for the boundary announced in `Content-Type`, and every part's
-/// data present verbatim and in order.
-fn assert_multipart_received(head: &str, body: &[u8], part_data: &[Vec<u8>]) {
-    assert!(
-        head.contains(&format!("content-length: {}", body.len())),
-        "head: {head}"
-    );
-    assert!(!head.contains("transfer-encoding"), "head: {head}");
+/// Whether `req` is a well-formed multipart request carrying `part_data`, independently of the
+/// backend (the boundary and the exact framing differ between backends): an exact
+/// `Content-Length` and no chunked encoding, a body delimited by the boundary announced in
+/// `Content-Type`, and every part's data present verbatim and in order.
+fn is_expected_multipart(req: &HttpMockRequest, part_data: &[Vec<u8>]) -> bool {
+    let header = |name: &str| {
+        req.headers_vec()
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    let body = req.body_ref();
 
-    let boundary = head
-        .lines()
-        .find_map(|l| l.strip_prefix("content-type: multipart/form-data; boundary="))
-        .expect("multipart content-type")
-        .trim();
-    // The head is lower-cased by the server: the boundary must be compared case-insensitively.
-    let body_lower = body.to_ascii_lowercase();
+    let Some(boundary) =
+        header("content-type").and_then(|ct| ct.strip_prefix("multipart/form-data; boundary="))
+    else {
+        return false;
+    };
     let opening = format!("--{boundary}\r\n");
     let closing = format!("--{boundary}--\r\n");
-    assert!(body_lower.starts_with(opening.as_bytes()));
-    assert!(body_lower.ends_with(closing.as_bytes()));
     // Three parts: three opening delimiters, then the closing one.
-    assert_eq!(
-        body_lower
-            .windows(opening.len())
-            .filter(|w| *w == opening.as_bytes())
-            .count(),
-        3
-    );
+    let openings = body
+        .windows(opening.len())
+        .filter(|w| *w == opening.as_bytes())
+        .count();
 
     let mut from = 0;
-    for data in part_data {
-        let at = find(&body[from..], data).expect("part data present, in order");
-        from += at + data.len();
-    }
+    let in_order = part_data
+        .iter()
+        .all(|data| match find(&body[from..], data) {
+            Some(at) => {
+                from += at + data.len();
+                true
+            }
+            None => false,
+        });
+
+    header("content-length").is_some_and(|l| l == body.len().to_string())
+        && header("transfer-encoding").is_none()
+        && body.starts_with(opening.as_bytes())
+        && body.ends_with(closing.as_bytes())
+        && openings == 3
+        && in_order
 }
 
 #[cfg_attr(miri, ignore)]
 #[tokio::test]
 async fn test_multipart_body_has_a_content_length_and_arrives_intact() {
     ensure_crypto_provider();
-    let (url, received) = raw_server(0);
-    let client = HttpClient::new(url.clone(), Duration::from_secs(10)).unwrap();
-    let (req, part_data) = large_multipart_request(&url);
+    let server = MockServer::start_async().await;
+    let (req, part_data) = large_multipart_request(server.url("/upload"));
+
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/upload")
+                .is_true(move |req| is_expected_multipart(req, &part_data));
+            then.status(200);
+        })
+        .await;
+    let client = HttpClient::new(server.url("/"), Duration::from_secs(10)).unwrap();
 
     let response = client.send(req).await.unwrap();
     assert_eq!(response.status_code(), 200);
 
-    let (head, body) = received.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_multipart_received(&head, &body, &part_data);
+    mock.assert_calls_async(1).await;
 }
 
 #[cfg_attr(miri, ignore)]
 #[tokio::test]
 async fn test_multipart_body_is_rebuilt_on_each_retry() {
     ensure_crypto_provider();
-    // The first two connections are closed without an answer: the third attempt must still send
-    // the complete payload.
-    let (url, received) = raw_server(2);
+    let server = MockServer::start_async().await;
+    let (req, part_data) = large_multipart_request(server.url("/upload"));
+
+    // The mock only matches complete, well-formed payloads, and the 503 makes the client retry:
+    // every attempt must carry the whole payload again.
+    let mock = server
+        .mock_async(|when, then| {
+            when.method(POST)
+                .path("/upload")
+                .is_true(move |req| is_expected_multipart(req, &part_data));
+            then.status(503);
+        })
+        .await;
     let client = HttpClient::builder()
-        .base_url(url.clone())
+        .base_url(server.url("/"))
         .timeout(Duration::from_secs(10))
         .retry(
-            libdd_http_client::RetryConfig::new()
-                .max_retries(3)
+            RetryConfig::new()
+                .max_retries(2)
                 .with_jitter(false)
                 .initial_delay(Duration::from_millis(10)),
         )
         .build()
         .unwrap();
-    let (req, part_data) = large_multipart_request(&url);
 
-    let response = client.send(req).await.unwrap();
-    assert_eq!(response.status_code(), 200);
+    let result = client.send(req).await;
+    assert!(matches!(
+        result,
+        Err(HttpClientError::RequestFailed { status: 503, .. })
+    ));
 
-    let (head, body) = received.recv_timeout(Duration::from_secs(5)).unwrap();
-    assert_multipart_received(&head, &body, &part_data);
+    mock.assert_calls_async(3).await;
 }
