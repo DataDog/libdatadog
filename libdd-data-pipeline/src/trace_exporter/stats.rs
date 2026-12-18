@@ -194,7 +194,7 @@ fn create_and_start_stats_worker<
     client_side_stats: &StatsComputationConfig,
 ) -> anyhow::Result<()> {
     let bucket_size = stats_concentrator.lock_or_panic().get_bucket_size();
-    let mut stats_endpoint = Endpoint::from_url(add_path(ctx.endpoint.url(), STATS_ENDPOINT));
+    let mut stats_endpoint = Endpoint::from_url(add_path(ctx.endpoint.url(), STATS_ENDPOINT)?);
     stats_endpoint.set_test_token(
         ctx.endpoint
             .test_token()

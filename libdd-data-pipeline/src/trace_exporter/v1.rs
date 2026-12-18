@@ -409,7 +409,7 @@ impl<
         **traces = std::mem::take(&mut out_payload.chunks);
 
         let mut endpoint = self.endpoint.clone();
-        endpoint.set_url(effective_format.add_path(self.endpoint.url()));
+        endpoint.set_url(effective_format.trace_url(self.endpoint.url())?);
 
         let result = self
             .send_traces_with_telemetry(&endpoint, mp_payload, headers, counts)
