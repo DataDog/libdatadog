@@ -9,6 +9,9 @@
 #![cfg_attr(not(test), deny(clippy::unimplemented))]
 
 mod chain;
+#[cfg(kani)]
+#[path = "../../tools/kani/allocators.rs"]
+mod kani_allocators;
 mod linear;
 mod utils;
 mod virtual_alloc;
