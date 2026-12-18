@@ -48,8 +48,9 @@ type Checked<T> = Result<T, Reject>;
 const MAX_DEPTH: usize = 64;
 const MAX_RULES: usize = 128;
 const MAX_CONDITIONS: usize = 4096;
-const MIN_RESPONSE_BUDGET: usize = 1024 * 1024;
-const MAX_RESPONSE_BUDGET: usize = 64 * 1024 * 1024;
+// Protobuf deduplicates strings and conditions, so input size is not a bound on
+// legitimate expansion. Keep an input-independent limit on accounted work.
+const RESPONSE_BUDGET: usize = 128 * 1024 * 1024;
 const SHARD_JSON_COST: usize = 256;
 const RULE_JSON_COST: usize = 256;
 
@@ -61,11 +62,9 @@ struct ResponseBudget {
 }
 
 impl ResponseBudget {
-    fn new(input_size: usize) -> Self {
+    fn new() -> Self {
         Self {
-            remaining: input_size
-                .saturating_mul(64)
-                .clamp(MIN_RESPONSE_BUDGET, MAX_RESPONSE_BUDGET),
+            remaining: RESPONSE_BUDGET,
             exceeded: false,
         }
     }
@@ -111,7 +110,7 @@ impl UniversalFlagConfig {
             FlagsConfiguration::decode(bytes).map_err(ProtobufConfigurationError::Decode)?;
         let created_at = timestamp(config.created_at.as_ref())
             .map_err(|_| ProtobufConfigurationError::Timestamp)?;
-        let mut budget = ResponseBudget::new(bytes.len());
+        let mut budget = ResponseBudget::new();
         budget
             .text(&config.environment_name)
             .map_err(|_| ProtobufConfigurationError::ResourceLimit)?;

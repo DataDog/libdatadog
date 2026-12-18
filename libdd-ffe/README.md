@@ -275,8 +275,11 @@ condition references rather than copying leaf values, and consecutive splits
 with the same time window share their targeting rules. Exceeding a flag limit
 invalidates that flag. A response-wide accounting budget also bounds condition
 visits, copied data (including referenced strings and repeated membership values),
-and emitted rule and shard objects. Its allowance is 64 times the input size,
-with a 1 MiB minimum and 64 MiB maximum. The budget bounds expansion work and copied data; it is
+and emitted rule and shard objects. Its allowance is fixed at 128 MiB of accounted
+work, independent of input size: protobuf deduplicates strings and conditions, so
+valid small responses can expand to much larger JSON configurations. This allows
+more work for small inputs and doubles the previous maximum allowance. The budget
+bounds expansion work and copied data; it is
 not a peak-memory bound, and transient ingestion memory can be several times the
 budget. Protobuf decoding runs before the budget applies, so callers should cap the
 response size. Exhausting this budget rejects the entire

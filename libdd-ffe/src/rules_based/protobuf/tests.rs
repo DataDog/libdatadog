@@ -598,13 +598,8 @@ fn cross_product_is_rejected_before_expanding_thousands_of_conditions() {
     });
     let mut visits = 0;
     assert!(
-        wire.rules(
-            2,
-            0,
-            &mut visits,
-            &mut ResponseBudget::new(wire.encoded_len())
-        )
-        .is_err()
+        wire.rules(2, 0, &mut visits, &mut ResponseBudget::new())
+            .is_err()
     );
     assert!(
         visits < 512,
@@ -639,7 +634,7 @@ fn condition_visits_are_shared_by_allocations_in_one_flag() {
     let mut allocation = flag.allocations[0].clone();
     allocation.targeting_condition_index = Some(1);
     let mut flag_budget = FlagBudget::default();
-    let mut response_budget = ResponseBudget::new(MAX_RESPONSE_BUDGET);
+    let mut response_budget = ResponseBudget::new();
     wire.allocation(flag, &allocation, &mut flag_budget, &mut response_budget)
         .unwrap();
     assert!(
@@ -669,7 +664,7 @@ fn retained_conditions_are_shared_by_allocations_in_one_flag() {
     let mut allocation = flag.allocations[0].clone();
     allocation.targeting_condition_index = Some(2);
     let mut flag_budget = FlagBudget::default();
-    let mut response_budget = ResponseBudget::new(MAX_RESPONSE_BUDGET);
+    let mut response_budget = ResponseBudget::new();
     wire.allocation(flag, &allocation, &mut flag_budget, &mut response_budget)
         .unwrap();
     assert!(
@@ -695,15 +690,10 @@ fn false_conjunction_stops_before_unreachable_operands() {
     ];
     let mut visits = 0;
     assert!(
-        wire.rules(
-            1,
-            0,
-            &mut visits,
-            &mut ResponseBudget::new(wire.encoded_len())
-        )
-        .unwrap()
-        .rules
-        .is_empty()
+        wire.rules(1, 0, &mut visits, &mut ResponseBudget::new())
+            .unwrap()
+            .rules
+            .is_empty()
     );
     assert_eq!(visits, 2);
 }
@@ -953,7 +943,7 @@ fn implicit_empty_rules_consume_the_retained_condition_limit() {
         visits: 0,
         expanded_conditions: MAX_CONDITIONS - 1,
     };
-    let mut budget = ResponseBudget::new(0);
+    let mut budget = ResponseBudget::new();
     assert!(
         wire.allocation(flag, &allocation, &mut flag_budget, &mut budget)
             .is_ok()
@@ -969,16 +959,19 @@ fn implicit_empty_rules_consume_the_retained_condition_limit() {
 
 #[test]
 fn emitted_empty_rules_consume_the_aggregate_response_budget() {
-    let mut wire = empty_rule_time_groups(MAX_RULES, 16);
-    // Each flag is individually inside the retained-condition and response
-    // limits, but their emitted rule objects together exceed the response limit.
-    assert!(UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).is_ok());
-    wire.flags
-        .insert("second".into(), wire.flags["test-flag"].clone());
-    assert!(matches!(
-        UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()),
-        Err(ProtobufConfigurationError::ResourceLimit)
-    ));
+    let wire = empty_rule_time_groups(MAX_RULES, 16);
+    // Exercise a small allowance directly, independently of the production policy.
+    let flag = &wire.flags["test-flag"];
+    let mut budget = ResponseBudget {
+        remaining: 1024 * 1024,
+        exceeded: false,
+    };
+    assert!(wire.flag("first", flag, &mut budget).is_ok());
+    assert_eq!(
+        wire.flag("second", flag, &mut budget).unwrap_err(),
+        Reject::Limit
+    );
+    assert!(budget.exceeded);
 }
 
 #[test]
@@ -1145,7 +1138,7 @@ fn membership_fixture(repeats: usize) -> FlagsConfiguration {
 
 #[test]
 fn copied_membership_text_exhausts_the_response_budget_before_amplification() {
-    let wire = membership_fixture(128);
+    let wire = membership_fixture(8192);
     assert!(matches!(
         UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()),
         Err(ProtobufConfigurationError::ResourceLimit)
@@ -1155,7 +1148,7 @@ fn copied_membership_text_exhausts_the_response_budget_before_amplification() {
 
 #[test]
 fn aggregate_exhaustion_rejects_the_response_for_any_flag_order() {
-    let template = membership_fixture(4);
+    let template = membership_fixture(1024);
     // Each flag is within its own limits; together their shared table references
     // exceed the response-wide allowance. Random HashMap iteration cannot select survivors.
     assert!(UniversalFlagConfig::from_protobuf(&template.encode_to_vec()).is_ok());
@@ -1178,11 +1171,7 @@ fn aggregate_exhaustion_rejects_the_response_for_any_flag_order() {
 
 #[test]
 fn response_budget_has_bounded_allowances_and_accounts_for_regex_text() {
-    assert_eq!(ResponseBudget::new(0).remaining, MIN_RESPONSE_BUDGET);
-    assert_eq!(
-        ResponseBudget::new(usize::MAX).remaining,
-        MAX_RESPONSE_BUDGET
-    );
+    assert_eq!(ResponseBudget::new().remaining, RESPONSE_BUDGET);
     let mut wire = fixture();
     let attribute_index = country_attribute(&wire);
     wire.regexes = vec!["x".repeat(4096)];
@@ -1336,10 +1325,16 @@ fn shard_partition_keys_are_charged_to_the_response_budget() {
         100
     ];
     allocation.splits = vec![split; 100];
-    assert!(matches!(
-        UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()),
-        Err(ProtobufConfigurationError::ResourceLimit)
-    ));
+    let flag = &wire.flags["test-flag"];
+    let mut budget = ResponseBudget {
+        remaining: 1024 * 1024,
+        exceeded: false,
+    };
+    assert_eq!(
+        wire.flag("test-flag", flag, &mut budget).unwrap_err(),
+        Reject::Limit
+    );
+    assert!(budget.exceeded);
 }
 
 #[test]
@@ -1440,7 +1435,7 @@ fn rejected_flags_report_their_cause() {
     let reject = |mutate: fn(&mut wire::Flag, u32)| {
         let mut flag = flag.clone();
         mutate(&mut flag, any);
-        wire.flag("flag", &flag, &mut ResponseBudget::new(wire.encoded_len()))
+        wire.flag("flag", &flag, &mut ResponseBudget::new())
             .unwrap_err()
     };
     assert_eq!(
@@ -1455,4 +1450,114 @@ fn rejected_flags_report_their_cause() {
         reject(|flag, any| flag.allocations[0].targeting_condition_index = Some(any)),
         Reject::Limit
     );
+}
+
+#[test]
+fn deduplicated_allowlists_within_the_json_transport_limit_are_accepted() {
+    // Twenty flags share one 10,000-entry allowlist: about 400 KB of protobuf that expands
+    // to 7.8 MB of JSON, which the 10 MiB JSON transport limit accepts.
+    let mut wire = fixture();
+    let attribute_index = country_attribute(&wire);
+    let first = u32::try_from(wire.strings.len()).unwrap();
+    wire.strings
+        .extend((0..10_000).map(|index| format!("{index:08x}-0000-4000-8000-{index:012x}")));
+    wire.conditions[0].kind = Some(condition::Kind::StringMembership(
+        wire::StringMembershipCondition {
+            attribute_index,
+            string_indexes: (first..first + 10_000).collect(),
+            negate: false,
+        },
+    ));
+    let flag = wire.flags.remove("test-flag").unwrap();
+    for index in 0..20 {
+        wire.flags.insert(format!("flag-{index}"), flag.clone());
+    }
+    let result = compile(&wire)
+        .eval_flag(
+            "flag-19",
+            &context("00000007-0000-4000-8000-000000000007"),
+            ExpectedFlagType::Boolean,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(result.value, AssignmentValue::Boolean(true));
+}
+
+#[test]
+fn one_allowlist_combined_with_alternatives_is_accepted() {
+    // ALL(allowlist, ANY(eight alternatives)) copies the allowlist into eight rules: about
+    // 40 KB of protobuf for 314 KB of JSON.
+    let mut wire = fixture();
+    let attribute_index = country_attribute(&wire);
+    let first = u32::try_from(wire.strings.len()).unwrap();
+    wire.strings
+        .extend((0..1000).map(|index| format!("{index:08x}-0000-4000-8000-{index:012x}")));
+    wire.conditions[0].kind = Some(budget_membership_kind(attribute_index, first..first + 1000));
+    let platform = budget_attribute_path(&mut wire, &["platform"]);
+    let mut alternatives = Vec::new();
+    for alternative in 0..8 {
+        let string = u32::try_from(wire.strings.len()).unwrap();
+        wire.strings.push(format!("platform-{alternative}"));
+        alternatives.push(u32::try_from(wire.conditions.len()).unwrap());
+        wire.conditions.push(wire::Condition {
+            kind: Some(budget_membership_kind(platform, string..string + 1)),
+        });
+    }
+    let any = u32::try_from(wire.conditions.len()).unwrap();
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::Any(wire::ConditionOperands {
+            condition_indexes: alternatives,
+        })),
+    });
+    let all = u32::try_from(wire.conditions.len()).unwrap();
+    wire.conditions.push(wire::Condition {
+        kind: Some(condition::Kind::All(wire::ConditionOperands {
+            condition_indexes: vec![0, any],
+        })),
+    });
+    wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index = Some(all);
+    let subject = EvaluationContext::new(
+        Some("subject".into()),
+        Arc::new(HashMap::from([
+            (
+                "country".into(),
+                "000003e7-0000-4000-8000-0000000003e7".into(),
+            ),
+            ("platform".into(), "platform-7".into()),
+        ])),
+    );
+    let result = compile(&wire)
+        .eval_flag("test-flag", &subject, ExpectedFlagType::Boolean, Utc::now())
+        .unwrap();
+    assert_eq!(result.value, AssignmentValue::Boolean(true));
+}
+
+fn budget_membership_kind(attribute_index: u32, strings: std::ops::Range<u32>) -> condition::Kind {
+    condition::Kind::StringMembership(wire::StringMembershipCondition {
+        attribute_index,
+        string_indexes: strings.collect(),
+        negate: false,
+    })
+}
+
+fn budget_attribute_path(wire: &mut FlagsConfiguration, keys: &[&str]) -> u32 {
+    let segments = keys
+        .iter()
+        .map(|key| {
+            let index = u32::try_from(wire.strings.len()).unwrap();
+            wire.strings.push((*key).to_owned());
+            wire::AttributePathSegment {
+                kind: Some(wire::attribute_path_segment::Kind::ObjectKeyStringIndex(
+                    index,
+                )),
+            }
+        })
+        .collect();
+    let index = u32::try_from(wire.attributes.len()).unwrap();
+    wire.attributes.push(wire::AttributeReference {
+        kind: Some(wire::attribute_reference::Kind::AttributePath(
+            wire::AttributePath { segments },
+        )),
+    });
+    index
 }
