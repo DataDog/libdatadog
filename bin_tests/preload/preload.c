@@ -37,8 +37,32 @@ static void init_function_ptrs(void) {
     }
 }
 
+// Paths are read from the environment once, at load time, so that the
+// collector (signal-handler context) never calls getenv.
+#define DD_PRELOAD_PATH_MAX 4096
+// Where a detected allocation is logged; DD_PRELOAD_DETECTOR_LOG overrides it.
+static char detector_log_path[DD_PRELOAD_PATH_MAX] = "/tmp/preload_detector.log";
+// Created when the collector marks itself (DD_PRELOAD_MARKED_FILE; unset means
+// no marker). Tests use it to prove LD_PRELOAD took effect and the collector
+// called dd_preload_logger_mark_collector, i.e. that detection was armed.
+static char marked_file_path[DD_PRELOAD_PATH_MAX] = "";
+
+static void copy_env_path(const char *name, char *dst, size_t cap) {
+    const char *value = getenv(name);
+    if (value == NULL || value[0] == '\0') {
+        return;
+    }
+    size_t len = strlen(value);
+    if (len >= cap) {
+        return; // Too long: keep the default rather than truncate.
+    }
+    memcpy(dst, value, len + 1);
+}
+
 __attribute__((constructor)) static void preload_ctor(void) {
     pthread_once(&init_once, init_function_ptrs);
+    copy_env_path("DD_PRELOAD_DETECTOR_LOG", detector_log_path, sizeof(detector_log_path));
+    copy_env_path("DD_PRELOAD_MARKED_FILE", marked_file_path, sizeof(marked_file_path));
 }
 
 static int log_fd = -1;
@@ -49,8 +73,18 @@ static int log_fd = -1;
 // not trip the detector.
 static __thread int collector_marked = 0;
 
-// Called by the collector process to enable detection in the collector only
+// Called by the collector process to enable detection in the collector only.
+// Runs in signal-handler context: only async-signal-safe calls, errno preserved.
 void dd_preload_logger_mark_collector(void) {
+    if (marked_file_path[0] != '\0') {
+        int saved_errno = errno;
+        int fd = open(marked_file_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+        if (fd >= 0) {
+            write(fd, "marked\n", 7);
+            close(fd);
+        }
+        errno = saved_errno;
+    }
     collector_marked = 1;
 }
 
@@ -78,10 +112,10 @@ static void write_int(int fd, long value) {
     }
 }
 
-// This function MUST be async signal safe
+// This function MUST be async signal safe. It always aborts: detection must
+// not depend on the log being writable.
 static void capture_and_report_allocation(const char *func_name) {
-    const char *path = "/tmp/preload_detector.log";
-    log_fd = open(path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    log_fd = open(detector_log_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
     if (log_fd >= 0) {
         pid_t pid = getpid();
         long tid = syscall(SYS_gettid);
@@ -101,8 +135,8 @@ static void capture_and_report_allocation(const char *func_name) {
 
         close(log_fd);
         log_fd = -1;
-        abort();
     }
+    abort();
 }
 
 void *malloc(size_t size) {

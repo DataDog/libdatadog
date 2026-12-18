@@ -35,12 +35,18 @@ mod unix {
         unsafe {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                std::arch::asm!("mov eax, [0]", options(nostack));
+                std::arch::asm!("mov eax, [0]", out("eax") _, options(nostack));
             }
 
             #[cfg(target_arch = "aarch64")]
             {
-                std::arch::asm!("mov x0, #0", "ldr x1, [x0]", options(nostack));
+                std::arch::asm!(
+                    "mov x0, #0",
+                    "ldr x1, [x0]",
+                    out("x0") _,
+                    out("x1") _,
+                    options(nostack)
+                );
             }
             anyhow::bail!("Failed to cause segmentation fault")
         }

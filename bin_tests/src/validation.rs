@@ -69,6 +69,39 @@ pub fn read_and_parse_crash_payload(path: &Path) -> Result<Value> {
         .with_context(|| "deserializing crashtracker profiling payload to json")
 }
 
+/// Returns the lines of a crashtracker telemetry file (one JSON request per line) that are crash
+/// payloads: telemetry `logs` requests with a log entry tagged `is_crash:true` (the crash ping
+/// and the crash report).
+///
+/// Fails if a non-empty line is not JSON, or if no line is a crash payload, so a caller that
+/// validates each returned payload can't pass vacuously.
+pub fn crash_telemetry_payloads(contents: &[u8]) -> Result<Vec<&[u8]>> {
+    let mut crash_payloads = Vec::new();
+    for (i, line) in contents.split(|&b| b == b'\n').enumerate() {
+        if line.iter().all(u8::is_ascii_whitespace) {
+            continue;
+        }
+        let payload: Value = serde_json::from_slice(line)
+            .with_context(|| format!("telemetry line {} is not valid JSON", i + 1))?;
+        let is_crash = payload["payload"]["logs"].as_array().is_some_and(|logs| {
+            logs.iter().any(|log| {
+                log["tags"]
+                    .as_str()
+                    .is_some_and(|tags| tags.split(',').any(|tag| tag == "is_crash:true"))
+            })
+        });
+        if is_crash {
+            crash_payloads.push(line);
+        }
+    }
+    anyhow::ensure!(
+        !crash_payloads.is_empty(),
+        "no telemetry log tagged is_crash:true among {} bytes of telemetry",
+        contents.len()
+    );
+    Ok(crash_payloads)
+}
+
 /// A fluent API for validating crash payloads.
 /// Allows chaining multiple validations together.
 ///
@@ -145,9 +178,10 @@ impl<'a> PayloadValidator<'a> {
             .as_object()
             .context("Runtime stack should be an object")?;
 
-        let format = runtime_stack["format"]
-            .as_str()
-            .context("Format should be a string")?;
+        let format = runtime_stack
+            .get("format")
+            .and_then(Value::as_str)
+            .context("Runtime stack format should be present and be a string")?;
 
         anyhow::ensure!(
             format == expected_format,
@@ -221,7 +255,12 @@ impl<'a> PayloadValidator<'a> {
         Ok(self)
     }
 
-    /// Validates that the callstack contains the expected functions in order.
+    /// Validates that the first `expected_functions.len()` *symbolized* frames of the
+    /// crashing callstack match `expected_functions`, in order.
+    ///
+    /// Frames without a string `function` field (unsymbolized frames) are skipped
+    /// before comparing, so positions refer to symbolized frames only, not to raw
+    /// indices in `error.stack.frames`.
     /// This is useful for tests that verify specific call chains are preserved.
     pub fn validate_callstack_functions(self, expected_functions: &[&str]) -> Result<Self> {
         let crashing_callstack = &self.payload["error"]["stack"]["frames"];
@@ -353,6 +392,65 @@ mod tests {
         });
 
         let result = PayloadValidator::new(&payload).validate_counters();
+        assert!(result.is_err());
+    }
+
+    fn telemetry_log_line(tags: &str) -> String {
+        json!({
+            "request_type": "logs",
+            "payload": { "logs": [{ "message": "{}", "tags": tags, "is_sensitive": true }] }
+        })
+        .to_string()
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure payload validation")]
+    #[test]
+    fn crash_telemetry_payloads_selects_crash_tagged_logs() {
+        let ping = telemetry_log_line("is_crash_ping:true,is_crash:true,si_signo:11");
+        let report = telemetry_log_line("si_signo:11,is_crash:true");
+        let other = telemetry_log_line("is_crash_debug:true");
+        let contents = format!("{other}\n{ping}\n\n{report}\n");
+
+        let payloads = crash_telemetry_payloads(contents.as_bytes()).unwrap();
+        assert_eq!(payloads, vec![ping.as_bytes(), report.as_bytes()]);
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure payload validation")]
+    #[test]
+    fn crash_telemetry_payloads_errs_without_crash_payload() {
+        // e.g. the crash tag changed shape: nothing to validate must be an error, not a pass.
+        let contents = format!(
+            "{}\n{}\n",
+            telemetry_log_line("is_crash_debug:true"),
+            telemetry_log_line("is_crash:yes")
+        );
+        assert!(crash_telemetry_payloads(contents.as_bytes()).is_err());
+        assert!(crash_telemetry_payloads(b"").is_err());
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure payload validation")]
+    #[test]
+    fn crash_telemetry_payloads_errs_on_invalid_json_line() {
+        let contents = format!(
+            "{}\nnot json is_crash:true\n",
+            telemetry_log_line("is_crash:true")
+        );
+        assert!(crash_telemetry_payloads(contents.as_bytes()).is_err());
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure payload validation")]
+    #[test]
+    fn validate_runtime_stack_format_errs_when_format_missing() {
+        let payload = json!({
+            "experimental": {
+                "runtime_stack": {
+                    "frames": []
+                }
+            }
+        });
+
+        let result = PayloadValidator::new(&payload)
+            .validate_runtime_stack_format("Datadog Runtime Callback 1.0");
         assert!(result.is_err());
     }
 }

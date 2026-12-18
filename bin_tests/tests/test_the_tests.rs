@@ -24,7 +24,6 @@ fn test_the_tests_inner(profile: BuildProfile) {
         name: "test_the_tests".to_owned(),
         build_profile: profile,
         artifact_type: ArtifactType::Bin,
-        triple_target: None,
         ..Default::default()
     };
     let crates = &[
@@ -33,7 +32,6 @@ fn test_the_tests_inner(profile: BuildProfile) {
             lib_name_override: Some("datadog_profiling_ffi".to_owned()),
             build_profile: profile,
             artifact_type: ArtifactType::CDylib,
-            triple_target: None,
         },
         &test_the_tests,
     ];

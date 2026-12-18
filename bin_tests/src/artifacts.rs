@@ -64,7 +64,6 @@ pub fn profiling_ffi(profile: BuildProfile) -> ArtifactsBuild {
         lib_name_override: Some("datadog_profiling_ffi".to_owned()),
         build_profile: profile,
         artifact_type: ArtifactType::CDylib,
-        ..Default::default()
     }
 }
 
@@ -100,9 +99,14 @@ pub fn all_prebuild_artifacts() -> Vec<ArtifactsBuild> {
     for profile in [BuildProfile::Debug, BuildProfile::Release] {
         artifacts.push(crashtracker_bin_test(profile));
         artifacts.push(crashtracker_receiver(profile));
-        artifacts.push(crashtracker_unix_socket_receiver(profile));
-        artifacts.push(crashing_app(profile));
     }
+
+    // The sidecar tests only fetch the Release socket receiver.
+    artifacts.push(crashtracker_unix_socket_receiver(BuildProfile::Release));
+
+    // The callstack test fetches the Debug crashing app; the panic hook test
+    // fetches the PanicAbort one (below). No test fetches a Release build.
+    artifacts.push(crashing_app(BuildProfile::Debug));
 
     // Fetched by the unix-only tests/test_the_tests.rs. Only Debug is
     // prebuilt: the Release variants are fetched solely by the `#[ignore]`d

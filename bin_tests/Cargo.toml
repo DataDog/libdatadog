@@ -14,7 +14,6 @@ build = "build.rs"
 [dependencies]
 once_cell = { workspace = true, features = ["std"] }
 anyhow = { workspace = true, default-features = true }
-current_platform.workspace = true
 libdd-crashtracker = { path = "../libdd-crashtracker" }
 libdd-types = { path = "../libdd-types" }
 libdd-regex = { path = "../libdd-regex" }
