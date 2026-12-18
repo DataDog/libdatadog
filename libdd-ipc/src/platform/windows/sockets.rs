@@ -909,14 +909,16 @@ where
     }
     let raw = conn.as_raw_handle() as HANDLE;
     tokio::task::block_in_place(|| {
-        conn.check_write_error()?;
+        // A failed reply, typically to a peer that exited, still lets queued messages through:
+        // they carry handles already duplicated into this process, which would otherwise leak.
+        let write_error = conn.check_write_error().err();
         RECV_BUF.with_borrow_mut(|buf| {
             let size = max_message_size() + HANDLE_SUFFIX_SIZE;
             if buf.len() < size {
                 buf.resize(size, 0u8);
             }
-            match conn.reader.read(raw, buf, true) {
-                Err(e) => Err(e),
+            match conn.reader.read(raw, buf, write_error.is_none()) {
+                Err(e) => Err(write_error.unwrap_or(e)),
                 Ok((payload_len, handles)) => Ok((decode(&buf[..payload_len]), handles)),
             }
         })
