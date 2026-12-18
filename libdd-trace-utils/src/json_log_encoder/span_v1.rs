@@ -13,18 +13,22 @@
 //! `meta_struct` is never emitted for v0.4 — see [`super::span::LogSpan`]'s doc comment).
 //!
 //! Like the msgpack downgrade encoder, payload-level `env`/`app_version`/`attributes` are
-//! propagated into every span as the lowest-precedence fallback (span > chunk > payload) —
-//! see [`crate::msgpack_encoder::v04::span_v1`]'s mapping table for the msgpack-side sibling
-//! of this convention.
+//! propagated into every span as the lowest-precedence fallback (span > chunk > payload); a
+//! non-empty string chunk `env`/`version` attribute overrides the payload value for those two
+//! fields — see [`crate::msgpack_encoder::v04::span_v1`]'s mapping table for the msgpack-side
+//! sibling of this convention.
 
+use crate::msgpack_encoder::v04::chunk_or_payload_value;
+use crate::span::trace_utils::{ENV_KEY, VERSION_KEY};
 use crate::span::v1::{AttributeValue, Span, SpanEvent, SpanKind, SpanLink, TraceChunk};
 use crate::span::vec_map::{DedupedVecMap, VecMap};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
+use crate::stack_alloc::ScratchBump;
+use crate::v1_downgrade_attrs::{FlattenedAttrs, V1DowngradeScratch};
+use allocator_api2::vec::Vec as AllocVec;
 use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use serde::{Serialize, Serializer};
 use std::borrow::{Borrow, Cow};
-use std::collections::HashSet;
-use std::fmt::Write as _;
 
 use super::span::{HexTraceId, HexU64};
 
@@ -45,16 +49,19 @@ const PROMOTED_ATTR_KEYS: &[&str] = &[
 
 /// Chunk-level context propagated into every span when downgrading to the JSON log shape.
 /// Built once per chunk and passed by reference to [`LogSpanV1`]. Also carries
-/// payload-level fields (`payload_env`, `payload_app_version`, `payload_attrs_dd`), which
-/// apply as a fallback when the span/chunk don't set the equivalent field — mirrors
+/// payload-level fields (`payload_attrs_dd`, and `env` / `app_version` in `fallback_env` /
+/// `fallback_version`), which apply as a fallback when the span/chunk don't set the equivalent
+/// field — mirrors
 /// `crate::msgpack_encoder::v04::span_v1::ChunkContext`.
 pub(super) struct ChunkContextV1<'a, T: TraceData> {
     pub trace_id: &'a [u8; 16],
     pub priority: Option<i32>,
     pub origin: &'a T::Text,
     pub sampling_mechanism: Option<u32>,
-    pub payload_env: &'a T::Text,
-    pub payload_app_version: &'a T::Text,
+    /// The chunk's `env` / `version` attribute if it's a non-empty string, else the payload's
+    /// `env` / `app_version`.
+    pub fallback_env: &'a str,
+    pub fallback_version: &'a str,
     pub attrs_dd: DedupedVecMap<'a, T::Text, AttributeValue<T>>,
     pub payload_attrs_dd: DedupedVecMap<'a, T::Text, AttributeValue<T>>,
 }
@@ -72,8 +79,12 @@ impl<'a, T: TraceData> ChunkContextV1<'a, T> {
             priority: chunk.priority,
             origin: &chunk.origin,
             sampling_mechanism: chunk.sampling_mechanism,
-            payload_env,
-            payload_app_version,
+            fallback_env: chunk_or_payload_value(&chunk.attributes, ENV_KEY, payload_env),
+            fallback_version: chunk_or_payload_value(
+                &chunk.attributes,
+                VERSION_KEY,
+                payload_app_version,
+            ),
             attrs_dd: chunk.attributes.defensive_dedup(),
             payload_attrs_dd: payload_attributes.defensive_dedup(),
         }
@@ -92,81 +103,18 @@ fn span_kind_to_meta(kind: SpanKind) -> Option<&'static str> {
     }
 }
 
-/// Drops entries whose key was already seen, keeping the first occurrence. See
-/// `crate::msgpack_encoder::v04::span_v1::dedup_first_wins` for why this is needed:
-/// two distinct attributes can flatten to the same dotted key.
-fn dedup_first_wins<K: AsRef<str>, V>(mut leaves: Vec<(K, V)>) -> Vec<(K, V)> {
-    let keep: Vec<bool> = {
-        let mut seen: HashSet<&str> = HashSet::with_capacity(leaves.len());
-        leaves
-            .iter()
-            .map(|(k, _)| seen.insert(k.as_ref()))
-            .collect()
-    };
-    let mut keep = keep.into_iter();
-    leaves.retain(|_| keep.next().unwrap_or(false));
-    leaves
-}
-
-/// Recursively flattens a `List`/`KeyValue` attribute into dotted-key leaf entries for the
-/// `meta` (string-valued) and `metrics` (numeric) buckets, with the same dotted-key convention
-/// as `crate::msgpack_encoder::v04::span_v1::flatten_attr_into`. Unlike the v0.4 downgrade,
-/// JSON logs carry no `meta_struct`: composites under its roots are flattened like any other,
-/// top-level `Bytes` are dropped by the caller and nested ones are dropped here.
-fn flatten_attr_into<'a, T: TraceData>(
-    key: &mut String,
-    v: &'a AttributeValue<T>,
-    meta_out: &mut Vec<(Cow<'a, str>, Cow<'a, str>)>,
-    metrics_out: &mut Vec<(Cow<'a, str>, f64)>,
-) {
-    match v {
-        AttributeValue::String(s) => {
-            meta_out.push((Cow::Owned(key.clone()), Cow::Borrowed(s.borrow())));
-        }
-        AttributeValue::Bool(b) => {
-            meta_out.push((
-                Cow::Owned(key.clone()),
-                Cow::Borrowed(if *b { "true" } else { "false" }),
-            ));
-        }
-        AttributeValue::Int(i) => metrics_out.push((Cow::Owned(key.clone()), *i as f64)),
-        AttributeValue::Float(f) => metrics_out.push((Cow::Owned(key.clone()), *f)),
-        AttributeValue::Bytes(_) => {
-            // No JSON log representation, like top-level `Bytes`.
-        }
-        AttributeValue::Array(items) => {
-            let base_len = key.len();
-            for (i, item) in items.iter().enumerate() {
-                key.push('.');
-                let _ = write!(key, "{i}");
-                flatten_attr_into(key, item, meta_out, metrics_out);
-                key.truncate(base_len);
-            }
-        }
-        AttributeValue::KeyValueList(map) => {
-            let base_len = key.len();
-            for (k, v) in map.defensive_dedup().iter() {
-                key.push('.');
-                key.push_str(k.borrow());
-                flatten_attr_into(key, v, meta_out, metrics_out);
-                key.truncate(base_len);
-            }
-        }
-    }
-}
-
 /// Serializes the `meta` object: promoted string fields, then flattened string/bool leaves.
-struct LogMetaV1<'a> {
+struct LogMetaV1<'a, 's> {
     env: &'a str,
     version: &'a str,
     component: &'a str,
     kind: Option<&'static str>,
     origin: &'a str,
     sampling_mechanism: Option<u32>,
-    leaves: &'a [(Cow<'a, str>, Cow<'a, str>)],
+    leaves: &'s [(Cow<'s, str>, Cow<'a, str>)],
 }
 
-impl Serialize for LogMetaV1<'_> {
+impl Serialize for LogMetaV1<'_, '_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let count = !self.env.is_empty() as usize
             + !self.version.is_empty() as usize
@@ -205,9 +153,9 @@ impl Serialize for LogMetaV1<'_> {
 
 /// Serializes the `metrics` object: the chunk's sampling priority, then flattened numeric
 /// leaves.
-struct LogMetricsV1<'a> {
+struct LogMetricsV1<'s> {
     priority: Option<i32>,
-    leaves: &'a [(Cow<'a, str>, f64)],
+    leaves: &'s [(Cow<'s, str>, f64)],
 }
 
 impl Serialize for LogMetricsV1<'_> {
@@ -455,16 +403,28 @@ impl<I, W: Serialize> Serialize for LogSeqV1<'_, I, W> {
     }
 }
 
-/// Wraps a v1 [`Span`] (with its chunk context) so that [`serde_json`] emits the Datadog
-/// Forwarder log shape — the same external wire contract as [`super::span::LogSpan`], but
-/// downgrading v1's unified attribute model back to `meta`/`metrics` at serialization time.
-pub(crate) struct LogSpanV1<'a, T: TraceData>(pub &'a Span<T>, pub &'a ChunkContextV1<'a, T>);
+/// Wraps a v1 [`Span`] so that [`serde_json`] emits the Datadog Forwarder log shape — the same
+/// external wire contract as [`super::span::LogSpan`], but downgrading v1's unified attribute model
+/// back to `meta`/`metrics` at serialization time.
+pub(crate) struct LogSpanV1<'a, 's, T: TraceData> {
+    span: &'a Span<T>,
+    chunk: &'a ChunkContextV1<'a, T>,
+    meta_leaves: AllocVec<(Cow<'s, str>, Cow<'a, str>), &'s ScratchBump>,
+    metrics_leaves: AllocVec<(Cow<'s, str>, f64), &'s ScratchBump>,
+}
 
-impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let span = self.0;
-        let chunk = self.1;
-
+impl<'a, 's, T: TraceData> LogSpanV1<'a, 's, T>
+where
+    'a: 's,
+{
+    /// Resets `scratch` and lowers `span`'s merged attributes into `scratch.bump` so
+    /// [`Serialize::serialize`] can emit the span without per-span heap allocations.
+    pub(crate) fn prepare(
+        span: &'a Span<T>,
+        chunk: &'a ChunkContextV1<'a, T>,
+        scratch: &'s mut V1DowngradeScratch,
+    ) -> Self {
+        scratch.reset();
         let span_attrs_dd = span.attributes.defensive_dedup();
         // Precedence: span attributes override chunk attributes override payload
         // attributes. Attributes sharing a name with a "promoted" dedicated field are
@@ -485,54 +445,71 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                     && !chunk.attrs_dd.iter().any(|(k2, _)| k2 == *k)
             }));
 
-        let mut meta_leaves: Vec<(Cow<'_, str>, Cow<'_, str>)> = Vec::new();
-        let mut metrics_leaves: Vec<(Cow<'_, str>, f64)> = Vec::new();
-        let mut key_buf = String::new();
+        let total_attrs = span_attrs_dd.len() + chunk.attrs_dd.len() + chunk.payload_attrs_dd.len();
+        let mut attrs = FlattenedAttrs::new(scratch, total_attrs);
+
         for (k, v) in merged_attrs {
-            let key: &str = k.borrow();
+            let key: &'a str = k.borrow();
             match v {
                 AttributeValue::String(s) => {
-                    meta_leaves.push((Cow::Borrowed(key), Cow::Borrowed(s.borrow())));
+                    attrs
+                        .meta
+                        .push((Cow::Borrowed(key), Cow::Borrowed(s.borrow())));
                 }
                 AttributeValue::Bool(b) => {
-                    meta_leaves.push((
+                    attrs.meta.push((
                         Cow::Borrowed(key),
                         Cow::Borrowed(if *b { "true" } else { "false" }),
                     ));
                 }
                 AttributeValue::Int(i) => {
-                    metrics_leaves.push((Cow::Borrowed(key), *i as f64));
+                    attrs.metrics.push((Cow::Borrowed(key), *i as f64));
                 }
                 AttributeValue::Float(f) => {
-                    metrics_leaves.push((Cow::Borrowed(key), *f));
+                    attrs.metrics.push((Cow::Borrowed(key), *f));
                 }
                 AttributeValue::Bytes(_) => {
                     // No JSON log representation; dropped (mirrors `meta_struct` never being
                     // emitted for v0.4 — see `super::span::LogSpan`'s doc comment).
                 }
                 AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
-                    key_buf.clear();
-                    key_buf.push_str(key);
-                    flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
+                    // Nested `Bytes` have no JSON log representation either, so ignore them.
+                    attrs.flatten_attr(key, v, &mut |_, _, _| {});
                 }
             }
         }
-        let meta_leaves = dedup_first_wins(meta_leaves);
-        let metrics_leaves = dedup_first_wins(metrics_leaves);
+
+        attrs.dedup_if_needed();
+
+        Self {
+            span,
+            chunk,
+            meta_leaves: attrs.meta,
+            metrics_leaves: attrs.metrics,
+        }
+    }
+}
+
+impl<T: TraceData> Serialize for LogSpanV1<'_, '_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let span = self.span;
+        let chunk = self.chunk;
+        let meta_leaves = self.meta_leaves.as_slice();
+        let metrics_leaves = self.metrics_leaves.as_slice();
 
         let kind_meta = span_kind_to_meta(span.span_kind);
-        // `env`/`version` fall back to the payload-level value when the span doesn't set
-        // its own — same convention as
+        // `env`/`version` fall back to the chunk attribute, then the payload-level value, when
+        // the span doesn't set its own — same convention as
         // `crate::msgpack_encoder::v04::span_v1::encode_span`.
         let env: &str = if !span.env.borrow().is_empty() {
             span.env.borrow()
         } else {
-            chunk.payload_env.borrow()
+            chunk.fallback_env
         };
         let version: &str = if !span.version.borrow().is_empty() {
             span.version.borrow()
         } else {
-            chunk.payload_app_version.borrow()
+            chunk.fallback_version
         };
         let component: &str = span.component.borrow();
         let origin: &str = chunk.origin.borrow();
@@ -587,7 +564,7 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                     kind: kind_meta,
                     origin,
                     sampling_mechanism: chunk.sampling_mechanism,
-                    leaves: &meta_leaves,
+                    leaves: meta_leaves,
                 },
             )?;
         }
@@ -596,7 +573,7 @@ impl<T: TraceData> Serialize for LogSpanV1<'_, T> {
                 "metrics",
                 &LogMetricsV1 {
                     priority: chunk.priority,
-                    leaves: &metrics_leaves,
+                    leaves: metrics_leaves,
                 },
             )?;
         }
@@ -830,6 +807,62 @@ mod tests {
         let text = String::from_utf8(out).expect("utf8");
         let v: Value = serde_json::from_str(text.lines().next().unwrap()).expect("valid json");
         assert_eq!(v["traces"][0][0]["meta"]["env"], "staging");
+    }
+
+    #[test]
+    fn chunk_env_and_version_attributes_take_precedence_over_payload() {
+        let chunk = |env: AttributeValueBytes, spans| {
+            let mut attributes: VecMap<BytesString, AttributeValueBytes> = VecMap::new();
+            attributes.insert(bs("env"), env);
+            attributes.insert(bs("version"), AttributeValue::String(bs("2.0.0")));
+            TraceChunkBytes {
+                trace_id: [0u8; 16],
+                attributes,
+                spans,
+                ..Default::default()
+            }
+        };
+        let payload = TracerPayloadBytes {
+            env: bs("prod"),
+            app_version: bs("1.0.0"),
+            chunks: vec![
+                // A span's own env still wins over the chunk's.
+                chunk(
+                    AttributeValue::String(bs("staging")),
+                    vec![
+                        minimal_span(),
+                        SpanBytes {
+                            span_id: 2,
+                            env: bs("dev"),
+                            ..minimal_span()
+                        },
+                    ],
+                ),
+                // Empty and non-string chunk values are ignored, as the agent does.
+                chunk(AttributeValue::String(bs("")), vec![minimal_span()]),
+                chunk(AttributeValue::Int(1), vec![minimal_span()]),
+                minimal_chunk([0u8; 16], minimal_span()),
+            ],
+            ..Default::default()
+        };
+        let mut out = Vec::new();
+        encode_traces_v1(&payload, &mut out, MAX).expect("encode ok");
+        let text = String::from_utf8(out).expect("utf8");
+        let v: Value = serde_json::from_str(text.lines().next().unwrap()).expect("valid json");
+        // All spans land on the same line, in chunk order.
+        let env_and_version = |span: usize| {
+            let meta = v["traces"][0][span]["meta"].as_object().unwrap();
+            (
+                meta["env"].as_str().unwrap().to_owned(),
+                meta["version"].as_str().unwrap().to_owned(),
+            )
+        };
+        let expected = |env: &str, version: &str| (env.to_owned(), version.to_owned());
+        assert_eq!(env_and_version(0), expected("staging", "2.0.0"));
+        assert_eq!(env_and_version(1), expected("dev", "2.0.0"));
+        assert_eq!(env_and_version(2), expected("prod", "2.0.0"));
+        assert_eq!(env_and_version(3), expected("prod", "2.0.0"));
+        assert_eq!(env_and_version(4), expected("prod", "1.0.0"));
     }
 
     #[test]

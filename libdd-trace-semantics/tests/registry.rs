@@ -87,21 +87,52 @@ fn every_concept_is_generated_with_its_entries_in_order() {
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn concept_by_name() {
-    assert_eq!(concept("http.method"), Some(Concept::HttpMethod));
-    assert_eq!(concept("_dd.top_level"), Some(Concept::DdTopLevel));
+    assert_eq!(concept("http.method"), Some(Concept::HTTP_METHOD));
+    assert_eq!(concept("_dd.top_level"), Some(Concept::DD_TOP_LEVEL));
     assert_eq!(
         concept("peer.aws.s3.bucket"),
-        Some(Concept::PeerAwsS3Bucket)
+        Some(Concept::PEER_AWS_S3_BUCKET)
     );
     // Fallback names are not concepts.
     assert_eq!(concept("http.request.method"), None);
     assert_eq!(concept(""), None);
 }
 
+// `Concept` is opaque, so outside the crate a `match` on its constants needs a `_` arm.
+const fn kind(concept: Concept) -> &'static str {
+    match concept {
+        Concept::HTTP_METHOD => "http",
+        Concept::DD_TOP_LEVEL => "dd",
+        _ => "other",
+    }
+}
+
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
+#[test]
+fn match_on_concept_constants() {
+    const HTTP_METHOD_KIND: &str = kind(Concept::HTTP_METHOD);
+    assert_eq!(HTTP_METHOD_KIND, "http");
+    assert_eq!(kind(Concept::DD_TOP_LEVEL), "dd");
+    for &c in concepts() {
+        if c != Concept::HTTP_METHOD && c != Concept::DD_TOP_LEVEL {
+            assert_eq!(kind(c), "other", "{}", c.name());
+        }
+    }
+}
+
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
+#[test]
+fn concept_debug_shows_the_canonical_name() {
+    assert_eq!(
+        format!("{:?}", Concept::HTTP_METHOD),
+        r#"Concept("http.method")"#
+    );
+}
+
 #[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
 #[test]
 fn http_method_prefers_otel_name() {
-    let names: Vec<_> = Concept::HttpMethod
+    let names: Vec<_> = Concept::HTTP_METHOD
         .entries()
         .iter()
         .map(|e| e.name)

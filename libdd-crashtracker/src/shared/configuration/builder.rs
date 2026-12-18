@@ -12,6 +12,7 @@ pub struct CrashtrackerConfigurationBuilder {
     additional_files: Vec<String>,
     collect_all_threads: bool,
     collect_otel_thread_contexts: bool,
+    collect_otel_process_context: bool,
     create_alt_stack: bool,
     demangle_names: bool,
     endpoint_url: Option<String>,
@@ -45,6 +46,11 @@ impl CrashtrackerConfigurationBuilder {
 
     pub fn collect_otel_thread_contexts(mut self, collect: bool) -> Self {
         self.collect_otel_thread_contexts = collect;
+        self
+    }
+
+    pub fn collect_otel_process_context(mut self, collect: bool) -> Self {
+        self.collect_otel_process_context = collect;
         self
     }
 
@@ -192,6 +198,7 @@ impl CrashtrackerConfigurationBuilder {
             additional_files: self.additional_files,
             collect_all_threads: self.collect_all_threads,
             collect_otel_thread_contexts: self.collect_otel_thread_contexts,
+            collect_otel_process_context: self.collect_otel_process_context,
             create_alt_stack: self.create_alt_stack,
             use_alt_stack: self.use_alt_stack,
             endpoint,
