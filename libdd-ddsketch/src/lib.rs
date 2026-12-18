@@ -238,9 +238,13 @@ impl LowCollapsingDenseStore {
     /// A default-sized store holding the contiguous `bins` whose first bin has index `offset`.
     ///
     /// Bins past `max_size` are collapsed into the lowest kept bin, as adding them one by one
-    /// would, so the store never holds more than `max_size` bins. `None` if the kept bins'
-    /// indices would not fit in an `i32`.
+    /// would, so the store never holds more than `max_size` bins. `None` if the last bin's
+    /// index, `offset + bins.len() - 1`, would not fit in an `i32`.
     fn from_contiguous(bins: Vec<f64>, offset: i32) -> Option<Self> {
+        if let Some(last) = bins.len().checked_sub(1) {
+            let last = i64::from(offset).checked_add(i64::try_from(last).ok()?)?;
+            i32::try_from(last).ok()?;
+        }
         let mut store = Self {
             bins: bins.into(),
             offset,
@@ -248,13 +252,11 @@ impl LowCollapsingDenseStore {
         };
         // `max_size` is non-negative, as `Self::new` checks.
         let max_size = usize::try_from(store.max_size).ok()?;
-        if let Some(excess) = store.bins.len().checked_sub(max_size) {
-            let excess = i32::try_from(excess).ok()?;
-            // Collapsing moves the offset up by `excess`.
-            offset.checked_add(excess)?;
-            if excess > 0 {
-                store.collapse_low_bins(excess);
-            }
+        let excess = store.bins.len().saturating_sub(max_size);
+        if excess > 0 {
+            // Collapsing moves the offset up by `excess` to the lowest kept bin, which is at most
+            // the last bin's index, so it fits in an `i32`.
+            store.collapse_low_bins(i64::try_from(excess).ok()?);
         }
         Some(store)
     }
@@ -276,8 +278,8 @@ impl LowCollapsingDenseStore {
         // `bin_index.wrapping_sub(self.offset) as u32` is the true difference
         // `bin_index - offset` taken modulo 2^32, so `idx < bins.len()` holds exactly when that
         // difference is in `[0, bins.len())`, provided the store's last bin index
-        // `offset + bins.len() - 1` fits in an `i32`, which the rest of the store already relies
-        // on (e.g. `offset + bins.len() as i32` in `bin_idx_to_store_idx`):
+        // `offset + bins.len() - 1` fits in an `i32`, which `bin_idx_to_store_idx` and
+        // `from_contiguous` maintain (and `bins()` relies on):
         // - difference non-negative (at most `2^32 - 1`): `idx` is the difference itself;
         // - difference negative: it is at least `i32::MIN - offset >= bins.len() - 2^32`, so `idx`
         //   (difference + 2^32) is at least `bins.len()` and we take the slow path. The
@@ -297,6 +299,10 @@ impl LowCollapsingDenseStore {
     }
 
     /// Return the `store_index` of the bin at index `bin_index`
+    ///
+    /// Keeps the store's last bin index, `offset + bins.len() - 1`, within `i32`: it only ever
+    /// becomes `bin_index` or stays where it was. The range arithmetic is done in `i64`, as a
+    /// mapping's indices can be more than `i32::MAX` apart.
     fn bin_idx_to_store_idx(&mut self, bin_index: i32) -> usize {
         if self.bins.is_empty() {
             // If the bins are empty, start them at the index
@@ -305,59 +311,72 @@ impl LowCollapsingDenseStore {
             return 0;
         }
 
+        let index = i64::from(bin_index);
+        let offset = i64::from(self.offset);
+        // `len()` is at most `isize::MAX`, as for any allocation, so it fits in an `i64`.
+        let len = self.bins.len() as i64;
+        let max_size = i64::from(self.max_size);
+
         // General case
         // Bucket lower than the stored range
-        if bin_index < self.offset {
-            let additional_low_bins = self.offset - bin_index;
-            debug_assert!(additional_low_bins >= 0);
+        if index < offset {
+            // Extend down as far as `max_size` allows; the rest is counted in the lowest bin.
+            let additional_low_bins = (offset - index).min(max_size - len).max(0);
+            // `0 <= additional_low_bins <= max_size <= i32::MAX`, which fits in a `usize`.
+            let additional_low_bins_usize = additional_low_bins as usize;
 
-            let additional_low_bins = std::cmp::min(
-                additional_low_bins as usize,
-                self.max_size as usize - self.bins.len(),
-            );
-
-            self.bins.reserve(additional_low_bins);
-            for _ in 0..additional_low_bins {
+            self.bins.reserve(additional_low_bins_usize);
+            for _ in 0..additional_low_bins_usize {
                 self.bins.push_front(0.0);
             }
 
-            self.offset -= additional_low_bins as i32;
+            // The new offset lies in `[bin_index, offset]`, so it fits in an `i32`.
+            self.offset = (offset - additional_low_bins) as i32;
             0
         }
         // Bucket higher than the stored range
-        else if self.offset + self.bins.len() as i32 <= bin_index {
-            let bin_range_size = bin_index - self.offset + 1; // Number of bucket to store
+        else if offset + len <= index {
+            let bin_range_size = index - offset + 1; // Number of bucket to store
 
-            if bin_range_size > self.max_size {
-                self.collapse_low_bins(bin_range_size - self.max_size);
+            if bin_range_size > max_size {
+                self.collapse_low_bins(bin_range_size - max_size);
             }
-            debug_assert!(self.bins.len() as i32 <= self.max_size);
+            debug_assert!(self.bins.len() as i64 <= max_size);
 
-            let store_index = bin_index - self.offset;
-            let new_len = store_index as usize + 1;
+            // The offset now lies in `(bin_index - max_size, bin_index]`, so `store_index` is in
+            // `[0, max_size)`, which fits in a `usize`.
+            let store_index = (index - i64::from(self.offset)) as usize;
+            let new_len = store_index + 1;
             if new_len > self.bins.len() {
                 self.bins.resize(new_len, 0.0);
             }
-            store_index as usize
+            store_index
         }
         // Bucket within the stored range
         else {
-            (bin_index - self.offset) as usize
+            // `0 <= index - offset < len`, which fits in a `usize`.
+            (index - offset) as usize
         }
     }
 
-    /// Collapse the `bin_number` lowest bins
-    fn collapse_low_bins(&mut self, bin_number: i32) {
-        let mut count = 0.0;
-        for _ in 0..bin_number {
-            count += self.bins.pop_front().unwrap_or(0.0);
-        }
+    /// Collapse the `bin_number` lowest bins, which may be more bins than the store holds.
+    ///
+    /// `offset + bin_number` must fit in an `i32`.
+    fn collapse_low_bins(&mut self, bin_number: i64) {
+        // Only the bins the store holds have a count; popping past them changes nothing, so
+        // the loop is bounded by `bins.len()` rather than by `bin_number`.
+        let popped = usize::try_from(bin_number)
+            .unwrap_or(0)
+            .min(self.bins.len());
+        let count = self.bins.drain(..popped).fold(0.0, |sum, bin| sum + bin);
         if let Some(lowest_bin) = self.bins.front_mut() {
             *lowest_bin += count;
         } else {
             self.bins.push_front(count);
         }
-        self.offset += bin_number;
+        // Callers guarantee the new offset fits; saturate rather than wrap if one did not.
+        self.offset =
+            i32::try_from(i64::from(self.offset).saturating_add(bin_number)).unwrap_or(i32::MAX);
     }
 }
 
@@ -611,6 +630,24 @@ mod test {
         assert!(sketch.add_to_bin(i32::MIN, 1.0).is_err());
         assert!(sketch.add_to_bin(i32::MAX, 1.0).is_err());
         assert_eq!(sketch.count(), 2.0);
+    }
+
+    /// A fine enough mapping produces indices more than `i32::MAX` apart, which the store has to
+    /// collapse without overflowing, whichever end it sees first.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
+    #[test]
+    fn fine_mappings_span_more_than_i32_bins() {
+        for points in [[1e-300, 1e300], [1e300, 1e-300]] {
+            let mut sketch = DDSketch::with_log_mapping(1.0000005, 0.0).unwrap();
+            let indices = points.map(|p| i64::from(sketch.bin_index(p).unwrap()));
+            assert!((indices[0] - indices[1]).abs() > i64::from(i32::MAX));
+            for point in points {
+                assert!(sketch.add(point).is_ok());
+            }
+            assert_eq!(sketch.count(), 2.0);
+            let store = sketch.into_pb().positive_values.unwrap();
+            assert!(store.contiguous_bin_counts.len() <= 2048);
+        }
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
