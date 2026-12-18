@@ -222,3 +222,71 @@ impl UnderlyingBytes for CountingU8 {}
 fn get_counter(counter: &Arc<AtomicUsize>) -> usize {
     counter.load(atomic::Ordering::Relaxed)
 }
+
+/// Env var that switches [`clone_aborts_on_refcount_overflow`] into its child-process role.
+const REFCOUNT_OVERFLOW_CHILD_ENV: &str = "LIBDD_TINYBYTES_REFCOUNT_OVERFLOW_CHILD";
+/// Printed by the child once a clone at the largest allowed count has succeeded.
+const REFCOUNT_AT_LIMIT_MARKER: &str = "refcount-at-limit-clone-ok";
+
+/// Cloning a `Bytes` whose reference count already exceeds `isize::MAX` must abort the process
+/// instead of letting the counter wrap (which would free the buffer while it is still borrowed).
+///
+/// Reaching the limit with real clones would take 2^63 iterations, so the child process writes
+/// the counter directly and the parent asserts that the child was aborted.
+#[test]
+#[cfg_attr(miri, ignore)] // miri cannot spawn processes
+fn clone_aborts_on_refcount_overflow() {
+    if std::env::var_os(REFCOUNT_OVERFLOW_CHILD_ENV).is_some() {
+        let b = Bytes::from_underlying(vec![1u8, 2, 3]);
+        let cell = b.bytes.as_ref().expect("from_underlying is refcounted");
+        // SAFETY: `from_underlying` stores a `CustomArc<Vec<u8>>` behind the cell's data
+        // pointer, and it stays alive while `b` is alive.
+        let rc = unsafe { &cell.data.cast::<CustomArc<Vec<u8>>>().as_ref().rc };
+
+        // The largest count that may still be incremented: this clone must succeed.
+        rc.store(isize::MAX.unsigned_abs(), atomic::Ordering::Relaxed);
+        std::mem::forget(b.clone());
+        eprintln!("{REFCOUNT_AT_LIMIT_MARKER}");
+
+        // The count is now isize::MAX + 1: this clone must abort.
+        std::mem::forget(b.clone());
+
+        // Only reached if the guard is missing. Reset the count so the
+        // buffer is freed normally when `b` drops.
+        rc.store(1, atomic::Ordering::Relaxed);
+        return;
+    }
+
+    let output = std::process::Command::new(std::env::current_exe().expect("current test exe"))
+        .args([
+            "--exact",
+            "test::clone_aborts_on_refcount_overflow",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(REFCOUNT_OVERFLOW_CHILD_ENV, "1")
+        .output()
+        .expect("spawn child test process");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert!(
+        stderr.contains(REFCOUNT_AT_LIMIT_MARKER),
+        "clone at the refcount limit should succeed; child status: {:?}, stderr:\n{stderr}",
+        output.status,
+    );
+    assert!(
+        !output.status.success(),
+        "clone past the refcount limit should abort; child status: {:?}, stderr:\n{stderr}",
+        output.status,
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        const SIGABRT: i32 = 6;
+        assert_eq!(
+            output.status.signal(),
+            Some(SIGABRT),
+            "child should be killed by SIGABRT; stderr:\n{stderr}",
+        );
+    }
+}
