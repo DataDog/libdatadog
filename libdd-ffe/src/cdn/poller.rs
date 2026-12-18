@@ -219,12 +219,13 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
     }
 
     async fn poll(&mut self, cancellation: &CancellationToken) -> PollOutcome {
-        for attempt in 1..=MAX_POLL_ATTEMPTS {
+        let mut attempt = 1;
+        loop {
             let outcome = self.poll_once(cancellation).await;
             let PollOutcome::Retryable(_, retry_after) = outcome else {
                 return outcome;
             };
-            if attempt == MAX_POLL_ATTEMPTS {
+            if attempt >= MAX_POLL_ATTEMPTS {
                 return outcome;
             }
 
@@ -234,8 +235,8 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
                 _ = cancellation.cancelled() => return PollOutcome::Cancelled,
                 _ = tokio::time::sleep(delay) => {}
             }
+            attempt += 1;
         }
-        PollOutcome::Stop(FetchFailure::Internal)
     }
 
     async fn poll_once(&mut self, cancellation: &CancellationToken) -> PollOutcome {
