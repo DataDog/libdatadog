@@ -17,6 +17,7 @@
 #![cfg_attr(not(test), deny(clippy::unimplemented))]
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::RangeInclusive;
 
 use prost::Message;
 
@@ -120,16 +121,21 @@ impl DDSketch {
             return Err("count must be positive and finite".into());
         }
         // An index the mapping could never produce could make the store span past `i32`.
-        let lowest = self.bin_index(self.mapping.min_indexable_value);
-        let highest = self.bin_index(f64::MAX);
-        if !lowest
-            .zip(highest)
-            .is_some_and(|(lo, hi)| (lo..=hi).contains(&index))
+        if !self
+            .index_bounds()
+            .is_some_and(|bounds| bounds.contains(&index))
         {
             return Err("index is outside the sketch's mapping".into());
         }
         *self.store.bin_mut(index) += count;
         Ok(())
+    }
+
+    /// The indices [`Self::bin_index`] can return, or `None` if it returns none.
+    fn index_bounds(&self) -> Option<RangeInclusive<i32>> {
+        let lowest = self.bin_index(self.mapping.min_indexable_value)?;
+        let highest = self.bin_index(f64::MAX)?;
+        Some(lowest..=highest)
     }
 
     /// Return a protobuf of the sketch
@@ -160,29 +166,40 @@ impl DDSketch {
         self.into_pb().encode_to_vec()
     }
 
-    /// Reconstruct a sketch from its protobuf. `None` if mapping missing/invalid, or if the
-    /// indices of the bins it keeps do not fit in an `i32`.
+    /// Reconstruct a sketch from its protobuf.
+    ///
+    /// `None` if the mapping is missing or invalid, or if a bin lies outside the indices the
+    /// mapping produces (those [`Self::bin_index`] can return).
     ///
     /// A store with more contiguous bins than the sketch holds has its lowest bins collapsed
     /// into the lowest kept one, as adding its points would.
     pub fn from_pb(sketch: pb::DdSketch) -> Option<DDSketch> {
         let mapping_pb = sketch.mapping?;
-        let mapping = LogMapping::new(mapping_pb.gamma, mapping_pb.index_offset)?;
-        let store = match sketch.positive_values {
-            Some(s) => LowCollapsingDenseStore::from_contiguous(
+        let mut decoded = DDSketch {
+            store: LowCollapsingDenseStore::default(),
+            zero_count: sketch.zero_count,
+            mapping: LogMapping::new(mapping_pb.gamma, mapping_pb.index_offset)?,
+        };
+        if let Some(s) = sketch.positive_values {
+            if let Some(last) = s.contiguous_bin_counts.len().checked_sub(1) {
+                let bounds = decoded.index_bounds()?;
+                let first = i64::from(s.contiguous_bin_index_offset);
+                let last = first.checked_add(i64::try_from(last).ok()?)?;
+                if first < i64::from(*bounds.start()) || i64::from(*bounds.end()) < last {
+                    return None;
+                }
+            }
+            decoded.store = LowCollapsingDenseStore::from_contiguous(
                 s.contiguous_bin_counts,
                 s.contiguous_bin_index_offset,
-            )?,
-            None => LowCollapsingDenseStore::default(),
-        };
-        Some(DDSketch {
-            store,
-            zero_count: sketch.zero_count,
-            mapping,
-        })
+            )?;
+        }
+        Some(decoded)
     }
 
-    /// Decode a sketch from serialized protobuf bytes; `None` on decode/mapping failure.
+    /// Decode a sketch from serialized protobuf bytes.
+    ///
+    /// `None` if the bytes are not a DDSketch protobuf, or if [`Self::from_pb`] rejects it.
     pub fn from_encoded(bytes: &[u8]) -> Option<DDSketch> {
         Self::from_pb(pb::DdSketch::decode(bytes).ok()?)
     }
@@ -653,6 +670,66 @@ mod test {
         assert_eq!(store.contiguous_bin_counts.len(), 2048);
         assert_eq!(store.contiguous_bin_index_offset, 10_001);
         assert_eq!(store.contiguous_bin_counts[0], 3.0);
+    }
+
+    fn pb_with_contiguous_bins(offset: i32, len: usize) -> pb::DdSketch {
+        pb_of_sketch_with_contiguous_bins(DDSketch::default(), offset, len)
+    }
+
+    fn pb_of_sketch_with_contiguous_bins(
+        sketch: DDSketch,
+        offset: i32,
+        len: usize,
+    ) -> pb::DdSketch {
+        let mut pb = sketch.into_pb();
+        let store = pb.positive_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![1.0; len];
+        store.contiguous_bin_index_offset = offset;
+        pb
+    }
+
+    /// Bins the mapping could never produce would make the store's indices overflow `i32`.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_bins_outside_the_mapping() {
+        // The second bin's index would be past `i32::MAX`.
+        assert!(DDSketch::from_pb(pb_with_contiguous_bins(i32::MAX, 2)).is_none());
+        // Adding a point to it would make the store span more than `i32::MAX` bins.
+        assert!(DDSketch::from_pb(pb_with_contiguous_bins(i32::MIN + 1, 1)).is_none());
+
+        // The bins up to the mapping's highest index are kept, not one past it.
+        let sketch = DDSketch::default();
+        let highest = sketch.bin_index(f64::MAX).unwrap();
+        assert!(DDSketch::from_pb(pb_with_contiguous_bins(highest, 2)).is_none());
+        assert!(DDSketch::from_pb(pb_with_contiguous_bins(highest, 1)).is_some());
+
+        // The bins down to the mapping's lowest index are kept, not one below it. This mapping's
+        // lowest indexable value is `f64::MIN_POSITIVE * gamma`, so its bin is the lowest one.
+        let gamma = 1.015625;
+        let sketch = DDSketch::with_log_mapping(gamma, 1338.0).unwrap();
+        let lowest = sketch.bin_index(f64::MIN_POSITIVE * gamma).unwrap();
+        assert!(sketch.bin_index(f64::MIN_POSITIVE).is_none());
+        let at_lowest = pb_of_sketch_with_contiguous_bins(sketch.clone(), lowest, 1);
+        assert!(DDSketch::from_pb(at_lowest).is_some());
+        let below_lowest = pb_of_sketch_with_contiguous_bins(sketch, lowest - 1, 1);
+        assert!(DDSketch::from_pb(below_lowest).is_none());
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_round_trips_an_encoded_sketch() {
+        for mut sketch in [
+            DDSketch::default(),
+            DDSketch::with_log_mapping(1.015625, 1.8761281912861705).unwrap(),
+            DDSketch::with_log_mapping(1.015625, 1338.0).unwrap(),
+        ] {
+            for &p in &[0.0_f64, 1e-300, 0.1, 2.0, 10.0, 25.0, 10000.0, f64::MAX] {
+                assert!(sketch.add(p).is_ok());
+            }
+            let pb = sketch.into_pb();
+            let decoded = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+            assert_eq!(decoded.into_pb(), pb);
+        }
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
