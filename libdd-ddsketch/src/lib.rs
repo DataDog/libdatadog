@@ -70,18 +70,32 @@ impl DDSketch {
     }
 
     /// Add `count` point with value `point` to the sketch
-    /// `count` and `point` must be positive
+    /// `count` and `point` must be positive or zero, and finite. A zero `count` leaves the
+    /// sketch unchanged.
     #[inline]
     pub fn add_with_count(
         &mut self,
         point: f64,
         count: f64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if count.is_nan() || count.is_infinite() {
+        // Fast path: a positive, finite count of a point the mapping indexes, as in `add`.
+        if count > 0.0
+            && count < f64::INFINITY
+            && point >= self.mapping.min_indexable_value
+            && point.is_finite()
+        {
+            let index = self.mapping.index(point);
+            *self.store.bin_mut(index) += count;
+            return Ok(());
+        }
+        // Rejects NaN, infinite and negative counts; `-0.0` counts as zero.
+        if !is_valid_count(count) {
             return Err("count is invalid".into());
         }
         if point < 0.0 || point.is_nan() || point.is_infinite() {
             return Err("point is invalid".into());
+        } else if count == 0.0 {
+            // Binning no point must not stretch or collapse the store.
         } else if point < self.mapping.min_indexable_value {
             self.zero_count += count;
         } else {
@@ -615,6 +629,36 @@ mod test {
         }
 
         assert_within!(sketch.count(), 21.0, f64::EPSILON);
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
+    #[test]
+    fn add_with_count_rejects_negative_counts() {
+        let mut sketch = DDSketch::default();
+        assert!(sketch.add(1.0).is_ok());
+        let before = sketch.clone().into_pb();
+        for point in [0.0, 1.0, 1e100] {
+            assert!(sketch.add_with_count(point, -5.0).is_err(), "{point}");
+            assert!(sketch.add_with_count(point, -f64::MIN_POSITIVE).is_err());
+        }
+        assert_eq!(sketch.into_pb(), before);
+    }
+
+    /// A zero count adds no point, so it must not move the store's range either.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
+    #[test]
+    fn add_with_count_of_zero_leaves_the_sketch_unchanged() {
+        let mut sketch = DDSketch::default();
+        assert!(sketch.add(1.0).is_ok());
+        let before = sketch.clone().into_pb();
+        for point in [0.0, 1e-300, 1.0, 1e100, f64::MAX] {
+            assert!(sketch.add_with_count(point, 0.0).is_ok(), "{point}");
+            assert!(sketch.add_with_count(point, -0.0).is_ok(), "{point}");
+        }
+        // The point is still validated.
+        assert!(sketch.add_with_count(-1.0, 0.0).is_err());
+        assert!(sketch.add_with_count(f64::NAN, 0.0).is_err());
+        assert_eq!(sketch.into_pb(), before);
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
