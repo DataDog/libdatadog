@@ -265,8 +265,17 @@ membership, presence, version, and dependent-flag operations, bounded AND/OR
 expressions, time ranges, and targeting-key MD5 sharding. It rejects hashed
 comparisons, string-contains/prefix/suffix comparisons, nested attribute paths, explicit
 targeting-key conditions, the JSON evaluator's reserved `id` attribute, and
-attribute-based sharding. These are not silently omitted or treated as a
-non-match. This is not full browser evaluator parity.
+attribute-based sharding. An unsupported leaf condition retained after boolean
+lowering rejects its flag rather than becoming a non-match. Constant short-circuits
+can omit unreachable operands or rules; boolean-structure and dependency-preservation
+checks still apply during lowering. This is not full browser evaluator parity.
+
+For emitted time groups, time-range partitions become allocation `startAt`/`endAt`
+bounds, which this evaluator checks before targeting, as for JSON configurations. The browser
+evaluator checks targeting and, for a matching subject, MD5 partition keys before
+split time ranges. Outside its time window, an allocation therefore skips its
+targeting and MD5 partition here: a missing prerequisite or targeting key in that
+allocation is not reported, and a later allocation can be selected.
 
 Condition expansion is bounded to 64 levels, 4096 visits per flag, 128 disjunctive
 rules per expression, and 4096 retained conditions per flag (counting an empty
@@ -296,7 +305,10 @@ remaining buckets, a time start after year 9999 is never reached, and a time end
 after year 9999 is open. A selected MD5 dimension with both bounds absent imposes
 no constraint and needs no targeting key. When reached, nonempty MD5 constraints
 with either bound present require a targeting key, including bounded full-range
-shards.
+shards. For an MD5 partition on the targeting key, the browser evaluator requires
+the key even when both bounds are absent. Unbounded and bounded full-range encodings
+therefore differ here for subjects without a targeting key; these adapter rules do not
+establish which encoding the backend uses for a 100% split.
 
 `get_flags_configuration()`/`to_json()` output from protobuf ingestion contains
 libdd-ffe JSON extensions: `saltIncludesSeparator`, `endAtExclusive`, and

@@ -104,7 +104,9 @@ impl UniversalFlagConfig {
     /// Decode portable protobuf rules using the existing evaluator's supported operations.
     /// Invalid or unsupported flags remain flag-scoped errors; valid siblings are retained.
     /// Aggregate resource-budget exhaustion rejects the entire response.
-    /// Expansions that would change dependency short-circuiting are unsupported.
+    /// Expansions that would change dependency short-circuiting within one targeting
+    /// expression are unsupported. Time windows are checked before targeting, as in the
+    /// JSON evaluator.
     pub fn from_protobuf(bytes: &[u8]) -> Result<Self, ProtobufConfigurationError> {
         let config =
             FlagsConfiguration::decode(bytes).map_err(ProtobufConfigurationError::Decode)?;
