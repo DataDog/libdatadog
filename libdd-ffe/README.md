@@ -299,8 +299,12 @@ response size. Exhausting this budget rejects the entire
 response with `ProtobufConfigurationError::ResourceLimit`, independent of flag
 iteration order. These are ingestion safety limits, not evaluation limits.
 Unknown feature levels and unknown condition/partition variants also invalidate
-only their flag. Rejected flags are logged at debug level with their flag key and a
-cause (`Unsupported`, `Malformed`, or `Limit`), never with input values.
+only their flag. Flags that the adapter rejects are logged at debug level with
+their flag key and a cause (`Unsupported`, `Malformed`, or `Limit`), never with
+input values. Flags that pass the adapter can still fail in the shared condition
+compiler; for example, an invalid regex logs a warning there without the flag
+key. Either kind of per-flag rejection returns `FlagConfigurationInvalid` when
+the flag is evaluated.
 
 MD5 shard counts and bounds must fit `u32`; invalid values reject the containing
 flag. Partition ranges use the protobuf half-open comparison: empty or inverted
