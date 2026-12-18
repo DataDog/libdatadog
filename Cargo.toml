@@ -99,6 +99,7 @@ ignored = [
   # Intentional feature or dependency-resolution wiring without direct imports.
   "cargo-platform",
   "getrandom",
+  "getrandom_0_3",
   "libdd-capabilities-impl",
   "rustls-webpki",
   "webpki-roots",
@@ -204,6 +205,9 @@ futures-channel = { version = "0.3", default-features = false }
 futures-core = { version = "0.3.0", default-features = false }
 futures-util = { version = "0.3.0", default-features = false }
 getrandom = { version = "0.2", default-features = false }
+# rand 0.9 pulls getrandom 0.3 while ring and the remote-config
+# fetcher still use 0.2; this entry only enables the 0.3 `wasm_js` backend on wasm32.
+getrandom_0_3 = { package = "getrandom", version = "0.3.4", default-features = false }
 glibc_version = { version = "0.1.2", default-features = false }
 goblin = { version = "0.9.3", default-features = false }
 h2 = { version = "0.4", default-features = false }
@@ -269,8 +273,8 @@ protoc-bin-vendored = { version = "3.0.0", default-features = false }
 pyo3 = { version = "0.30", default-features = false }
 quick-xml = { version = "0.37", default-features = false }
 quote = { version = "1", default-features = false }
-rand = { version = "0.8", default-features = false }
-rand_chacha = { version = "0.3.1", default-features = false }
+rand = { version = "0.9", default-features = false }
+rand_chacha = { version = "0.9", default-features = false }
 # Test-only: self-signed certificate generation for local TLS servers in integration tests.
 # allow(workspace-deps-features): `pem` is required for certificate generation and `ring` selects
 # the ring backend instead of rcgen's default aws-lc-rs, which the workspace avoids outside fips.
