@@ -36,13 +36,17 @@ unsafe impl Sync for Bytes {}
 
 impl Bytes {
     #[inline]
-    /// Creates a new `Bytes` from the given slice data and the refcount
+    /// Creates a new `Bytes` from the given slice data and the refcount.
     ///
     /// # Safety
     ///
-    /// * the pointer should be valid for the given length
-    /// * the pointer should be valid for reads as long as the refcount or any of it's clone is not
-    ///   dropped
+    /// * `ptr` must be valid for reads of `len` bytes.
+    /// * The memory must stay valid for reads as long as `refcount` or any of its clones is alive.
+    ///   Every clone and slice of the returned `Bytes` holds a clone of `refcount`.
+    /// * The memory must not be mutated while the returned `Bytes`, or any clone or slice of it,
+    ///   exists. `Bytes` is immutable, and types such as `BytesString` rely on validated contents
+    ///   staying unchanged.
+    /// * `refcount` must uphold the contract documented on [`RefCountedCell::from_raw`].
     pub const unsafe fn from_raw_refcount(
         ptr: NonNull<u8>,
         len: usize,
@@ -52,14 +56,23 @@ impl Bytes {
     }
 
     #[inline]
-    /// Creates a new `Bytes` from the given slice data and the refcount. Can be used after calling
-    /// into_raw().
+    /// Creates a new `Bytes` from the given slice data and an optional refcount. Can be used to
+    /// rebuild a `Bytes` from the parts returned by [`Bytes::into_raw`].
     ///
     /// # Safety
     ///
-    /// * the pointer should be valid for the given length
-    /// * the pointer should be valid for reads as long as the refcount or any of it's clone is not
-    ///   dropped
+    /// * `ptr` must be valid for reads of `len` bytes.
+    /// * If `bytes` is `Some`, the memory must stay valid for reads as long as the refcount or any
+    ///   of its clones is alive. Every clone and slice of the returned `Bytes` holds a clone of the
+    ///   refcount.
+    /// * If `bytes` is `None`, nothing owns the memory. It must stay valid for reads as long as the
+    ///   returned `Bytes`, or any clone or slice of it, exists. In practice, the memory must be
+    ///   `'static`.
+    /// * The memory must not be mutated while the returned `Bytes`, or any clone or slice of it,
+    ///   exists. `Bytes` is immutable, and types such as `BytesString` rely on validated contents
+    ///   staying unchanged.
+    /// * If `bytes` is `Some`, it must uphold the contract documented on
+    ///   [`RefCountedCell::from_raw`].
     pub const unsafe fn from_raw(
         ptr: NonNull<u8>,
         len: usize,
@@ -363,15 +376,24 @@ impl RefCountedCell {
     #[inline]
     /// Creates a new `RefCountedCell` from the given data and vtable.
     ///
-    /// The data pointer can be used to store arbitrary data, that won't be dropped until the last
-    /// clone to the `RefCountedCell` is dropped.
-    /// The vtable customizes the behavior of a Waker which gets created from a RawWaker. For each
-    /// operation on the Waker, the associated function in the vtable of the underlying RawWaker
-    /// will be called.
+    /// The data pointer can point to arbitrary data that must not be freed until the last clone of
+    /// the `RefCountedCell` is dropped. The returned cell owns one reference to that data.
+    ///
+    /// Cloning the cell calls `vtable.clone(data)`, and dropping it calls `vtable.drop(data)`.
     ///
     /// # Safety
     ///
-    /// * The value pointed to by `data` must be 'static + Send + Sync
+    /// * The value pointed to by `data` must be `'static + Send + Sync`.
+    /// * The caller transfers ownership of one reference to `data` to the returned cell. That
+    ///   reference is released when the cell is dropped.
+    /// * `vtable.clone` must return a `RefCountedCell` that keeps the same data alive, typically by
+    ///   incrementing the reference count and returning a cell with the same `data` and `vtable`.
+    /// * `vtable.drop` must release exactly one reference, and free the data only when the last
+    ///   reference is released.
+    /// * `RefCountedCell` and `Bytes` are `Send + Sync`, so `vtable.clone` and `vtable.drop` can be
+    ///   called concurrently from any thread. They must be thread-safe. For example, use an atomic
+    ///   reference count, decrement it with `Release` ordering, and use an `Acquire` fence before
+    ///   freeing the data, as [`std::sync::Arc`] does.
     pub const unsafe fn from_raw(data: NonNull<()>, vtable: &'static RefCountedCellVTable) -> Self {
         RefCountedCell { data, vtable }
     }
@@ -389,8 +411,14 @@ impl Drop for RefCountedCell {
     }
 }
 
+/// The functions that manage the reference count of a [`RefCountedCell`].
+///
+/// Both functions receive the `data` pointer passed to [`RefCountedCell::from_raw`]. See that
+/// function for the contract they must uphold, including thread safety.
 pub struct RefCountedCellVTable {
+    /// Acquires a new reference to the data and returns a `RefCountedCell` that owns it.
     pub clone: unsafe fn(NonNull<()>) -> RefCountedCell,
+    /// Releases one reference to the data, and frees it when the last reference is released.
     pub drop: unsafe fn(NonNull<()>),
 }
 
