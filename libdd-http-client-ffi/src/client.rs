@@ -526,6 +526,28 @@ mod tests {
     }
 
     #[test]
+    fn send_rejects_a_null_client() {
+        let request = HttpRequest {
+            method: HttpMethod::Get,
+            url: CharSlice::from("/x"),
+            headers: Slice::default(),
+            body: libdd_types_ffi::slice::ByteSlice::default(),
+            multipart: Slice::default(),
+            timeout_ms: 0,
+        };
+        let mut out: Option<Box<HttpResponse>> = None;
+        let out_ptr = NonNull::from(&mut out).cast();
+
+        let error = unsafe { ddog_http_client_send(None, Some(&request), None, Some(out_ptr)) };
+
+        assert_eq!(
+            error.expect("an error").code,
+            HttpClientErrorCode::InvalidArgument
+        );
+        assert!(out.is_none());
+    }
+
+    #[test]
     fn base_urls_are_reduced_to_scheme_authority_and_path() {
         for (input, expected) in [
             ("http://localhost:8126", "http://localhost:8126"),
