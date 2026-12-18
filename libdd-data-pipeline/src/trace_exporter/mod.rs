@@ -32,7 +32,9 @@ use crate::telemetry::{SendPayloadTelemetry, TelemetryClient};
 use crate::trace_exporter::agent_response::{
     AgentResponsePayloadVersion, DATADOG_RATES_PAYLOAD_VERSION,
 };
-use crate::trace_exporter::error::{RequestError, ShutdownError, TraceExporterError};
+use crate::trace_exporter::error::{
+    BuilderErrorKind, RequestError, ShutdownError, TraceExporterError,
+};
 use crate::trace_exporter::stats::StatsComputationConfig;
 use crate::{
     agent_info::{self, schema::AgentInfo},
@@ -140,7 +142,10 @@ pub enum TraceExporterOutputFormat {
 
 impl TraceExporterOutputFormat {
     /// Add the agent trace endpoint path to the URL.
-    fn add_path(&self, url: &Uri) -> Uri {
+    ///
+    /// Fails with [`BuilderErrorKind::InvalidUri`] if `url` cannot carry a path (e.g. it has an
+    /// authority but no scheme).
+    fn trace_url(&self, url: &Uri) -> Result<Uri, TraceExporterError> {
         add_path(
             url,
             match self {
@@ -150,6 +155,12 @@ impl TraceExporterOutputFormat {
             },
         )
     }
+
+    /// Test helper: [`Self::trace_url`] for a URL already validated by the builder.
+    #[cfg(test)]
+    fn add_path(&self, url: &Uri) -> Uri {
+        self.trace_url(url).expect("builder-validated URL")
+    }
 }
 
 /// Add a path to the URL.
@@ -158,11 +169,16 @@ impl TraceExporterOutputFormat {
 ///
 /// * `url` - The URL to which the path is to be added.
 /// * `path` - The path to be added to the URL.
-fn add_path(url: &Uri, path: &str) -> Uri {
-    let p_and_q = url.path_and_query();
-
-    #[allow(clippy::unwrap_used)]
-    let new_p_and_q = match p_and_q {
+///
+/// # Errors
+///
+/// Returns [`BuilderErrorKind::InvalidUri`] when the resulting path is invalid or when `url`
+/// cannot be rebuilt with a path, e.g. a scheme-less `host:port`.
+fn add_path(url: &Uri, path: &str) -> Result<Uri, TraceExporterError> {
+    let invalid_uri = |e: &dyn std::fmt::Display| {
+        TraceExporterError::Builder(BuilderErrorKind::InvalidUri(format!("{url}: {e}")))
+    };
+    let new_p_and_q = match url.path_and_query() {
         Some(pq) => {
             let p = pq.path();
             let mut p = p.strip_suffix('/').unwrap_or(p).to_owned();
@@ -172,13 +188,10 @@ fn add_path(url: &Uri, path: &str) -> Uri {
         }
         None => PathAndQuery::from_str(path),
     }
-    // TODO: Properly handle non-OK states to prevent possible panics (APMSP-18190).
-    .unwrap();
+    .map_err(|e| invalid_uri(&e))?;
     let mut parts = url.clone().into_parts();
     parts.path_and_query = Some(new_p_and_q);
-    // TODO: Properly handle non-OK states to prevent possible panics (APMSP-18190).
-    #[allow(clippy::unwrap_used)]
-    Uri::from_parts(parts).unwrap()
+    Uri::from_parts(parts).map_err(|e| invalid_uri(&e))
 }
 
 pub use libdd_trace_utils::tracer_metadata::TracerMetadata;
