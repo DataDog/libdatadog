@@ -2233,6 +2233,78 @@ fn test_flush_with_otlp_exact_per_cell_scalars() {
     assert_eq!(group.errors, 2);
 }
 
+/// Like the Agent normalizer, a negative duration counts as 0 instead of wrapping to ~u64::MAX.
+#[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
+#[test]
+fn negative_span_duration_is_aggregated_as_zero() {
+    let now = SystemTime::now();
+    let mut concentrator = SpanConcentrator::new(
+        Duration::from_nanos(BUCKET_SIZE),
+        now,
+        get_span_kinds(),
+        vec![],
+        None,
+        vec![],
+        #[cfg(feature = "stats-obfuscation")]
+        None,
+    );
+    let mut spans = vec![
+        get_test_span(now, 1, 0, -1, 0, "svc", "res", 0),
+        get_test_span(now, 2, 0, 200, 0, "svc", "res", 0),
+    ];
+    compute_top_level_span(spans.as_mut_slice());
+    for s in &spans {
+        add_span_as_chunk(&mut concentrator, s);
+    }
+
+    let flushed = concentrator.flush_with_otlp_exact(now, true);
+    assert_eq!(flushed.len(), 1);
+    let group = &flushed[0].bucket.stats[0];
+    assert_eq!(group.hits, 2);
+    assert_eq!(group.duration, 200);
+    let ok_sketch = libdd_ddsketch::DDSketch::from_encoded(&group.ok_summary);
+    assert_eq!(ok_sketch.map(|s| s.count()), Some(2.0));
+    let ok = &flushed[0].exact[0].ok;
+    assert_eq!(
+        (ok.count, ok.duration_ns, ok.min_ns, ok.max_ns),
+        (2, 200, 0, 200)
+    );
+}
+
+/// A span whose `start + duration` overflows `i64` counts with duration 0 instead of panicking.
+#[cfg_attr(miri, ignore = "pure stats aggregation logic; no unsafe in path")]
+#[test]
+fn span_end_overflowing_i64_is_aggregated_with_zero_duration() {
+    let now = SystemTime::now();
+    let mut concentrator = SpanConcentrator::new(
+        Duration::from_nanos(BUCKET_SIZE),
+        now,
+        get_span_kinds(),
+        vec![],
+        None,
+        vec![],
+        #[cfg(feature = "stats-obfuscation")]
+        None,
+    );
+    let mut spans = vec![SpanSlice {
+        span_id: 1,
+        start: i64::MAX - 10,
+        duration: 100,
+        service: Cow::Borrowed("svc"),
+        name: Cow::Borrowed("query"),
+        resource: Cow::Borrowed("res"),
+        r#type: Cow::Borrowed("db"),
+        ..Default::default()
+    }];
+    compute_top_level_span(spans.as_mut_slice());
+    add_span_as_chunk(&mut concentrator, &spans[0]);
+
+    let flushed = concentrator.flush(now, true).all_buckets();
+    assert_eq!(flushed.len(), 1);
+    assert_eq!(flushed[0].stats[0].hits, 1);
+    assert_eq!(flushed[0].stats[0].duration, 0);
+}
+
 /// Build a minimal concentrator with a tiny `max_entries_per_bucket` for cardinality tests.
 fn make_cardinality_concentrator(cardinality_limits: CardinalityLimitConfig) -> SpanConcentrator {
     let now = SystemTime::now();
