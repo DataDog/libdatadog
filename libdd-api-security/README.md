@@ -13,11 +13,11 @@ sensitive data; this crate is not a general-purpose redactor.
 ## Usage
 
 ```rust
-use libdd_api_security::extract_schema;
+use libdd_api_security::{SchemaOptions, extract_schema};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let input = serde_json::json!({"id": 42, "active": true});
-    let schema = extract_schema(&input);
+    let mut deserializer = serde_json::Deserializer::from_str(r#"{"id": 42, "active": true}"#);
+    let schema = extract_schema(&mut deserializer, SchemaOptions::new())?;
     assert_eq!(
         schema.to_json()?,
         r#"[{"active":[2],"id":[4]}]"#,
@@ -28,8 +28,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ### Entry points
 
-- `extract_schema(&Value)` extracts a `Schema` borrowing keys from a parsed
-  `serde_json::Value`.
+- `extract_schema(deserializer, options)` and `SchemaSeed` extract a `Schema`
+  directly from any Serde `Deserializer` (streaming format deserializers such as
+  `serde_json::Deserializer`, or in-memory values such as `&serde_json::Value`).
 
 Serialize `Schema` with `Schema::to_json()` for compact JSON, or directly with
 Serde. `SchemaOptions` configures `numbers_as_float` (represent integers as

@@ -3,10 +3,20 @@
 
 use super::{
     Field, MAX_ARRAY_NODES, MAX_CONTAINER_DEPTH, MAX_RECORD_NODES, ScalarType, Schema,
-    extract_schema, insert_variant,
+    SchemaOptions, SchemaSeed, insert_variant,
 };
 use alloc::borrow::Cow;
+use serde::de::value::{
+    BorrowedBytesDeserializer, CharDeserializer, Error as ValueError, F32Deserializer,
+    I128Deserializer, MapDeserializer, SeqDeserializer, U128Deserializer,
+};
+use serde::de::{self, DeserializeSeed, MapAccess, Visitor};
+use serde::{Deserializer, forward_to_deserialize_any};
 use serde_json::{Map, Value, json};
+
+fn extract_schema(input: &Value) -> Schema<'_> {
+    super::extract_schema(input, SchemaOptions::new()).expect("serde_json::Value deserialization")
+}
 
 fn record_entries(count: usize) -> Map<String, Value> {
     let mut entries = Map::new();
@@ -607,4 +617,268 @@ fn large_payload_truncates_to_exact_limit_bounds() {
         assert!(!json.contains("\"c_0253\""));
         assert!(!json.contains("tail_nested"));
     }
+}
+
+#[test]
+fn streaming_json_deserializer_borrows_unescaped_keys_and_keeps_first_duplicate() {
+    let raw = r#"{"plain":1,"plain":"second","esc\nkey":true}"#;
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let schema = super::extract_schema(&mut de, SchemaOptions::new()).expect("valid JSON");
+    de.end().expect("no trailing input");
+
+    let Schema::Object { fields, truncated } = schema else {
+        panic!("expected object schema, got {schema:?}");
+    };
+    assert!(!truncated);
+    assert_eq!(fields.len(), 2);
+    assert!(matches!(&fields[0].name, Cow::Owned(name) if name == "esc\nkey"));
+    assert_eq!(fields[0].schema, Schema::Scalar(ScalarType::Boolean));
+    assert!(matches!(&fields[1].name, Cow::Borrowed("plain")));
+    assert_eq!(fields[1].schema, Schema::Scalar(ScalarType::Integer));
+}
+
+#[test]
+fn options_normalize_numbers_and_cap_reported_array_length() {
+    let raw = "[1, 2.5, 3, 4, 5, 6, 7, 8, 9, 10, 11]";
+    let options = SchemaOptions::new()
+        .with_numbers_as_float(true)
+        .with_array_length_limit(Some(8));
+    let mut de = serde_json::Deserializer::from_str(raw);
+    let schema = super::extract_schema(&mut de, options).expect("valid JSON");
+    assert_eq!(
+        schema,
+        Schema::Array {
+            variants: vec![Schema::Scalar(ScalarType::Float)],
+            len: 8,
+            truncated: true,
+        }
+    );
+}
+
+#[test]
+fn format_agnostic_serde_deserializers_map_all_visitor_types() {
+    let opts = SchemaOptions::new();
+
+    assert_eq!(
+        super::extract_schema(I128Deserializer::<ValueError>::new(-42), opts).unwrap(),
+        Schema::Scalar(ScalarType::Integer)
+    );
+    assert_eq!(
+        super::extract_schema(U128Deserializer::<ValueError>::new(42), opts).unwrap(),
+        Schema::Scalar(ScalarType::Integer)
+    );
+    assert_eq!(
+        super::extract_schema(
+            I128Deserializer::<ValueError>::new(42),
+            opts.with_numbers_as_float(true),
+        )
+        .unwrap(),
+        Schema::Scalar(ScalarType::Float)
+    );
+    assert_eq!(
+        super::extract_schema(F32Deserializer::<ValueError>::new(1.5), opts).unwrap(),
+        Schema::Scalar(ScalarType::Float)
+    );
+    assert_eq!(
+        super::extract_schema(CharDeserializer::<ValueError>::new('x'), opts).unwrap(),
+        Schema::Scalar(ScalarType::String)
+    );
+    assert_eq!(
+        super::extract_schema(
+            BorrowedBytesDeserializer::<ValueError>::new(b"\x00\xff"),
+            opts,
+        )
+        .unwrap(),
+        Schema::Scalar(ScalarType::String)
+    );
+
+    let seq = SeqDeserializer::<_, ValueError>::new([1_i32, 2, 3].into_iter());
+    assert_eq!(
+        super::extract_schema(seq, opts).unwrap(),
+        array_schema(vec![Schema::Scalar(ScalarType::Integer)], 3)
+    );
+
+    let map = MapDeserializer::<_, ValueError>::new([("b", 1_i32), ("a", 2)].into_iter());
+    assert_eq!(
+        super::extract_schema(map, opts).unwrap(),
+        object_schema(vec![
+            Field {
+                name: Cow::Borrowed("a"),
+                schema: Schema::Scalar(ScalarType::Integer),
+            },
+            Field {
+                name: Cow::Borrowed("b"),
+                schema: Schema::Scalar(ScalarType::Integer),
+            },
+        ])
+    );
+
+    // Non-JSON map key matching serde_json's private number token stays a normal field by default.
+    let sentinel_map = MapDeserializer::<_, ValueError>::new(
+        [("$serde_json::private::Number", "123")].into_iter(),
+    );
+    assert_eq!(
+        super::extract_schema(sentinel_map, opts).unwrap(),
+        object_schema(vec![Field {
+            name: Cow::Borrowed("$serde_json::private::Number"),
+            schema: Schema::Scalar(ScalarType::String),
+        }])
+    );
+}
+
+struct WrapperDeserializer<T>(Option<T>);
+
+impl<'de, T: Deserializer<'de, Error = ValueError>> Deserializer<'de> for WrapperDeserializer<T> {
+    type Error = ValueError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        match self.0 {
+            Some(inner) => visitor.visit_some(NewtypeDeserializer(inner)),
+            None => visitor.visit_none(),
+        }
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+struct NewtypeDeserializer<T>(T);
+
+impl<'de, T: Deserializer<'de, Error = ValueError>> Deserializer<'de> for NewtypeDeserializer<T> {
+    type Error = ValueError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_newtype_struct(self.0)
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+#[test]
+fn option_and_newtype_deserializers_unwrap_transparently() {
+    let opts = SchemaOptions::new();
+    assert_eq!(
+        super::extract_schema(
+            WrapperDeserializer::<I128Deserializer<ValueError>>(None),
+            opts
+        )
+        .unwrap(),
+        Schema::Scalar(ScalarType::Null)
+    );
+    assert_eq!(
+        super::extract_schema(WrapperDeserializer(Some(I128Deserializer::new(7))), opts).unwrap(),
+        Schema::Scalar(ScalarType::Integer)
+    );
+}
+
+// Simulates serde_json's arbitrary_precision NumberDeserializer, which forwards
+// deserialize_newtype_struct on its single map key directly to visit_str(TOKEN).
+struct ArbitraryPrecisionNumber<'a>(&'a str);
+
+impl<'de> Deserializer<'de> for ArbitraryPrecisionNumber<'de> {
+    type Error = ValueError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_map(ArbitraryPrecisionMap {
+            number: Some(self.0),
+        })
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+struct ArbitraryPrecisionMap<'a> {
+    number: Option<&'a str>,
+}
+
+impl<'de> MapAccess<'de> for ArbitraryPrecisionMap<'de> {
+    type Error = ValueError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        if self.number.is_some() {
+            seed.deserialize(TokenKeyDeserializer).map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let number = self
+            .number
+            .take()
+            .ok_or_else(|| de::Error::custom("missing number"))?;
+        seed.deserialize(de::value::BorrowedStrDeserializer::new(number))
+    }
+}
+
+struct TokenKeyDeserializer;
+
+impl<'de> Deserializer<'de> for TokenKeyDeserializer {
+    type Error = ValueError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+        visitor.visit_borrowed_str("$serde_json::private::Number")
+    }
+
+    forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+        bytes byte_buf option unit unit_struct newtype_struct seq tuple
+        tuple_struct map struct enum identifier ignored_any
+    }
+}
+
+#[test]
+fn arbitrary_precision_mode_distinguishes_json_numbers_from_real_keys() {
+    let seed = SchemaSeed::new(SchemaOptions::new()).with_serde_json_arbitrary_precision(true);
+
+    // Real JSON object whose key happens to be the sentinel name remains an Object.
+    let raw = r#"{"$serde_json::private::Number":"not a number"}"#;
+    let mut de = serde_json::Deserializer::from_str(raw);
+    assert_eq!(
+        seed.deserialize(&mut de).unwrap(),
+        object_schema(vec![Field {
+            name: Cow::Borrowed("$serde_json::private::Number"),
+            schema: Schema::Scalar(ScalarType::String),
+        }])
+    );
+
+    // Simulated serde_json arbitrary_precision numbers classify accurately.
+    assert_eq!(
+        seed.deserialize(ArbitraryPrecisionNumber("42")).unwrap(),
+        Schema::Scalar(ScalarType::Integer)
+    );
+    assert_eq!(
+        seed.deserialize(ArbitraryPrecisionNumber("1.5")).unwrap(),
+        Schema::Scalar(ScalarType::Float)
+    );
+    assert_eq!(
+        seed.deserialize(ArbitraryPrecisionNumber("1e400")).unwrap(),
+        Schema::Scalar(ScalarType::Float)
+    );
+
+    let float_seed = SchemaSeed::new(SchemaOptions::new().with_numbers_as_float(true))
+        .with_serde_json_arbitrary_precision(true);
+    assert_eq!(
+        float_seed
+            .deserialize(ArbitraryPrecisionNumber("42"))
+            .unwrap(),
+        Schema::Scalar(ScalarType::Float)
+    );
 }

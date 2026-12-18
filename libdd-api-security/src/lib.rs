@@ -6,12 +6,15 @@
 //! Extracts types, property names, array lengths, and truncation flags without scalar values.
 
 use core::cmp::Ordering;
-use serde::{Serialize, Serializer};
-use serde_json::Value;
+use serde::de::DeserializeSeed;
+use serde::{Deserializer, Serialize, Serializer};
 extern crate alloc;
 use alloc::borrow::Cow;
 
+mod seed;
 mod serialization;
+
+pub use seed::SchemaSeed;
 
 /// Maximum visited value levels, including the root (matches `libddwaf`'s `extract_schema`).
 pub const MAX_CONTAINER_DEPTH: usize = 18;
@@ -81,28 +84,37 @@ pub struct Field<'a> {
     pub schema: Schema<'a>,
 }
 
-/// Extract a schema borrowing property names from a parsed `serde_json::Value`.
+/// Extract a schema from any Serde [`Deserializer`].
 ///
-/// Object selection follows the map's iteration order.
+/// Works with streaming format deserializers (such as `serde_json::Deserializer`) as well as
+/// in-memory values that implement [`Deserializer`] (such as `&serde_json::Value`).
+///
+/// # Errors
+///
+/// Returns any error reported by `deserializer`.
 ///
 /// # Examples
 ///
 /// ```
-/// use libdd_api_security::{ScalarType, Schema, extract_schema};
+/// use libdd_api_security::{ScalarType, Schema, SchemaOptions, extract_schema};
 ///
-/// let input = serde_json::json!(["alice", "bob"]);
+/// let mut deserializer = serde_json::Deserializer::from_str(r#"["alice", "bob"]"#);
+/// let schema = extract_schema(&mut deserializer, SchemaOptions::new())?;
 /// assert_eq!(
-///     extract_schema(&input),
+///     schema,
 ///     Schema::Array {
 ///         variants: vec![Schema::Scalar(ScalarType::String)],
 ///         len: 2,
 ///         truncated: false,
 ///     }
 /// );
+/// # Ok::<(), serde_json::Error>(())
 /// ```
-#[must_use]
-pub fn extract_schema(input: &Value) -> Schema<'_> {
-    extract_at_depth(input, MAX_CONTAINER_DEPTH)
+pub fn extract_schema<'de, D: Deserializer<'de>>(
+    deserializer: D,
+    options: SchemaOptions,
+) -> Result<Schema<'de>, D::Error> {
+    SchemaSeed::new(options).deserialize(deserializer)
 }
 
 /// Normalization options applied before array deduplication.
@@ -149,49 +161,6 @@ pub enum SchemaError {
     Serialization(#[source] serde_json::Error),
 }
 
-fn extract_at_depth(input: &Value, remaining_depth: usize) -> Schema<'_> {
-    match input {
-        Value::Null => Schema::Scalar(ScalarType::Null),
-        Value::Bool(_) => Schema::Scalar(ScalarType::Boolean),
-        Value::Number(number) if number.is_i64() || number.is_u64() => {
-            Schema::Scalar(ScalarType::Integer)
-        }
-        Value::Number(_) => Schema::Scalar(ScalarType::Float),
-        Value::String(_) => Schema::Scalar(ScalarType::String),
-        Value::Array(values) => {
-            let limit = if remaining_depth > 1 {
-                MAX_ARRAY_NODES
-            } else {
-                0
-            };
-            let mut variants = Vec::new();
-            for value in values.iter().take(limit) {
-                insert_variant(&mut variants, extract_at_depth(value, remaining_depth - 1));
-            }
-            Schema::array(variants, values.len(), None)
-        }
-        Value::Object(object) => {
-            let limit = if remaining_depth > 1 {
-                MAX_RECORD_NODES
-            } else {
-                0
-            };
-            let mut fields = Vec::with_capacity(object.len().min(limit));
-            // Select before skipping empty keys so they still consume quota.
-            for (name, value) in object.iter().take(limit) {
-                if name.is_empty() {
-                    continue;
-                }
-                fields.push(Field {
-                    name: Cow::Borrowed(name),
-                    schema: extract_at_depth(value, remaining_depth - 1),
-                });
-            }
-            Schema::record(fields, object.len())
-        }
-    }
-}
-
 pub(crate) fn insert_variant<'a>(variants: &mut Vec<Schema<'a>>, value: Schema<'a>) {
     let Some((last, prefix)) = variants.split_last() else {
         variants.reserve_exact(1);
@@ -219,7 +188,7 @@ impl<'a> Schema<'a> {
         serde_json::to_string(self).map_err(SchemaError::Serialization)
     }
 
-    fn array(variants: Vec<Self>, len: usize, length_limit: Option<usize>) -> Self {
+    pub(crate) fn array(variants: Vec<Self>, len: usize, length_limit: Option<usize>) -> Self {
         Self::Array {
             variants,
             len: length_limit.map_or(len, |limit| len.min(limit)),
@@ -227,7 +196,7 @@ impl<'a> Schema<'a> {
         }
     }
 
-    fn record(mut fields: Vec<Field<'a>>, len: usize) -> Self {
+    pub(crate) fn record(mut fields: Vec<Field<'a>>, len: usize) -> Self {
         if !fields.is_sorted_by(|left, right| left.name < right.name) {
             // Stable sorting preserves the first selected duplicate key.
             fields.sort_by(|left, right| left.name.cmp(&right.name));
