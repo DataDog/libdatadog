@@ -160,16 +160,19 @@ impl DDSketch {
         self.into_pb().encode_to_vec()
     }
 
-    /// Reconstruct a sketch from its protobuf. `None` if mapping missing/invalid.
+    /// Reconstruct a sketch from its protobuf. `None` if mapping missing/invalid, or if the
+    /// indices of the bins it keeps do not fit in an `i32`.
+    ///
+    /// A store with more contiguous bins than the sketch holds has its lowest bins collapsed
+    /// into the lowest kept one, as adding its points would.
     pub fn from_pb(sketch: pb::DdSketch) -> Option<DDSketch> {
         let mapping_pb = sketch.mapping?;
         let mapping = LogMapping::new(mapping_pb.gamma, mapping_pb.index_offset)?;
         let store = match sketch.positive_values {
-            Some(s) => LowCollapsingDenseStore {
-                bins: s.contiguous_bin_counts.into(),
-                offset: s.contiguous_bin_index_offset,
-                max_size: LowCollapsingDenseStore::default().max_size,
-            },
+            Some(s) => LowCollapsingDenseStore::from_contiguous(
+                s.contiguous_bin_counts,
+                s.contiguous_bin_index_offset,
+            )?,
             None => LowCollapsingDenseStore::default(),
         };
         Some(DDSketch {
@@ -213,6 +216,30 @@ impl LowCollapsingDenseStore {
             offset: 0,
             max_size,
         })
+    }
+
+    /// A default-sized store holding the contiguous `bins` whose first bin has index `offset`.
+    ///
+    /// Bins past `max_size` are collapsed into the lowest kept bin, as adding them one by one
+    /// would, so the store never holds more than `max_size` bins. `None` if the kept bins'
+    /// indices would not fit in an `i32`.
+    fn from_contiguous(bins: Vec<f64>, offset: i32) -> Option<Self> {
+        let mut store = Self {
+            bins: bins.into(),
+            offset,
+            ..Self::default()
+        };
+        // `max_size` is non-negative, as `Self::new` checks.
+        let max_size = usize::try_from(store.max_size).ok()?;
+        if let Some(excess) = store.bins.len().checked_sub(max_size) {
+            let excess = i32::try_from(excess).ok()?;
+            // Collapsing moves the offset up by `excess`.
+            offset.checked_add(excess)?;
+            if excess > 0 {
+                store.collapse_low_bins(excess);
+            }
+        }
+        Some(store)
     }
 
     /// Return an iterator over the bins
@@ -602,6 +629,30 @@ mod test {
         let decoded = DDSketch::from_pb(sketch.into_pb()).expect("decodes");
         assert_within!(decoded.count(), expected_count, f64::EPSILON);
         assert_eq!(decoded.ordered_bins().len(), expected_bins);
+    }
+
+    /// A protobuf can carry more contiguous bins than the store holds; decoding has to collapse
+    /// the lowest ones like the store would, or the next point below the range overflows it.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_collapses_stores_longer_than_max_size() {
+        let mut pb = DDSketch::default().into_pb();
+        let store = pb.positive_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![1.0; 2049];
+        store.contiguous_bin_index_offset = 10_000;
+        let mut sketch = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+        assert_eq!(sketch.count(), 2049.0);
+
+        // Bin 1.0 falls into lies below the decoded range.
+        assert!(sketch.bin_index(1.0).unwrap() < 10_000);
+        assert!(sketch.add(1.0).is_ok());
+        assert_eq!(sketch.count(), 2050.0);
+        let store = sketch.into_pb().positive_values.unwrap();
+        // The top bin is kept where it was, and the lowest kept bin holds the collapsed bin, its
+        // own count and the added point.
+        assert_eq!(store.contiguous_bin_counts.len(), 2048);
+        assert_eq!(store.contiguous_bin_index_offset, 10_001);
+        assert_eq!(store.contiguous_bin_counts[0], 3.0);
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
