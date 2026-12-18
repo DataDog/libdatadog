@@ -26,3 +26,5 @@ winresource = { workspace = true, optional = true }
 
 [lib]
 bench = false
+
+[lints]

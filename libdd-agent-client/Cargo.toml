@@ -9,7 +9,6 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 description = "A Datadog-agent-specialized HTTP client library"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-agent-client"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-agent-client"
 publish = false
 
@@ -37,3 +36,5 @@ tracing.workspace = true
 httpmock.workspace = true
 rustls = { workspace = true, features = ["ring"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]

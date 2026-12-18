@@ -102,3 +102,5 @@ libdd-trace-semantics-ffi = { path = "../libdd-trace-semantics-ffi", default-fea
 
 [package.metadata.cargo-machete]
 ignored = ["libdd-regex"]
+
+[lints]

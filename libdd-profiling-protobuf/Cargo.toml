@@ -5,7 +5,6 @@
 name = "libdd-profiling-protobuf"
 version = "2.0.0"
 description = "Protobuf utils for Datadog's continuous profiling library"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-profiling-protobuf"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-profiling-protobuf"
 rust-version.workspace = true
 edition.workspace = true
@@ -25,3 +24,5 @@ bolero = { workspace = true, optional = true }
 [dev-dependencies]
 bolero = { workspace = true, features = ["std"] }
 libdd-profiling-protobuf = { path = ".", features = ["bolero", "prost_impls"] }
+
+[lints]

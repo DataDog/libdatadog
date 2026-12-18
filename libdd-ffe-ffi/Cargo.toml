@@ -28,3 +28,5 @@ libdd-types-ffi = { path = "../libdd-types-ffi", default-features = false, featu
 function_name.workspace = true
 
 [dev-dependencies]
+
+[lints]
