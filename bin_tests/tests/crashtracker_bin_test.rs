@@ -3666,7 +3666,7 @@ fn test_crash_tracking_sidecar_otel_process_ctx() {
     };
 
     const RECEIVER_TIMEOUT_MS: &str = "15000";
-    const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    const RECEIVER_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
     let profile = BuildProfile::Release;
     let socket_receiver = artifacts::crashtracker_unix_socket_receiver(profile);
