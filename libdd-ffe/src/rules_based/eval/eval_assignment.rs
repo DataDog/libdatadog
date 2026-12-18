@@ -611,7 +611,13 @@ impl Allocation {
     fn is_active(&self, now: Timestamp, exclusion: ExperimentationExclusion) -> bool {
         !(exclusion != ExperimentationExclusion::None && exclusion.excludes(self)
             || self.start_at.is_some_and(|t| now < t)
-            || self.end_at.is_some_and(|t| now > t))
+            || self.end_at.is_some_and(|t| {
+                if self.end_at_exclusive {
+                    now >= t
+                } else {
+                    now > t
+                }
+            }))
     }
 
     fn assignment(&self, split: &Split) -> Assignment {
@@ -626,10 +632,14 @@ impl Allocation {
         }
     }
 
-    /// The reason depends only on the allocation's rules and dates and on whether the selected
-    /// split declares shards. Full-range shards count as shards even though compilation drops
+    /// An explicit split reason (`protobufReason`) takes precedence. Otherwise, the reason
+    /// depends only on the allocation's rules and dates and on whether the selected split
+    /// declares shards. Full-range shards count as shards even when compilation drops
     /// them, and the number of splits does not matter.
     fn assignment_reason(&self, split: &Split) -> AssignmentReason {
+        if let Some(reason) = split.reason {
+            return reason;
+        }
         let has_time_bounds = self.start_at.is_some() || self.end_at.is_some();
         if !self.rules.is_empty() {
             AssignmentReason::TargetingMatch
@@ -1281,6 +1291,61 @@ mod tests {
                 .unwrap_or_else(|error| panic!("{key}: {error:?}"));
             assert_eq!(assignment.variation_key.as_str(), "on", "{key}");
             assert_eq!(assignment.reason, expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn json_end_at_stays_inclusive_unless_marked_exclusive() {
+        use serde_json::json;
+
+        for exclusive in [None, Some(false), Some(true)] {
+            let mut allocation = json!({
+                "key": "dated",
+                "endAt": "2030-01-01T00:00:00Z",
+                "splits": [{"variationKey": "on", "shards": []}],
+                "doLog": true
+            });
+            if let Some(exclusive) = exclusive {
+                allocation["endAtExclusive"] = json!(exclusive);
+            }
+            let ufc = json!({
+                "createdAt": "2026-08-11T00:00:00Z",
+                "environment": {"name": "test"},
+                "flags": {"flag": {
+                    "key": "flag",
+                    "enabled": true,
+                    "variationType": "STRING",
+                    "variations": {
+                        "on": {"key": "on", "value": "on"},
+                        "off": {"key": "off", "value": "off"}
+                    },
+                    "allocations": [
+                        allocation,
+                        {"key": "fallback", "splits": [{"variationKey": "off", "shards": []}], "doLog": true}
+                    ]
+                }}
+            });
+            let config = Configuration::from_server_response(
+                UniversalFlagConfig::from_json(serde_json::to_vec(&ufc).unwrap()).unwrap(),
+            );
+            let context = EvaluationContext::new(None, Arc::new(HashMap::new()));
+            let at_end: Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
+            for (offset, selected) in [(-1, true), (0, exclusive != Some(true)), (1, false)] {
+                let now = at_end + chrono::Duration::nanoseconds(offset);
+                let assignment = config
+                    .eval_flag("flag", &context, ExpectedFlagType::String, now)
+                    .unwrap();
+                assert_eq!(
+                    assignment.variation_key.as_str(),
+                    if selected { "on" } else { "off" },
+                    "exclusive={exclusive:?}, offset={offset}"
+                );
+                assert_eq!(
+                    assignment.allocation_key.as_str(),
+                    if selected { "dated" } else { "fallback" },
+                    "exclusive={exclusive:?}, offset={offset}"
+                );
+            }
         }
     }
 }

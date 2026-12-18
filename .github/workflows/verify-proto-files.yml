@@ -72,3 +72,9 @@ jobs:
         run: |
           cargo build --features generate-protobuf
           git diff --exit-code -- src/pb.rs
+      - name: diff generated ffe protobuf file
+        if: success() || failure()
+        working-directory: libdd-ffe
+        run: |
+          cargo check --no-default-features --features generate-protobuf
+          git diff --exit-code -- src/rules_based/protobuf/datadog.ffe.flagging.ufc.v1.rs
