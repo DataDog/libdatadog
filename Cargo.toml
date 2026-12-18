@@ -187,7 +187,7 @@ either = { version = "1.13.0", default-features = false }
 elf = { version = "0.7", default-features = false }
 embedded-io = { version = "0.6", default-features = false }
 embedded-io-async = { version = "0.6", default-features = false }
-env_logger = { version = "0.10", default-features = false }
+env_logger = { version = "0.11", default-features = false }
 equivalent = { version = "1.0", default-features = false }
 errno = { version = "0.3", default-features = false }
 fastrand = { version = "2", default-features = false }
