@@ -1089,4 +1089,119 @@ SET k ?"];
         let result = remove_all_redis_args(input);
         assert_eq!(result, expected);
     }
+
+    /// A line of `tests/data/redis_go_parity.jsonl`.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RedisGoParityCase {
+        /// Which Go function produced `out`: `quantize` (`QuantizeRedisString`), `obfuscate`
+        /// (`ObfuscateRedisString`) or `remove_all_args` (`RemoveAllRedisArgs`).
+        #[serde(rename = "fn")]
+        func: String,
+        #[serde(rename = "in")]
+        input: String,
+        /// What Go returns for `input`, with a default obfuscator config.
+        out: String,
+    }
+
+    /// The Agent's Redis obfuscation test cases, as `(file line number, case)`.
+    ///
+    /// `tests/data/redis_go_parity.jsonl` is a byte-for-byte copy of
+    /// `pkg/obfuscate/testdata/redis_obfuscation.jsonl` in DataDog/datadog-agent, which is the
+    /// source of truth: change cases there, never here. `scripts/update-redis-go-parity.sh`
+    /// refreshes the copy and the agent SHA pinned in `.github/workflows/verify-proto-files.yml`,
+    /// which checks on every PR that the copy matches that SHA. A weekly job diffs it against the
+    /// agent's `main`. Where we differ from Go, `REDIS_GO_PARITY_EXCEPTIONS` says what we return
+    /// instead, and why.
+    fn redis_go_parity() -> Vec<(usize, RedisGoParityCase)> {
+        include_str!("../tests/data/redis_go_parity.jsonl")
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let case = serde_json::from_str(line)
+                    .unwrap_or_else(|err| panic!("redis_go_parity.jsonl:{}: {err}: {line}", i + 1));
+                (i + 1, case)
+            })
+            .collect()
+    }
+
+    /// The Rust function that matches each Go function of the corpus.
+    fn redis_go_parity_fn(func: &str) -> Option<fn(&str) -> String> {
+        match func {
+            "quantize" => Some(quantize_redis_string),
+            "obfuscate" => Some(obfuscate_redis_string),
+            "remove_all_args" => Some(remove_all_redis_args),
+            _ => None,
+        }
+    }
+
+    /// A corpus case where we deliberately return something other than Go.
+    struct RedisGoParityException {
+        /// The corpus `fn` of the case.
+        func: &'static str,
+        /// The corpus `in` of the case.
+        input: &'static str,
+        /// What we return instead of the corpus `out`.
+        ours: &'static str,
+        /// Why we differ from Go.
+        reason: &'static str,
+    }
+
+    /// Where we differ from `redis_go_parity`. The test fails when an entry matches Go or no
+    /// corpus line, so this list can only shrink. Empty: we match Go on every case today. Add an
+    /// entry only for a deliberate difference or a known gap.
+    const REDIS_GO_PARITY_EXCEPTIONS: &[RedisGoParityException] = &[];
+
+    #[cfg_attr(miri, ignore = "pure redis string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_redis_matches_go() {
+        use core::fmt::Write;
+
+        let cases = redis_go_parity();
+        let mut errors = String::new();
+        let mut used = vec![false; REDIS_GO_PARITY_EXCEPTIONS.len()];
+        for (line, case) in &cases {
+            let (func, input) = (case.func.as_str(), case.input.as_str());
+            let Some(rust_fn) = redis_go_parity_fn(func) else {
+                panic!("redis_go_parity.jsonl:{line}: unknown fn {func:?}");
+            };
+            let exception = REDIS_GO_PARITY_EXCEPTIONS
+                .iter()
+                .position(|e| e.func == func && e.input == input);
+            let want = match exception {
+                Some(e) => {
+                    used[e] = true;
+                    let exception = &REDIS_GO_PARITY_EXCEPTIONS[e];
+                    if exception.ours == case.out {
+                        let _ = writeln!(
+                            errors,
+                            "redis_go_parity.jsonl:{line}: {func} {input:?}: exception matches \
+                             Go, remove it (was: {})",
+                            exception.reason
+                        );
+                    }
+                    exception.ours
+                }
+                None => case.out.as_str(),
+            };
+            let got = rust_fn(input);
+            if got != want {
+                let _ = writeln!(
+                    errors,
+                    "redis_go_parity.jsonl:{line}: {func} {input:?}\n  expected {want:?}\n  \
+                     got      {got:?}"
+                );
+            }
+        }
+        for (exception, used) in REDIS_GO_PARITY_EXCEPTIONS.iter().zip(used) {
+            if !used {
+                let _ = writeln!(
+                    errors,
+                    "{} {:?}: exception without a corpus line",
+                    exception.func, exception.input
+                );
+            }
+        }
+        assert!(errors.is_empty(), "{errors}");
+    }
 }

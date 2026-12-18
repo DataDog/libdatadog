@@ -69,8 +69,8 @@ impl ThreadTable<str> {
     ///
     /// [`Error::InvalidInput`] if `reserved` and `indices` differ in length or
     /// a string exceeds 65,535 bytes. [`Error::Full`] if the table runs out of
-    /// indices or arena space. Otherwise as for [`Self::new`]. On error,
-    /// `indices` is all zeros.
+    /// indices or arena space. Otherwise as for [`Self::new`]. Ignore `indices`
+    /// on error.
     pub fn with_reserved<S: AsRef<str>>(
         config: Config,
         reserved: &[S],
@@ -92,7 +92,7 @@ impl ThreadTable<Function> {
     ///
     /// [`Error::InvalidInput`] if `reserved` and `indices` differ in length.
     /// [`Error::Full`] if the table runs out of indices. Otherwise as for
-    /// [`Self::new`]. On error, `indices` is all zeros.
+    /// [`Self::new`]. Ignore `indices` on error.
     pub fn with_reserved(
         config: Config,
         reserved: &[Function],

@@ -17,9 +17,6 @@
 //! process-local state ([`map_private`]); a forked child gets a copy-on-write
 //! copy of it.
 
-#[cfg(target_os = "android")]
-compile_error!("libdd-profiling-ng is not supported on Android");
-
 #[cfg(test)]
 mod tests;
 
@@ -64,6 +61,18 @@ pub unsafe fn soft_populate(
     }
     // SAFETY: forwarded from the caller.
     unsafe { imp::soft_populate(start, len) }
+}
+
+#[cfg(all(unix, not(miri)))]
+pub fn errno() -> libc::c_int {
+    // SAFETY: libc returns a valid pointer to this thread's errno.
+    unsafe {
+        #[cfg(target_os = "linux")]
+        let errno = *libc::__errno_location();
+        #[cfg(target_vendor = "apple")]
+        let errno = *libc::__error();
+        errno
+    }
 }
 
 #[cfg(unix)]
@@ -152,14 +161,7 @@ mod imp {
             if unsafe { libc::madvise(start.as_ptr().cast(), len, advice) } == 0 {
                 return Ok(());
             }
-            // SAFETY: libc returns this thread's errno pointer on each platform.
-            unsafe {
-                #[cfg(target_os = "linux")]
-                let errno = *libc::__errno_location();
-                #[cfg(target_os = "macos")]
-                let errno = *libc::__error();
-                Err(errno)
-            }
+            Err(super::errno())
         })
     }
 

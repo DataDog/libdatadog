@@ -21,9 +21,13 @@ set -e
 #                    Nothing is created, pushed, or labeled.
 #   --no-push:       Create the mirror branch and cherry-pick locally, but
 #                    skip the push and PR creation.
-#   --sha <head-sha>: The reviewed head of the PR. Required for a real run.
-#                    The run aborts when the PR head does not match, so
-#                    commits pushed after the review are never mirrored.
+#   --sha <head-sha>: The reviewed head of the PR, as a full 40-character
+#                    (or 64, for SHA-256) commit hash. Abbreviated hashes are
+#                    rejected: several commits can share a short prefix, so a
+#                    prefix would not pin the code that was reviewed.
+#                    Required for a real run. The run aborts when the PR head
+#                    does not match, so commits pushed after the review are
+#                    never mirrored.
 #   <pr-number>:     GitHub PR number of the external/fork contribution.
 #   <target-branch>: Branch to base the mirror on (default: main).
 #
@@ -51,7 +55,8 @@ while [ $# -gt 0 ]; do
             echo "Usage: $0 [--dry-run] [--no-push] [--sha <head-sha>] <pr-number> [<target-branch>]"
             echo "  --dry-run:        Print what would be done and exit. No changes are made."
             echo "  --no-push:        Create the mirror branch locally. Skip the push and PR creation."
-            echo "  --sha <head-sha>:  Reviewed head SHA of the PR. Required for a real run."
+            echo "  --sha <head-sha>:  Full 40-character reviewed head hash of the PR."
+            echo "                    Abbreviated hashes are rejected. Required for a real run."
             echo "  <pr-number>:      PR number to mirror"
             echo "  <target-branch>:  Base branch for the mirror (default: main)"
             echo ""
@@ -77,7 +82,8 @@ if [ ${#ARGS[@]} -eq 0 ] || [ -z "$PR_NUMBER" ]; then
     echo "Usage: $0 [--dry-run] [--no-push] [--sha <head-sha>] <pr-number> [<target-branch>]"
     echo "  --dry-run:        Print what would be done and exit. No changes are made."
     echo "  --no-push:        Create the mirror branch locally. Skip the push and PR creation."
-    echo "  --sha <head-sha>:  Reviewed head SHA of the PR. Required for a real run."
+    echo "  --sha <head-sha>:  Full 40-character reviewed head hash of the PR."
+    echo "                    Abbreviated hashes are rejected. Required for a real run."
     echo "  <pr-number>:      PR number to mirror"
     echo "  <target-branch>:  Base branch for the mirror (default: main)"
     echo ""
@@ -98,8 +104,12 @@ if [ "$DRY_RUN" -eq 0 ] && [ -z "$HEAD_SHA" ]; then
     echo "   Run with --dry-run to see the current head SHA."
     exit 1
 fi
-if [ -n "$HEAD_SHA" ] && ! [[ "$HEAD_SHA" =~ ^[0-9a-fA-F]{7,40}$ ]]; then
-    echo "❌ --sha must be a commit hash."
+# Require a full object name. An abbreviated hash identifies several
+# commits, so a contributor can force-push a different commit that shares
+# the reviewed prefix and have it mirrored in place of the reviewed code.
+if [ -n "$HEAD_SHA" ] && ! [[ "$HEAD_SHA" =~ ^([0-9a-fA-F]{40}|[0-9a-fA-F]{64})$ ]]; then
+    echo "❌ --sha must be the full 40-character reviewed commit hash, not an abbreviation."
+    echo "   Use the full hash from 'gh pr view <pr> --json headRefOid'."
     exit 1
 fi
 [ -n "$HEAD_SHA" ] && HEAD_SHA=$(echo "$HEAD_SHA" | tr 'A-F' 'a-f')
@@ -187,18 +197,21 @@ if [ -z "$FORK_REPO" ] || [ -z "$FORK_BRANCH" ]; then
     echo "❌ Could not determine fork repository or branch for PR #${PR_NUMBER}"
     exit 1
 fi
+if [ -z "$PR_HEAD_SHA" ]; then
+    echo "❌ Could not determine the head commit of PR #${PR_NUMBER}"
+    exit 1
+fi
 
-# Only mirror the reviewed head. Commits pushed after the review must never
-# reach the mirror branch silently.
-if [ -n "$HEAD_SHA" ]; then
-    case "$PR_HEAD_SHA" in
-        "$HEAD_SHA"*) ;;
-        *)
-            echo "❌ PR #${PR_NUMBER} head is ${PR_HEAD_SHA:0:12}, not ${HEAD_SHA:0:12}."
-            echo "   The PR gained commits after the review. Review them, then pass --sha ${PR_HEAD_SHA:0:12}."
-            exit 1
-            ;;
-    esac
+# The commit the mirror is allowed to contain: the reviewed one when --sha
+# is given, the current PR head for a dry run.
+EXPECTED_SHA=${HEAD_SHA:-$PR_HEAD_SHA}
+
+# Accept only the reviewed head. Comparing whole hashes matters: a prefix
+# comparison accepts any commit sharing the reviewed prefix.
+if [ -n "$HEAD_SHA" ] && [ "$PR_HEAD_SHA" != "$HEAD_SHA" ]; then
+    echo "❌ PR #${PR_NUMBER} head is ${PR_HEAD_SHA}, not the reviewed ${HEAD_SHA}."
+    echo "   The PR gained commits after the review. Review them, then pass --sha ${PR_HEAD_SHA}."
+    exit 1
 fi
 
 #
@@ -239,9 +252,18 @@ if [ "$DRY_RUN" -eq 0 ]; then
     fi
 fi
 
-# Fetch the fork branch directly without adding a remote.
-echo "- Fetching fork branch"
-git fetch --quiet "https://github.com/${FORK_REPO}.git" "$FORK_BRANCH"
+# Fetch the PR head from the ref GitHub maintains for it, then require the
+# fetched object to be exactly the pinned commit. Fetching the fork branch by
+# name would let a force-push swap the code between the head check above and
+# the cherry-picks below.
+echo "- Fetching PR #${PR_NUMBER} head"
+git fetch --quiet "https://github.com/${REPO}.git" "refs/pull/${PR_NUMBER}/head"
+FETCHED_SHA=$(git rev-parse --verify FETCH_HEAD)
+if [ "$FETCHED_SHA" != "$EXPECTED_SHA" ]; then
+    echo "❌ Fetched head ${FETCHED_SHA} is not the reviewed head ${EXPECTED_SHA}."
+    echo "   The PR changed during the run. Review the new commits, then start over."
+    exit 1
+fi
 
 # Collect commit SHAs from the PR
 echo "- Getting commits from PR"
@@ -254,12 +276,20 @@ fi
 # The commit list must end at the pinned head. A mismatch means commits
 # were pushed between the head check above and this call.
 LAST_COMMIT=$(echo "$PR_COMMITS" | tail -n 1)
-if [ "$LAST_COMMIT" != "$PR_HEAD_SHA" ]; then
-    echo "❌ The commit list no longer ends at ${PR_HEAD_SHA:0:12}."
+if [ "$LAST_COMMIT" != "$EXPECTED_SHA" ]; then
+    echo "❌ The commit list does not end at the reviewed head ${EXPECTED_SHA}."
     echo "   Commits were pushed during the run, or the PR has more commits than
    gh paginates in one page. Start the run over."
     exit 1
 fi
+# Every commit that will be cherry-picked must be in the history of the
+# pinned head, so the mirror cannot contain code that was never reviewed.
+for COMMIT in $PR_COMMITS; do
+    if ! git merge-base --is-ancestor "$COMMIT" "$EXPECTED_SHA" 2>/dev/null; then
+        echo "❌ Commit ${COMMIT} is not in the history of the reviewed head ${EXPECTED_SHA}."
+        exit 1
+    fi
+done
 
 #
 # Dry run: report what would be done and exit.
@@ -268,7 +298,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
     echo ""
     echo "🔍 Dry run: nothing will be created, pushed, or cherry-picked"
     echo "   PR     : #${PR_NUMBER} ${PR_TITLE} (@${PR_AUTHOR})"
-    echo "   Head   : ${PR_HEAD_SHA:0:12}"
+    echo "   Head   : ${EXPECTED_SHA}"
     echo "   Fork   : ${FORK_REPO}:${FORK_BRANCH}"
     echo "   Target : ${CANONICAL_REMOTE}/${TARGET_BRANCH}"
     echo "   Mirror : ${REPO}:${MIRROR_BRANCH}"
@@ -291,7 +321,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
         fi
     done
     echo ""
-    echo "Run again without --dry-run and with --sha ${PR_HEAD_SHA:0:12} to create the mirror branch and PR."
+    echo "Run again without --dry-run and with --sha ${EXPECTED_SHA} to create the mirror branch and PR."
     exit 0
 fi
 
@@ -375,6 +405,17 @@ else
             --force-with-lease="refs/heads/${MIRROR_BRANCH}:${REMOTE_SHA}"; then
         echo "❌ Push failed. ${MIRROR_BRANCH} on ${CANONICAL_REMOTE} changed since the force-push consent."
         echo "   Run the script again to re-check the remote and consent."
+        git checkout "$CURRENT_BRANCH"
+        exit 1
+    fi
+
+    echo "- Verifying ${MIRROR_BRANCH} on ${CANONICAL_REMOTE}"
+    PUSHED_SHA=$(git ls-remote "$CANONICAL_REMOTE" "refs/heads/${MIRROR_BRANCH}" 2>/dev/null \
+        | awk '{print $1}')
+    LOCAL_SHA=$(git rev-parse --verify "refs/heads/${MIRROR_BRANCH}")
+    if [ "$PUSHED_SHA" != "$LOCAL_SHA" ]; then
+        echo "❌ ${MIRROR_BRANCH} on ${CANONICAL_REMOTE} is at ${PUSHED_SHA:-<missing>}, expected ${LOCAL_SHA}."
+        echo "   The pushed branch does not match the commits built here. Investigate before trusting CI."
         git checkout "$CURRENT_BRANCH"
         exit 1
     fi

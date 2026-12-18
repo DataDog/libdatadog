@@ -52,6 +52,9 @@ pub use proxy::proxy_url_routable;
 #[cfg(all(test, feature = "https", not(feature = "use_webpki_roots"), not(miri)))]
 mod certificate_distrust_tests;
 
+#[cfg(all(test, feature = "http-client"))]
+mod vectored_write_tests;
+
 #[cfg(feature = "http-client")]
 #[derive(Clone)]
 // `proxy::HttpProxyConnector` is crate internal, and the field anyway not pub.
