@@ -61,6 +61,10 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util"
 tokio-rustls.workspace = true
 tools = { path = "../tools", default-features = false, features = ["test-utils"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+# fork() and mkfifo() for tests/prepare_for_fork.rs.
+libc.workspace = true
+
 [features]
 default = ["https"]
 # FIPS mode uses the FIPS-compliant cryptographic provider (Unix only)
