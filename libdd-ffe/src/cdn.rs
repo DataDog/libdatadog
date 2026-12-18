@@ -143,14 +143,17 @@ pub enum FetchFailure {
     /// The endpoint rejected the credentials (HTTP 401 or 403).
     #[error("CDN endpoint rejected authentication (HTTP {0})")]
     Authentication(u16),
-    /// Any other status than 200, or a 304 without an accepted ETag. 408, 429
-    /// and 5xx statuses are retried before the sink sees them.
+    /// A status other than 200, 401 or 403, including a 304 when no ETag has
+    /// been accepted. 408, 429 and 5xx are retried before the sink sees them.
     #[error("CDN endpoint returned HTTP {0}")]
     HttpStatus(u16),
-    /// The body ended early or could not be decoded, e.g. a truncated or
-    /// invalid gzip stream.
-    #[error("CDN response body was truncated or could not be decoded")]
+    /// The connection failed while the body was received. Retried before the
+    /// sink sees it.
+    #[error("CDN response body was truncated")]
     TruncatedBody,
+    /// The gzip-encoded body could not be decoded.
+    #[error("CDN response body could not be decoded")]
+    InvalidEncoding,
     /// The body, compressed or decoded, exceeds 10 MiB.
     #[error("CDN response exceeds the 10 MiB limit")]
     ResponseTooLarge,
@@ -177,8 +180,9 @@ pub enum FetchFailure {
 pub trait ConfigurationSink: Send + Sync {
     fn apply(&self, configuration: crate::rules_based::Configuration) -> Result<(), ApplyError>;
     /// Called once per failed poll, after retries, with the last attempt's
-    /// failure. The fetcher logs each kind of failure only once per fetcher,
-    /// so implement this to log or count every failed poll.
+    /// failure. The fetcher logs only the first failure of each category, such
+    /// as request failures, at warn level, so implement this to log or count
+    /// every failed poll.
     fn failed(&self, _failure: FetchFailure) {}
     fn confirmed(&self) {}
 }

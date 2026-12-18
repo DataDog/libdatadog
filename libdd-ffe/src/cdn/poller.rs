@@ -14,7 +14,6 @@ use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 const MAX_POLL_ATTEMPTS: usize = 3;
-
 #[derive(serde::Deserialize)]
 struct ConfigurationResponse<'a> {
     #[serde(borrow, deserialize_with = "deserialize_object")]
@@ -349,7 +348,7 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
                     WarningCategory::MalformedPayload,
                     "Feature Flags agentless endpoint returned an invalid response body",
                 );
-                return PollOutcome::Stop(FetchFailure::TruncatedBody);
+                return PollOutcome::Stop(FetchFailure::InvalidEncoding);
             }
         };
 
@@ -389,10 +388,14 @@ impl<T: Transport, S: ConfigurationSink> Poller<T, S> {
 }
 
 fn parse_configuration(body: &[u8]) -> Result<Configuration, FetchFailure> {
-    // Syntax and EOF errors mean the bytes are not JSON; data errors mean the
-    // JSON does not have the expected shape.
+    // A data error can come before a syntax error later in the body, e.g. a
+    // wrong `type` in a truncated body, so check the whole body on that path.
     let envelope_failure = |error: serde_json::Error| match error.classify() {
-        serde_json::error::Category::Data => FetchFailure::InvalidEnvelope,
+        serde_json::error::Category::Data
+            if serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok() =>
+        {
+            FetchFailure::InvalidEnvelope
+        }
         _ => FetchFailure::MalformedJson,
     };
     let JsonObject(response) =
@@ -468,6 +471,7 @@ mod tests {
 
     struct TestSink {
         fail: AtomicBool,
+        panic: AtomicBool,
         applications: AtomicUsize,
         failures: Mutex<Vec<FetchFailure>>,
     }
@@ -517,6 +521,7 @@ mod tests {
     impl ConfigurationSink for TestSink {
         fn apply(&self, _configuration: Configuration) -> Result<(), ApplyError> {
             self.applications.fetch_add(1, Ordering::Relaxed);
+            assert!(!self.panic.load(Ordering::Relaxed), "test sink panics");
             if self.fail.load(Ordering::Relaxed) {
                 Err(ApplyError)
             } else {
@@ -538,6 +543,7 @@ mod tests {
             transport: UnusedTransport,
             sink: TestSink {
                 fail: AtomicBool::new(fail_apply),
+                panic: AtomicBool::new(false),
                 applications: AtomicUsize::new(0),
                 failures: Mutex::default(),
             },
@@ -735,7 +741,7 @@ mod tests {
         update.content_encoding = Some("gzip".into());
         assert_eq!(
             poller.process_response(update),
-            PollOutcome::Stop(FetchFailure::TruncatedBody)
+            PollOutcome::Stop(FetchFailure::InvalidEncoding)
         );
         assert_eq!(poller.state.etag().as_deref(), Some("new"));
         assert_eq!(poller.sink.applications.load(Ordering::Relaxed), 1);
@@ -877,6 +883,7 @@ mod tests {
             transport,
             TestSink {
                 fail: AtomicBool::new(false),
+                panic: AtomicBool::new(false),
                 applications: AtomicUsize::new(0),
                 failures: Mutex::default(),
             },
@@ -941,6 +948,7 @@ mod tests {
             transport,
             sink: TestSink {
                 fail: AtomicBool::new(false),
+                panic: AtomicBool::new(false),
                 applications: AtomicUsize::new(0),
                 failures: Mutex::default(),
             },
@@ -970,6 +978,7 @@ mod tests {
             transport,
             sink: TestSink {
                 fail: AtomicBool::new(false),
+                panic: AtomicBool::new(false),
                 applications: AtomicUsize::new(0),
                 failures: Mutex::default(),
             },
@@ -1058,7 +1067,7 @@ mod tests {
             (
                 "invalid gzip",
                 once(Ok(gzip_response(b"not gzip"))),
-                FetchFailure::TruncatedBody,
+                FetchFailure::InvalidEncoding,
             ),
             (
                 "truncated JSON",
@@ -1085,24 +1094,89 @@ mod tests {
                 once(Ok(response(200, None, invalid_configuration))),
                 FetchFailure::InvalidConfiguration,
             ),
+            (
+                "truncated body with a wrong type",
+                once(Ok(response(200, None, &wrong_type[..35]))),
+                FetchFailure::MalformedJson,
+            ),
+            (
+                "plain text",
+                once(Ok(response(200, None, b"404 Not Found"))),
+                FetchFailure::MalformedJson,
+            ),
+            (
+                "unterminated array",
+                once(Ok(response(200, None, b"[1,2"))),
+                FetchFailure::MalformedJson,
+            ),
+            (
+                "decoded body too large",
+                once(Ok(gzip_response(&gzip(&vec![
+                    b' ';
+                    MAX_RESPONSE_BODY_BYTES + 1
+                ])))),
+                FetchFailure::ResponseTooLarge,
+            ),
+            (
+                "different failures on each attempt",
+                vec![
+                    Err(TransportFailure::TimedOut),
+                    Err(TransportFailure::Request),
+                    Ok(response(503, None, b"")),
+                ],
+                FetchFailure::HttpStatus(503),
+            ),
         ];
         for (name, results, expected) in cases {
-            assert_eq!(poll_failures(results, false).await, [expected], "{name}");
+            let attempts = results.len();
+            let (failures, calls) = poll_failures(results, Sink::Ok).await;
+            assert_eq!(failures, [expected], "{name}");
+            assert_eq!(calls, attempts, "{name}: attempts");
         }
+        let accepted = || [Ok(response(200, None, EMPTY_CONFIG))];
         assert_eq!(
-            poll_failures([Ok(response(200, None, EMPTY_CONFIG))], true).await,
-            [FetchFailure::ApplyFailed]
+            poll_failures(accepted(), Sink::Fail).await,
+            (vec![FetchFailure::ApplyFailed], 1)
+        );
+        assert_eq!(
+            poll_failures(accepted(), Sink::Panic).await,
+            (vec![FetchFailure::Internal], 1)
+        );
+        assert_eq!(
+            poll_failures([Err(TransportFailure::Cancelled)], Sink::Ok).await,
+            (vec![], 1)
         );
     }
 
-    /// Runs one poll and returns the failures reported to the sink.
+    fn gzip(bytes: &[u8]) -> Vec<u8> {
+        use std::io::Write;
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        encoder.write_all(bytes).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    enum Sink {
+        Ok,
+        Fail,
+        Panic,
+    }
+
+    /// Runs one poll and returns the failures reported to the sink, and the
+    /// number of requests.
     async fn poll_failures(
         results: impl IntoIterator<Item = Result<PollResponse, TransportFailure>>,
-        fail_apply: bool,
-    ) -> Vec<FetchFailure> {
+        sink: Sink,
+    ) -> (Vec<FetchFailure>, usize) {
         let mut poller = retry_test_poller(QueueTransport::new(results));
         poller.retry_delay = no_retry_delay;
-        poller.sink.fail.store(fail_apply, Ordering::Relaxed);
+        poller
+            .sink
+            .fail
+            .store(matches!(sink, Sink::Fail), Ordering::Relaxed);
+        poller
+            .sink
+            .panic
+            .store(matches!(sink, Sink::Panic), Ordering::Relaxed);
         let cancellation = CancellationToken::new();
         let stop = cancellation.clone();
         tokio::spawn(async move {
@@ -1110,6 +1184,9 @@ mod tests {
             stop.cancel();
         });
         poller.run(cancellation).await;
-        std::mem::take(&mut *lock_unpoisoned(&poller.sink.failures))
+        (
+            std::mem::take(&mut *lock_unpoisoned(&poller.sink.failures)),
+            poller.transport.calls.load(Ordering::Relaxed),
+        )
     }
 }

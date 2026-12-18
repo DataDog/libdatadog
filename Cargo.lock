@@ -1675,19 +1675,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "env_logger"
-version = "0.10.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4cd405aab171cb85d6735e5c8d9db038c17d3ca007a4d2c25f337935c3d90580"
-dependencies = [
- "humantime",
- "is-terminal",
- "log",
- "regex",
- "termcolor",
-]
-
-[[package]]
 name = "equivalent"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3134,10 +3121,10 @@ version = "53.0.0"
 dependencies = [
  "chrono",
  "criterion",
- "env_logger",
  "libdd-ffe",
  "serde",
  "serde_json",
+ "tracing-subscriber",
 ]
 
 [[package]]
