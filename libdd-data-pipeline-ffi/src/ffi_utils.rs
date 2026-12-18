@@ -42,7 +42,8 @@ const MAX_PREALLOCATED_CAPACITY: usize = 1024;
 /// the allocator abort the host process, because allocation failure is not an unwind that
 /// `catch_panic!` can contain. A hint too large to describe any allocation is passed through
 /// unchanged, so it still fails with the same capacity-overflow panic, which `catch_panic!`
-/// reports as `ErrorCode::Panic`.
+/// reports as `ErrorCode::Panic`. Keep that path: `examples/ffi/trace_exporter.c`
+/// (`test_error_on_panic`) passes `SIZE_MAX` to verify that release artifacts contain panics.
 #[inline]
 pub(crate) fn vec_with_capacity_hint<T>(hint: usize) -> Vec<T> {
     let capacity = if std::alloc::Layout::array::<T>(hint).is_ok() {
