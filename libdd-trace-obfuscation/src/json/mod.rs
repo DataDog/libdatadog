@@ -515,6 +515,11 @@ where
                     // input instead of being copied into a buffer character by character.
                     let end = i + c.len_utf8();
                     if op == Op::BeginLiteral {
+                        // A literal at the top level is a document of its own. Nothing else marks
+                        // where it starts when the document before it was a bare literal too.
+                        if self.closures.is_empty() {
+                            self.phase = ParserPhase::AwaitingValue;
+                        }
                         self.begin_literal(i..end);
                     } else if let Some(literal) = self.phase.literal_mut() {
                         literal.end = end;
@@ -989,6 +994,8 @@ mod tests {
         [test_number_after_document_without_space]         [&[]]      [r#"{"a":1}42"#]                         [r#"{"a":"?"}"?""#];
         [test_keywords_after_documents_are_obfuscated]     [&[]]      [r#"{"a":1} true [2] null"#]             [r#"{"a":"?"} "?" ["?"] "?""#];
         [test_document_after_bare_literal_is_obfuscated]   [&[]]      [r#"{"a":1} "secret" {"b":2} [3]"#]      [r#"{"a":"?"} "?" {"b":"?"} ["?"]"#];
+        [test_consecutive_bare_literals_are_obfuscated]    [&[]]      [r#"{} 42 true null "secret""#]           [r#"{} "?" "?" "?" "?""#];
+        [test_bare_literals_without_a_document_before]     [&[]]      [r#"42 "secret" false"#]                  [r#""?" "?" "?""#];
         [test_literal_after_kept_document_is_obfuscated]   [&["a"]]   [r#"{"a":{"b":1}} "secret""#]            [r#"{"a":{"b":1}} "?""#];
         [test_literal_after_kept_array_is_obfuscated]      [&["a"]]   [r#"{"a":[1]} 7 {"a":[2]}"#]             [r#"{"a":[1]} "?" {"a":[2]}"#];
     )]
