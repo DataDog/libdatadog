@@ -116,6 +116,16 @@ fn align_timestamp(t: u64, bucket_size: u64) -> u64 {
     t - (t % bucket_size)
 }
 
+/// Span duration as the Datadog Agent normalizer sees it: a negative duration, or one whose end
+/// (`start + duration`) overflows `i64`, counts as 0.
+#[inline]
+fn normalized_duration(start: i64, duration: i64) -> u64 {
+    match u64::try_from(duration) {
+        Ok(d) if start.checked_add(duration).is_some() => d,
+        _ => 0,
+    }
+}
+
 fn is_top_level(attrs: &impl Attributes) -> bool {
     lookup_i64(attrs, Concept::DD_TOP_LEVEL) == Some(1)
 }
@@ -389,8 +399,12 @@ impl SpanConcentrator {
         else {
             return;
         };
+        let duration = normalized_duration(span.start(), span.duration());
+        // Cannot saturate: `normalized_duration` is 0 whenever `start + duration` overflows.
+        let end = span.start().saturating_add_unsigned(duration);
+        // A span ending before the epoch lands in the oldest bucket below.
         let mut bucket_timestamp =
-            align_timestamp((span.start() + span.duration()) as u64, self.bucket_size);
+            align_timestamp(u64::try_from(end).unwrap_or(0), self.bucket_size);
         // If the span is to old we aggregate it in the latest bucket instead of
         // creating a new one
         if bucket_timestamp < self.oldest_timestamp {
@@ -433,7 +447,7 @@ impl SpanConcentrator {
         if target_bucket.obfuscated {
             agg_key.truncate(self.big_resource);
         }
-        target_bucket.insert(agg_key, span.duration(), span.is_error(), is_top_level);
+        target_bucket.insert(agg_key, duration, span.is_error(), is_top_level);
     }
 
     #[cfg(feature = "stats-obfuscation")]

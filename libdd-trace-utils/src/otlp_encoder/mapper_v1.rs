@@ -27,7 +27,7 @@ use libdd_trace_protobuf::opentelemetry::proto::trace::v1::{
     span::{Event as ProtoEvent, Link as ProtoLink},
 };
 
-use super::mapper::status_code;
+use super::mapper::{otlp_span_times, status_code};
 
 /// Meta keys promoted to a dedicated OTLP location (Status message), so they're excluded from
 /// the emitted attributes under OTel-semantics. Mirrors the v0.4 mapper's `error.msg`/
@@ -364,6 +364,7 @@ fn map_span_v1<T: TraceData>(
         .unwrap_or_default();
     let links = span.span_links.iter().map(map_span_link_v1).collect();
     let (events, dropped_events_count) = map_span_events_v1(&span.span_events);
+    let (start_time_unix_nano, end_time_unix_nano) = otlp_span_times(span.start, span.duration);
     ProtoSpan {
         trace_id: chunk.trace_id.to_vec(),
         span_id: span.span_id.to_be_bytes().to_vec(),
@@ -379,10 +380,8 @@ fn map_span_v1<T: TraceData>(
             SpanKind::Unspecified => SpanKind::Internal as i32,
             kind => kind as i32,
         },
-        // OTLP timestamps are unsigned; a negative value has no valid representation, so fall
-        // back to 0 rather than wrapping.
-        start_time_unix_nano: u64::try_from(span.start).unwrap_or(0),
-        end_time_unix_nano: u64::try_from(span.start.saturating_add(span.duration)).unwrap_or(0),
+        start_time_unix_nano,
+        end_time_unix_nano,
         attributes,
         dropped_attributes_count: u32::try_from(dropped_attributes_count).unwrap_or(u32::MAX),
         events,
@@ -570,6 +569,32 @@ mod tests_v1 {
                 )));
                 assert!(attrs.contains(&proto_kv("workers".into(), PV::IntValue(7))));
             }
+        }
+    }
+
+    #[test]
+    fn end_time_never_precedes_start_time() {
+        // (start, duration, expected (start, end)): a negative duration or an overflowing end
+        // counts as a zero duration.
+        for (start, duration, expected) in [
+            (1_000, -100, (1_000, 1_000)),
+            (
+                i64::MAX - 10,
+                100,
+                (i64::MAX as u64 - 10, i64::MAX as u64 - 10),
+            ),
+        ] {
+            let mut span = minimal_span();
+            span.start = start;
+            span.duration = duration;
+            let chunk = minimal_chunk([1; 16], span);
+            let req = map_traces_to_otlp_v1(&[chunk], &OtlpResourceInfo::default(), false);
+            let s = &req.resource_spans[0].scope_spans[0].spans[0];
+            assert_eq!(
+                (s.start_time_unix_nano, s.end_time_unix_nano),
+                expected,
+                "start {start}, duration {duration}"
+            );
         }
     }
 
