@@ -913,24 +913,103 @@ fn empty_rule_time_groups(rule_count: usize, group_count: usize) -> FlagsConfigu
 }
 
 #[test]
-fn repeated_empty_rules_reject_only_the_oversized_flag() {
-    let mut wire = empty_rule_time_groups(MAX_RULES, 800);
-    wire.flags
-        .insert("healthy".into(), fixture().flags["test-flag"].clone());
-    // Keep the healthy sibling independent of the oversized targeting rules.
-    wire.flags.get_mut("healthy").unwrap().allocations[0].targeting_condition_index = None;
-    let config = compile(&wire);
-    assert_invalid_flag(&config, "test-flag");
-    assert!(
-        config
+fn unconditional_rules_are_emitted_once_per_time_group() {
+    let mut wire = empty_rule_time_groups(MAX_RULES, 2000);
+    let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+    for (index, split) in allocation.splits.iter_mut().enumerate() {
+        split.ranges[0].from = Some(1_700_000_000_000 + u64::try_from(index).unwrap());
+    }
+    let bytes = wire.encode_to_vec();
+    let flags = UniversalFlagConfig::from_protobuf(&bytes).unwrap();
+    let json: Value = serde_json::from_slice(flags.to_json()).unwrap();
+    let allocations = json["flags"]["test-flag"]["allocations"]
+        .as_array()
+        .unwrap();
+    assert_eq!(allocations.len(), 2000);
+    assert!(allocations.iter().all(|allocation| {
+        allocation["rules"].as_array().unwrap().len() == 1
+            && allocation["rules"][0]["conditions"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+    }));
+    assert!(flags.to_json().len() < 16 * bytes.len());
+    assert_eq!(
+        Configuration::from_server_response(flags)
             .eval_flag(
-                "healthy",
+                "test-flag",
                 &context("US"),
                 ExpectedFlagType::Boolean,
                 Utc::now()
             )
-            .is_ok()
+            .unwrap()
+            .value,
+        AssignmentValue::Boolean(true)
     );
+}
+
+#[test]
+fn unconditional_rule_truncation_preserves_earlier_rules_and_dependency_checks() {
+    for prefix in [0, 1] {
+        let mut wire = dependency_fixture();
+        wire.conditions.extend([
+            wire::Condition {
+                kind: Some(condition::Kind::All(wire::ConditionOperands::default())),
+            },
+            wire::Condition {
+                kind: Some(condition::Kind::Any(wire::ConditionOperands {
+                    condition_indexes: vec![prefix, 3, 2],
+                })),
+            },
+        ]);
+        wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index = Some(4);
+        let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();
+        let json: Value = serde_json::from_slice(flags.to_json()).unwrap();
+        assert_eq!(
+            json["flags"]["test-flag"]["allocations"][0]["rules"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        let result = Configuration::from_server_response(flags).eval_flag(
+            "test-flag",
+            &context("FR"),
+            ExpectedFlagType::Boolean,
+            Utc::now(),
+        );
+        if prefix == 1 {
+            assert!(matches!(
+                result,
+                Err(EvaluationError::DependencyEvaluationFailed { .. })
+            ));
+        } else {
+            assert_eq!(result.unwrap().value, AssignmentValue::Boolean(true));
+        }
+    }
+    let mut wire = dependency_fixture();
+    wire.conditions.extend([
+        wire::Condition {
+            kind: Some(condition::Kind::All(wire::ConditionOperands::default())),
+        },
+        wire::Condition {
+            kind: Some(condition::Kind::Any(wire::ConditionOperands {
+                condition_indexes: vec![0, 1],
+            })),
+        },
+        wire::Condition {
+            kind: Some(condition::Kind::All(wire::ConditionOperands {
+                condition_indexes: vec![4, 2],
+            })),
+        },
+        wire::Condition {
+            kind: Some(condition::Kind::Any(wire::ConditionOperands {
+                condition_indexes: vec![3, 5],
+            })),
+        },
+    ]);
+    wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index = Some(6);
+    assert_invalid_flag(&compile(&wire), "test-flag");
 }
 
 #[test]
@@ -959,11 +1038,11 @@ fn implicit_empty_rules_consume_the_retained_condition_limit() {
 
 #[test]
 fn emitted_empty_rules_consume_the_aggregate_response_budget() {
-    let wire = empty_rule_time_groups(MAX_RULES, 16);
+    let wire = empty_rule_time_groups(1, 16);
     // Exercise a small allowance directly, independently of the production policy.
     let flag = &wire.flags["test-flag"];
     let mut budget = ResponseBudget {
-        remaining: 1024 * 1024,
+        remaining: 24 * 1024,
         exceeded: false,
     };
     assert!(wire.flag("first", flag, &mut budget).is_ok());

@@ -252,12 +252,16 @@ impl FlagsConfiguration {
         flag_budget: &mut FlagBudget,
         budget: &mut ResponseBudget,
     ) -> Checked<Vec<Value>> {
-        let rules = match allocation.targeting_condition_index {
+        let mut rules = match allocation.targeting_condition_index {
             Some(index) => self.rules(index, 0, &mut flag_budget.visits, budget)?.rules,
             None => vec![Vec::new()],
         };
         if rules.is_empty() {
             return Ok(Vec::new());
+        }
+        // Validate dependency lowering first, then omit rules that can never run.
+        if let Some(first) = rules.iter().position(Vec::is_empty) {
+            rules.truncate(first + 1);
         }
         let mut groups: Vec<(Option<String>, Option<String>, Vec<Value>)> = Vec::new();
         for split in &allocation.splits {
