@@ -280,6 +280,14 @@ impl Profile {
         })();
         EncodedProfileResult::from_result(Operation::SerializeProfile, result)
     }
+
+    pub fn reset_and_return_previous(&mut self) -> Box<ProfileResult> {
+        let result = self
+            .inner
+            .reset_and_return_previous()
+            .map(|previous| Box::new(Profile::new(previous)));
+        ProfileResult::from_result(Operation::ResetAndReturnPreviousProfile, result)
+    }
 }
 
 // ============================================================================
