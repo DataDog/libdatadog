@@ -1292,4 +1292,59 @@ mod tests {
             assert_eq!(assignment.reason, expected, "{key}");
         }
     }
+
+    #[test]
+    fn json_end_at_stays_inclusive_unless_marked_exclusive() {
+        use serde_json::json;
+
+        for exclusive in [None, Some(false), Some(true)] {
+            let mut allocation = json!({
+                "key": "dated",
+                "endAt": "2030-01-01T00:00:00Z",
+                "splits": [{"variationKey": "on", "shards": []}],
+                "doLog": true
+            });
+            if let Some(exclusive) = exclusive {
+                allocation["endAtExclusive"] = json!(exclusive);
+            }
+            let ufc = json!({
+                "createdAt": "2026-08-11T00:00:00Z",
+                "environment": {"name": "test"},
+                "flags": {"flag": {
+                    "key": "flag",
+                    "enabled": true,
+                    "variationType": "STRING",
+                    "variations": {
+                        "on": {"key": "on", "value": "on"},
+                        "off": {"key": "off", "value": "off"}
+                    },
+                    "allocations": [
+                        allocation,
+                        {"key": "fallback", "splits": [{"variationKey": "off", "shards": []}], "doLog": true}
+                    ]
+                }}
+            });
+            let config = Configuration::from_server_response(
+                UniversalFlagConfig::from_json(serde_json::to_vec(&ufc).unwrap()).unwrap(),
+            );
+            let context = EvaluationContext::new(None, Arc::new(HashMap::new()));
+            let at_end: Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
+            for (offset, selected) in [(-1, true), (0, exclusive != Some(true)), (1, false)] {
+                let now = at_end + chrono::Duration::nanoseconds(offset);
+                let assignment = config
+                    .eval_flag("flag", &context, ExpectedFlagType::String, now)
+                    .unwrap();
+                assert_eq!(
+                    assignment.variation_key.as_str(),
+                    if selected { "on" } else { "off" },
+                    "exclusive={exclusive:?}, offset={offset}"
+                );
+                assert_eq!(
+                    assignment.allocation_key.as_str(),
+                    if selected { "dated" } else { "fallback" },
+                    "exclusive={exclusive:?}, offset={offset}"
+                );
+            }
+        }
+    }
 }
