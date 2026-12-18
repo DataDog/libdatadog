@@ -92,7 +92,12 @@ impl DDSketch {
     }
 
     /// A sketch whose logarithmic mapping has the given `gamma` and `index_offset` rather than
-    /// the default ones, or `None` if they do not describe a mapping.
+    /// the default ones.
+    ///
+    /// `None` if they do not describe a mapping whose bin indices fit in an `i32`: `gamma` must
+    /// be greater than 1, and `index_offset` small enough that the bin of `f64::MAX` has an
+    /// index of at most `i32::MAX`, yet large enough that some positive values have a bin whose
+    /// index is at least `i32::MIN`.
     ///
     /// Bins only line up between sketches whose mappings agree on both, so a producer whose
     /// consumer expects a particular mapping has to build its sketches with that mapping.
@@ -402,15 +407,27 @@ impl LogMapping {
             return None;
         }
         let multiplier = Self::multiplier_from_gamma(gamma);
+        // So that index <= i32::MAX: `index` would saturate higher indices into a single bin,
+        // so this is checked in `f64`, before the cast.
+        let highest_index = (f64::MAX.ln() * multiplier + offset).floor();
+        if highest_index.is_nan() || highest_index > f64::from(i32::MAX) {
+            return None;
+        }
+        let min_indexable_value = max(
+            // So that the value representing the lowest bucket is >= std::f64::MIN_POSITIVE
+            f64::MIN_POSITIVE * gamma,
+            // Minimum value so that index >= i32::MIN
+            ((i32::MIN as f64 - offset) / multiplier + 1.0).exp(),
+        )?;
+        // An infinite minimum (an infinite `gamma`, or an offset so low that even `f64::MAX` has
+        // an index below `i32::MIN`) would leave no value with a bin.
+        if !min_indexable_value.is_finite() {
+            return None;
+        }
         Some(Self {
             gamma,
             multiplier,
-            min_indexable_value: max(
-                // So that the value representing the lowest bucket is >= std::f64::MIN_POSITIVE
-                f64::MIN_POSITIVE * gamma,
-                // Minimum value so that index >= i32::MIN
-                ((i32::MIN as f64 - offset) / multiplier + 1.0).exp(),
-            )?,
+            min_indexable_value,
             index_offset: offset,
         })
     }
@@ -572,6 +589,34 @@ mod test {
 
         assert!(DDSketch::with_log_mapping(1.0, 0.0).is_none());
         assert!(DDSketch::with_log_mapping(0.5, 0.0).is_none());
+    }
+
+    /// A mapping whose highest values have indices past `i32::MAX` would saturate them into one
+    /// bin that reports a value far from theirs.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure mapping arithmetic")]
+    #[test]
+    fn mappings_whose_indices_exceed_i32_are_rejected() {
+        assert!(DDSketch::with_log_mapping(1.0000002, 0.0).is_none());
+        assert!(DDSketch::with_log_mapping(1.015625, f64::from(i32::MAX)).is_none());
+
+        // The mappings libdatadog's producers use still describe sketches.
+        for sketch in [
+            DDSketch::default(),
+            DDSketch::with_log_mapping(1.015625, 1.8761281912861705).unwrap(),
+            DDSketch::with_log_mapping(1.015625, 1338.0).unwrap(),
+        ] {
+            assert!(sketch.bin_index(f64::MAX).is_some());
+        }
+    }
+
+    /// A mapping no finite value has a bin in would count every point as zero.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure mapping arithmetic")]
+    #[test]
+    fn mappings_that_index_no_value_are_rejected() {
+        assert!(DDSketch::with_log_mapping(f64::INFINITY, 0.0).is_none());
+        assert!(DDSketch::with_log_mapping(1.015625, f64::NEG_INFINITY).is_none());
+        // Even `f64::MAX` would have an index below `i32::MIN`.
+        assert!(DDSketch::with_log_mapping(1.015625, -1e10).is_none());
     }
 
     /// Counting a point into the bin `bin_index` names has to leave the sketch exactly as
