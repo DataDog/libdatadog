@@ -14,8 +14,9 @@ use core::future::Future;
 use core::pin::Pin;
 #[cfg(feature = "http-client")]
 use core::task::{Context, Poll};
-#[cfg(feature = "http-client")]
-use std::sync::LazyLock;
+
+#[cfg(any(feature = "http-client", feature = "tls-distrust"))]
+use once_cell::race::OnceBox;
 
 #[cfg(unix)]
 pub mod uds;
@@ -64,20 +65,41 @@ pub enum Connector {
     Proxy(Box<proxy::HttpProxyConnector>),
 }
 
+/// The cell type of this crate's lazily built statics: `DEFAULT_CONNECTOR`, the TLS configuration
+/// of the reqwest client builder, and the distrusted keys of the certificate verifier. It must
+/// never make a caller wait for another thread.
+///
+/// On Linux, building the connector loads the root certificates, which is slow enough for a
+/// `fork()` to land in the middle of it. A `LazyLock` or `OnceLock` would then be inherited marked
+/// as being initialized by a thread that does not exist in the child, and the child would block
+/// forever on first use. `OnceBox` publishes the finished value with a compare-exchange instead:
+/// the child finds it empty and builds its own. Threads racing on the first use may each build a
+/// value; one is kept. If building panics, the cell stays empty and the next use retries, where a
+/// `LazyLock` would stay poisoned.
+///
+/// This only keeps a fork from leaving the cell stuck. A value published before the fork is
+/// inherited as is: a lock in its internal state, such as the connector's rustls session cache,
+/// that a parent thread holds at the fork can still block the child's first HTTPS handshake.
+#[cfg(any(feature = "http-client", feature = "tls-distrust"))]
+type NonBlockingCell<T> = OnceBox<T>;
+
 #[cfg(feature = "http-client")]
-static DEFAULT_CONNECTOR: LazyLock<Connector> = LazyLock::new(Connector::new);
+static DEFAULT_CONNECTOR: NonBlockingCell<Connector> = NonBlockingCell::new();
 
 #[cfg(feature = "http-client")]
 impl Default for Connector {
     fn default() -> Self {
-        DEFAULT_CONNECTOR.clone()
+        DEFAULT_CONNECTOR
+            .get_or_init(|| Box::new(Connector::new()))
+            .clone()
     }
 }
 
 #[cfg(feature = "http-client")]
 impl Connector {
     /// Make sure this function is not called frequently. Fetching the root certificates is an
-    /// expensive operation. Access the globally cached connector via Connector::default().
+    /// expensive operation. Access the globally cached connector via Connector::default(), which
+    /// calls this once, or once per thread racing on its first use.
     fn new() -> Self {
         #[cfg(feature = "tls-core")]
         let tls_config = https::build_tls_config().ok();
@@ -155,13 +177,14 @@ pub(crate) mod https {
     /// In FIPS mode, the caller must install the FIPS provider before any TLS use.
     #[cfg(feature = "https")]
     fn ensure_crypto_provider_initialized() {
-        use std::sync::Once;
-
-        static INIT_CRYPTO_PROVIDER: Once = Once::new();
-
-        INIT_CRYPTO_PROVIDER.call_once(|| {
+        // Not a `Once`: like `DEFAULT_CONNECTOR`, a fork during its initialization would leave
+        // the child blocked on it. Installing is idempotent: if another thread installed a
+        // provider first, `install_default` only reports that one is already set. rustls's own
+        // `OnceLock` is still held while it stores the provider `Arc`, a much shorter window.
+        // `libdd-http-client`'s `tls::ensure_crypto_provider_initialized` mirrors this.
+        if rustls::crypto::CryptoProvider::get_default().is_none() {
             let _ = rustls::crypto::ring::default_provider().install_default();
-        });
+        }
     }
 
     /// In FIPS mode, the caller must install the FIPS-compliant crypto provider
@@ -240,6 +263,39 @@ pub(crate) mod https {
             .https_or_http()
             .enable_http1()
             .build()
+    }
+
+    #[cfg(feature = "reqwest")]
+    static REQWEST_TLS_CONFIG: super::NonBlockingCell<ClientConfig> = super::NonBlockingCell::new();
+
+    /// A clone of the TLS configuration of the reqwest client builder, which [`build_tls_config`]
+    /// builds once instead of loading the root certificates for every client. A failure is not
+    /// cached: the next call tries again, for example once CA certificates are installed. Clones
+    /// share the verifier and the session cache.
+    #[cfg(feature = "reqwest")]
+    pub(crate) fn cached_tls_config() -> anyhow::Result<ClientConfig> {
+        REQWEST_TLS_CONFIG
+            .get_or_try_init(|| build_tls_config().map(Box::new))
+            .cloned()
+    }
+
+    #[cfg(all(test, feature = "https"))]
+    mod tests {
+        /// Verify that a provider is installed, and that a later call keeps it. Deterministic in
+        /// a process of its own (nextest); in a shared process another test may have installed it
+        /// first, which can only make it pass.
+        #[test]
+        #[cfg_attr(miri, ignore)]
+        fn test_installs_a_crypto_provider_and_keeps_it() {
+            super::ensure_crypto_provider_initialized();
+            let installed = rustls::crypto::CryptoProvider::get_default()
+                .expect("a crypto provider is installed")
+                .clone();
+            super::ensure_crypto_provider_initialized();
+            let current = rustls::crypto::CryptoProvider::get_default()
+                .expect("a provider is still installed");
+            assert!(alloc::sync::Arc::ptr_eq(&installed, current));
+        }
     }
 }
 
@@ -333,6 +389,115 @@ mod tests {
         let before = built();
         let _connector = super::Connector::new();
         assert_eq!(built() - before, 1);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[cfg(feature = "tls-core")]
+    /// Verify that `Connector::default()` clones one cached connector instead of loading the root
+    /// certificates again.
+    fn test_default_reuses_the_cached_connector() {
+        let built = || super::https::TLS_CONFIGS_BUILT.with(|built| built.get());
+        let _first = super::Connector::default();
+        let after_first = built();
+        let _second = super::Connector::default();
+        let _third = super::Connector::default();
+        assert_eq!(built(), after_first);
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    #[cfg(all(feature = "reqwest", feature = "tls-core"))]
+    /// Verify that the reqwest client builder reuses one TLS configuration instead of loading the
+    /// root certificates for every client.
+    fn test_reqwest_client_builder_reuses_the_tls_config() {
+        use crate::endpoint::EndpointExt;
+
+        let built = || super::https::TLS_CONFIGS_BUILT.with(|built| built.get());
+        let endpoint = libdd_types::Endpoint::from_slice("https://localhost:8126");
+        let _first = endpoint
+            .to_reqwest_client_builder()
+            .expect("an https client builder");
+        let after_first = built();
+        let _second = endpoint
+            .to_reqwest_client_builder()
+            .expect("an https client builder");
+        assert_eq!(built(), after_first);
+    }
+
+    /// The child of a fork made while another thread initializes a `NonBlockingCell`, the cell
+    /// type of the statics of this crate, must not wait for that thread, which does not exist in
+    /// the child. With `OnceLock` or `LazyLock`, the child blocks forever.
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore)]
+    fn test_a_child_forked_during_cell_initialization_does_not_block() {
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use core::time::Duration;
+
+        static CELL: super::NonBlockingCell<u32> = super::NonBlockingCell::new();
+        static INITIALIZING: AtomicBool = AtomicBool::new(false);
+        static RELEASE: AtomicBool = AtomicBool::new(false);
+
+        let initializer = std::thread::spawn(|| {
+            *CELL.get_or_init(|| {
+                INITIALIZING.store(true, Ordering::SeqCst);
+                while !RELEASE.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Box::new(1)
+            })
+        });
+        while !INITIALIZING.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // SAFETY: the child only allocates and uses the cell, then leaves with `_exit`; allocating
+        // after forking a multithreaded process relies on libc's fork-aware allocator.
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // A panic must not unwind into the test harness inherited from the parent.
+            let built_its_own = std::panic::catch_unwind(|| *CELL.get_or_init(|| Box::new(2)) == 2)
+                .unwrap_or(false);
+            // SAFETY: `_exit` is async-signal-safe and skips the parent's inherited exit handlers.
+            unsafe { libc::_exit(if built_its_own { 0 } else { 1 }) };
+        }
+
+        // Wait up to 20 s, then kill the child so that a regression fails instead of hanging.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        let mut status = 0;
+        let exited = loop {
+            // SAFETY: plain syscall on our own child.
+            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            if waited == pid {
+                break true;
+            }
+            assert_eq!(waited, 0, "waitpid failed");
+            if std::time::Instant::now() >= deadline {
+                // SAFETY: plain syscalls on our own child.
+                unsafe {
+                    libc::kill(pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut status, 0);
+                }
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        RELEASE.store(true, Ordering::SeqCst);
+        assert_eq!(initializer.join().unwrap(), 1);
+        assert_eq!(*CELL.get_or_init(|| Box::new(3)), 1);
+        assert!(
+            exited,
+            "the forked child blocked on the parent's initialization"
+        );
+        assert!(libc::WIFEXITED(status), "child status {status}");
+        assert_eq!(
+            libc::WEXITSTATUS(status),
+            0,
+            "child did not initialize its own value"
+        );
     }
 
     #[test]

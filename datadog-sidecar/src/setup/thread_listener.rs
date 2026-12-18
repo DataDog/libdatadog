@@ -237,8 +237,10 @@ impl MasterListener {
 
     /// Shutdown the master listener thread.
     ///
-    /// Sends shutdown signal and joins the listener thread. This is blocking
-    /// and will wait for the thread to exit cleanly.
+    /// Sends shutdown signal and joins the listener thread, waiting at most
+    /// `LISTENER_JOIN_TIMEOUT` (10 seconds) for it to exit. A thread still running after that is
+    /// detached with its code kept loaded, and an error is returned, so that a stuck listener
+    /// cannot block the host's shutdown forever.
     pub fn shutdown() -> io::Result<()> {
         let listener_mutex = MASTER_LISTENER.get_or_init(|| Mutex::new(None));
         let mut listener_guard = listener_mutex
@@ -250,15 +252,18 @@ impl MasterListener {
                 let _ = tx.send(());
             }
 
-            if let Some(handle) = master.thread_handle.take() {
-                handle
-                    .join()
-                    .map_err(|_| io::Error::other("Failed to join listener thread"))?;
-            }
+            let joined = master.thread_handle.take().map_or(Ok(()), |handle| {
+                super::listener_shutdown::join_within(
+                    handle,
+                    super::listener_shutdown::LISTENER_JOIN_TIMEOUT,
+                )
+            });
 
             // Only here, never in `clear_inherited_state`: a forked child reaches that path
-            // while the parent is still listening on these very files.
+            // while the parent is still listening on these very files. Removing them while a
+            // detached thread still listens is harmless: its bound socket stays valid.
             reap(&master.bound_files);
+            joined?;
 
             info!("Master listener thread shut down successfully");
             Ok(())
