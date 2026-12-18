@@ -10,7 +10,9 @@
 //!   export.
 
 use crate::error::{ExporterError, ExporterErrorCode as ErrorCode};
-use crate::ffi_utils::{TokioCancellationToken, charslice_to_bytesstring, slice_to_rust_slice};
+use crate::ffi_utils::{
+    TokioCancellationToken, charslice_to_bytesstring, slice_to_rust_slice, vec_with_capacity_hint,
+};
 use crate::response::ExporterResponse;
 use crate::structured_value::{TracerValueToken, encode_value};
 use crate::trace_exporter::TraceExporter;
@@ -216,7 +218,8 @@ pub unsafe extern "C" fn ddog_tracer_span_set_metric(
 /// Add or overwrite a structured metadata entry (`meta_struct`) on the span.
 ///
 /// The `key` and opaque binary `value` are copied into the span. The value is
-/// not interpreted or validated as MessagePack.
+/// not interpreted or validated as MessagePack. In agentless mode, `value` must be a
+/// single valid MessagePack value, or the whole agentless payload fails to encode.
 ///
 /// Returns an error if `handle` is null, if `key` is not valid UTF-8, or if either slice is
 /// malformed.
@@ -610,7 +613,7 @@ pub unsafe extern "C" fn ddog_tracer_trace_chunks_new(
     unsafe {
         catch_panic!(
             {
-                let chunks = Vec::with_capacity(capacity);
+                let chunks = vec_with_capacity_hint(capacity);
                 out_handle
                     .as_ptr()
                     .write(Box::new(TracerTraceChunks(chunks)));
@@ -651,7 +654,7 @@ pub unsafe extern "C" fn ddog_tracer_trace_chunks_begin_chunk(
 ) -> Option<Box<ExporterError>> {
     catch_panic!(
         if let Some(chunks) = handle {
-            chunks.0.push(Vec::with_capacity(capacity));
+            chunks.0.push(vec_with_capacity_hint(capacity));
             None
         } else {
             gen_error!(ErrorCode::InvalidArgument)
@@ -2092,6 +2095,21 @@ mod tests {
             assert!(err.is_some());
             assert_eq!(err.as_ref().unwrap().code, ErrorCode::Panic);
             ddog_trace_exporter_error_free(err);
+            ddog_tracer_trace_chunks_free(Some(chunks));
+        }
+    }
+
+    // A capacity hint is advisory: a huge one that would not overflow must not make the
+    // allocator abort the host process.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn trace_chunks_accept_large_capacity_hints() {
+        const LARGE_HINT: usize = 1 << 40;
+        unsafe {
+            let mut chunks = make_chunks(LARGE_HINT);
+            let err = ddog_tracer_trace_chunks_begin_chunk(Some(&mut *chunks), LARGE_HINT);
+            assert!(err.is_none());
+            assert_eq!(chunks.0.len(), 1);
             ddog_tracer_trace_chunks_free(Some(chunks));
         }
     }

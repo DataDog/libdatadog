@@ -10,7 +10,9 @@
 //! Payload-level metadata comes from the exporter's configuration.
 
 use crate::error::{ExporterError, ExporterErrorCode as ErrorCode};
-use crate::ffi_utils::{TokioCancellationToken, charslice_to_bytesstring, slice_to_rust_slice};
+use crate::ffi_utils::{
+    TokioCancellationToken, charslice_to_bytesstring, slice_to_rust_slice, vec_with_capacity_hint,
+};
 use crate::response::ExporterResponse;
 use crate::structured_value::{TracerValueToken, encode_value};
 use crate::trace_exporter::TraceExporter;
@@ -633,7 +635,7 @@ pub unsafe extern "C" fn ddog_tracer_trace_chunks_v1_new(
 ) -> Option<Box<ExporterError>> {
     catch_panic!(
         {
-            let chunks = TracerTraceChunksV1(Vec::with_capacity(capacity));
+            let chunks = TracerTraceChunksV1(vec_with_capacity_hint(capacity));
             // SAFETY: the caller guarantees `out_handle` is valid and writable.
             unsafe { out_handle.as_ptr().write(Box::new(chunks)) };
             None
@@ -684,7 +686,7 @@ pub unsafe extern "C" fn ddog_tracer_trace_chunks_v1_begin_chunk(
                     sampling_mechanism: fields
                         .has_sampling_mechanism
                         .then_some(fields.sampling_mechanism),
-                    spans: Vec::with_capacity(fields.span_capacity),
+                    spans: vec_with_capacity_hint(fields.span_capacity),
                     ..Default::default()
                 });
                 Ok(())
@@ -1051,6 +1053,27 @@ mod tests {
                 .unwrap();
         assert_eq!(err.code, ErrorCode::Panic);
         assert!(chunks.0.is_empty());
+    }
+
+    // A capacity hint is advisory: a huge one that would not overflow must not make the
+    // allocator abort the host process.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn trace_chunks_v1_accept_large_capacity_hints() {
+        const LARGE_HINT: usize = 1 << 40;
+        let mut handle = MaybeUninit::<Box<TracerTraceChunksV1>>::uninit();
+        let out = NonNull::new(handle.as_mut_ptr()).unwrap();
+        let err = unsafe { ddog_tracer_trace_chunks_v1_new(LARGE_HINT, out) };
+        assert!(err.is_none());
+        let mut chunks = unsafe { handle.assume_init() };
+
+        let mut fields = chunk_fields();
+        fields.span_capacity = LARGE_HINT;
+        let err =
+            unsafe { ddog_tracer_trace_chunks_v1_begin_chunk(Some(&mut chunks), Some(&fields)) };
+        assert!(err.is_none());
+        assert_eq!(chunks.0.len(), 1);
+        unsafe { ddog_tracer_trace_chunks_v1_free(Some(chunks)) };
     }
 
     #[test]

@@ -31,3 +31,24 @@ pub(crate) fn charslice_to_bytesstring(
         .map_err(|_| gen_error!(ErrorCode::InvalidArgument))?;
     BytesString::from_slice(bytes).map_err(|_| gen_error!(ErrorCode::InvalidInput))
 }
+
+/// Most entries preallocated from a caller's capacity hint. Real chunk and span counts above this
+/// still fit; the `Vec` just grows on push.
+const MAX_PREALLOCATED_CAPACITY: usize = 1024;
+
+/// Creates a `Vec` for a caller-supplied capacity hint ("pass 0 if unknown").
+///
+/// Preallocation is capped at [`MAX_PREALLOCATED_CAPACITY`]: a large hint would otherwise make
+/// the allocator abort the host process, because allocation failure is not an unwind that
+/// `catch_panic!` can contain. A hint too large to describe any allocation is passed through
+/// unchanged, so it still fails with the same capacity-overflow panic, which `catch_panic!`
+/// reports as `ErrorCode::Panic`.
+#[inline]
+pub(crate) fn vec_with_capacity_hint<T>(hint: usize) -> Vec<T> {
+    let capacity = if std::alloc::Layout::array::<T>(hint).is_ok() {
+        hint.min(MAX_PREALLOCATED_CAPACITY)
+    } else {
+        hint
+    };
+    Vec::with_capacity(capacity)
+}
