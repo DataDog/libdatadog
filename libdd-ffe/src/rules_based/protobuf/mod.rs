@@ -153,16 +153,20 @@ impl UniversalFlagConfig {
 
 fn timestamp(value: Option<&prost_types::Timestamp>) -> Checked<String> {
     let (seconds, nanos) = value.map_or((0, 0), |value| (value.seconds, value.nanos));
-    if !(0..1_000_000_000).contains(&nanos) {
-        return Err(Reject::Malformed);
-    }
-    DateTime::<Utc>::from_timestamp(seconds, nanos as u32)
+    let nanos = u32::try_from(nanos)
+        .ok()
+        .filter(|nanos| *nanos < 1_000_000_000)
+        .ok_or(Reject::Malformed)?;
+    DateTime::<Utc>::from_timestamp(seconds, nanos)
         .map(|value| value.to_rfc3339())
         .ok_or(Reject::Malformed)
 }
 
 fn get<T>(values: &[T], index: u32) -> Checked<&T> {
-    values.get(index as usize).ok_or(Reject::Malformed)
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| values.get(index))
+        .ok_or(Reject::Malformed)
 }
 
 impl FlagsConfiguration {
