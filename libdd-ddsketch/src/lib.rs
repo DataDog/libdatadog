@@ -173,19 +173,38 @@ impl DDSketch {
 
     /// Reconstruct a sketch from its protobuf.
     ///
-    /// `None` if the mapping is missing or invalid, or if a bin lies outside the indices the
-    /// mapping produces (those [`Self::bin_index`] can return).
+    /// `None` if the mapping is missing or invalid, if a count is negative or not finite (the
+    /// counts [`Self::add_with_count`] rejects), if a positive bin lies outside the indices the
+    /// mapping produces (those [`Self::bin_index`] can return), or if a negative bin has a
+    /// non-zero count, as the sketch only holds positive or zero values.
     ///
-    /// A store with more contiguous bins than the sketch holds has its lowest bins collapsed
-    /// into the lowest kept one, as adding its points would.
+    /// Positive counts may be encoded contiguously, sparsely, or both; a bin in both encodings
+    /// counts the sum of the two. A store spanning more bins than the sketch holds has its
+    /// lowest bins collapsed into the lowest kept one, as adding its points would.
     pub fn from_pb(sketch: pb::DdSketch) -> Option<DDSketch> {
         let mapping_pb = sketch.mapping?;
+        if !is_valid_count(sketch.zero_count) {
+            return None;
+        }
         let mut decoded = DDSketch {
             store: LowCollapsingDenseStore::default(),
             zero_count: sketch.zero_count,
             mapping: LogMapping::new(mapping_pb.gamma, mapping_pb.index_offset)?,
         };
+        if let Some(s) = sketch.negative_values {
+            let mut counts = s.bin_counts.values().chain(&s.contiguous_bin_counts);
+            if counts.any(|&count| count != 0.0) {
+                return None;
+            }
+        }
         if let Some(s) = sketch.positive_values {
+            if !s
+                .contiguous_bin_counts
+                .iter()
+                .all(|&count| is_valid_count(count))
+            {
+                return None;
+            }
             if let Some(last) = s.contiguous_bin_counts.len().checked_sub(1) {
                 let bounds = decoded.index_bounds()?;
                 let first = i64::from(s.contiguous_bin_index_offset);
@@ -198,6 +217,19 @@ impl DDSketch {
                 s.contiguous_bin_counts,
                 s.contiguous_bin_index_offset,
             )?;
+            if !s.bin_counts.is_empty() {
+                let bounds = decoded.index_bounds()?;
+                for (index, count) in s.bin_counts {
+                    if !bounds.contains(&index) || !is_valid_count(count) {
+                        return None;
+                    }
+                    // An empty bin would stretch the store, and one far above its bins would
+                    // collapse them.
+                    if count != 0.0 {
+                        *decoded.store.bin_mut(index) += count;
+                    }
+                }
+            }
         }
         Some(decoded)
     }
@@ -208,6 +240,13 @@ impl DDSketch {
     pub fn from_encoded(bytes: &[u8]) -> Option<DDSketch> {
         Self::from_pb(pb::DdSketch::decode(bytes).ok()?)
     }
+}
+
+/// Whether `count` is a weight the sketch can hold: positive or zero, and finite. `-0.0` counts
+/// as zero.
+#[inline]
+fn is_valid_count(count: f64) -> bool {
+    (0.0..f64::INFINITY).contains(&count)
 }
 
 /// A store mapping the bin indexes to their respective weights
@@ -795,6 +834,142 @@ mod test {
         assert!(DDSketch::from_pb(at_lowest).is_some());
         let below_lowest = pb_of_sketch_with_contiguous_bins(sketch, lowest - 1, 1);
         assert!(DDSketch::from_pb(below_lowest).is_none());
+    }
+
+    /// The protobuf may carry counts sparsely; they count as much as contiguous ones.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_keeps_sparse_bin_counts() {
+        let mut pb = DDSketch::default().into_pb();
+        pb.positive_values
+            .as_mut()
+            .unwrap()
+            .bin_counts
+            .insert(100, 30.0);
+        let decoded = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+        assert_eq!(decoded.count(), 30.0);
+        let store = decoded.into_pb().positive_values.unwrap();
+        assert_eq!(store.contiguous_bin_index_offset, 100);
+        assert_eq!(store.contiguous_bin_counts, [30.0]);
+    }
+
+    /// A bin in both encodings counts the sum of both.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_sums_sparse_and_contiguous_counts() {
+        let mut pb = pb_with_contiguous_bins(99, 3);
+        let store = pb.positive_values.as_mut().unwrap();
+        store.bin_counts.insert(100, 30.0);
+        store.bin_counts.insert(105, 2.0);
+        let decoded = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+        assert_eq!(decoded.count(), 35.0);
+        let store = decoded.into_pb().positive_values.unwrap();
+        assert_eq!(store.contiguous_bin_index_offset, 99);
+        assert_eq!(
+            store.contiguous_bin_counts,
+            [1.0, 31.0, 1.0, 0.0, 0.0, 0.0, 2.0]
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_sparse_bins_outside_the_mapping() {
+        let sketch = DDSketch::default();
+        let highest = sketch.bin_index(f64::MAX).unwrap();
+        for index in [highest + 1, i32::MAX, i32::MIN] {
+            let mut pb = DDSketch::default().into_pb();
+            pb.positive_values
+                .as_mut()
+                .unwrap()
+                .bin_counts
+                .insert(index, 1.0);
+            assert!(DDSketch::from_pb(pb).is_none(), "{index}");
+        }
+    }
+
+    /// The sketch only holds positive or zero values, so it cannot represent negative ones.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_negative_values() {
+        let mut sparse = DDSketch::default().into_pb();
+        sparse
+            .negative_values
+            .as_mut()
+            .unwrap()
+            .bin_counts
+            .insert(100, 1.0);
+        assert!(DDSketch::from_encoded(&sparse.encode_to_vec()).is_none());
+
+        let mut contiguous = DDSketch::default().into_pb();
+        let store = contiguous.negative_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![0.0, 1.0];
+        store.contiguous_bin_index_offset = 100;
+        assert!(DDSketch::from_encoded(&contiguous.encode_to_vec()).is_none());
+
+        // Empty negative bins are as good as none.
+        let mut empty = DDSketch::default().into_pb();
+        let store = empty.negative_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![0.0];
+        store.bin_counts.insert(100, 0.0);
+        assert!(DDSketch::from_encoded(&empty.encode_to_vec()).is_some());
+    }
+
+    /// Decoded counts have to be weights `add_with_count` would accept, wherever they are encoded.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_invalid_counts() {
+        for count in [-1.0, f64::NAN, f64::INFINITY] {
+            let mut zero = DDSketch::default().into_pb();
+            zero.zero_count = count;
+            assert!(
+                DDSketch::from_encoded(&zero.encode_to_vec()).is_none(),
+                "{count}"
+            );
+
+            let mut contiguous = pb_with_contiguous_bins(100, 2);
+            contiguous
+                .positive_values
+                .as_mut()
+                .unwrap()
+                .contiguous_bin_counts[1] = count;
+            assert!(
+                DDSketch::from_encoded(&contiguous.encode_to_vec()).is_none(),
+                "{count}"
+            );
+
+            let mut sparse = DDSketch::default().into_pb();
+            sparse
+                .positive_values
+                .as_mut()
+                .unwrap()
+                .bin_counts
+                .insert(100, count);
+            assert!(
+                DDSketch::from_encoded(&sparse.encode_to_vec()).is_none(),
+                "{count}"
+            );
+        }
+
+        // `-0.0` is a zero count.
+        let mut zero = DDSketch::default().into_pb();
+        zero.zero_count = -0.0;
+        assert!(DDSketch::from_encoded(&zero.encode_to_vec()).is_some());
+    }
+
+    /// An empty sparse bin far above the stored bins must not collapse them.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_ignores_empty_sparse_bins() {
+        let far = 40_000;
+        assert!(far <= DDSketch::default().bin_index(f64::MAX).unwrap());
+        let mut pb = pb_with_contiguous_bins(100, 1);
+        let store = pb.positive_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![5.0];
+        store.bin_counts.insert(far, 0.0);
+        let decoded = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+        let store = decoded.into_pb().positive_values.unwrap();
+        assert_eq!(store.contiguous_bin_index_offset, 100);
+        assert_eq!(store.contiguous_bin_counts, [5.0]);
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
