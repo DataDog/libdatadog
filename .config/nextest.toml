@@ -25,6 +25,13 @@ fail-fast = true
 filter = 'test(::single_threaded_tests::)'
 test-group = 'single-threaded'
 
+# bin_tests spawn crashing processes, receivers and sidecars with no timeouts of their own; a hang
+# would otherwise block the job until the CI-level timeout. Flag them as slow after 60s and kill
+# them after 5 periods (5 min).
+[[profile.default.overrides]]
+filter = 'package(bin_tests)'
+slow-timeout = { period = "60s", terminate-after = 5 }
+
 # Run prebuild script before bin_tests to build all artifacts upfront
 [[profile.default.scripts]]
 filter = 'package(bin_tests)'
@@ -36,6 +43,12 @@ setup = 'prebuild-bin-tests'
 failure-output = "immediate-final"
 # Do not cancel the test run on the first failure.
 fail-fast = false
+
+# Same bin_tests hang protection as the default profile (profile overrides are matched before the
+# default profile's, so keep it explicit here).
+[[profile.ci.overrides]]
+filter = 'package(bin_tests)'
+slow-timeout = { period = "60s", terminate-after = 5 }
 
 # Run prebuild script before bin_tests to build all artifacts upfront
 [[profile.ci.scripts]]

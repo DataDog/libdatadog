@@ -14,8 +14,7 @@ mod unix {
     use anyhow::Context;
     use anyhow::ensure;
     use std::env;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::path::Path;
     use std::time::Duration;
 
     use libdd_crashtracker::{
@@ -24,6 +23,11 @@ mod unix {
     use libdd_types::tag;
 
     const TEST_COLLECTOR_TIMEOUT: Duration = Duration::from_secs(15);
+
+    /// Written into the output dir by the app's own panic hook. The crashtracker's panic hook must
+    /// chain to it, and the test checks the marker exists: the process aborts during the panic
+    /// (panic=abort), so the app itself never gets to check.
+    const PREVIOUS_PANIC_HOOK_MARKER: &str = "previous_panic_hook_called";
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum CrashType {
@@ -47,12 +51,18 @@ mod unix {
         unsafe {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                std::arch::asm!("mov eax, [0]", options(nostack));
+                std::arch::asm!("mov eax, [0]", out("eax") _, options(nostack));
             }
 
             #[cfg(target_arch = "aarch64")]
             {
-                std::arch::asm!("mov x0, #0", "ldr x1, [x0]", options(nostack));
+                std::arch::asm!(
+                    "mov x0, #0",
+                    "ldr x1, [x0]",
+                    out("x0") _,
+                    out("x1") _,
+                    options(nostack)
+                );
             }
         }
     }
@@ -135,12 +145,13 @@ mod unix {
         let crash_type = crash_type.parse().context("Invalid crash type")?;
         let is_panic_mode = matches!(crash_type, CrashType::Panic);
 
-        let called_panic_hook = Arc::new(AtomicBool::new(false));
         let old_hook = std::panic::take_hook();
         if is_panic_mode {
-            let called_panic_hook_clone = Arc::clone(&called_panic_hook);
+            let marker = Path::new(&output_dir).join(PREVIOUS_PANIC_HOOK_MARKER);
             std::panic::set_hook(Box::new(move |panic_info| {
-                called_panic_hook_clone.store(true, Ordering::SeqCst);
+                // A panic hook runs in normal (non-signal) context, so plain std::fs is fine.
+                // Errors are ignored: a missing marker is what the test reports.
+                let _ = std::fs::write(&marker, b"called");
                 old_hook(panic_info);
             }));
         }
@@ -159,11 +170,6 @@ mod unix {
 
         fn1(crash_type);
 
-        // If the panic hook was chained, it should have been called.
-        anyhow::ensure!(
-            !is_panic_mode || called_panic_hook.load(Ordering::SeqCst),
-            "panic hook was not called"
-        );
         Ok(())
     }
 }

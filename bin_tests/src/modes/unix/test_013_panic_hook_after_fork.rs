@@ -8,7 +8,8 @@
 // 3. The crash report is correctly generated
 use crate::modes::behavior::Behavior;
 use libdd_crashtracker::{self as crashtracker, CrashtrackerConfiguration};
-use nix::sys::wait::{WaitStatus, waitpid};
+use nix::sys::signal::{Signal, kill};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::Pid;
 use std::fs;
 use std::path::Path;
@@ -69,15 +70,22 @@ fn post(output_dir: &Path) -> anyhow::Result<()> {
             panic!("child panicked after fork - hook should fire");
         }
         pid => {
-            // Parent - wait for child to panic and crash
+            // Parent - wait for child to panic and crash. The child's crash report is collected
+            // before it exits, so the limit must exceed the collector timeout (15 s).
+            let child = Pid::from_raw(pid);
             let start_time = Instant::now();
-            let max_wait = Duration::from_secs(5);
+            let max_wait = Duration::from_secs(30);
 
             loop {
-                match waitpid(Pid::from_raw(pid), None)? {
+                match waitpid(child, Some(WaitPidFlag::WNOHANG))? {
                     WaitStatus::StillAlive => {
                         if start_time.elapsed() > max_wait {
-                            anyhow::bail!("Child process did not exit within 5 seconds");
+                            let _ = kill(child, Signal::SIGKILL);
+                            let _ = waitpid(child, None);
+                            anyhow::bail!(
+                                "Child process did not exit within {} seconds",
+                                max_wait.as_secs()
+                            );
                         }
                         std::thread::sleep(Duration::from_millis(10));
                     }
@@ -93,6 +101,7 @@ fn post(output_dir: &Path) -> anyhow::Result<()> {
                     }
                     _ => {
                         // Other status - continue waiting
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                 }
             }
@@ -100,6 +109,8 @@ fn post(output_dir: &Path) -> anyhow::Result<()> {
             // Verify that our custom panic hook was called by checking for the marker file
             // This proves that the hook chain works correctly:
             // crashtracker's hook -> our custom hook -> default hook
+            // The parent exits with 1 either way, so the integration test checks the marker
+            // itself too (see `test_panic_hook_mode`).
             let marker_path = output_dir.join("panic_hook_called.marker");
 
             if !marker_path.exists() {
