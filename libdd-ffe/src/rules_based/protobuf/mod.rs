@@ -441,6 +441,11 @@ impl FlagsConfiguration {
             let mut result = if all { vec![Vec::new()] } else { Vec::new() };
             let mut has_dependencies = false;
             for child in &operands.condition_indexes {
+                // Operands precede their group in the wire format, preventing cycles.
+                // Check only reached operands so a false conjunction still short-circuits.
+                if *child >= index {
+                    return Err(Reject::Malformed);
+                }
                 let ExpandedRules {
                     rules: children,
                     has_dependencies: child_has_dependencies,

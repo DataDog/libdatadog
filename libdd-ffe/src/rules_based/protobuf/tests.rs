@@ -322,6 +322,93 @@ fn cycles_unknown_conditions_and_bad_references_do_not_match() {
 }
 
 #[test]
+fn reached_forward_and_self_condition_references_reject_only_the_affected_flag() {
+    for all in [true, false] {
+        for child in [0, 1] {
+            let mut wire = fixture();
+            let mut healthy = wire.flags["test-flag"].clone();
+            healthy.allocations[0].targeting_condition_index = None;
+            wire.flags.insert("healthy".into(), healthy);
+            let leaf = wire.conditions[0].clone();
+            let operands = wire::ConditionOperands {
+                condition_indexes: vec![child],
+            };
+            wire.conditions = vec![
+                wire::Condition {
+                    kind: Some(if all {
+                        condition::Kind::All(operands)
+                    } else {
+                        condition::Kind::Any(operands)
+                    }),
+                },
+                leaf,
+            ];
+            let mut visits = 0;
+            assert!(matches!(
+                wire.rules(0, 0, &mut visits, &mut ResponseBudget::new()),
+                Err(Reject::Malformed)
+            ));
+            assert_eq!(visits, 1);
+            let config = compile(&wire);
+            assert_invalid_flag(&config, "test-flag");
+            assert_eq!(
+                config
+                    .eval_flag(
+                        "healthy",
+                        &context("US"),
+                        ExpectedFlagType::Boolean,
+                        Utc::now()
+                    )
+                    .unwrap()
+                    .value,
+                AssignmentValue::Boolean(true)
+            );
+        }
+    }
+}
+
+#[test]
+fn backward_condition_chains_enforce_the_depth_boundary_without_cycles() {
+    for (depth, valid) in [(MAX_DEPTH - 1, true), (MAX_DEPTH, false)] {
+        let mut wire = fixture();
+        let mut previous = 0;
+        for _ in 0..depth {
+            let index = u32::try_from(wire.conditions.len()).unwrap();
+            wire.conditions.push(wire::Condition {
+                kind: Some(condition::Kind::All(wire::ConditionOperands {
+                    condition_indexes: vec![previous],
+                })),
+            });
+            previous = index;
+        }
+        wire.flags.get_mut("test-flag").unwrap().allocations[0].targeting_condition_index =
+            Some(previous);
+        let mut visits = 0;
+        let rules = wire.rules(previous, 0, &mut visits, &mut ResponseBudget::new());
+        let config = compile(&wire);
+        if valid {
+            assert!(rules.is_ok());
+            assert_eq!(
+                config
+                    .eval_flag(
+                        "test-flag",
+                        &context("US"),
+                        ExpectedFlagType::Boolean,
+                        Utc::now()
+                    )
+                    .unwrap()
+                    .value,
+                AssignmentValue::Boolean(true)
+            );
+        } else {
+            assert!(matches!(rules, Err(Reject::Limit)));
+            assert_invalid_flag(&config, "test-flag");
+        }
+        assert_eq!(visits, depth + 1);
+    }
+}
+
+#[test]
 fn empty_boolean_groups_preserve_their_truth_values() {
     for (all, expected) in [(true, true), (false, false)] {
         let mut wire = fixture();
