@@ -670,9 +670,9 @@ fn build_agentless_request(
         libdd_types::header::APPLICATION_MSGPACK,
     );
 
-    #[cfg(feature = "compression")]
+    #[cfg(any(feature = "compression", feature = "host-compression"))]
     let compression = CompressionStrategy::Zstd { level: 1 };
-    #[cfg(not(feature = "compression"))]
+    #[cfg(not(any(feature = "compression", feature = "host-compression")))]
     let compression = CompressionStrategy::None;
 
     Ok(StatsRequest {

@@ -4,13 +4,19 @@
 #[cfg(feature = "compression")]
 use std::io::Write as _;
 
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression", feature = "host-compression"))]
 const CONTENT_ENCODING_ZSTD: http::HeaderValue = http::HeaderValue::from_static("zstd");
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression", feature = "host-compression"))]
 const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
-#[cfg(all(feature = "compression", target_arch = "wasm32"))]
+#[cfg(all(
+    any(feature = "compression", feature = "host-compression"),
+    target_arch = "wasm32"
+))]
 const MIN_ZRIP_COMPRESSION_LEVEL: i32 = -7;
-#[cfg(all(feature = "compression", target_arch = "wasm32"))]
+#[cfg(all(
+    any(feature = "compression", feature = "host-compression"),
+    target_arch = "wasm32"
+))]
 const MAX_ZRIP_COMPRESSION_LEVEL: i32 = 4;
 
 #[cfg(all(feature = "compression", not(target_arch = "wasm32")))]
@@ -18,7 +24,7 @@ type ZstdEncoder = zstd::Encoder<'static, Vec<u8>>;
 #[cfg(all(feature = "compression", target_arch = "wasm32"))]
 type ZstdEncoder = zrip::FrameEncoder<Vec<u8>>;
 
-#[cfg(feature = "compression")]
+#[cfg(any(feature = "compression", feature = "host-compression"))]
 fn zstd_compression_level(level: i32) -> i32 {
     let level = if level == 0 {
         DEFAULT_COMPRESSION_LEVEL
@@ -26,7 +32,7 @@ fn zstd_compression_level(level: i32) -> i32 {
         level
     };
 
-    #[cfg(all(feature = "compression", target_arch = "wasm32"))]
+    #[cfg(target_arch = "wasm32")]
     let level = level.clamp(MIN_ZRIP_COMPRESSION_LEVEL, MAX_ZRIP_COMPRESSION_LEVEL);
 
     level
@@ -45,7 +51,7 @@ fn new_zstd_encoder(writer: Vec<u8>, level: i32) -> std::io::Result<ZstdEncoder>
 #[derive(Clone, Copy, Debug)]
 pub enum CompressionStrategy {
     None,
-    #[cfg(feature = "compression")]
+    #[cfg(any(feature = "compression", feature = "host-compression"))]
     /// Zstd-compatible compression.
     ///
     /// Native targets accept the range reported by `zstd::compression_level_range()`.
@@ -58,24 +64,45 @@ pub enum CompressionStrategy {
 
 /// Returns the compressed data, and the actual compression strategy used.
 /// If an error happens during compression, defaults to [`CompressionStrategy::None`]
+#[cfg(any(test, not(feature = "host-compression")))]
 pub fn compress(data: Vec<u8>, strategy: CompressionStrategy) -> (Vec<u8>, CompressionStrategy) {
+    compress_with(data, strategy, |_, _| None)
+}
+
+pub(super) fn compress_with(
+    data: Vec<u8>,
+    strategy: CompressionStrategy,
+    host_zstd: impl FnOnce(&[u8], i32) -> Option<Vec<u8>>,
+) -> (Vec<u8>, CompressionStrategy) {
+    #[cfg(not(any(feature = "compression", feature = "host-compression")))]
+    let _ = host_zstd;
+
     match strategy {
         CompressionStrategy::None => (data, CompressionStrategy::None),
-        #[cfg(feature = "compression")]
+        #[cfg(any(feature = "compression", feature = "host-compression"))]
         CompressionStrategy::Zstd { level } => {
             let level = zstd_compression_level(level);
             let strategy = CompressionStrategy::Zstd { level };
-            // Start with an initial buffer
-            // Allocate 1/10th of the original buffer, so we shouldn't add too
-            // much memory usage, and no less than 256 bytes
-            let writer = Vec::with_capacity((data.len() / 10).max(256));
-            let result = new_zstd_encoder(writer, level).and_then(|mut encoder| {
-                encoder.write_all(&data)?;
-                Ok((encoder.finish()?, strategy))
-            });
-            result.unwrap_or((data, CompressionStrategy::None))
+            match host_zstd(&data, level).or_else(|| compress_zstd(&data, level)) {
+                Some(body) => (body, strategy),
+                None => (data, CompressionStrategy::None),
+            }
         }
     }
+}
+
+#[cfg(feature = "compression")]
+fn compress_zstd(data: &[u8], level: i32) -> Option<Vec<u8>> {
+    // Start small because typical payloads compress well.
+    let writer = Vec::with_capacity((data.len() / 10).max(256));
+    let mut encoder = new_zstd_encoder(writer, level).ok()?;
+    encoder.write_all(data).ok()?;
+    encoder.finish().ok()
+}
+
+#[cfg(all(feature = "host-compression", not(feature = "compression")))]
+fn compress_zstd(_data: &[u8], _level: i32) -> Option<Vec<u8>> {
+    None
 }
 
 pub fn add_headers(headers: &mut http::HeaderMap, strategy: CompressionStrategy) {
@@ -83,7 +110,7 @@ pub fn add_headers(headers: &mut http::HeaderMap, strategy: CompressionStrategy)
         CompressionStrategy::None => {
             let _ = headers;
         }
-        #[cfg(feature = "compression")]
+        #[cfg(any(feature = "compression", feature = "host-compression"))]
         CompressionStrategy::Zstd { .. } => {
             headers.insert(http::header::CONTENT_ENCODING, CONTENT_ENCODING_ZSTD);
         }

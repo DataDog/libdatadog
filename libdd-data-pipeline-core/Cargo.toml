@@ -31,6 +31,7 @@ zstd.workspace = true
 [features]
 default = []
 compression = ["libdd-trace-stats?/compression", "libdd-trace-utils/compression"]
+host-compression = ["libdd-trace-stats?/host-compression", "libdd-trace-utils/host-compression"]
 regex-lite = ["libdd-regex/regex-lite"]
 stats-obfuscation = ["dep:anyhow", "dep:libdd-trace-stats", "libdd-trace-stats/stats-obfuscation"]
 

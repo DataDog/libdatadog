@@ -13,6 +13,7 @@ autolib = false
 [features]
 default = ["compression"]
 compression = []
+host-compression = []
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 http = { workspace = true, default-features = true }
