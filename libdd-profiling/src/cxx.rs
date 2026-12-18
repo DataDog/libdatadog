@@ -294,6 +294,24 @@ pub mod ffi {
         details: String,
     }
 
+    /// Outcome of a profile upload, including the HTTP status code.
+    ///
+    /// status.success is true only for a 2xx response; a non-2xx response
+    /// produces the "Failed to export profile: HTTP <code>" message. Like
+    /// Status, building an ExportStatus never prints; call
+    /// status.check_and_print() for that.
+    ///
+    /// http_code is the status code of the HTTP response, whether 2xx or not.
+    /// It is 0 when no HTTP response was received, for example on invalid
+    /// arguments, connection failures, timeouts or cancellation. A failed
+    /// status with a non-zero http_code means the upload was rejected; a
+    /// failed status with http_code 0 means it could not be sent.
+    #[must_use]
+    struct ExportStatus {
+        status: Status,
+        http_code: u16,
+    }
+
     enum ErrorPolicy {
         PrintImmediately,
         PrintOncePerOperation,
@@ -404,6 +422,25 @@ pub mod ffi {
             value: &[u8],
             out: &mut DictionaryStringId,
         ) -> bool;
+
+        /// Returns the string that id represents in this dictionary.
+        ///
+        /// A null/default id returns the empty string. Ids from
+        /// intern_string_lossy return the converted string, with invalid
+        /// UTF-8 replaced by U+FFFD. The lookup cannot fail and reports
+        /// nothing through the dictionary's errors.
+        ///
+        /// The returned string borrows the dictionary's storage, which does
+        /// not move while the dictionary is alive: it stays valid until this
+        /// ProfileDictionary is dropped. Copy the string to keep it longer.
+        /// Like interning, this takes &self and is safe to call from several
+        /// threads at once.
+        ///
+        /// # Safety
+        /// id must be null/default or produced by this dictionary. Ids are
+        /// unchecked handles, so passing an id from another dictionary, or
+        /// one whose dictionary was dropped, is undefined behavior.
+        unsafe fn get_str(self: &ProfileDictionary, id: DictionaryStringId) -> &str;
 
         /// Interns function into this dictionary and writes the opaque id to out.
         ///
@@ -576,6 +613,10 @@ pub mod ffi {
         /// * `process_tags` - Process-level tags as comma-separated string; empty if not needed.
         /// * `internal_metadata` - Internal metadata JSON object; empty if not needed.
         /// * `info` - System/environment info JSON object; empty if not needed.
+        ///
+        /// Returns an ExportStatus carrying the HTTP status code. A failed
+        /// status with a non-zero http_code means the upload was rejected; a
+        /// failed status with http_code 0 means it could not be sent.
         fn send_encoded_profile(
             self: &mut ProfileExporter,
             encoded: Box<EncodedProfile>,
@@ -584,10 +625,13 @@ pub mod ffi {
             process_tags: &[u8],
             internal_metadata: &[u8],
             info: &[u8],
-        ) -> Status;
+        ) -> ExportStatus;
 
         /// Sends a previously serialized profile to Datadog with cancellation
         /// support.
+        ///
+        /// Takes the same arguments as send_encoded_profile, plus cancel. A
+        /// cancelled upload reports http_code 0. See ExportStatus.
         #[allow(clippy::too_many_arguments)]
         fn send_encoded_profile_with_cancellation(
             self: &mut ProfileExporter,
@@ -598,8 +642,7 @@ pub mod ffi {
             internal_metadata: &[u8],
             info: &[u8],
             cancel: &CancellationToken,
-        ) -> Status;
-
+        ) -> ExportStatus;
     }
 }
 

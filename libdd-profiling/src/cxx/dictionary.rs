@@ -3,7 +3,9 @@
 
 use super::errors::{ErrorStore, Operation, ProfileDictionaryResult};
 use super::ffi;
-use super::ids::{dictionary_function_from_cxx, dictionary_mapping_from_cxx};
+use super::ids::{
+    dictionary_function_from_cxx, dictionary_mapping_from_cxx, dictionary_string_id_from_cxx,
+};
 use crate::profiles;
 
 pub struct ProfileDictionary {
@@ -93,6 +95,14 @@ impl ProfileDictionary {
             out,
             self.inner.try_insert_str2(&s).map(Into::into),
         )
+    }
+
+    /// # Safety
+    /// id must be null/default or produced by this dictionary.
+    pub unsafe fn get_str(&self, id: ffi::DictionaryStringId) -> &str {
+        // SAFETY: The caller guarantees id is null/default or came from this
+        // ProfileDictionary, whose string storage outlives the &self borrow.
+        unsafe { self.inner.get_str(dictionary_string_id_from_cxx(&id)) }
     }
 
     /// # Safety
