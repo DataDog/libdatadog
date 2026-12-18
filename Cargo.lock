@@ -3567,9 +3567,9 @@ dependencies = [
  "flate2",
  "foldhash 0.2.0",
  "libc",
- "windows-sys 0.52.0",
  "prost",
  "serde_json",
+ "windows-sys 0.52.0",
  "zstd",
  "zstd-sys",
 ]

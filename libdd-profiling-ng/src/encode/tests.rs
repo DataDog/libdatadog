@@ -1,7 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! A profile built against real tables, lowered to pprof, and
+//! A profile built against real tables, lowered to pprof and OTLP, and
 //! decoded again with `prost` structs written from the `.proto` files: an
 //! independent decoder, not golden bytes.
 
@@ -11,9 +11,10 @@
     clippy::struct_field_names,
     reason = "test fixtures mirror the protos field for field"
 )]
-#![cfg(feature = "pprof")]
+#![cfg(all(feature = "pprof", feature = "otel"))]
 
-use crate::encode::{EncodeOptions, Period, Resource, pprof};
+use crate::encode::otlp::{OtlpSampleType, ProfileSpec, Scope};
+use crate::encode::{EncodeOptions, Period, Resource, otlp, pprof};
 use crate::error::Error;
 use crate::link::Link;
 use crate::profile::{
@@ -27,6 +28,7 @@ use crate::tables::{
 };
 use prost::Message;
 use rust_alloc::string::{String, ToString};
+use rust_alloc::vec;
 use rust_alloc::vec::Vec;
 
 // pprof, from perftools.profiles.
@@ -135,6 +137,186 @@ struct PFunction {
     filename: i64,
 }
 
+// OTLP, from opentelemetry.proto.collector.profiles.v1development.
+
+#[derive(Clone, PartialEq, Message)]
+struct ORequest {
+    #[prost(message, repeated, tag = "1")]
+    resource_profiles: Vec<OResourceProfiles>,
+    #[prost(message, optional, tag = "2")]
+    dictionary: Option<ODictionary>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OResourceProfiles {
+    #[prost(message, optional, tag = "1")]
+    resource: Option<OResource>,
+    #[prost(message, repeated, tag = "2")]
+    scope_profiles: Vec<OScopeProfiles>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OResource {
+    #[prost(message, repeated, tag = "1")]
+    attributes: Vec<OKeyValue>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OKeyValue {
+    #[prost(string, tag = "1")]
+    key: String,
+    #[prost(message, optional, tag = "2")]
+    value: Option<OAnyValue>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OAnyValue {
+    #[prost(string, optional, tag = "1")]
+    string_value: Option<String>,
+    #[prost(int64, optional, tag = "3")]
+    int_value: Option<i64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OScopeProfiles {
+    #[prost(message, optional, tag = "1")]
+    scope: Option<OScope>,
+    #[prost(message, repeated, tag = "2")]
+    profiles: Vec<OProfile>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OScope {
+    #[prost(string, tag = "1")]
+    name: String,
+    #[prost(string, tag = "2")]
+    version: String,
+    #[prost(message, repeated, tag = "3")]
+    attributes: Vec<OKeyValue>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OProfile {
+    #[prost(message, optional, tag = "1")]
+    sample_type: Option<OValueType>,
+    #[prost(message, repeated, tag = "2")]
+    samples: Vec<OSample>,
+    #[prost(fixed64, tag = "3")]
+    time_unix_nano: u64,
+    #[prost(uint64, tag = "4")]
+    duration_nano: u64,
+    #[prost(int64, tag = "6")]
+    period: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OValueType {
+    #[prost(int32, tag = "1")]
+    type_strindex: i32,
+    #[prost(int32, tag = "2")]
+    unit_strindex: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OSample {
+    #[prost(int32, tag = "1")]
+    stack_index: i32,
+    #[prost(int32, repeated, tag = "2")]
+    attribute_indices: Vec<i32>,
+    #[prost(int32, tag = "3")]
+    link_index: i32,
+    #[prost(int64, repeated, tag = "4")]
+    values: Vec<i64>,
+    #[prost(fixed64, repeated, tag = "5")]
+    timestamps_unix_nano: Vec<u64>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct ODictionary {
+    #[prost(message, repeated, tag = "1")]
+    mapping_table: Vec<OMapping>,
+    #[prost(message, repeated, tag = "2")]
+    location_table: Vec<OLocation>,
+    #[prost(message, repeated, tag = "3")]
+    function_table: Vec<OFunction>,
+    #[prost(message, repeated, tag = "4")]
+    link_table: Vec<OLink>,
+    #[prost(string, repeated, tag = "5")]
+    string_table: Vec<String>,
+    #[prost(message, repeated, tag = "6")]
+    attribute_table: Vec<OKeyValueAndUnit>,
+    #[prost(message, repeated, tag = "7")]
+    stack_table: Vec<OStack>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OMapping {
+    #[prost(uint64, tag = "1")]
+    memory_start: u64,
+    #[prost(uint64, tag = "2")]
+    memory_limit: u64,
+    #[prost(uint64, tag = "3")]
+    file_offset: u64,
+    #[prost(int32, tag = "4")]
+    filename_strindex: i32,
+    #[prost(int32, repeated, tag = "5")]
+    attribute_indices: Vec<i32>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OLocation {
+    #[prost(int32, tag = "1")]
+    mapping_index: i32,
+    #[prost(uint64, tag = "2")]
+    address: u64,
+    #[prost(message, repeated, tag = "3")]
+    lines: Vec<OLine>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OLine {
+    #[prost(int32, tag = "1")]
+    function_index: i32,
+    #[prost(int64, tag = "2")]
+    line: i64,
+    #[prost(int64, tag = "3")]
+    column: i64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OFunction {
+    #[prost(int32, tag = "1")]
+    name_strindex: i32,
+    #[prost(int32, tag = "2")]
+    system_name_strindex: i32,
+    #[prost(int32, tag = "3")]
+    filename_strindex: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OLink {
+    #[prost(bytes = "vec", tag = "1")]
+    trace_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    span_id: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OKeyValueAndUnit {
+    #[prost(int32, tag = "1")]
+    key_strindex: i32,
+    #[prost(message, optional, tag = "2")]
+    value: Option<OAnyValue>,
+    #[prost(int32, tag = "3")]
+    unit_strindex: i32,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct OStack {
+    #[prost(int32, repeated, tag = "1")]
+    location_indices: Vec<i32>,
+}
+
 /// A profile's five tables, all of the thread-safe kind, so the test can
 /// keep interning while a profile reads them.
 struct Tables {
@@ -229,6 +411,20 @@ const PERIOD: Option<Period<'static>> = Some(Period {
     unit: "nanoseconds",
     value: 10_000_000,
 });
+
+/// The fixture's OTLP profiles: cpu-time, and alloc-space as alloc-size.
+const SPECS: [ProfileSpec<'static>; 2] = [
+    ProfileSpec {
+        source: SampleTypeIndex::from_index(0),
+        sample_type: OtlpSampleType::CpuTime,
+        period: PERIOD,
+    },
+    ProfileSpec {
+        source: SampleTypeIndex::from_index(3),
+        sample_type: OtlpSampleType::AllocSize,
+        period: None,
+    },
+];
 
 /// cpu-time, cpu-samples (CPU), wall-time (wall), alloc-space (memory), with
 /// a sample in a span added twice, a memory sample in a native mapping, and a
@@ -345,12 +541,15 @@ const RESOURCE: Resource<'static> = Resource {
     language: "python",
     runtime_name: "CPython",
     runtime_version: "3.13.1",
+    runtime_description: "3.13.1 (main, Dec  6 2024) [Clang 18.1.8]",
     profiler_version: "4.0.0",
     container_id: "",
+    cgroup_inode: 8154,
     process_id: 77,
     tags: &[
         ("team", "profiling"),
-        ("env", "staging"),
+        // Datadog names with OTel equivalents: never sent under these names.
+        ("env", "staging"), // the env field wins
         ("runtime-id", "other"),
         ("process_id", "78"),
         ("git.commit.sha", "abc123"),
@@ -358,6 +557,12 @@ const RESOURCE: Resource<'static> = Resource {
         ("kube_namespace", "default"),
         ("pod_name", "web-1"),
     ],
+};
+
+const SCOPE: Scope<'static> = Scope {
+    name: "profiler",
+    version: "4.0.0",
+    attributes: &[("datadog.process_tags", "entrypoint.name:app")],
 };
 
 #[cfg_attr(
@@ -463,10 +668,304 @@ fn pprof_has_every_sample_type_and_span_labels() {
     miri,
     ignore = "safe encoding; the unsafe it reaches (tables, collections, proto::Writer) has its own Miri-run tests"
 )]
+#[test]
+fn otlp_has_only_cpu_and_memory_and_links_traces() {
+    let t = Tables::new();
+    let profile = build(&t);
+    let bytes = otlp::encode(
+        &profile,
+        END,
+        &RESOURCE,
+        &SCOPE,
+        &SPECS,
+        EncodeOptions::default(),
+    )
+    .unwrap();
+    let decoded = ORequest::decode(bytes.as_slice()).unwrap();
+    let dictionary = decoded.dictionary.unwrap();
+    let st = &dictionary.string_table;
+    let s = |i: i32| st[usize::try_from(i).unwrap()].as_str();
+
+    // Zero entries.
+    assert_eq!(s(0), "");
+    assert_eq!(dictionary.mapping_table[0], OMapping::default());
+    assert_eq!(dictionary.location_table[0], OLocation::default());
+    assert_eq!(dictionary.function_table[0], OFunction::default());
+    assert_eq!(dictionary.stack_table[0], OStack::default());
+    assert_eq!(dictionary.link_table[0], OLink::default());
+    assert_eq!(dictionary.attribute_table[0], OKeyValueAndUnit::default());
+
+    let [resource_profiles] = decoded.resource_profiles.as_slice() else {
+        panic!("one resource");
+    };
+    let attributes: Vec<(String, Option<String>, Option<i64>)> = resource_profiles
+        .resource
+        .as_ref()
+        .unwrap()
+        .attributes
+        .iter()
+        .map(|kv| {
+            let value = kv.value.clone().unwrap_or_default();
+            (kv.key.clone(), value.string_value, value.int_value)
+        })
+        .collect();
+    for (key, value) in [
+        ("service.name", "svc"),
+        ("deployment.environment.name", "prod"),
+        ("service.version", "1.2.3"),
+        ("host.name", "host-1"),
+        ("service.instance.id", "rid"),
+        ("telemetry.sdk.language", "python"),
+        ("telemetry.sdk.name", "datadog"),
+        ("telemetry.sdk.version", "4.0.0"),
+        ("process.runtime.name", "CPython"),
+        ("process.runtime.version", "3.13.1"),
+        (
+            "process.runtime.description",
+            "3.13.1 (main, Dec  6 2024) [Clang 18.1.8]",
+        ),
+        ("vcs.ref.head.revision", "abc123"),
+        ("vcs.repository.url.full", "https://github.com/org/repo"),
+        ("k8s.namespace.name", "default"),
+        ("k8s.pod.name", "web-1"),
+        ("team", "profiling"),
+    ] {
+        assert!(
+            attributes.contains(&(key.into(), Some(value.into()), None)),
+            "{key} in {attributes:?}"
+        );
+    }
+    assert!(attributes.contains(&("process.pid".into(), None, Some(77))));
+    assert!(attributes.contains(&("datadog.container.cgroup_inode".into(), None, Some(8154))));
+    // Each key once, the known fields winning over same-named tags.
+    let mut keys: Vec<&str> = attributes.iter().map(|(k, _, _)| k.as_str()).collect();
+    keys.sort_unstable();
+    let before = keys.len();
+    keys.dedup();
+    assert_eq!(
+        keys.len(),
+        before,
+        "a resource key was sent twice: {attributes:?}"
+    );
+    // No Datadog name is sent, on the resource or the scope.
+    let scope = resource_profiles.scope_profiles[0].scope.as_ref().unwrap();
+    for datadog in [
+        "service",
+        "env",
+        "version",
+        "host",
+        "runtime-id",
+        "language",
+        "runtime",
+        "runtime_version",
+        "profiler_version",
+        "container_id",
+        "process_id",
+        "git.commit.sha",
+        "git.repository_url",
+        "kube_namespace",
+        "pod_name",
+    ] {
+        assert!(
+            !attributes.iter().any(|(k, _, _)| k == datadog)
+                && !scope.attributes.iter().any(|kv| kv.key == datadog),
+            "{datadog} was sent"
+        );
+    }
+    // The scope has only what the caller gave it.
+    let scope_keys: Vec<&str> = scope.attributes.iter().map(|kv| kv.key.as_str()).collect();
+    let expected: Vec<&str> = SCOPE.attributes.iter().map(|&(k, _)| k).collect();
+    assert_eq!(scope_keys, expected);
+    assert!(
+        !attributes.iter().any(|(k, _, _)| k == "container.id"),
+        "empty is omitted"
+    );
+
+    let [scope_profiles] = resource_profiles.scope_profiles.as_slice() else {
+        panic!("one scope");
+    };
+    assert_eq!(scope_profiles.scope.as_ref().unwrap().name, "profiler");
+    let types: Vec<_> = scope_profiles
+        .profiles
+        .iter()
+        .map(|p| s(p.sample_type.as_ref().unwrap().type_strindex))
+        .collect();
+    assert_eq!(
+        types,
+        ["cpu-time", "alloc-size"],
+        "only the requested profiles, under their sanctioned names"
+    );
+
+    let cpu = &scope_profiles.profiles[0];
+    assert_eq!(cpu.time_unix_nano, START.cast_unsigned());
+    assert_eq!(cpu.duration_nano, (END - START).cast_unsigned());
+    assert_eq!(cpu.period, 10_000_000);
+    assert_eq!(cpu.samples.len(), 2, "the memory-only sample is not CPU");
+    let in_span = &cpu.samples[0];
+    assert_eq!(in_span.values, [20]);
+    let link = &dictionary.link_table[usize::try_from(in_span.link_index).unwrap()];
+    assert_eq!(link.trace_id, TRACE_ID);
+    assert_eq!(link.span_id, SPAN_ID);
+    let attrs: Vec<(String, String, Option<i64>)> = in_span
+        .attribute_indices
+        .iter()
+        .map(|&i| {
+            let a = &dictionary.attribute_table[usize::try_from(i).unwrap()];
+            let v = a.value.clone().unwrap_or_default();
+            (
+                s(a.key_strindex).to_string(),
+                v.string_value.unwrap_or_default(),
+                v.int_value,
+            )
+        })
+        .collect();
+    // Only labels with semantic-convention names are kept, in sample order.
+    assert_eq!(
+        attrs,
+        [
+            ("thread.name".to_string(), "MainThread".to_string(), None),
+            ("thread.id".to_string(), String::new(), Some(7)),
+        ]
+    );
+    for dropped in [
+        "local root span",
+        "span id",
+        "task",
+        "trace endpoint",
+        "GET /users",
+        "datadog.",
+    ] {
+        assert!(
+            !st.iter().any(|s| s.contains(dropped)),
+            "{dropped} not dropped"
+        );
+    }
+
+    let frames = |stack_index: i32| -> Vec<(String, i64, i32, u64)> {
+        let stack = &dictionary.stack_table[usize::try_from(stack_index).unwrap()];
+        stack
+            .location_indices
+            .iter()
+            .map(|&l| {
+                let location = &dictionary.location_table[usize::try_from(l).unwrap()];
+                let line = &location.lines[0];
+                let f = &dictionary.function_table[usize::try_from(line.function_index).unwrap()];
+                (
+                    s(f.name_strindex).to_string(),
+                    line.line,
+                    location.mapping_index,
+                    location.address,
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        frames(in_span.stack_index),
+        [("foo".into(), 3, 0, 0), ("main".into(), 10, 0, 0)]
+    );
+
+    let timed = &cpu.samples[1];
+    assert_eq!(timed.values, [5]);
+    assert_eq!(timed.timestamps_unix_nano, [TIMESTAMP.cast_unsigned()]);
+    assert_eq!(timed.link_index, 0);
+
+    let memory = &scope_profiles.profiles[1];
+    assert_eq!(memory.samples.len(), 1);
+    assert_eq!(memory.samples[0].values, [512]);
+    assert_eq!(memory.period, 0, "the period belongs to cpu-time");
+    let native = frames(memory.samples[0].stack_index);
+    assert_eq!(native[0].0, "malloc");
+    assert_eq!(native[0].3, 0x7abc);
+    let mapping = &dictionary.mapping_table[usize::try_from(native[0].2).unwrap()];
+    assert_eq!(
+        (
+            mapping.memory_start,
+            mapping.memory_limit,
+            mapping.file_offset
+        ),
+        (0x7000, 0x9000, 0x100)
+    );
+    assert_eq!(s(mapping.filename_strindex), "libc.so.6");
+    // The build id is the mapping's one attribute.
+    let [build_id] = mapping.attribute_indices.as_slice() else {
+        panic!("one build id attribute: {:?}", mapping.attribute_indices);
+    };
+    let attribute = &dictionary.attribute_table[usize::try_from(*build_id).unwrap()];
+    assert_eq!(s(attribute.key_strindex), "process.executable.build_id.gnu");
+    assert_eq!(
+        attribute.value.clone().unwrap().string_value.as_deref(),
+        Some("abcdef")
+    );
+
+    // Only what the samples use, numbered densely after each zero entry.
+    assert_eq!(dictionary.mapping_table.len(), 2);
+    assert_eq!(dictionary.location_table.len(), 4);
+    assert_eq!(dictionary.function_table.len(), 4);
+    assert_eq!(dictionary.stack_table.len(), 4);
+    for unused in ["unused_function", "unused.so"] {
+        assert!(!st.iter().any(|s| s == unused), "{unused} was written");
+    }
+}
+
 #[cfg_attr(
     miri,
     ignore = "safe encoding; the unsafe it reaches (tables, collections, proto::Writer) has its own Miri-run tests"
 )]
+#[test]
+fn otlp_writes_only_valid_requested_profiles() {
+    let t = Tables::new();
+    let profile = build(&t);
+    let encode = |specs: &[ProfileSpec<'_>]| {
+        otlp::encode(
+            &profile,
+            END,
+            &RESOURCE,
+            &SCOPE,
+            specs,
+            EncodeOptions::default(),
+        )
+    };
+    let spec = |index, sample_type| ProfileSpec {
+        source: SampleTypeIndex::from_index(index),
+        sample_type,
+        period: None,
+    };
+    assert_eq!(encode(&[]).unwrap_err(), Error::InvalidInput);
+    for (specs, why) in [
+        (
+            &[spec(9, OtlpSampleType::CpuTime)][..],
+            "no such sample type",
+        ),
+        (
+            &[spec(1, OtlpSampleType::CpuTime)][..],
+            "cpu-samples is a count",
+        ),
+        (
+            &[
+                spec(0, OtlpSampleType::CpuTime),
+                spec(0, OtlpSampleType::CpuTime),
+            ][..],
+            "requested twice",
+        ),
+    ] {
+        assert_eq!(encode(specs).unwrap_err(), Error::InvalidInput, "{why}");
+    }
+    // wall-time is in nanoseconds, so it may be sent as cpu-time: the caller's call.
+    assert!(encode(&[spec(2, OtlpSampleType::CpuTime)]).is_ok());
+    // pprof carries every sample type, whatever OTLP is asked for.
+    let decoded = PProfile::decode(
+        pprof::encode(&profile, END, None, EncodeOptions::default())
+            .unwrap()
+            .as_slice(),
+    )
+    .unwrap();
+    assert_eq!(decoded.sample_type.len(), 4);
+    assert!(
+        decoded.period_type.is_none() && decoded.period == 0,
+        "no period given"
+    );
+}
+
 #[cfg_attr(
     miri,
     ignore = "safe encoding; the unsafe it reaches (tables, collections, proto::Writer) has its own Miri-run tests"
@@ -478,6 +977,10 @@ fn the_size_limit_applies() {
     let tiny = EncodeOptions { max_bytes: 64 };
     assert_eq!(
         pprof::encode(&profile, END, PERIOD, tiny).unwrap_err(),
+        Error::Full
+    );
+    assert_eq!(
+        otlp::encode(&profile, END, &RESOURCE, &SCOPE, &SPECS, tiny).unwrap_err(),
         Error::Full
     );
 }
@@ -637,6 +1140,10 @@ fn datadog_request_is_a_multipart_form_with_event_json() {
     ] {
         assert!(tags.split(',').any(|t| t == tag), "{tag} in {tags}");
     }
+    assert!(
+        !tags.contains("Clang"),
+        "the runtime description is OTLP only: {tags}"
+    );
 }
 
 /// Without zstd, Auto falls back to gzip.
@@ -744,17 +1251,80 @@ fn datadog_auto_compression_is_zstd_for_the_profile_and_attachments() {
     miri,
     ignore = "safe encoding; the unsafe it reaches (tables, collections, proto::Writer) has its own Miri-run tests"
 )]
+#[test]
+fn otlp_request_is_protobuf_without_event_json() {
+    let t = Tables::new();
+    let profile = build(&t);
+    let req = request::otlp(
+        &profile,
+        END,
+        &RESOURCE,
+        &SCOPE,
+        &SPECS,
+        EncodeOptions::default(),
+        request::Compression::None,
+    )
+    .unwrap();
+    assert_eq!((req.method, req.path), ("POST", "/v1development/profiles"));
+    assert_eq!(header(&req, "Content-Type"), "application/x-protobuf");
+    assert!(req.headers.iter().all(|h| h.name != "Content-Encoding"));
+    let decoded = ORequest::decode(req.body.as_slice()).unwrap();
+    assert_eq!(decoded.resource_profiles.len(), 1);
+}
+
 #[cfg(all(feature = "gzip", feature = "zstd"))]
 #[cfg_attr(
     miri,
     ignore = "safe encoding; the unsafe it reaches (tables, collections, proto::Writer) has its own Miri-run tests"
 )]
+#[test]
+fn otlp_bodies_can_be_gzip_or_zstd() {
+    use std::io::Read;
+
+    let t = Tables::new();
+    let profile = build(&t);
+    let plain = otlp::encode(
+        &profile,
+        END,
+        &RESOURCE,
+        &SCOPE,
+        &SPECS,
+        EncodeOptions::default(),
+    )
+    .unwrap();
+    let request = |compression| {
+        request::otlp(
+            &profile,
+            END,
+            &RESOURCE,
+            &SCOPE,
+            &SPECS,
+            EncodeOptions::default(),
+            compression,
+        )
+        .unwrap()
+    };
+
+    let gzip = request(request::Compression::Gzip);
+    assert_eq!(header(&gzip, "Content-Encoding"), "gzip");
+    let mut unzipped = Vec::new();
+    flate2::read::GzDecoder::new(gzip.body.as_slice())
+        .read_to_end(&mut unzipped)
+        .unwrap();
+    assert_eq!(unzipped, plain.as_slice());
+
+    let zstd = request(request::Compression::Zstd);
+    assert_eq!(header(&zstd, "Content-Encoding"), "zstd");
+    let unzstd = zstd::decode_all(zstd.body.as_slice()).unwrap();
+    assert_eq!(unzstd, plain.as_slice());
+}
+
 #[cfg_attr(
     miri,
     ignore = "safe encoding; the unsafe it reaches (tables, collections, proto::Writer) has its own Miri-run tests"
 )]
 #[test]
-fn untimed_samples_are_summed_and_timed_ones_kept() {
+fn equal_samples_are_grouped_per_format() {
     let t = Tables::new();
     let types = [
         SampleType {
@@ -794,6 +1364,8 @@ fn untimed_samples_are_summed_and_timed_ones_kept() {
             })
             .unwrap();
     };
+    // Timed: differing only in a dropped label or the local root span id
+    // still combines in OTLP; a different thread name does not.
     add(&[thread("T1"), task("a")], 1, START + 10, &[5, 0]);
     add(&[thread("T1"), task("b")], 2, START + 20, &[7, 0]);
     add(&[thread("T2")], 0, START + 30, &[9, 0]);
@@ -804,8 +1376,76 @@ fn untimed_samples_are_summed_and_timed_ones_kept() {
     add(&[thread("T1"), task("b")], 0, 0, &[3, 0]);
     add(&[thread("T1"), task("a")], 0, 0, &[4, 0]);
 
-    // The untimed samples group by labels (a: 2 + 4, b: 3), and each of the 5
-    // timed samples is its own.
+    let specs = [
+        ProfileSpec {
+            source: SampleTypeIndex::from_index(0),
+            sample_type: OtlpSampleType::CpuTime,
+            period: None,
+        },
+        ProfileSpec {
+            source: SampleTypeIndex::from_index(1),
+            sample_type: OtlpSampleType::AllocSize,
+            period: None,
+        },
+    ];
+    let bytes = otlp::encode(
+        &profile,
+        END,
+        &RESOURCE,
+        &SCOPE,
+        &specs,
+        EncodeOptions::default(),
+    )
+    .unwrap();
+    let decoded = ORequest::decode(bytes.as_slice()).unwrap();
+    let dictionary = decoded.dictionary.unwrap();
+    let st = &dictionary.string_table;
+    let thread_of = |sample: &OSample| -> String {
+        let [index] = sample.attribute_indices.as_slice() else {
+            panic!("only the thread name is kept");
+        };
+        let attribute = &dictionary.attribute_table[usize::try_from(*index).unwrap()];
+        assert_eq!(
+            st[usize::try_from(attribute.key_strindex).unwrap()],
+            "thread.name"
+        );
+        attribute.value.clone().unwrap().string_value.unwrap()
+    };
+    let profiles = &decoded.resource_profiles[0].scope_profiles[0].profiles;
+    let shapes = |profile: &OProfile| -> Vec<(String, Vec<i64>, Vec<u64>)> {
+        profile
+            .samples
+            .iter()
+            .map(|sample| {
+                (
+                    thread_of(sample),
+                    sample.values.clone(),
+                    sample.timestamps_unix_nano.clone(),
+                )
+            })
+            .collect()
+    };
+    let at = |offset: i64| (START + offset).cast_unsigned();
+    // In order of first use; timed values keep the order they were added in.
+    assert_eq!(
+        shapes(&profiles[0]),
+        [
+            (
+                "T1".to_string(),
+                vec![5, 7, 11],
+                vec![at(10), at(20), at(50)]
+            ),
+            ("T2".to_string(), vec![9], vec![at(30)]),
+            ("T1".to_string(), vec![9], vec![]),
+        ]
+    );
+    assert_eq!(
+        shapes(&profiles[1]),
+        [("T1".to_string(), vec![3], vec![at(40)])]
+    );
+
+    // pprof keeps labels OTLP drops: the untimed samples group by task (a:
+    // 2 + 4, b: 3), and each of the 5 timed samples is its own.
     let pprof = PProfile::decode(
         pprof::encode(&profile, END, PERIOD, EncodeOptions::default())
             .unwrap()

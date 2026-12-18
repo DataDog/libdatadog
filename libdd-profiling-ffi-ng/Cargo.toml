@@ -21,9 +21,10 @@ bench = false
 
 [features]
 default = []
-# The pprof encoder and the request that carries it, and compressors: see
+# Encoders and the requests that carry them, and compressors: see
 # libdd-profiling-ng's features of the same names.
 pprof = ["libdd-profiling-ng/pprof"]
+otel = ["libdd-profiling-ng/otel"]
 gzip = ["libdd-profiling-ng/gzip"]
 zstd = ["libdd-profiling-ng/zstd"]
 
