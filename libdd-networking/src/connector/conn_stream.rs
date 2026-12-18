@@ -93,6 +93,19 @@ mod wrapped {
         ) -> Poll<Result<(), std::io::Error>> {
             self.get_mut().0.as_mut().poll_shutdown(cx)
         }
+
+        // Lets hyper write large bodies without flattening them into one buffer.
+        fn is_write_vectored(&self) -> bool {
+            self.0.is_write_vectored()
+        }
+
+        fn poll_write_vectored(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            bufs: &[std::io::IoSlice<'_>],
+        ) -> Poll<Result<usize, std::io::Error>> {
+            self.get_mut().0.as_mut().poll_write_vectored(cx, bufs)
+        }
     }
 
     impl connect::Connection for BoxedConn {
@@ -284,6 +297,33 @@ impl hyper::rt::Write for ConnStream {
             ConnStreamProj::Udp { transport } => transport.poll_flush(cx),
             #[cfg(windows)]
             ConnStreamProj::NamedPipe { transport } => transport.poll_flush(cx),
+        }
+    }
+
+    // Lets hyper write large bodies without flattening them into one buffer (default: `false`).
+    fn is_write_vectored(&self) -> bool {
+        match self {
+            ConnStream::Tcp { transport } => transport.is_write_vectored(),
+            ConnStream::Tls { transport } => transport.is_write_vectored(),
+            #[cfg(unix)]
+            ConnStream::Udp { transport } => transport.is_write_vectored(),
+            #[cfg(windows)]
+            ConnStream::NamedPipe { transport } => transport.is_write_vectored(),
+        }
+    }
+
+    fn poll_write_vectored(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        match self.project() {
+            ConnStreamProj::Tcp { transport } => transport.poll_write_vectored(cx, bufs),
+            ConnStreamProj::Tls { transport } => transport.poll_write_vectored(cx, bufs),
+            #[cfg(unix)]
+            ConnStreamProj::Udp { transport } => transport.poll_write_vectored(cx, bufs),
+            #[cfg(windows)]
+            ConnStreamProj::NamedPipe { transport } => transport.poll_write_vectored(cx, bufs),
         }
     }
 }
