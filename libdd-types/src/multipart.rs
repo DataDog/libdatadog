@@ -41,6 +41,16 @@ impl MultipartPart {
 }
 
 const BOUNDARY: &str = "------------------------dd_multipart_boundary";
+const DASHES: &[u8] = b"--";
+const CRLF: &[u8] = b"\r\n";
+const QUOTE: &[u8] = b"\"";
+const DISPOSITION_PREFIX: &[u8] = b"Content-Disposition: form-data; name=\"";
+const FILENAME_PREFIX: &[u8] = b"; filename=\"";
+const CONTENT_TYPE_PREFIX: &[u8] = b"Content-Type: ";
+
+/// Initial room reserved in the framing buffer per part (delimiter and typical headers). Only an
+/// estimate: the buffer grows if a part needs more.
+const FRAMING_ESTIMATE_PER_PART: usize = 128;
 
 /// Encoded multipart form-data payload ready for use as an HTTP request body.
 ///
@@ -55,73 +65,96 @@ pub struct MultipartFormData {
 impl MultipartFormData {
     /// Encode the given parts into a multipart form-data payload.
     pub fn encode(parts: Vec<MultipartPart>) -> Self {
-        let mut chunks = Vec::with_capacity(parts.len().saturating_mul(2).saturating_add(1));
-        // A part's closing CRLF shares a chunk with the next part's framing.
-        let mut framing: Vec<u8> = Vec::new();
-        let mut len = 0usize;
+        // All the framing (delimiters and part headers) is written into one buffer, and the
+        // chunks between the parts' data are cheap slices of it: one allocation for the framing
+        // whatever the number of parts.
+        // `parts` is in memory, so `parts.len()` is far below `usize::MAX / 128`: no overflow.
+        let mut framing: Vec<u8> =
+            Vec::with_capacity((parts.len() + 1) * FRAMING_ESTIMATE_PER_PART);
+        // For each part, the range of `framing` that precedes its data, and the data.
+        let mut pieces: Vec<(core::ops::Range<usize>, Bytes)> = Vec::with_capacity(parts.len());
+        let mut data_len = 0usize;
 
-        for part in parts {
-            framing.extend_from_slice(b"--");
+        for (index, part) in parts.into_iter().enumerate() {
+            let start = framing.len();
+            // The previous part's closing CRLF shares a chunk with this part's framing.
+            if index > 0 {
+                framing.extend_from_slice(CRLF);
+            }
+            framing.extend_from_slice(DASHES);
             framing.extend_from_slice(BOUNDARY.as_bytes());
-            framing.extend_from_slice(b"\r\n");
+            framing.extend_from_slice(CRLF);
 
             // Content-Disposition header
-            framing.extend_from_slice(b"Content-Disposition: form-data; name=\"");
+            framing.extend_from_slice(DISPOSITION_PREFIX);
             framing.extend_from_slice(part.name.as_bytes());
-            framing.extend_from_slice(b"\"");
+            framing.extend_from_slice(QUOTE);
             if let Some(filename) = &part.filename {
-                framing.extend_from_slice(b"; filename=\"");
+                framing.extend_from_slice(FILENAME_PREFIX);
                 framing.extend_from_slice(filename.as_bytes());
-                framing.extend_from_slice(b"\"");
+                framing.extend_from_slice(QUOTE);
             }
-            framing.extend_from_slice(b"\r\n");
+            framing.extend_from_slice(CRLF);
 
             // Content-Type header (if specified)
             if let Some(ct) = &part.content_type {
-                framing.extend_from_slice(b"Content-Type: ");
+                framing.extend_from_slice(CONTENT_TYPE_PREFIX);
                 framing.extend_from_slice(ct.as_bytes());
-                framing.extend_from_slice(b"\r\n");
+                framing.extend_from_slice(CRLF);
             }
 
             // Blank line separating headers from body
-            framing.extend_from_slice(b"\r\n");
+            framing.extend_from_slice(CRLF);
 
-            len = len.saturating_add(framing.len());
-            chunks.push(Bytes::from(core::mem::take(&mut framing)));
-
-            if !part.data.is_empty() {
-                len = len.saturating_add(part.data.len());
-                chunks.push(part.data);
-            }
-            framing.extend_from_slice(b"\r\n");
+            data_len += part.data.len();
+            pieces.push((start..framing.len(), part.data));
         }
 
-        // Final boundary
-        framing.extend_from_slice(b"--");
+        // Closing CRLF of the last part (if any), then the final boundary.
+        let final_start = framing.len();
+        if !pieces.is_empty() {
+            framing.extend_from_slice(CRLF);
+        }
+        framing.extend_from_slice(DASHES);
         framing.extend_from_slice(BOUNDARY.as_bytes());
-        framing.extend_from_slice(b"--\r\n");
-        len = len.saturating_add(framing.len());
-        chunks.push(Bytes::from(framing));
+        framing.extend_from_slice(DASHES);
+        framing.extend_from_slice(CRLF);
+
+        let len = framing.len() + data_len;
+        let framing = Bytes::from(framing);
+
+        let mut chunks = Vec::with_capacity(pieces.len() * 2 + 1);
+        for (range, data) in pieces {
+            chunks.push(framing.slice(range));
+            if !data.is_empty() {
+                chunks.push(data);
+            }
+        }
+        chunks.push(framing.slice(final_start..));
 
         Self { chunks, len }
     }
 
     /// The Content-Type header value for this multipart payload.
+    #[inline]
     pub fn content_type(&self) -> String {
         format!("multipart/form-data; boundary={BOUNDARY}")
     }
 
     /// Total length in bytes of the encoded payload.
+    #[inline]
     pub fn content_length(&self) -> usize {
         self.len
     }
 
     /// The chunks of the encoded payload, in order.
+    #[inline]
     pub fn chunks(&self) -> &[Bytes] {
         &self.chunks
     }
 
     /// Consume this payload and return its chunks, in order.
+    #[inline]
     pub fn into_chunks(self) -> Vec<Bytes> {
         self.chunks
     }
@@ -258,6 +291,26 @@ mod tests {
                 .filter(|c| c.len() != data.len())
                 .all(|c| c.len() < 256)
         );
+    }
+
+    #[cfg_attr(miri, ignore = "pure multipart body formatting; no unsafe in path")]
+    #[test]
+    fn framing_chunks_are_slices_of_a_single_buffer() {
+        let form = MultipartFormData::encode(vec![
+            MultipartPart::new("a", vec![1u8; 1000]),
+            MultipartPart::new("b", vec![2u8; 1001]).filename("b.bin"),
+            MultipartPart::new("c", vec![3u8; 1002]).content_type("text/plain"),
+        ]);
+        // Parts' data is 1000+ bytes; every other chunk is framing.
+        let framing: Vec<&Bytes> = form.chunks().iter().filter(|c| c.len() < 512).collect();
+        assert_eq!(framing.len(), 4); // three part headers and the final boundary
+        for pair in framing.windows(2) {
+            let end_of_first = pair[0].as_ptr().wrapping_add(pair[0].len());
+            assert!(
+                core::ptr::eq(end_of_first, pair[1].as_ptr()),
+                "framing chunks are not adjacent in one buffer"
+            );
+        }
     }
 
     #[cfg_attr(miri, ignore = "pure multipart body formatting; no unsafe in path")]

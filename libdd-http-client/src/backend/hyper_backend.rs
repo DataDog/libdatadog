@@ -8,6 +8,8 @@ use crate::{HttpClientError, HttpRequest, HttpResponse};
 use http_body_util::BodyExt;
 use libdd_networking::connector::Connector;
 use libdd_networking::http_common::{self, Body};
+use libdd_types::multipart::{MultipartFormData, MultipartPart};
+use std::task::Poll;
 
 /// Build the connector for a client: direct unless a proxy is configured.
 fn build_connector(config: &HttpClientConfig) -> Result<Connector, HttpClientError> {
@@ -137,12 +139,11 @@ fn build_body(request: &mut HttpRequest) -> Result<(Body, Option<String>), HttpC
     }
 
     if !request.multipart_parts.is_empty() {
-        let parts: Vec<libdd_types::multipart::MultipartPart> =
-            std::mem::take(&mut request.multipart_parts)
-                .into_iter()
-                .map(convert_multipart_part)
-                .collect();
-        let form = libdd_types::multipart::MultipartFormData::encode(parts);
+        let parts: Vec<MultipartPart> = std::mem::take(&mut request.multipart_parts)
+            .into_iter()
+            .map(convert_multipart_part)
+            .collect();
+        let form = MultipartFormData::encode(parts);
         let ct = form.content_type();
         let length = form.content_length();
         Ok((
@@ -180,7 +181,7 @@ impl hyper::body::Body for ChunkedBody {
     fn poll_frame(
         mut self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
         let next = self.chunks.next();
         if let Some(chunk) = &next {
             self.remaining = self
@@ -199,10 +200,8 @@ impl hyper::body::Body for ChunkedBody {
     }
 }
 
-fn convert_multipart_part(
-    p: crate::request::MultipartPart,
-) -> libdd_types::multipart::MultipartPart {
-    let mut part = libdd_types::multipart::MultipartPart::new(p.name, p.data);
+fn convert_multipart_part(p: crate::request::MultipartPart) -> MultipartPart {
+    let mut part = MultipartPart::new(p.name, p.data);
     if let Some(f) = p.filename {
         part = part.filename(f);
     }
