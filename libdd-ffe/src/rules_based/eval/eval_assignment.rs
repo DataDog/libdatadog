@@ -632,8 +632,9 @@ impl Allocation {
         }
     }
 
-    /// The reason depends only on the allocation's rules and dates and on whether the selected
-    /// split declares shards. Full-range shards count as shards even though compilation drops
+    /// An explicit split reason (`protobufReason`) takes precedence. Otherwise, the reason
+    /// depends only on the allocation's rules and dates and on whether the selected split
+    /// declares shards. Full-range shards count as shards even when compilation drops
     /// them, and the number of splits does not matter.
     fn assignment_reason(&self, split: &Split) -> AssignmentReason {
         if let Some(reason) = split.reason {

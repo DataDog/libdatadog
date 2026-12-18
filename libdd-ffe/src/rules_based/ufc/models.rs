@@ -848,7 +848,8 @@ pub(crate) struct SplitWire {
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct ShardWire {
-    /// libdd-ffe extension: protobuf salts already contain any separator.
+    /// libdd-ffe extension: protobuf salts already contain any separator. Full-range shards
+    /// with this flag are kept, so they still require a targeting key.
     #[serde(
         default,
         deserialize_with = "deserialize_lenient_bool",

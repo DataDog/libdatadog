@@ -33,14 +33,16 @@ pub enum ProtobufConfigurationError {
     ResourceLimit,
 }
 
-/// Why one flag was rejected. Logged at debug level without input values.
+/// Why adapter conversion failed. Flag-scoped failures are logged at debug level
+/// without input values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reject {
     /// The flag uses an unsupported construct or an unknown variant.
     Unsupported,
     /// The flag references missing data or contains invalid values.
     Malformed,
-    /// The flag exceeds an expansion limit or the response budget.
+    /// The flag exceeds an expansion limit. Response budget exhaustion also reports this,
+    /// and `from_protobuf` then rejects the whole response.
     Limit,
 }
 
@@ -443,8 +445,9 @@ impl FlagsConfiguration {
             let mut result = if all { vec![Vec::new()] } else { Vec::new() };
             let mut has_dependencies = false;
             for child in &operands.condition_indexes {
-                // Operands precede their group in the wire format, preventing cycles.
-                // Check only reached operands so a false conjunction still short-circuits.
+                // As in the browser evaluator, operands must precede their group, preventing
+                // cycles. Check only reached operands so a false conjunction still
+                // short-circuits.
                 if *child >= index {
                     return Err(Reject::Malformed);
                 }
