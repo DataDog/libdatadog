@@ -4,6 +4,9 @@
 
 use semver::Version;
 
+/// The first agent supporting V1, which came with the stats defect below.
+const V1_STATS_LANG_FIRST: &str = "7.73.0";
+
 /// The first agent whose stats for V1 payloads keep `lang`: the fix (datadog-agent #50485) was
 /// backported to 7.79.x only, never to 7.77.x or 7.78.x.
 const V1_STATS_LANG_FIXED_IN: &str = "7.79.0-rc.6";
@@ -12,15 +15,24 @@ const V1_STATS_LANG_FIXED_IN: &str = "7.79.0-rc.6";
 /// attributes (datadog-agent #60813, milestone 7.87.0).
 const V1_CHUNK_ENV_VERSION_IN: &str = "7.87.0-rc.1";
 
-/// Whether to send V1 traces to an agent reporting `version` in `/info`, or `None` if `version`
-/// isn't `MAJOR.MINOR.PATCH[-PRE][+BUILD]` semver (e.g. a serverless agent's scheme).
-///
-/// Agents before 7.79.0-rc.6 drop `lang` from the stats they compute for V1 payloads, which breaks
-/// Service Remapping, and V1 is opt-in before 7.77 anyway. The pre-release cut mirrors
+/// Whether an agent reporting `version` in `/info` drops `lang` from the stats it computes for V1
+/// payloads, which breaks Service Remapping: Datadog Agents from 7.73.0 up to 7.79.0-rc.6. Mirrors
 /// dd-trace-go's `agentOmitsLangInV1Stats` (`ddtrace/tracer/agent_version.go`).
-pub(super) fn agent_supports_v1_traces(version: &str) -> Option<bool> {
-    let fixed_in = Version::parse(V1_STATS_LANG_FIXED_IN).ok()?;
-    Version::parse(version).ok().map(|v| v >= fixed_in)
+///
+/// Fails open: other trace agent implementations (e.g. serverless agents) report versions of their
+/// own, so any version outside that range, or that isn't `MAJOR.MINOR.PATCH[-PRE][+BUILD]` semver,
+/// is not affected.
+///
+/// Delete this check once 7.78 is out of support.
+pub(super) fn agent_omits_lang_in_v1_stats(version: &str) -> bool {
+    let (Ok(first), Ok(fixed_in), Ok(version)) = (
+        Version::parse(V1_STATS_LANG_FIRST),
+        Version::parse(V1_STATS_LANG_FIXED_IN),
+        Version::parse(version),
+    ) else {
+        return false;
+    };
+    (first..fixed_in).contains(&version)
 }
 
 /// Whether an agent reporting `version` in `/info` prefers V1 chunk `env` / `version` attributes
@@ -33,7 +45,7 @@ pub(super) fn agent_supports_v1_chunk_env_version(version: &str) -> Option<bool>
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_supports_v1_chunk_env_version, agent_supports_v1_traces};
+    use super::{agent_omits_lang_in_v1_stats, agent_supports_v1_chunk_env_version};
 
     #[cfg_attr(miri, ignore = "pure version parsing; no unsafe in path")]
     #[test]
@@ -59,9 +71,10 @@ mod tests {
 
     #[cfg_attr(miri, ignore = "pure version parsing; no unsafe in path")]
     #[test]
-    fn agents_before_the_v1_stats_fix() {
+    fn agents_dropping_lang_from_v1_stats() {
         for version in [
             "7.73.0",
+            "7.73.0+build.1",
             "7.76.2",
             "7.77.0",
             "7.78.9",
@@ -70,14 +83,24 @@ mod tests {
             "7.79.0-rc.5+build.1",
             "7.79.0-rc",
             "7.79.0-beta.10",
+        ] {
+            assert!(agent_omits_lang_in_v1_stats(version), "{version:?}");
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure version parsing; no unsafe in path")]
+    #[test]
+    fn versions_before_v1_support() {
+        for version in [
+            "7.72.9",
+            "7.73.0-rc.1",
+            "7.73.0-devel",
+            // An agent built without version ldflags, or another implementation's own version.
             "6.0.0",
             "1.2.3",
+            "0.0.0",
         ] {
-            assert_eq!(
-                agent_supports_v1_traces(version),
-                Some(false),
-                "{version:?}"
-            );
+            assert!(!agent_omits_lang_in_v1_stats(version), "{version:?}");
         }
     }
 
@@ -94,7 +117,7 @@ mod tests {
             "7.100.0",
             "8.0.0",
         ] {
-            assert_eq!(agent_supports_v1_traces(version), Some(true), "{version:?}");
+            assert!(!agent_omits_lang_in_v1_stats(version), "{version:?}");
         }
     }
 
@@ -125,7 +148,7 @@ mod tests {
             "7.77.0 ",
             "7.77.0-rc\u{e9}",
         ] {
-            assert_eq!(agent_supports_v1_traces(version), None, "{version:?}");
+            assert!(!agent_omits_lang_in_v1_stats(version), "{version:?}");
         }
     }
 }

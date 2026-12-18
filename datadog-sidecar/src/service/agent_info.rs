@@ -8,7 +8,7 @@
 //! It writes the raw agent response to shared memory at a fixed per-endpoint location, to be
 //! consumed be tracers.
 
-use super::agent_version::{agent_supports_v1_chunk_env_version, agent_supports_v1_traces};
+use super::agent_version::{agent_omits_lang_in_v1_stats, agent_supports_v1_chunk_env_version};
 use crate::shm_path::keyed_shm_path;
 use arc_swap::ArcSwap;
 use futures::FutureExt;
@@ -63,8 +63,8 @@ impl AgentInfos {
 const V1_TRACES_ENDPOINT: &str = "/v1.0/traces";
 
 /// Whether the agent's `/info` advertises `/v1.0/traces`. Mirrors the endpoint check of
-/// `TraceExporter::refresh_v1_active`; the sidecar additionally falls back to v0.4 for agents older
-/// than 7.79 (see [`agent_supports_v1_traces`]).
+/// `TraceExporter::refresh_v1_active`; the sidecar additionally falls back to v0.4 for agents that
+/// drop `lang` from V1 stats (see [`agent_omits_lang_in_v1_stats`]).
 fn agent_info_advertises_v1(info: &AgentInfoStruct) -> bool {
     info.endpoints
         .as_ref()
@@ -87,8 +87,8 @@ impl AgentInfoGuard {
     }
 
     /// Whether to send V1 traces: the last fetched info advertises `/v1.0/traces`, from an agent
-    /// 7.79+ (`agent_supports_v1_traces`), and no 404 from it came since. False until the first
-    /// info has been fetched.
+    /// that keeps `lang` in V1 stats (`agent_omits_lang_in_v1_stats`), and no 404 from it came
+    /// since. False until the first info has been fetched.
     pub fn v1_active(&self) -> bool {
         self.fetcher.v1_active.load(Ordering::Relaxed)
     }
@@ -174,14 +174,14 @@ impl AgentInfoFetcher {
             !agent_info_supports_debugger_v2_endpoint(&info),
             Ordering::Relaxed,
         );
-        // An unparseable version (e.g. a serverless agent's scheme) keeps trusting the endpoints.
-        let v1_version = info
+        // Only those agents fall back: any other version, parseable or not (e.g. a serverless
+        // agent's), trusts the endpoints.
+        let omits_lang = info
             .version
             .as_deref()
-            .and_then(agent_supports_v1_traces)
-            .unwrap_or(true);
+            .is_some_and(agent_omits_lang_in_v1_stats);
         self.v1_active.store(
-            agent_info_advertises_v1(&info) && v1_version,
+            agent_info_advertises_v1(&info) && !omits_lang,
             Ordering::Relaxed,
         );
         // An unparseable version fails closed: the cost is a missed merge, not a mislabeled chunk.
@@ -476,7 +476,7 @@ mod tests {
 
     #[cfg_attr(miri, ignore)]
     #[tokio::test]
-    async fn v1_is_off_for_agents_before_7_79() {
+    async fn v1_is_off_for_agents_dropping_lang_from_v1_stats() {
         let (future, completer) = ManualFuture::new();
         let fetcher = Arc::new(AgentInfoFetcher {
             rc: AtomicU32::new(1),
@@ -494,10 +494,14 @@ mod tests {
         let mut completer = Some(completer);
 
         for (version, v1) in [
-            (Some("7.78.9"), false),
-            (Some("7.79.0-rc.5"), false),
+            (Some("7.73.0"), false),
             (Some("7.79.0-rc.6"), true),
+            (Some("7.78.9"), false),
             (Some("7.80.1"), true),
+            (Some("7.79.0-rc.5"), false),
+            // Before V1 support, or another implementation's own version: trust the endpoints.
+            (Some("7.72.9"), true),
+            (Some("1.2.3"), true),
             // Unparseable or missing: trust the endpoints.
             (Some("v7.77.0"), true),
             (None, true),

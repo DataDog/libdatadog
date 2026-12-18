@@ -837,8 +837,8 @@ impl SidecarServer {
                     return;
                 }
 
-                // Agent lacks `/v1.0/traces` or is older than 7.79: downgrade to v0.4 and re-decode
-                // so the existing v0.4 send path handles serialization/retries unchanged.
+                // Agent lacks `/v1.0/traces` or drops `lang` from V1 stats: downgrade to v0.4 and
+                // re-decode so the existing v0.4 send path handles serialization/retries unchanged.
                 let TraceChunks::V1(tracer_payload) = &payload else {
                     unreachable!("payload is still TraceChunks::V1");
                 };
@@ -884,7 +884,7 @@ impl SidecarServer {
 
     /// Whether the agent accepts V1 (non-blocking). Fails closed to v0.4 until `/info` advertises
     /// `/v1.0/traces`, so we never send V1 to an agent that can't decode it, and after a 404 from
-    /// it until `/info` changes. Agents before 7.79 get v0.4 too (see
+    /// it until `/info` changes. Agents from 7.73.0 up to 7.79.0-rc.6 get v0.4 too (see
     /// [`AgentInfoGuard::v1_active`]). Agentless is always V1.
     fn agent_supports_v1(session: &ConnectionSession, v04_target: &Endpoint) -> bool {
         if v04_target.api_key().is_some() {
