@@ -216,6 +216,8 @@ jobs:
           done
 
           echo "Build dd-trace-rs with patch args: ${PATCH_ARGS[*]}"
+          # One argument per line, for the crates.io dependency build step below.
+          printf '%s\n' "${PATCH_ARGS[@]}" > /tmp/patch-args
           
           cargo update "${PATCH_ARGS[@]}"
 
@@ -233,4 +235,63 @@ jobs:
           echo "Building workspace:"
           cargo build --release --workspace --all-features "${PATCH_ARGS[@]}"
 
+      # The workspace build above enables every feature of every dd-trace-rs member at once.
+      # Cargo unifies features across that whole graph, so a crate that uses a dependency's
+      # feature-gated item without enabling the feature itself still compiles there, because
+      # another crate happens to enable it. Customers don't get that: when libdd-capabilities-impl
+      # 9.1.0 stopped enabling libdd-common/http-client, libdd-data-pipeline 14.0.0 (and so
+      # `cargo add datadog-opentelemetry`) failed to compile, while this workflow passed.
+      #
+      # So also build datadog-opentelemetry the way a customer does: as a crates.io dependency
+      # of a new project, resolved from scratch with the proposal crates patched in, once with
+      # its default features, once without, and once per public feature.
+      - name: Build datadog-opentelemetry as a crates.io dependency
+        env:
+          DD_TRACE_RS_VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          VERSION="${DD_TRACE_RS_VERSION#"$DD_TRACE_RS_TAG_PREFIX"}"
+          mapfile -t PATCH_ARGS < /tmp/patch-args
 
+          # Public features of this version, read from the checkout. Skipped: `default` (built
+          # separately), `_`-prefixed internal features, and the test/bench-only `test-utils`
+          # and `criterion`.
+          mapfile -t FEATURES < <(cargo metadata --format-version=1 --no-deps \
+            | jq -r '.packages[] | select(.name == "datadog-opentelemetry") | .features | keys[]
+                     | select(. != "default" and . != "test-utils" and . != "criterion" and (startswith("_") | not))')
+          echo "Features to build one at a time: ${FEATURES[*]}"
+
+          CONSUMER_DIR=$(mktemp -d)
+          cargo init --quiet --vcs none --name consumer "$CONSUMER_DIR"
+          cd "$CONSUMER_DIR"
+
+          FAILED=()
+          check() {
+            local label=$1
+            shift
+            echo "::group::datadog-opentelemetry@$VERSION ($label)"
+            cargo remove --quiet datadog-opentelemetry > /dev/null 2>&1 || true
+            cargo add --quiet "datadog-opentelemetry@=$VERSION" "$@"
+            # No lockfile: resolve from scratch, as a new customer would.
+            rm -f Cargo.lock
+            if cargo check "${PATCH_ARGS[@]}"; then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"
+              echo "::error::datadog-opentelemetry@$VERSION fails to build as a dependency ($label)"
+              FAILED+=("$label")
+            fi
+          }
+
+          check "default features"
+          check "no default features" --no-default-features
+          for feature in "${FEATURES[@]}"; do
+            check "feature $feature" --no-default-features --features "$feature"
+          done
+
+          if [ "${#FAILED[@]}" -gt 0 ]; then
+            echo "datadog-opentelemetry@$VERSION fails to build as a dependency with:"
+            printf '  - %s\n' "${FAILED[@]}"
+            exit 1
+          fi
+          echo "datadog-opentelemetry@$VERSION builds as a dependency with every feature set."
