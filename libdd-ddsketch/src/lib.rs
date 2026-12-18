@@ -502,9 +502,13 @@ impl LogMapping {
     }
 
     /// Returns the value representing the bucket at `index`
+    ///
+    /// The representative of the bucket holding `f64::MAX` can lie past it, and would overflow to
+    /// infinity; it is clamped to `f64::MAX`, which is closer to every value in that bucket.
     fn value(&self, index: i32) -> f64 {
-        ((index as f64 - self.index_offset) / self.multiplier).exp()
-            * (1.0 + self.relative_accuracy())
+        (((index as f64 - self.index_offset) / self.multiplier).exp()
+            * (1.0 + self.relative_accuracy()))
+        .min(f64::MAX)
     }
 }
 
@@ -700,6 +704,26 @@ mod test {
         assert!(DDSketch::with_log_mapping(1.015625, f64::NEG_INFINITY).is_none());
         // Even `f64::MAX` would have an index below `i32::MIN`.
         assert!(DDSketch::with_log_mapping(1.015625, -1e10).is_none());
+    }
+
+    /// The value representing the top bin can lie past `f64::MAX`; it has to stay finite.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure mapping arithmetic")]
+    #[test]
+    fn bin_values_stay_finite_near_f64_max() {
+        let gamma = 1.015625;
+        let relative_accuracy = 1.0 - 2.0 / (1.0 + gamma);
+        let mut sketch = DDSketch::with_log_mapping(gamma, 1338.0).unwrap();
+        assert!(sketch.add(f64::MAX).is_ok());
+        let (value, _) = sketch
+            .ordered_bins()
+            .into_iter()
+            .find(|&(_, count)| count > 0.0)
+            .unwrap();
+        assert!(value.is_finite(), "{value}");
+        assert!(
+            (f64::MAX - value) / f64::MAX <= relative_accuracy,
+            "{value:e}"
+        );
     }
 
     /// Counting a point into the bin `bin_index` names has to leave the sketch exactly as
