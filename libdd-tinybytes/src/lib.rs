@@ -1,6 +1,15 @@
 // Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+//! Immutable, reference-counted byte buffers with zero-copy cloning and slicing.
+//!
+//! [`Bytes`] is a lightweight alternative to `bytes::Bytes` that implements `AsRef<[u8]>`. It can
+//! wrap static data, take ownership of any [`UnderlyingBytes`] value (such as `Vec<u8>` or
+//! `String`), or point into memory kept alive by a custom [`RefCountedCell`].
+//!
+//! With the `bytes_string` feature, `BytesString` adds a UTF-8 validated string on top of
+//! [`Bytes`]. With the `serialization` feature, both types implement `serde::Serialize`.
+
 #![cfg_attr(not(test), deny(clippy::panic))]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
@@ -36,13 +45,17 @@ unsafe impl Sync for Bytes {}
 
 impl Bytes {
     #[inline]
-    /// Creates a new `Bytes` from the given slice data and the refcount
+    /// Creates a new `Bytes` from the given slice data and the refcount.
     ///
     /// # Safety
     ///
-    /// * the pointer should be valid for the given length
-    /// * the pointer should be valid for reads as long as the refcount or any of it's clone is not
-    ///   dropped
+    /// * `ptr` must be valid for reads of `len` bytes, and those bytes must be initialized.
+    /// * The memory must stay valid for reads as long as `refcount` or any of its clones is alive.
+    ///   Every clone and non-empty slice of the returned `Bytes` holds a clone of `refcount`.
+    /// * The memory must not be mutated while the returned `Bytes`, or any clone or slice of it,
+    ///   exists. `Bytes` is immutable, and types such as `BytesString` rely on validated contents
+    ///   staying unchanged.
+    /// * `refcount` must uphold the contract documented on [`RefCountedCell::from_raw`].
     pub const unsafe fn from_raw_refcount(
         ptr: NonNull<u8>,
         len: usize,
@@ -52,14 +65,23 @@ impl Bytes {
     }
 
     #[inline]
-    /// Creates a new `Bytes` from the given slice data and the refcount. Can be used after calling
-    /// into_raw().
+    /// Creates a new `Bytes` from the given slice data and an optional refcount. Can be used to
+    /// rebuild a `Bytes` from the parts returned by [`Bytes::into_raw`].
     ///
     /// # Safety
     ///
-    /// * the pointer should be valid for the given length
-    /// * the pointer should be valid for reads as long as the refcount or any of it's clone is not
-    ///   dropped
+    /// * `ptr` must be valid for reads of `len` bytes, and those bytes must be initialized.
+    /// * If `bytes` is `Some`, the memory must stay valid for reads as long as the refcount or any
+    ///   of its clones is alive. Every clone and non-empty slice of the returned `Bytes` holds a
+    ///   clone of the refcount.
+    /// * If `bytes` is `None`, nothing owns the memory. It must stay valid for reads as long as the
+    ///   returned `Bytes`, or any clone or slice of it, exists. In practice, the memory must be
+    ///   `'static`.
+    /// * The memory must not be mutated while the returned `Bytes`, or any clone or slice of it,
+    ///   exists. `Bytes` is immutable, and types such as `BytesString` rely on validated contents
+    ///   staying unchanged.
+    /// * If `bytes` is `Some`, it must uphold the contract documented on
+    ///   [`RefCountedCell::from_raw`].
     pub const unsafe fn from_raw(
         ptr: NonNull<u8>,
         len: usize,
@@ -209,6 +231,20 @@ impl Bytes {
         }
     }
 
+    /// Creates `Bytes` that takes ownership of `value` and refers to its bytes without copying
+    /// them.
+    ///
+    /// `value` is moved into a reference-counted allocation and dropped when the last `Bytes`
+    /// that refers to it is dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use libdd_tinybytes::Bytes;
+    ///
+    /// let bytes = Bytes::from_underlying(b"hello".to_vec());
+    /// assert_eq!(bytes.as_ref(), b"hello");
+    /// ```
     pub fn from_underlying<T: UnderlyingBytes>(value: T) -> Self {
         unsafe {
             let refcounted = make_refcounted(value);
@@ -260,6 +296,12 @@ impl Bytes {
         unsafe { std::slice::from_raw_parts(self.ptr().as_ptr().cast_const(), self.len()) }
     }
 
+    /// Splits the `Bytes` into its data pointer, its length, and the refcount that keeps the data
+    /// alive (`None` when nothing owns the data, as for static data).
+    ///
+    /// This doesn't change the reference count: the returned [`RefCountedCell`] owns the
+    /// reference that the `Bytes` held. Rebuild the `Bytes` with [`Bytes::from_raw`], or drop the
+    /// refcount, to release it.
     #[inline]
     pub fn into_raw(self) -> (NonNull<u8>, usize, Option<RefCountedCell>) {
         (self.ptr(), self.len(), self.bytes)
@@ -351,6 +393,13 @@ impl Serialize for Bytes {
     }
 }
 
+/// A type-erased reference to reference-counted data, which keeps the memory behind a [`Bytes`]
+/// alive.
+///
+/// Cloning a cell acquires a new reference and dropping it releases one, through the functions
+/// of its [`RefCountedCellVTable`]. [`Bytes::from_underlying`] creates one for you. Use
+/// [`RefCountedCell::from_raw`] to plug in a reference count managed elsewhere, such as by a host
+/// runtime.
 pub struct RefCountedCell {
     data: NonNull<()>,
     vtable: &'static RefCountedCellVTable,
@@ -363,15 +412,28 @@ impl RefCountedCell {
     #[inline]
     /// Creates a new `RefCountedCell` from the given data and vtable.
     ///
-    /// The data pointer can be used to store arbitrary data, that won't be dropped until the last
-    /// clone to the `RefCountedCell` is dropped.
-    /// The vtable customizes the behavior of a Waker which gets created from a RawWaker. For each
-    /// operation on the Waker, the associated function in the vtable of the underlying RawWaker
-    /// will be called.
+    /// The data pointer can point to arbitrary data that must not be freed until the last clone of
+    /// the `RefCountedCell` is dropped. The returned cell owns one reference to that data.
+    ///
+    /// Cloning the cell calls `vtable.clone(data)`, and dropping it calls `vtable.drop(data)`.
     ///
     /// # Safety
     ///
-    /// * The value pointed to by `data` must be 'static + Send + Sync
+    /// * The value pointed to by `data` must be `'static + Send + Sync`.
+    /// * The caller transfers ownership of one reference to `data` to the returned cell. That
+    ///   reference is released when the cell is dropped.
+    /// * `vtable.clone` must return a `RefCountedCell` that keeps the same data alive, typically by
+    ///   incrementing the reference count and returning a cell with the same `data` and `vtable`.
+    /// * `vtable.clone` must not let the reference count overflow. Safe code can leak clones
+    ///   without limit (for example with [`std::mem::forget`]), and a count that wraps around frees
+    ///   the data while it is still in use. Abort the process instead, as [`std::sync::Arc`] does
+    ///   when the count would exceed `isize::MAX`.
+    /// * `vtable.drop` must release exactly one reference, and free the data only when the last
+    ///   reference is released.
+    /// * `RefCountedCell` and `Bytes` are `Send + Sync`, so `vtable.clone` and `vtable.drop` can be
+    ///   called concurrently from any thread. They must be thread-safe. For example, use an atomic
+    ///   reference count, decrement it with `Release` ordering, and use an `Acquire` fence before
+    ///   freeing the data, as [`std::sync::Arc`] does.
     pub const unsafe fn from_raw(data: NonNull<()>, vtable: &'static RefCountedCellVTable) -> Self {
         RefCountedCell { data, vtable }
     }
@@ -389,8 +451,14 @@ impl Drop for RefCountedCell {
     }
 }
 
+/// The functions that manage the reference count of a [`RefCountedCell`].
+///
+/// Both functions receive the `data` pointer passed to [`RefCountedCell::from_raw`]. See that
+/// function for the contract they must uphold, including thread safety.
 pub struct RefCountedCellVTable {
+    /// Acquires a new reference to the data and returns a `RefCountedCell` that owns it.
     pub clone: unsafe fn(NonNull<()>) -> RefCountedCell,
+    /// Releases one reference to the data, and frees it when the last reference is released.
     pub drop: unsafe fn(NonNull<()>),
 }
 
@@ -404,6 +472,22 @@ struct CustomArc<T> {
     data: T,
 }
 
+/// Soft limit on the reference count of a [`CustomArc`], mirroring std::sync::Arc.
+///
+/// `unsigned_abs` is the lossless conversion of `isize::MAX` to `usize`.
+const MAX_REFCOUNT: usize = isize::MAX.unsigned_abs();
+
+/// Aborts the process when a [`CustomArc`] reference count overflows.
+///
+/// Aborting rather than panicking matches std::sync::Arc: the count has already been
+/// incremented when the overflow is detected, so a caught panic would let the caller keep
+/// cloning until the count wraps.
+#[cold]
+#[inline(never)]
+fn refcount_overflow() -> ! {
+    std::process::abort()
+}
+
 /// Creates a refcounted cell.
 ///
 /// The data passed to this cell will only be dopped when the last
@@ -412,9 +496,17 @@ fn make_refcounted<T: Send + Sync + 'static>(data: T) -> RefCountedCell {
     unsafe fn custom_arc_clone<T>(data: NonNull<()>) -> RefCountedCell {
         unsafe {
             let custom_arc = data.cast::<CustomArc<T>>().as_ref();
-            custom_arc
+            // Relaxed is enough for the increment, see std::sync::Arc::clone.
+            let old = custom_arc
                 .rc
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // Abort before the count can wrap to 0 (e.g. by `mem::forget`-ing clones in a loop):
+            // a wrapped count frees the data while references are still alive. This is the
+            // check std::sync::Arc::clone does; with the limit at isize::MAX, wrapping would need
+            // about isize::MAX threads to all increment before any of them aborts.
+            if old > MAX_REFCOUNT {
+                refcount_overflow();
+            }
             RefCountedCell::from_raw(
                 data,
                 &RefCountedCellVTable {
