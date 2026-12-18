@@ -1554,7 +1554,11 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn build_accepts_agent_url_with_scheme() {
-        for url in ["http://localhost:8126", "unix:///tmp/apm.socket"] {
+        for url in [
+            "http://localhost:8126",
+            "unix:///tmp/apm.socket",
+            r"windows:\\.\pipe\datadog-apm",
+        ] {
             assert!(build_with_url(url).is_ok(), "url {url:?} should build");
         }
     }
