@@ -256,15 +256,19 @@ impl FlagsConfiguration {
             Some(index) => self.rules(index, 0, &mut flag_budget.visits, budget)?.rules,
             None => vec![Vec::new()],
         };
-        if rules.is_empty() {
-            return Ok(Vec::new());
-        }
         // Validate dependency lowering first, then omit rules that can never run.
         if let Some(first) = rules.iter().position(Vec::is_empty) {
             rules.truncate(first + 1);
         }
+        // Statically false targeting never reaches its splits, but its activation
+        // metadata still participates in the flag's future-experiment validation.
+        let splits: &[wire::Split] = if rules.is_empty() {
+            &[]
+        } else {
+            &allocation.splits
+        };
         let mut groups: Vec<(Option<String>, Option<String>, Vec<Value>)> = Vec::new();
-        for split in &allocation.splits {
+        for split in splits {
             budget.charge(256_usize.saturating_add(split.features.len().saturating_mul(256)))?;
             if split.ranges.len() != allocation.partition_key.len() {
                 return Err(Reject::Malformed);
@@ -367,6 +371,11 @@ impl FlagsConfiguration {
             } else {
                 groups.push((start, end, vec![value]));
             }
+        }
+        if groups.is_empty() {
+            // Targeting dependencies and activation metadata still apply when no
+            // split can assign. An empty split list preserves that without assigning.
+            groups.push((None, None, Vec::new()));
         }
         // Empty rules still become JSON objects in every time group. Check the
         // complete retained expansion before emitting any group so a per-flag

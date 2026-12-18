@@ -537,6 +537,168 @@ fn pure_prefixes_and_identity_groups_preserve_dependency_short_circuiting() {
 }
 
 #[test]
+fn allocations_without_matching_splits_still_reach_their_dependencies() {
+    for no_splits in [true, false] {
+        let mut wire = dependency_fixture();
+        let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+        allocation.targeting_condition_index = Some(1);
+        if no_splits {
+            allocation.splits.clear();
+        } else {
+            for range in allocation
+                .splits
+                .iter_mut()
+                .flat_map(|split| &mut split.ranges)
+            {
+                *range = wire::PartitionRange {
+                    from: Some(5),
+                    to: Some(5),
+                };
+            }
+        }
+        let config = compile(&wire);
+        assert!(matches!(
+            config.eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now()
+            ),
+            Err(EvaluationError::DependencyEvaluationFailed { .. })
+        ));
+        assert_eq!(
+            config
+                .eval_flag(
+                    "healthy",
+                    &context("US"),
+                    ExpectedFlagType::Boolean,
+                    Utc::now()
+                )
+                .unwrap()
+                .value,
+            AssignmentValue::Boolean(true)
+        );
+
+        let mut dependency = wire.flags["healthy"].clone();
+        dependency.allocations[0].targeting_condition_index = None;
+        wire.flags.insert("dependency".into(), dependency);
+        let result = compile(&wire)
+            .eval_flag(
+                "test-flag",
+                &context("US"),
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+            )
+            .unwrap();
+        assert_eq!(result.allocation_key.as_str(), "fallback");
+        assert_eq!(result.value, AssignmentValue::Boolean(false));
+    }
+}
+
+#[test]
+fn nonassigning_allocations_keep_activation_validation() {
+    let subject = EvaluationContext::new(
+        Some("subject".into()),
+        Arc::new(HashMap::from([
+            ("country".into(), "US".into()),
+            (
+                "dd_experimentation_opt_out_at".into(),
+                "2020-01-01T00:00:00Z".into(),
+            ),
+        ])),
+    );
+    let options = EvaluationOptions {
+        experimentation_opt_out_mode: ExperimentationOptOutMode::FutureExperimentsOnly,
+    };
+    for shape in ["false-targeting", "no-splits", "empty-ranges"] {
+        for (seconds, nanos, valid) in [(0, 0, true), (0, -1, false), (i64::MAX, 0, false)] {
+            let mut wire = fixture();
+            let never = u32::try_from(wire.conditions.len()).unwrap();
+            wire.conditions.push(wire::Condition {
+                kind: Some(condition::Kind::Any(wire::ConditionOperands::default())),
+            });
+            let allocations = &mut wire.flags.get_mut("test-flag").unwrap().allocations;
+            for allocation in allocations.iter_mut() {
+                allocation.randomization_activated_at = Some(prost_types::Timestamp::default());
+            }
+            let allocation = &mut allocations[0];
+            allocation.randomization_activated_at = Some(prost_types::Timestamp { seconds, nanos });
+            match shape {
+                "false-targeting" => allocation.targeting_condition_index = Some(never),
+                "no-splits" => allocation.splits.clear(),
+                "empty-ranges" => {
+                    for range in allocation
+                        .splits
+                        .iter_mut()
+                        .flat_map(|split| &mut split.ranges)
+                    {
+                        *range = wire::PartitionRange {
+                            from: Some(5),
+                            to: Some(5),
+                        };
+                    }
+                }
+                _ => unreachable!(),
+            }
+            let config = compile(&wire);
+            // Invalid activation metadata remains irrelevant without future-only opt-out.
+            let result = config
+                .eval_flag("test-flag", &subject, ExpectedFlagType::Boolean, Utc::now())
+                .unwrap();
+            assert_eq!(result.allocation_key.as_str(), "fallback");
+            assert_eq!(result.value, AssignmentValue::Boolean(false));
+            let result = config.eval_flag_with_options(
+                "test-flag",
+                &subject,
+                ExpectedFlagType::Boolean,
+                Utc::now(),
+                options,
+            );
+            if valid {
+                assert_eq!(
+                    result.unwrap().allocation_key.as_str(),
+                    "fallback",
+                    "{shape}"
+                );
+            } else {
+                assert!(
+                    matches!(result, Err(EvaluationError::FlagConfigurationInvalid)),
+                    "{shape}: {result:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn false_targeting_still_skips_unreachable_dependencies_and_split_data() {
+    let mut wire = dependency_fixture();
+    wire.conditions.extend([
+        wire::Condition {
+            kind: Some(condition::Kind::Any(wire::ConditionOperands::default())),
+        },
+        wire::Condition {
+            kind: Some(condition::Kind::All(wire::ConditionOperands {
+                condition_indexes: vec![3, 1],
+            })),
+        },
+    ]);
+    let allocation = &mut wire.flags.get_mut("test-flag").unwrap().allocations[0];
+    allocation.targeting_condition_index = Some(4);
+    allocation.splits[0].variation_index = u32::MAX;
+    let result = compile(&wire)
+        .eval_flag(
+            "test-flag",
+            &context("US"),
+            ExpectedFlagType::Boolean,
+            Utc::now(),
+        )
+        .unwrap();
+    assert_eq!(result.allocation_key.as_str(), "fallback");
+    assert_eq!(result.value, AssignmentValue::Boolean(false));
+}
+
+#[test]
 fn optional_privacy_and_retrieval_state_do_not_create_global_effects() {
     let mut wire = fixture();
     wire.observe_full_evaluation_data = true;
