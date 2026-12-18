@@ -187,7 +187,8 @@ impl DDSketch {
 
     /// Reconstruct a sketch from its protobuf.
     ///
-    /// `None` if the mapping is missing or invalid, if a count is negative or not finite (the
+    /// `None` if the mapping is missing or invalid, or interpolates its logarithm (only the exact
+    /// one, `Interpolation::None`, is supported), if a count is negative or not finite (the
     /// counts [`Self::add_with_count`] rejects), if a positive bin lies outside the indices the
     /// mapping produces (those [`Self::bin_index`] can return), or if a negative bin has a
     /// non-zero count, as the sketch only holds positive or zero values.
@@ -197,6 +198,10 @@ impl DDSketch {
     /// lowest bins collapsed into the lowest kept one, as adding its points would.
     pub fn from_pb(sketch: pb::DdSketch) -> Option<DDSketch> {
         let mapping_pb = sketch.mapping?;
+        // Compared as the raw value, as `interpolation()` reads unknown values as `None`.
+        if mapping_pb.interpolation != i32::from(pb::index_mapping::Interpolation::None) {
+            return None;
+        }
         if !is_valid_count(sketch.zero_count) {
             return None;
         }
@@ -1022,6 +1027,29 @@ mod test {
         let mut zero = DDSketch::default().into_pb();
         zero.zero_count = -0.0;
         assert!(DDSketch::from_encoded(&zero.encode_to_vec()).is_some());
+    }
+
+    /// An interpolated mapping bins values differently from the exact one the sketch computes, so
+    /// its bins would decode to the wrong values.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_interpolated_mappings() {
+        use pb::index_mapping::Interpolation;
+        for interpolation in [
+            i32::from(Interpolation::Linear),
+            i32::from(Interpolation::Quadratic),
+            i32::from(Interpolation::Cubic),
+            // Not a known interpolation either.
+            42,
+        ] {
+            let mut pb = pb_with_contiguous_bins(100, 1);
+            pb.mapping.as_mut().unwrap().interpolation = interpolation;
+            assert!(
+                DDSketch::from_encoded(&pb.encode_to_vec()).is_none(),
+                "{interpolation}"
+            );
+        }
+        assert!(DDSketch::from_encoded(&pb_with_contiguous_bins(100, 1).encode_to_vec()).is_some());
     }
 
     /// An empty sparse bin far above the stored bins must not collapse them.
