@@ -250,6 +250,10 @@ Enable the optional `protobuf` feature and pass the encoded protobuf
 `Configuration::from_server_response()` and the existing evaluation APIs.
 Decoding does not start a source, thread, writer, or network request. Language
 SDKs own the versioned ConfigurationWire envelope and retrieval metadata.
+The `protobuf` feature enables `serde_json/float_roundtrip` so finite numeric
+values and condition comparands retain their exact `f64` bits through ingestion.
+Cargo feature unification also enables that parser for other `serde_json` uses
+in the same build, including the JSON configuration path.
 
 The ingestion adapter preserves variation types (including exact 64-bit integers
 and JSON null), explicit split reasons, serial IDs, exposure eligibility, split

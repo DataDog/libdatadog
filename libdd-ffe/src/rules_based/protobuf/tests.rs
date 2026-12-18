@@ -256,6 +256,79 @@ fn shared_protobuf_regexes_compile_once_per_configuration() {
 }
 
 #[test]
+fn numeric_values_round_trip_exactly() {
+    // These finite values lose precision in serde_json's default float parser.
+    for value in [1.0715660391465826e-75, 2157596197763573.0] {
+        let mut wire = fixture();
+        let flag = wire.flags.get_mut("test-flag").unwrap();
+        flag.variation_type = i32::from(wire::VariationType::Numeric);
+        for variation in &mut flag.variations {
+            variation.value = Some(variation::Value::NumericValue(value));
+        }
+        let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();
+        let roundtrip = UniversalFlagConfig::from_json(flags.to_json().to_vec()).unwrap();
+        for flags in [flags, roundtrip] {
+            let result = Configuration::from_server_response(flags)
+                .eval_flag(
+                    "test-flag",
+                    &context("US"),
+                    ExpectedFlagType::Float,
+                    Utc::now(),
+                )
+                .unwrap();
+            let AssignmentValue::Float(actual) = result.value else {
+                panic!("unexpected value: {:?}", result.value);
+            };
+            assert_eq!(
+                actual.to_bits(),
+                value.to_bits(),
+                "{value:e} became {actual:e}"
+            );
+        }
+    }
+}
+
+#[test]
+fn numeric_comparands_round_trip_exactly() {
+    use crate::rules_based::ufc::ConditionCheck;
+
+    for value in [1.0715660391465826e-75, 2157596197763573.0] {
+        let mut wire = fixture();
+        wire.conditions[0].kind = Some(condition::Kind::Numeric(wire::NumericCondition {
+            attribute_index: country_attribute(&wire),
+            comparator: i32::from(wire::NumericComparator::LessThanOrEqual),
+            comparand: value,
+        }));
+        let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();
+        let roundtrip = UniversalFlagConfig::from_json(flags.to_json().to_vec()).unwrap();
+        for flags in [flags, roundtrip] {
+            let check = &flags.compiled.flags["test-flag"]
+                .as_ref()
+                .unwrap()
+                .allocations[0]
+                .rules[0]
+                .conditions[0]
+                .check;
+            let ConditionCheck::Comparison { comparand, .. } = check else {
+                panic!("unexpected condition: {check:?}");
+            };
+            assert_eq!(comparand.to_bits(), value.to_bits());
+            let subject = EvaluationContext::new(
+                Some("subject".into()),
+                Arc::new(HashMap::from([("country".into(), value.into())])),
+            );
+            assert_eq!(
+                Configuration::from_server_response(flags)
+                    .eval_flag("test-flag", &subject, ExpectedFlagType::Boolean, Utc::now(),)
+                    .unwrap()
+                    .value,
+                AssignmentValue::Boolean(true)
+            );
+        }
+    }
+}
+
+#[test]
 fn integer_and_json_variations_keep_their_types() {
     let mut wire = fixture();
     let template = wire.flags["test-flag"].clone();
