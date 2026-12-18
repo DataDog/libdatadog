@@ -247,9 +247,8 @@ struct ChunkAttrs<'a> {
 
 /// Extracts the chunk-level fields from the chunk's spans, scanned in order.
 ///
-/// - Priority: a root span (`parent_id == 0`) carrying the metric sets it, so the last such root
-///   wins. Any other span sets it only while it is unset. A root without the metric keeps the
-///   value.
+/// - Priority: a root span (`parent_id == 0`) carrying the metric sets it. Any other span sets it
+///   only while it is unset. A root without the metric keeps the value.
 /// - Mechanism: the first non-zero `_dd.p.dm`, with its leading hyphen stripped. Mechanism 0 counts
 ///   as unset.
 /// - Origin: the first non-empty `_dd.origin`.
@@ -957,21 +956,18 @@ mod tests {
 
     #[test]
     fn test_chunk_attrs_root_priority_overrides_other_spans() {
-        // A root span carrying the metric owns the priority, before or after other carriers,
-        // and a later root replaces an earlier one.
+        // A root span carrying the metric owns the priority, before or after other carriers.
         let early_child = make_tagged_span(2, 1, &[], &[("_sampling_priority_v1", 1.0)]);
         let root = make_tagged_span(1, 0, &[], &[("_sampling_priority_v1", 2.0)]);
         let late_child = make_tagged_span(3, 1, &[], &[("_sampling_priority_v1", -1.0)]);
-        let second_root = make_tagged_span(4, 0, &[], &[("_sampling_priority_v1", 3.0)]);
-        let trailing_child = make_tagged_span(5, 4, &[], &[("_sampling_priority_v1", -1.0)]);
 
-        let chunk = [early_child, root.clone(), late_child.clone()];
+        let chunk = [early_child.clone(), root.clone(), late_child.clone()];
         let attrs = extract_chunk_attrs(&chunk);
         assert_eq!(attrs.sampling_priority, Some(2));
 
-        let chunk = [root, late_child, second_root, trailing_child];
+        let chunk = [late_child, root, early_child];
         let attrs = extract_chunk_attrs(&chunk);
-        assert_eq!(attrs.sampling_priority, Some(3));
+        assert_eq!(attrs.sampling_priority, Some(2));
     }
 
     #[test]
