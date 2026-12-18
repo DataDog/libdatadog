@@ -69,13 +69,14 @@ mod unix {
             && env::var_os("LD_PRELOAD").is_none()
             && let Some(so_path) = option_env!("PRELOAD_LOGGER_SO")
         {
-            let status = process::Command::new(&raw_args[0])
+            // exec (not spawn + exit) so the caller sees the real termination signal: a
+            // detector abort (SIGABRT) must stay distinguishable from the expected crash.
+            use std::os::unix::process::CommandExt;
+            let err = process::Command::new(&raw_args[0])
                 .args(&raw_args[1..])
                 .env("LD_PRELOAD", so_path)
-                .status()
-                .context("failed to re-exec with LD_PRELOAD")?;
-            let code = status.code().unwrap_or(1);
-            process::exit(code);
+                .exec();
+            return Err(err).context("failed to re-exec with LD_PRELOAD");
         }
 
         let stderr_filename = format!("{output_dir}/out.stderr");

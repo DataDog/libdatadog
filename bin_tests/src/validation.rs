@@ -70,8 +70,8 @@ pub fn read_and_parse_crash_payload(path: &Path) -> Result<Value> {
 }
 
 /// Returns the lines of a crashtracker telemetry file (one JSON request per line) that are crash
-/// payloads: telemetry `logs` requests with a log entry tagged `is_crash:true` (the crash ping
-/// and the crash report).
+/// payloads: telemetry `logs` requests with a log entry tagged `is_crash:true`. Only crash reports
+/// carry that tag; crash pings are tagged `is_crash_ping:true` instead and are not selected.
 ///
 /// Fails if a non-empty line is not JSON, or if no line is a crash payload, so a caller that
 /// validates each returned payload can't pass vacuously.
@@ -406,13 +406,13 @@ mod tests {
     #[cfg_attr(miri, ignore = "no unsafe in path; pure payload validation")]
     #[test]
     fn crash_telemetry_payloads_selects_crash_tagged_logs() {
-        let ping = telemetry_log_line("is_crash_ping:true,is_crash:true,si_signo:11");
+        let ping = telemetry_log_line("uuid:x,is_crash_ping:true,si_signo:11");
         let report = telemetry_log_line("si_signo:11,is_crash:true");
         let other = telemetry_log_line("is_crash_debug:true");
         let contents = format!("{other}\n{ping}\n\n{report}\n");
 
         let payloads = crash_telemetry_payloads(contents.as_bytes()).unwrap();
-        assert_eq!(payloads, vec![ping.as_bytes(), report.as_bytes()]);
+        assert_eq!(payloads, vec![report.as_bytes()]);
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure payload validation")]

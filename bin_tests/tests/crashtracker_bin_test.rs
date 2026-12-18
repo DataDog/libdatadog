@@ -1172,10 +1172,13 @@ fn test_collector_no_allocations_stacktrace_modes() {
 
         let exit_status = run_crash_no_op(&config).unwrap();
 
-        // The process crashes (SIGSEGV), or aborts if the detector fires: never a clean exit.
-        assert!(
-            !exit_status.success(),
-            "Expected the crash test to fail for mode {env_value}, got {exit_status:?}"
+        // The app must die of its own SIGSEGV. A detector abort in the crashing process shows up
+        // as SIGABRT, even if the detector could not write its log.
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            exit_status.signal(),
+            Some(libc::SIGSEGV),
+            "Expected the null deref to kill the app for mode {env_value}, got {exit_status:?}"
         );
         // Without this, a missing LD_PRELOAD or an unmarked collector would pass silently.
         assert!(
@@ -2949,6 +2952,15 @@ fn test_crash_tracking_bin_with_errors_intake_uds(
 
     let listener = std::os::unix::net::UnixListener::bind(&socket_path)
         .unwrap_or_else(|e| panic!("cannot bind {}: {e}", socket_path.display()));
+    // Remove the socket we created even if an assert below fails: for the auto-detect variant a
+    // leftover /var/run/datadog/apm.socket would otherwise block every later run.
+    struct RemoveOnDrop<'a>(&'a Path);
+    impl Drop for RemoveOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let _socket_cleanup = RemoveOnDrop(&socket_path);
     listener
         .set_nonblocking(true)
         .expect("setting socket nonblocking");
@@ -3084,9 +3096,7 @@ fn test_crash_tracking_bin_with_errors_intake_uds(
     assert_eq!(errors_report_payload["ddsource"], "crashtracker");
     assert_eq!(errors_report_payload["error"]["is_crash"], true);
 
-    // Clean up the socket this test created (for the explicit endpoint it lives in the temp dir).
     drop(listener);
-    let _ = std::fs::remove_file(&socket_path);
 }
 
 fn assert_errors_intake_payload(errors_intake_content: &[u8], crash_typ: &str) {

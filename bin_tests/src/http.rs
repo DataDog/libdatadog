@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use std::io::{self, Read};
 use std::time::Duration;
 
-/// Read timeout applied by [`read_http_request_body_from_unix_stream`], so a client that stops
+/// Read timeout applied by `read_http_request_body_from_unix_stream`, so a client that stops
 /// sending fails the test instead of hanging it.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -22,11 +22,12 @@ const HEAD_TERMINATOR: &[u8] = b"\r\n\r\n";
 /// bytes (the header name is matched case-insensitively). We can't read to EOF: the client keeps
 /// the connection open until it gets our response.
 ///
-/// If the request has no `Content-Length` (e.g. a chunked body), this returns whatever body bytes
-/// arrived together with the head, without decoding the chunk framing.
+/// A request with `Transfer-Encoding` (e.g. chunked) is rejected: chunk framing is not decoded.
+/// If the request has no `Content-Length`, this returns whatever body bytes arrived together
+/// with the head.
 ///
 /// Fails if the stream reports an error (including a read timeout, see
-/// [`read_http_request_body_from_unix_stream`]), closes before the head or the announced body is
+/// `read_http_request_body_from_unix_stream`), closes before the head or the announced body is
 /// complete, or sends an oversized head or invalid `Content-Length`.
 pub fn read_http_request_body(stream: &mut impl Read) -> Result<String> {
     let mut buf = Vec::with_capacity(8192);
@@ -51,6 +52,10 @@ pub fn read_http_request_body(stream: &mut impl Read) -> Result<String> {
     };
 
     let head = String::from_utf8_lossy(&buf[..head_end]);
+    anyhow::ensure!(
+        header(&head, "transfer-encoding").is_none(),
+        "Transfer-Encoding is not supported by this mock reader; request head: {head:?}"
+    );
     let content_length = content_length(&head)?;
     let mut body = buf.split_off(head_end + HEAD_TERMINATOR.len());
 
@@ -117,21 +122,21 @@ fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    head.split("\r\n").skip(1).find_map(|line| {
+        let (key, value) = line.split_once(':')?;
+        key.trim().eq_ignore_ascii_case(name).then(|| value.trim())
+    })
+}
+
 fn content_length(head: &str) -> Result<Option<usize>> {
-    // Skip the request line; the remaining lines are `name: value` headers.
-    for line in head.split("\r\n").skip(1) {
-        let Some((name, value)) = line.split_once(':') else {
-            continue;
-        };
-        if name.trim().eq_ignore_ascii_case("content-length") {
-            let value = value.trim();
-            let len = value
+    header(head, "content-length")
+        .map(|value| {
+            value
                 .parse()
-                .with_context(|| format!("invalid Content-Length header value {value:?}"))?;
-            return Ok(Some(len));
-        }
-    }
-    Ok(None)
+                .with_context(|| format!("invalid Content-Length header value {value:?}"))
+        })
+        .transpose()
 }
 
 #[cfg(test)]
@@ -264,6 +269,17 @@ mod tests {
 
         let got = read_http_request_body(&mut reader).unwrap();
         assert_eq!(got.as_bytes(), body.as_slice());
+    }
+
+    #[cfg_attr(miri, ignore = "pure parsing; no unsafe")]
+    #[test]
+    fn read_http_request_body_rejects_transfer_encoding() {
+        let request =
+            b"POST / HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n";
+        let mut reader = ChunkedReader::new(vec![request.to_vec()]);
+
+        let err = read_http_request_body(&mut reader).unwrap_err();
+        assert!(err.to_string().contains("Transfer-Encoding"), "{err:#}");
     }
 
     #[cfg_attr(miri, ignore = "pure parsing; no unsafe")]

@@ -46,13 +46,11 @@ impl Behavior for Test {
     fn post(&self, output_dir: &Path) -> anyhow::Result<()> {
         // Before anything, check that no SIGPIPE was delivered during crashtracker init: `pre`
         // ends by pointing the handler at INVALID, so any content there is a stray SIGPIPE.
-        match fileat_content_equals(output_dir, "INVALID", "O") {
-            Ok(true) | Ok(false) => {
-                // File is deleted at the end of `inner`, so if it exists, it's an error
-                anyhow::bail!("INVALID file should not exist");
-            }
-            _ => (), // Anything else is fine
-        }
+        // `inner` deletes INVALID at its end, so its mere existence is an error.
+        anyhow::ensure!(
+            !output_dir.join("INVALID").try_exists()?,
+            "INVALID file should not exist"
+        );
 
         // Run the test
         inner(output_dir, "post.check")
