@@ -1,6 +1,15 @@
 // Copyright 2024-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+//! Immutable, reference-counted byte buffers with zero-copy cloning and slicing.
+//!
+//! [`Bytes`] is a lightweight alternative to `bytes::Bytes` that implements `AsRef<[u8]>`. It can
+//! wrap static data, take ownership of any [`UnderlyingBytes`] value (such as `Vec<u8>` or
+//! `String`), or point into memory kept alive by a custom [`RefCountedCell`].
+//!
+//! With the `bytes_string` feature, `BytesString` adds a UTF-8 validated string on top of
+//! [`Bytes`]. With the `serialization` feature, both types implement `serde::Serialize`.
+
 #![cfg_attr(not(test), deny(clippy::panic))]
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 #![cfg_attr(not(test), deny(clippy::expect_used))]
@@ -40,9 +49,9 @@ impl Bytes {
     ///
     /// # Safety
     ///
-    /// * `ptr` must be valid for reads of `len` bytes.
+    /// * `ptr` must be valid for reads of `len` bytes, and those bytes must be initialized.
     /// * The memory must stay valid for reads as long as `refcount` or any of its clones is alive.
-    ///   Every clone and slice of the returned `Bytes` holds a clone of `refcount`.
+    ///   Every clone and non-empty slice of the returned `Bytes` holds a clone of `refcount`.
     /// * The memory must not be mutated while the returned `Bytes`, or any clone or slice of it,
     ///   exists. `Bytes` is immutable, and types such as `BytesString` rely on validated contents
     ///   staying unchanged.
@@ -61,10 +70,10 @@ impl Bytes {
     ///
     /// # Safety
     ///
-    /// * `ptr` must be valid for reads of `len` bytes.
+    /// * `ptr` must be valid for reads of `len` bytes, and those bytes must be initialized.
     /// * If `bytes` is `Some`, the memory must stay valid for reads as long as the refcount or any
-    ///   of its clones is alive. Every clone and slice of the returned `Bytes` holds a clone of the
-    ///   refcount.
+    ///   of its clones is alive. Every clone and non-empty slice of the returned `Bytes` holds a
+    ///   clone of the refcount.
     /// * If `bytes` is `None`, nothing owns the memory. It must stay valid for reads as long as the
     ///   returned `Bytes`, or any clone or slice of it, exists. In practice, the memory must be
     ///   `'static`.
@@ -222,6 +231,20 @@ impl Bytes {
         }
     }
 
+    /// Creates `Bytes` that takes ownership of `value` and refers to its bytes without copying
+    /// them.
+    ///
+    /// `value` is moved into a reference-counted allocation and dropped when the last `Bytes`
+    /// that refers to it is dropped.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use libdd_tinybytes::Bytes;
+    ///
+    /// let bytes = Bytes::from_underlying(b"hello".to_vec());
+    /// assert_eq!(bytes.as_ref(), b"hello");
+    /// ```
     pub fn from_underlying<T: UnderlyingBytes>(value: T) -> Self {
         unsafe {
             let refcounted = make_refcounted(value);
@@ -273,6 +296,12 @@ impl Bytes {
         unsafe { std::slice::from_raw_parts(self.ptr().as_ptr().cast_const(), self.len()) }
     }
 
+    /// Splits the `Bytes` into its data pointer, its length, and the refcount that keeps the data
+    /// alive (`None` when nothing owns the data, as for static data).
+    ///
+    /// This doesn't change the reference count: the returned [`RefCountedCell`] owns the
+    /// reference that the `Bytes` held. Rebuild the `Bytes` with [`Bytes::from_raw`], or drop the
+    /// refcount, to release it.
     #[inline]
     pub fn into_raw(self) -> (NonNull<u8>, usize, Option<RefCountedCell>) {
         (self.ptr(), self.len(), self.bytes)
@@ -364,6 +393,13 @@ impl Serialize for Bytes {
     }
 }
 
+/// A type-erased reference to reference-counted data, which keeps the memory behind a [`Bytes`]
+/// alive.
+///
+/// Cloning a cell acquires a new reference and dropping it releases one, through the functions
+/// of its [`RefCountedCellVTable`]. [`Bytes::from_underlying`] creates one for you. Use
+/// [`RefCountedCell::from_raw`] to plug in a reference count managed elsewhere, such as by a host
+/// runtime.
 pub struct RefCountedCell {
     data: NonNull<()>,
     vtable: &'static RefCountedCellVTable,
@@ -388,6 +424,10 @@ impl RefCountedCell {
     ///   reference is released when the cell is dropped.
     /// * `vtable.clone` must return a `RefCountedCell` that keeps the same data alive, typically by
     ///   incrementing the reference count and returning a cell with the same `data` and `vtable`.
+    /// * `vtable.clone` must not let the reference count overflow. Safe code can leak clones
+    ///   without limit (for example with [`std::mem::forget`]), and a count that wraps around frees
+    ///   the data while it is still in use. Abort the process instead, as [`std::sync::Arc`] does
+    ///   when the count would exceed `isize::MAX`.
     /// * `vtable.drop` must release exactly one reference, and free the data only when the last
     ///   reference is released.
     /// * `RefCountedCell` and `Bytes` are `Send + Sync`, so `vtable.clone` and `vtable.drop` can be
