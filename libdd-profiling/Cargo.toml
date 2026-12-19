@@ -61,7 +61,7 @@ reqwest = { workspace = true, features = ["multipart", "rustls-no-provider", "hi
 rustc-hash.workspace = true
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
-target-triple.workspace = true
+target-tuple.workspace = true
 thiserror = { workspace = true, default-features = true }
 tokio = { workspace = true, features = ["rt", "macros", "net", "io-util", "fs"] }
 tokio-util.workspace = true
