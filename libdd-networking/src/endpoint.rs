@@ -99,12 +99,13 @@ impl EndpointExt for Endpoint {
             // as the hyper connector, so the compromised-key distrust check and
             // the selected crypto provider apply to both clients. Without this,
             // reqwest would build its own platform verifier, bypassing the
-            // distrust wrapper.
+            // distrust wrapper. The configuration is built once per process: loading
+            // the root certificates for every client is expensive.
             Some("https") => {
                 #[cfg(feature = "tls-core")]
                 {
                     builder = builder
-                        .tls_backend_preconfigured(crate::connector::https::build_tls_config()?);
+                        .tls_backend_preconfigured(crate::connector::https::cached_tls_config()?);
                 }
                 self.url().to_string()
             }

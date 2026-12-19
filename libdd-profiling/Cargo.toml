@@ -45,6 +45,8 @@ libdd-types = { version = "1.0.0", path = "../libdd-types", default-features = f
 libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity" }
 libdd-networking = { path = "../libdd-networking", version = "1.0.0", default-features = false, features = ["reqwest", "tls-distrust"] }
 libdd-profiling-protobuf = { version = "2.0.0", path = "../libdd-profiling-protobuf", features = ["prost_impls"] }
+# `race::OnceBox` holds the cached TLS configuration without a lock that a `fork()` could strand.
+once_cell = { workspace = true, features = ["alloc"] }
 opentelemetry-proto = { workspace = true, optional = true, features = ["profiles", "gen-tonic-messages"] }
 parking_lot.workspace = true
 # Only the prost::Message trait is used here; the Message derives live in

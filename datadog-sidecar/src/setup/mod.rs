@@ -12,6 +12,10 @@ mod windows;
 #[cfg(windows)]
 pub use self::windows::*;
 
+// Bounded join of the thread-based listener, shared by both platforms
+#[cfg(any(unix, windows))]
+mod listener_shutdown;
+
 // Thread-based listener module (Unix)
 #[cfg(unix)]
 pub mod thread_listener;

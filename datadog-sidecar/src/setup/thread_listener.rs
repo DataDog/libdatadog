@@ -175,6 +175,11 @@ impl MasterListener {
     /// to create a Tokio runtime and listen for worker connections.
     /// Only one listener can be active per process.
     pub fn start(config: Config) -> io::Result<()> {
+        // Here, before the listener thread exists, on the thread that may later fork. rustls keeps
+        // its process-wide crypto provider in a blocking `OnceLock` of its own: a fork while the
+        // listener thread installs it leaves the child, once promoted, blocked on it.
+        libdd_networking::connector::install_crypto_provider();
+
         let pid = std::process::id();
 
         let listener_mutex = MASTER_LISTENER.get_or_init(|| Mutex::new(None));
@@ -237,28 +242,47 @@ impl MasterListener {
 
     /// Shutdown the master listener thread.
     ///
-    /// Sends shutdown signal and joins the listener thread. This is blocking
-    /// and will wait for the thread to exit cleanly.
+    /// Sends shutdown signal and joins the listener thread, waiting at most
+    /// `LISTENER_JOIN_TIMEOUT` (10 seconds) for it to exit. A thread still running after that is
+    /// detached with its code kept loaded, and an error is returned, so that a stuck listener
+    /// cannot block the host's shutdown forever.
+    ///
+    /// In a process that inherited the listener through `fork()`, it returns an error at once
+    /// and changes nothing: [`Self::clear_inherited_state`] handles that state.
     pub fn shutdown() -> io::Result<()> {
         let listener_mutex = MASTER_LISTENER.get_or_init(|| Mutex::new(None));
         let mut listener_guard = listener_mutex
             .lock()
             .map_err(|e| io::Error::other(format!("Failed to acquire listener lock: {}", e)))?;
 
+        // Inherited across a fork: the thread does not exist here, and the bound files belong to
+        // the parent, which still listens on them. Leave it all to `clear_inherited_state`.
+        if listener_guard
+            .as_ref()
+            .is_some_and(|master| master.owner_pid != std::process::id())
+        {
+            return Err(io::Error::other(
+                "The master listener belongs to the parent process; call clear_inherited_state",
+            ));
+        }
+
         if let Some(mut master) = listener_guard.take() {
             if let Some(tx) = master.shutdown_tx.take() {
                 let _ = tx.send(());
             }
 
-            if let Some(handle) = master.thread_handle.take() {
-                handle
-                    .join()
-                    .map_err(|_| io::Error::other("Failed to join listener thread"))?;
-            }
+            let joined = master.thread_handle.take().map_or(Ok(()), |handle| {
+                super::listener_shutdown::join_within(
+                    handle,
+                    super::listener_shutdown::LISTENER_JOIN_TIMEOUT,
+                )
+            });
 
             // Only here, never in `clear_inherited_state`: a forked child reaches that path
-            // while the parent is still listening on these very files.
+            // while the parent is still listening on these very files. Removing them while a
+            // detached thread still listens is harmless: its bound socket stays valid.
             reap(&master.bound_files);
+            joined?;
 
             info!("Master listener thread shut down successfully");
             Ok(())
@@ -506,6 +530,8 @@ mod tests {
                                       forks_close_the_registered_number_only_while_it_is_the_listener";
     const FULL_MASTER_TEST: &str = "setup::thread_listener::tests::\
                                     a_worker_connecting_to_a_master_out_of_descriptors_times_out";
+    const INHERITED_LISTENER_TEST: &str =
+        "setup::thread_listener::tests::shutdown_leaves_a_listener_inherited_from_the_parent";
     /// The pid of the master a re-run of [`FULL_MASTER_TEST`] connects to as a worker.
     const MASTER_PID: &str = "_DD_TEST_MASTER_PID";
 
@@ -1107,5 +1133,64 @@ mod tests {
         }
         let status = rerun(EARLY_FAILURE_TEST).status().unwrap();
         assert_eq!(status.code(), Some(0));
+    }
+
+    /// A forked child inherits the parent's `MasterListener`, whose thread does not exist in the
+    /// child and whose bound files the parent still listens on. Its `shutdown()` must leave them.
+    /// In a process of its own: the fake registration stays in `MASTER_LISTENER`, which other
+    /// tests of this crate use.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn shutdown_leaves_a_listener_inherited_from_the_parent() {
+        if is_rerun(INHERITED_LISTENER_TEST) {
+            let dir = tempfile::tempdir().unwrap();
+            let socket = dir.path().join("parent.sock");
+            std::fs::write(&socket, b"").unwrap();
+            // Stands in for the parent's thread: from the child, it never finishes.
+            let (_release, blocked) = std::sync::mpsc::channel::<()>();
+            let thread = std::thread::spawn(move || {
+                let _ = blocked.recv();
+            });
+            *MASTER_LISTENER
+                .get_or_init(|| Mutex::new(None))
+                .lock()
+                .unwrap() = Some(MasterListener {
+                shutdown_tx: None,
+                thread_handle: Some(thread),
+                listener: None,
+                bound_files: vec![socket.clone()],
+                owner_pid: std::process::id().wrapping_add(1),
+            });
+
+            let started = Instant::now();
+            let refused = MasterListener::shutdown().is_err();
+            let returned_at_once = started.elapsed() < Duration::from_secs(1);
+            let files_kept = socket.exists();
+            // `_exit` skips destructors.
+            drop(dir);
+            if !(refused && returned_at_once && files_kept) {
+                say(&format!(
+                    "refused={refused} returned_at_once={returned_at_once} files_kept={files_kept}"
+                ));
+            }
+            // SAFETY: exits directly with pass/fail status, leaving the blocked thread behind.
+            unsafe {
+                libc::_exit(if refused && returned_at_once && files_kept {
+                    0
+                } else {
+                    1
+                })
+            }
+        }
+        let output = rerun(INHERITED_LISTENER_TEST)
+            .stdout(std::process::Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }
