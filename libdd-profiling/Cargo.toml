@@ -90,3 +90,6 @@ tempfile.workspace = true
 
 [build-dependencies]
 cxx-build = { workspace = true, optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
