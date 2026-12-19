@@ -91,6 +91,7 @@ use std::io::{self, Write};
 #[derive(Copy, Clone, Default, Eq, PartialEq, Hash)]
 #[repr(transparent)]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct Record<P: Value, const F: u32, const O: bool> {
     /// The value of the record. This is pub because of a quirk in Rust's
     /// orphan rules which prevent implementing `From<Record<P,...> for P`.
@@ -104,6 +105,7 @@ pub struct Record<P: Value, const F: u32, const O: bool> {
 /// [Message Structure]: https://protobuf.dev/programming-guides/encoding/#structure
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub enum WireType {
     Varint = 0,
     LengthDelimited = 2,
@@ -248,5 +250,414 @@ unsafe impl<T: Value> Value for &'_ [T] {
             value.encode(writer)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! Kani proofs for varints, tags, records and the scalar, string and slice `Value` impls
+    //! (`varint.rs`, `string.rs` and this file), plus helpers shared with the message proofs in
+    //! the other modules.
+    //!
+    //! Every proof that encodes a varint needs `#[kani::unwind(11)]`: `varint::encode` loops at
+    //! most `MAX_VARINT_LEN` (10) times, plus one to check that the loop has exited.
+
+    use super::*;
+
+    /// Longest varint protobuf allows: 64 bits at 7 bits per byte. The `as` is lossless: the
+    /// value is 10.
+    const MAX_VARINT_LEN: usize = u64::BITS.div_ceil(7) as usize;
+
+    /// Longest slice. A few elements cover the empty, single and multi-element cases.
+    const MAX_SLICE_LEN: usize = 3;
+
+    /// A writer that counts the bytes written to it. Any write may fail (writing nothing), each
+    /// independently, like a writer with transient errors; `failed` records whether one did.
+    /// Writing again after a failed write is a proof failure: with a transient error, the stream
+    /// would silently lose the bytes of the failed write.
+    ///
+    /// The writers here override `write_all`, which is what the encoders call, because the default
+    /// `write_all` loops over partial writes, and unwinding that loop around every byte of every
+    /// varint made the proofs several times slower.
+    #[derive(Default)]
+    struct CountingWriter {
+        count: u64,
+        failed: bool,
+    }
+
+    impl Write for CountingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_all(buf)?;
+            Ok(buf.len())
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            assert!(!self.failed, "encoder kept writing after a failed write");
+            if kani::any() {
+                self.failed = true;
+                return Err(io::ErrorKind::Other.into());
+            }
+            // usize is at most 64 bits on the targets libdatadog supports.
+            self.count += buf.len() as u64;
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A writer with room for `N` bytes, which fails when it is full.
+    struct ArrayWriter<const N: usize> {
+        bytes: [u8; N],
+        len: usize,
+    }
+
+    impl<const N: usize> Default for ArrayWriter<N> {
+        fn default() -> Self {
+            Self {
+                bytes: [0; N],
+                len: 0,
+            }
+        }
+    }
+
+    /// A writer with room for exactly one varint.
+    type VarintWriter = ArrayWriter<MAX_VARINT_LEN>;
+
+    impl<const N: usize> ArrayWriter<N> {
+        fn written(&self) -> &[u8] {
+            &self.bytes[..self.len]
+        }
+    }
+
+    impl<const N: usize> Write for ArrayWriter<N> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_all(buf)?;
+            Ok(buf.len())
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            let end = self.len + buf.len();
+            let Some(dst) = self.bytes.get_mut(self.len..end) else {
+                return Err(io::ErrorKind::WriteZero.into());
+            };
+            dst.copy_from_slice(buf);
+            self.len = end;
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Longest tag: field numbers have at most 29 bits, plus 3 for the wire type.
+    const MAX_TAG_LEN: usize = 5;
+
+    /// A writer that never fails and asserts that the first bytes written to it are `tag`.
+    /// It stores nothing: writes into an array at a symbolic offset made the proofs several times
+    /// slower.
+    struct TagCheckingWriter<'a> {
+        tag: &'a [u8],
+        count: usize,
+    }
+
+    impl Write for TagCheckingWriter<'_> {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.write_all(buf)?;
+            Ok(buf.len())
+        }
+
+        fn write_all(&mut self, buf: &[u8]) -> io::Result<()> {
+            if let Some(tag) = self.tag.get(self.count..) {
+                let len = tag.len().min(buf.len());
+                assert_eq!(buf[..len], tag[..len], "wrong record tag");
+            }
+            self.count += buf.len();
+            Ok(())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Reference varint decoder, written from the protobuf spec: 7 bits per byte, least
+    /// significant group first, continuation bit set on every byte but the last. Returns `None`
+    /// unless `bytes` is exactly one varint of at most `MAX_VARINT_LEN` bytes that fits in a
+    /// `u64`.
+    fn decode_varint(bytes: &[u8]) -> Option<u64> {
+        let (last, init) = bytes.split_last()?;
+        if bytes.len() > MAX_VARINT_LEN || last & 0x80 != 0 || init.iter().any(|b| b & 0x80 == 0) {
+            return None;
+        }
+        let mut value: u128 = 0;
+        for (i, byte) in bytes.iter().enumerate() {
+            value |= u128::from(byte & 0x7F) << (7 * i);
+        }
+        u64::try_from(value).ok()
+    }
+
+    /// Longest symbolic string: one past the longest length (127) whose varint prefix fits in one
+    /// byte, so the prefix takes one or two bytes.
+    const MAX_STR_LEN: usize = 0x80;
+
+    /// `MAX_STR_LEN` bytes of ASCII text, built at compile time.
+    const TEXT: &str = match std::str::from_utf8(&[b'a'; MAX_STR_LEN]) {
+        Ok(text) => text,
+        Err(_) => panic!("ASCII is valid UTF-8"),
+    };
+
+    /// Any string of at most `MAX_STR_LEN` bytes. A `&str` reaches `Value` only through its
+    /// length and its bytes, which are written verbatim, so only the length is symbolic. Symbolic
+    /// bytes would add UTF-8 validation, which made the proof over 10 times slower.
+    fn any_str() -> &'static str {
+        let len = kani::any_where(|len: &usize| *len <= MAX_STR_LEN);
+        &TEXT[..len]
+    }
+
+    /// `value.proto_len()` is exactly the number of bytes `value.encode` writes. Length prefixes
+    /// come from `proto_len`, so a mismatch would corrupt the enclosing message. And `encode`
+    /// reports a writer error exactly when a write failed, and stops at the first failed write:
+    /// it never swallows an error, even if later writes would succeed.
+    pub(crate) fn check_len_matches_encode<T: Value>(value: &T) {
+        let mut writer = CountingWriter::default();
+        let result = value.encode(&mut writer);
+        assert_eq!(result.is_err(), writer.failed);
+        if result.is_ok() {
+            assert_eq!(value.proto_len(), writer.count);
+        }
+        // `count > 0` so that an empty encoding, which makes no write, doesn't satisfy it.
+        kani::cover!(result.is_ok() && writer.count > 0, "every write succeeded");
+        kani::cover!(result.is_err(), "writer failed");
+    }
+
+    /// A `NO_OPT_ZERO` record of a varint payload starts with its tag, `F << 3 | P::WIRE_TYPE`.
+    /// The expected tag is built with `varint::encode`, which `varint_encode_roundtrips` proves.
+    /// `OPT_ZERO` records share the code after the zero check, and checking them too made the
+    /// proofs slower. Length-delimited payloads aren't checked: checking their length prefix the
+    /// same way made the `&str` and slice proofs time out.
+    fn check_record_tag<P: Value, const F: u32>(record: &Record<P, F, NO_OPT_ZERO>) {
+        assert!(P::WIRE_TYPE == WireType::Varint);
+        let mut expected = ArrayWriter::<MAX_TAG_LEN>::default();
+        // `WireType` is `repr(u8)`, so the `as` gives its discriminant.
+        let tag = (u64::from(F) << 3) | u64::from(P::WIRE_TYPE as u8);
+        assert!(varint::encode(tag, &mut expected).is_ok());
+        let mut writer = TagCheckingWriter {
+            tag: expected.written(),
+            count: 0,
+        };
+        assert!(record.encode(&mut writer).is_ok());
+        assert!(writer.count >= expected.len, "record tag cut short");
+    }
+
+    /// Checks `value` as the payload of a record with and without the zero optimization: lengths
+    /// match the encoding, the `NO_OPT_ZERO` record starts with the right tag (if `check_tag`),
+    /// `OPT_ZERO` writes nothing exactly when the value is the default, and `NO_OPT_ZERO` always
+    /// writes something (at least the tag), and writes as many bytes as `OPT_ZERO` when the
+    /// value isn't the default.
+    fn check_record<P: Value + Copy, const F: u32>(value: P, check_tag: bool) {
+        let opt_zero = Record::<P, F, OPT_ZERO>::from(value);
+        let no_opt_zero = Record::<P, F, NO_OPT_ZERO>::from(value);
+        check_len_matches_encode(&opt_zero);
+        check_len_matches_encode(&no_opt_zero);
+        if check_tag {
+            check_record_tag(&no_opt_zero);
+        }
+
+        let is_default = value == P::default();
+        assert_eq!(opt_zero.proto_len() == 0, is_default);
+        assert!(no_opt_zero.proto_len() > 0);
+        if !is_default {
+            assert_eq!(opt_zero.proto_len(), no_opt_zero.proto_len());
+        }
+        kani::cover!(is_default);
+        kani::cover!(!is_default);
+    }
+
+    /// `value` itself, and its records with the smallest and largest field numbers (a 1-byte and
+    /// a 5-byte tag).
+    fn check_value_and_records<P: Value + Copy>(value: P, check_tag: bool) {
+        check_len_matches_encode(&value);
+        check_record::<P, MIN_FIELD>(value, check_tag);
+        check_record::<P, MAX_FIELD>(value, check_tag);
+    }
+
+    /// For every `u64`, `varint::encode` writes `varint::proto_len` bytes, between 1 and
+    /// `MAX_VARINT_LEN`, with no redundant trailing zero group, and they decode back to the value.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn varint_encode_roundtrips() {
+        let value: u64 = kani::any();
+        let mut writer = VarintWriter::default();
+        assert!(varint::encode(value, &mut writer).is_ok());
+        let bytes = writer.written();
+
+        assert_eq!(usize::try_from(varint::proto_len(value)), Ok(bytes.len()));
+        assert!((1..=MAX_VARINT_LEN).contains(&bytes.len()));
+        assert!(bytes.len() == 1 || bytes.last() != Some(&0));
+        assert_eq!(decode_varint(bytes), Some(value));
+        kani::cover!(bytes.len() == 1);
+        kani::cover!(bytes.len() == 2);
+        kani::cover!(bytes.len() == MAX_VARINT_LEN);
+    }
+
+    /// For every valid field number and wire type, a tag writes `Tag::proto_len` bytes, which
+    /// decode to the field number in the high bits and the wire type in the low three bits.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn tag_encodes_field_and_wire_type() {
+        let field = kani::any_where(|field: &u32| (MIN_FIELD..=MAX_FIELD).contains(field));
+        let wire_type: WireType = kani::any();
+        let tag = Tag::new(field, wire_type);
+        let mut writer = VarintWriter::default();
+        assert!(tag.encode(&mut writer).is_ok());
+
+        assert_eq!(usize::try_from(tag.proto_len()), Ok(writer.written().len()));
+        let decoded = decode_varint(writer.written());
+        assert_eq!(decoded.map(|tag| tag >> 3), Some(u64::from(field)));
+        // `WireType` is `repr(u8)`, so the `as` gives its discriminant.
+        assert_eq!(
+            decoded.map(|tag| tag & 0b111),
+            Some(u64::from(wire_type as u8))
+        );
+        kani::cover!(field == MIN_FIELD);
+        kani::cover!(field == MAX_FIELD);
+        kani::cover!(wire_type == WireType::Varint);
+        kani::cover!(wire_type == WireType::LengthDelimited);
+    }
+
+    /// `i64` is protobuf `int64`: for every value, the bytes written are the varint of its two's
+    /// complement, sign-extended to 64 bits.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn i64_encodes_as_twos_complement() {
+        let value: i64 = kani::any();
+        let mut writer = VarintWriter::default();
+        assert!(value.encode(&mut writer).is_ok());
+        // The `as` reinterprets the bits as two's complement, which is the property.
+        assert_eq!(decode_varint(writer.written()), Some(value as u64));
+        kani::cover!(value < 0);
+    }
+
+    /// For every `StringOffset`, the bytes written are the varint of its `u32` offset.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn string_offset_encodes_as_u32() {
+        let offset: StringOffset = kani::any();
+        let mut writer = VarintWriter::default();
+        assert!(offset.encode(&mut writer).is_ok());
+        assert_eq!(decode_varint(writer.written()), Some(u64::from(offset)));
+    }
+
+    /// `u64` and its records, with the smallest and largest field numbers.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn record_u64_len_matches_encode() {
+        check_value_and_records::<u64>(kani::any(), true);
+    }
+
+    /// `i64` and its records, with the smallest and largest field numbers. Negative values, and
+    /// only those, take the full `MAX_VARINT_LEN` bytes.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn record_i64_len_matches_encode() {
+        let value: i64 = kani::any();
+        check_value_and_records(value, true);
+        assert_eq!(
+            value < 0,
+            usize::try_from(value.proto_len()) == Ok(MAX_VARINT_LEN)
+        );
+        kani::cover!(value < 0);
+    }
+
+    /// `StringOffset` and its records, with the smallest and largest field numbers.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn record_string_offset_len_matches_encode() {
+        check_value_and_records::<StringOffset>(kani::any(), true);
+    }
+
+    /// `&str` and its length-prefixed records, for any string up to `MAX_STR_LEN` bytes, with the
+    /// smallest and largest field numbers (a 1-byte and a 5-byte tag before the length prefix).
+    /// Without the tag check, which only takes varint payloads.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn record_str_len_matches_encode() {
+        let value = any_str();
+        check_value_and_records(value, false);
+        kani::cover!(value.len() == MAX_STR_LEN);
+    }
+
+    /// `&[T]` (packed) and its length-prefixed records with field number `F`, for symbolic slices
+    /// of every length up to `MAX_SLICE_LEN`. Each length is concrete: slicing to a symbolic
+    /// length unrolls every slice loop to the unwind bound, which was several times slower.
+    /// Without the tag check, which only takes varint payloads.
+    fn check_slice_records<T: Value + kani::Arbitrary, const F: u32>() {
+        let array: [T; MAX_SLICE_LEN] = kani::any();
+        for len in 0..=MAX_SLICE_LEN {
+            let slice = &array[..len];
+            check_len_matches_encode(&slice);
+            check_record::<&[T], F>(slice, false);
+        }
+    }
+
+    /// `check_slice_records` for `&[u64]` with the smallest field number (a 1-byte tag).
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn record_u64_slice_min_field_len_matches_encode() {
+        check_slice_records::<u64, MIN_FIELD>();
+    }
+
+    /// `check_slice_records` for `&[u64]` with the largest field number (a 5-byte tag before the
+    /// length prefix). A separate proof from the one above so the two can run in parallel.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn record_u64_slice_max_field_len_matches_encode() {
+        check_slice_records::<u64, MAX_FIELD>();
+    }
+
+    /// `check_slice_records` for `&[i64]` (`Sample::values`), with the smallest field number only:
+    /// the tag doesn't depend on the element type, and the proofs above cover both tag sizes.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn record_i64_slice_min_field_len_matches_encode() {
+        check_slice_records::<i64, MIN_FIELD>();
+    }
+
+    /// Returns whether `T::default()` equals the all-zero bit pattern.
+    ///
+    /// # Safety
+    ///
+    /// All zero bits must be a valid `T`, so `T` must not hold references.
+    unsafe fn default_is_zeroed<T: Value>() -> bool {
+        // SAFETY: the caller guarantees that all zero bits are a valid `T`.
+        T::default() == unsafe { std::mem::zeroed() }
+    }
+
+    /// The `Value` safety contract: `Default` gives all zero values. Types whose all-zero bit
+    /// pattern is valid must default to exactly it; types holding references default to empty.
+    #[kani::proof]
+    fn default_is_zero() {
+        // SAFETY: these types hold only integers, so all zero bits are valid.
+        unsafe {
+            assert!(default_is_zeroed::<u64>());
+            assert!(default_is_zeroed::<i64>());
+            assert!(default_is_zeroed::<StringOffset>());
+            assert!(default_is_zeroed::<Record<u64, MIN_FIELD, OPT_ZERO>>());
+            assert!(default_is_zeroed::<Function>());
+            assert!(default_is_zeroed::<Label>());
+            assert!(default_is_zeroed::<Line>());
+            assert!(default_is_zeroed::<Location>());
+            assert!(default_is_zeroed::<Mapping>());
+            assert!(default_is_zeroed::<ValueType>());
+        }
+        assert!(<&str>::default().is_empty());
+        assert!(<&[u64]>::default().is_empty());
+        let sample = Sample::default();
+        assert!(sample.location_ids.value.is_empty());
+        assert!(sample.values.value.is_empty());
+        assert!(sample.labels.is_empty());
     }
 }

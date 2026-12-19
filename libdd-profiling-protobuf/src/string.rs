@@ -31,6 +31,7 @@ unsafe impl Value for &str {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct StringOffset(u32);
 
 impl fmt::Display for StringOffset {
