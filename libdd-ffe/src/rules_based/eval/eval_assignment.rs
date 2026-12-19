@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use chrono::{DateTime, Utc};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::rules_based::{
@@ -102,14 +103,27 @@ pub fn get_assignment(
     now: DateTime<Utc>,
 ) -> Result<Assignment, EvaluationError> {
     let Some(config) = configuration else {
-        log::trace!(
+        tracing::trace!(
             flag_key,
-            targeting_key = subject.targeting_key();
-            "returning default assignment because of: {}", EvaluationError::ConfigurationMissing);
+            targeting_key = traced_targeting_key(subject, false).as_deref(),
+            "returning default assignment because of: {}",
+            EvaluationError::ConfigurationMissing
+        );
         return Err(EvaluationError::ConfigurationMissing);
     };
 
     config.eval_flag(flag_key, subject, expected_type, now)
+}
+
+/// The targeting key for trace events, protected like `flagevaluation` output unless the
+/// configuration opts in to full evaluation data. Tracing evaluates it only for enabled events.
+fn traced_targeting_key(context: &EvaluationContext, full_data: bool) -> Option<Cow<'_, str>> {
+    let key = context.targeting_key()?.as_str();
+    Some(if full_data {
+        Cow::Borrowed(key)
+    } else {
+        Cow::Owned(crate::privacy::protected_targeting_key(key))
+    })
 }
 
 impl Configuration {
@@ -155,20 +169,23 @@ impl Configuration {
         options: EvaluationOptions,
     ) -> EvaluationResult {
         let trace = self.eval_flag_with_trace_impl(flag_key, context, expected_type, now, options);
+        let full_data = self.observe_full_evaluation_data();
         match &trace.result {
             Ok(assignment) => {
-                log::trace!(
+                tracing::trace!(
                     flag_key,
-                    targeting_key = context.targeting_key(),
-                    assignment:? = assignment.value;
-                    "evaluated a flag");
+                    targeting_key = traced_targeting_key(context, full_data).as_deref(),
+                    assignment = ?assignment.value,
+                    "evaluated a flag"
+                );
             }
 
             Err(err) => {
-                log::trace!(
+                tracing::trace!(
                     flag_key,
-                    targeting_key = context.targeting_key();
-                    "returning default assignment because of: {err}");
+                    targeting_key = traced_targeting_key(context, full_data).as_deref(),
+                    "returning default assignment because of: {err}"
+                );
             }
         }
 
@@ -538,7 +555,7 @@ impl EvaluationSession<'_> {
                     // The checked value is an integer in 0..=255, so this conversion is lossless.
                     depth as u16
                 } else {
-                    log::debug!(
+                    tracing::debug!(
                         "Invalid evaluatorParams.maxDependencyDepth; using default of {DEFAULT_MAX_DEPENDENCY_DEPTH}"
                     );
                     DEFAULT_MAX_DEPENDENCY_DEPTH

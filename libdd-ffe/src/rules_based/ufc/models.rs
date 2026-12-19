@@ -408,7 +408,7 @@ impl TryFrom<ConditionWire> for Condition {
                 let regex_string = match condition.value.singleton() {
                     Some(SingleConditionValue::String(s)) => s,
                     _ => {
-                        log::warn!(
+                        tracing::warn!(
                             "failed to parse condition: {:?} condition with non-string condition value",
                             condition.operator
                         );
@@ -418,7 +418,7 @@ impl TryFrom<ConditionWire> for Condition {
                 let regex = match Regex::new(&regex_string) {
                     Ok(regex) => regex,
                     Err(err) => {
-                        log::warn!(
+                        tracing::warn!(
                             "failed to parse condition: failed to compile regex {regex_string:?}: {err:?}"
                         );
                         return Err(EvaluationError::ConfigurationParseError);
@@ -445,7 +445,7 @@ impl TryFrom<ConditionWire> for Condition {
                 // numeric comparison only
                 let Some(condition_value) = condition.value.singleton().and_then(|v| v.as_number())
                 else {
-                    log::warn!(
+                    tracing::warn!(
                         "failed to parse condition: comparison value is not a number: {:?}",
                         condition.value
                     );
@@ -461,7 +461,7 @@ impl TryFrom<ConditionWire> for Condition {
                 let values = match condition.value {
                     ConditionValue::Multiple(v) => v,
                     _ => {
-                        log::warn!(
+                        tracing::warn!(
                             "failed to parse condition: membership condition with non-array value: {:?}",
                             condition.value
                         );
@@ -476,7 +476,7 @@ impl TryFrom<ConditionWire> for Condition {
             ConditionOperator::IsNull => {
                 let Some(expected_null) = condition.value.singleton().and_then(|v| v.as_boolean())
                 else {
-                    log::warn!(
+                    tracing::warn!(
                         "failed to parse condition: IS_NULL condition with non-boolean condition value"
                     );
                     return Err(EvaluationError::ConfigurationParseError);
@@ -501,7 +501,7 @@ impl TryFrom<ConditionWire> for Condition {
                 let semver_string = match condition.value.singleton() {
                     Some(SingleConditionValue::String(s)) => s,
                     _ => {
-                        log::warn!(
+                        tracing::warn!(
                             "failed to parse condition: {:?} condition with non-string condition value",
                             condition.operator
                         );
@@ -509,7 +509,7 @@ impl TryFrom<ConditionWire> for Condition {
                     }
                 };
                 let comparand = ExtendedVersion::parse(&semver_string).ok_or_else(|| {
-                    log::warn!(
+                    tracing::warn!(
                         "failed to parse condition: invalid semver {:?}",
                         semver_string
                     );

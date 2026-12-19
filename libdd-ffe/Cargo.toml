@@ -23,9 +23,8 @@ serde = { workspace = true, features = ["derive", "rc"] }
 serde_json = { workspace = true, features = ["std", "raw_value"] }
 chrono = { workspace = true, features = ["now", "serde"] }
 derive_more = { workspace = true, features = ["from", "into"] }
-log = { workspace = true, features = ["kv", "kv_serde"] }
 md5.workspace = true
-sha2 = { workspace = true, optional = true }
+sha2.workspace = true
 strum = { workspace = true, optional = true }
 strum_macros = { workspace = true, optional = true }
 libdd-regex = { version = "1.0.0", path = "../libdd-regex", default-features = false, features = ["require-regex-full"] }
@@ -39,6 +38,7 @@ tokio = { workspace = true, features = ["time"], optional = true }
 # Uses semver::Version::parse in runtime code; parse is available without std (alloc fallback).
 semver.workspace = true
 thiserror.workspace = true
+tracing = { workspace = true, features = ["std"] }
 lru = { workspace = true, default-features = true, optional = true }
 libdd-trace-protobuf = { version = "5.2.0", path = "../libdd-trace-protobuf", optional = true }
 prost = { workspace = true, default-features = true, optional = true }
@@ -74,6 +74,6 @@ https = ["libdd-networking/https"]
 fips = ["libdd-networking/fips"]
 exposure-events = ["dep:lru"]
 evaluation-metrics = ["dep:libdd-trace-protobuf", "dep:prost"]
-flagevaluation-evp = ["dep:http", "dep:libdd-capabilities", "dep:libdd-host-identity", "dep:sha2", "dep:strum", "dep:strum_macros", "dep:tokio"]
+flagevaluation-evp = ["dep:http", "dep:libdd-capabilities", "dep:libdd-host-identity", "dep:strum", "dep:strum_macros", "dep:tokio"]
 pyo3 = ["dep:pyo3"]
 remote-config = ["dep:libdd-remote-config"]

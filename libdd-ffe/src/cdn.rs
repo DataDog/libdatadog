@@ -123,11 +123,67 @@ impl CdnConfig {
 #[error("configuration publication failed")]
 pub struct ApplyError;
 
+/// Why a poll did not deliver configuration. The fetcher keeps the last
+/// published configuration in every case.
+///
+/// The `Display` text holds no endpoint URL, credentials or response body, so
+/// SDKs can log it or report it in telemetry as is.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum FetchFailure {
+    /// The request could not be built, e.g. a URL the HTTP client rejects.
+    #[error("CDN request could not be built")]
+    InvalidRequest,
+    /// No complete response arrived within `CdnConfig::request_timeout`.
+    #[error("CDN request timed out")]
+    TimedOut,
+    /// The connection failed before a response status arrived.
+    #[error("CDN request failed")]
+    Request,
+    /// The endpoint rejected the credentials (HTTP 401 or 403).
+    #[error("CDN endpoint rejected authentication (HTTP {0})")]
+    Authentication(u16),
+    /// A status other than 200, 401 or 403, including a 304 when no ETag has
+    /// been accepted. 408, 429 and 5xx are retried before the sink sees them.
+    #[error("CDN endpoint returned HTTP {0}")]
+    HttpStatus(u16),
+    /// The connection failed while the body was received. Retried before the
+    /// sink sees it.
+    #[error("CDN response body was truncated")]
+    TruncatedBody,
+    /// The gzip-encoded body could not be decoded.
+    #[error("CDN response body could not be decoded")]
+    InvalidEncoding,
+    /// The body, compressed or decoded, exceeds 10 MiB.
+    #[error("CDN response exceeds the 10 MiB limit")]
+    ResponseTooLarge,
+    /// The body is not valid JSON.
+    #[error("CDN response is not valid JSON")]
+    MalformedJson,
+    /// The JSON is not a `universal-flag-configuration` resource in the
+    /// `SERVER` format.
+    #[error("CDN response is not a server universal flag configuration")]
+    InvalidEnvelope,
+    /// The envelope is valid, but its flag configuration could not be parsed.
+    #[error("CDN flag configuration could not be parsed")]
+    InvalidConfiguration,
+    /// [`ConfigurationSink::apply`] returned [`ApplyError`].
+    #[error("CDN configuration could not be applied")]
+    ApplyFailed,
+    /// The poll panicked. Polling continues.
+    #[error("CDN polling failed unexpectedly")]
+    Internal,
+}
+
 /// The ETag advances only after `apply` succeeds. A failed poll never removes
 /// the previously published configuration. `confirmed` includes accepted 304s.
 pub trait ConfigurationSink: Send + Sync {
     fn apply(&self, configuration: crate::rules_based::Configuration) -> Result<(), ApplyError>;
-    fn failed(&self) {}
+    /// Called once per failed poll, after retries, with the last attempt's
+    /// failure. The fetcher logs only the first failure of each category, such
+    /// as request failures, at warn level, so implement this to log or count
+    /// every failed poll.
+    fn failed(&self, _failure: FetchFailure) {}
     fn confirmed(&self) {}
 }
 
@@ -542,5 +598,69 @@ mod tests {
                 .count();
             assert_eq!(skipped, 1, "{service:?}");
         }
+    }
+    #[derive(Clone, Default)]
+    struct FailureSink(Arc<std::sync::Mutex<Vec<FetchFailure>>>);
+
+    impl ConfigurationSink for FailureSink {
+        fn apply(
+            &self,
+            _configuration: crate::rules_based::Configuration,
+        ) -> Result<(), ApplyError> {
+            Ok(())
+        }
+        fn failed(&self, failure: FetchFailure) {
+            self.0.lock().unwrap().push(failure);
+        }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore = "requires native HTTP")]
+    async fn a_malformed_response_emits_a_tracing_warning_and_reaches_the_sink() {
+        let server = httpmock::MockServer::start_async().await;
+        server
+            .mock_async(|when, then| {
+                when.method("GET").path(SERVER_PATH);
+                then.status(200)
+                    .body(r#"{"data": {"type": "universal-flag-"#);
+            })
+            .await;
+        let config = CdnConfig {
+            endpoint: CdnEndpoint::custom(&server.base_url()).unwrap(),
+            poll_interval: Duration::from_secs(3600),
+            request_timeout: Duration::from_secs(1),
+            language: "rust".into(),
+            version: "1.0.0".into(),
+            service: None,
+            proxy: CdnProxy::default(),
+        };
+        let sink = FailureSink::default();
+        let mut fetcher = CdnFetcher::new(config, sink.clone()).expect("valid configuration");
+        crate::test_logging::start_log_capture();
+        let cancellation = CancellationToken::new();
+        let polled = tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                _ = fetcher.run(cancellation.clone()) => {}
+                _ = async {
+                    while sink.0.lock().unwrap().is_empty() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        })
+        .await;
+        cancellation.cancel();
+        assert!(polled.is_ok(), "the poll did not fail");
+
+        assert_eq!(*sink.0.lock().unwrap(), [FetchFailure::MalformedJson]);
+        let warnings = crate::test_logging::captured_logs()
+            .into_iter()
+            .filter(|log| log.level == tracing::Level::WARN)
+            .map(|log| log.message)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            warnings,
+            ["Feature Flags agentless endpoint returned malformed configuration"]
+        );
     }
 }

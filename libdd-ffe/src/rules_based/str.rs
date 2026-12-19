@@ -106,12 +106,6 @@ impl std::borrow::Borrow<str> for Str {
     }
 }
 
-impl log::kv::ToValue for Str {
-    fn to_value(&self) -> log::kv::Value<'_> {
-        log::kv::Value::from_display(self)
-    }
-}
-
 #[cfg(feature = "pyo3")]
 mod pyo3_impl {
     use std::convert::Infallible;
