@@ -33,7 +33,7 @@ pub(crate) fn deserialize_compressed_pprof(encoded: &[u8]) -> anyhow::Result<Pro
 }
 
 pub fn roundtrip_to_pprof(profile: crate::internal::Profile) -> anyhow::Result<Profile> {
-    let encoded = profile.serialize_into_compressed_pprof(None, None)?;
+    let encoded = profile.serialize_into_compressed_pprof()?;
     deserialize_compressed_pprof(&encoded.buffer)
 }
 
