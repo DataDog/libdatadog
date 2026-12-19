@@ -237,14 +237,21 @@ where
 struct ChunkAttrs<'a> {
     /// Full 128-bit trace ID (encodes as 16-byte big-endian binary).
     trace_id: u128,
-    /// Sampling priority from `_sampling_priority_v1` metric on the root span.
+    /// Sampling priority from the `_sampling_priority_v1` metric.
     sampling_priority: Option<i32>,
-    /// Origin tag from `_dd.origin` meta on the root span.
+    /// Origin from the `_dd.origin` meta tag.
     origin: Option<&'a str>,
-    /// Sampling mechanism from `_dd.p.dm` meta on the root span.
+    /// Sampling mechanism from the `_dd.p.dm` meta tag.
     sampling_mechanism: Option<u32>,
 }
 
+/// Extracts the chunk-level fields from the chunk's spans, scanned in order.
+///
+/// - Priority: a root span (`parent_id == 0`) carrying the metric sets it. Any other span sets it
+///   only while it is unset. A root without the metric keeps the value.
+/// - Mechanism: the first non-zero `_dd.p.dm`, with its leading hyphen stripped. Mechanism 0 counts
+///   as unset.
+/// - Origin: the first non-empty `_dd.origin`.
 fn extract_chunk_attrs<'a, T: TraceData>(spans: &'a [Span<T>]) -> ChunkAttrs<'a>
 where
     T::Text: 'a,
@@ -268,39 +275,31 @@ where
     let mut sampling_mechanism = None;
 
     for span in spans {
-        // Root span: either no parent in this chunk, or tagged _dd.top_level=1 (remote parent).
-        let is_root =
-            span.parent_id == 0 || span.metrics.get("_dd.top_level").copied().unwrap_or(0.0) == 1.0;
-
-        if is_root {
-            // Root span is authoritative: its values supersede any non-root fallback,
-            // including absence (a field missing on the root should not be filled from non-roots).
-            sampling_priority = span.metrics.get("_sampling_priority_v1").map(|v| *v as i32);
-            origin = span.meta.get("_dd.origin").map(|v| v.borrow());
-            // _dd.p.dm is a signed integer stored as a string; unsigned_abs preserves the
-            // magnitude.
-            sampling_mechanism = span
-                .meta
-                .get("_dd.p.dm")
-                .and_then(|v| v.borrow().parse::<i32>().ok())
-                .map(|dm| dm.unsigned_abs());
-            break;
-        }
-
-        // No root found yet — accumulate fallback values from non-root spans (partial flush).
-        // Root span values will override these if a root is eventually encountered.
-        if sampling_priority.is_none() {
-            sampling_priority = span.metrics.get("_sampling_priority_v1").map(|v| *v as i32);
+        // The lookup is needed only for roots and while the priority is unset.
+        let span_priority = if span.parent_id == 0 || sampling_priority.is_none() {
+            span.metrics.get("_sampling_priority_v1").map(|v| *v as i32)
+        } else {
+            None
+        };
+        if (span.parent_id == 0 && span_priority.is_some()) || sampling_priority.is_none() {
+            sampling_priority = span_priority;
         }
         if origin.is_none() {
-            origin = span.meta.get("_dd.origin").map(|v| v.borrow());
+            origin = span
+                .meta
+                .get("_dd.origin")
+                .map(|v| v.borrow())
+                .filter(|o| !o.is_empty());
         }
         if sampling_mechanism.is_none() {
             sampling_mechanism = span
                 .meta
                 .get("_dd.p.dm")
-                .and_then(|v| v.borrow().parse::<i32>().ok())
-                .map(|dm| dm.unsigned_abs());
+                .and_then(|v| {
+                    let dm: &str = v.borrow();
+                    dm.strip_prefix('-').unwrap_or(dm).parse::<u32>().ok()
+                })
+                .filter(|m| *m != 0);
         }
     }
 
@@ -892,30 +891,99 @@ mod tests {
         assert_eq!(encoded.len() as u32, len);
     }
 
+    fn make_tagged_span(
+        span_id: u64,
+        parent_id: u64,
+        meta: &[(&'static str, &'static str)],
+        metrics: &[(&'static str, f64)],
+    ) -> SpanBytes {
+        SpanBytes {
+            meta: meta
+                .iter()
+                .map(|(k, v)| (BytesString::from_static(k), BytesString::from_static(v)))
+                .collect(),
+            metrics: metrics
+                .iter()
+                .map(|(k, v)| (BytesString::from_static(k), *v))
+                .collect(),
+            ..make_span("svc", "op", 1, span_id, parent_id)
+        }
+    }
+
     #[test]
-    fn test_remote_parent_root_span_top_level() {
-        // A span with a non-zero parent_id but _dd.top_level=1.0 is a root in its chunk.
-        let metrics = vec![
-            (BytesString::from_static("_dd.top_level"), 1.0f64),
-            (BytesString::from_static("_sampling_priority_v1"), 2.0f64),
-        ]
-        .into();
+    fn test_chunk_attrs_root_without_priority_keeps_child_decision() {
+        // A root span without `_sampling_priority_v1` does not clear a child's decision.
+        let root = make_tagged_span(1, 0, &[], &[]);
+        let child = make_tagged_span(
+            2,
+            1,
+            &[("_dd.p.dm", "-4")],
+            &[("_sampling_priority_v1", 1.0)],
+        );
 
-        let root = SpanBytes {
-            service: BytesString::from_slice(b"svc").unwrap(),
-            name: BytesString::from_slice(b"op").unwrap(),
-            resource: BytesString::from_slice(b"res").unwrap(),
-            trace_id: 123,
-            span_id: 42,
-            parent_id: 999, // remote parent — not in this chunk
-            start: 1000,
-            duration: 100,
-            metrics,
-            ..Default::default()
-        };
+        for chunk in [vec![root.clone(), child.clone()], vec![child, root]] {
+            let attrs = extract_chunk_attrs(&chunk);
+            assert_eq!(attrs.sampling_priority, Some(1));
+            assert_eq!(attrs.sampling_mechanism, Some(4));
+        }
+    }
 
-        let encoded = to_vec_from_v04(&[vec![root]], &TracerMetadata::default());
-        assert!(!encoded.is_empty());
+    #[test]
+    fn test_chunk_attrs_top_level_span_does_not_own_decision() {
+        // A non-root `_dd.top_level` span neither clears nor overrides an earlier decision.
+        let child = make_tagged_span(
+            11,
+            10,
+            &[("_dd.origin", "synthetics"), ("_dd.p.dm", "-3")],
+            &[("_sampling_priority_v1", 1.0)],
+        );
+        let bare_service_entry = make_tagged_span(12, 11, &[], &[("_dd.top_level", 1.0)]);
+        let tagged_service_entry = make_tagged_span(
+            13,
+            11,
+            &[("_dd.origin", "lambda"), ("_dd.p.dm", "-4")],
+            &[("_dd.top_level", 1.0), ("_sampling_priority_v1", 2.0)],
+        );
+
+        for service_entry in [bare_service_entry, tagged_service_entry] {
+            let chunk = [child.clone(), service_entry];
+            let attrs = extract_chunk_attrs(&chunk);
+            assert_eq!(attrs.sampling_priority, Some(1));
+            assert_eq!(attrs.sampling_mechanism, Some(3));
+            assert_eq!(attrs.origin, Some("synthetics"));
+        }
+    }
+
+    #[test]
+    fn test_chunk_attrs_root_priority_overrides_other_spans() {
+        // A root span carrying the metric owns the priority, before or after other carriers.
+        let early_child = make_tagged_span(2, 1, &[], &[("_sampling_priority_v1", 1.0)]);
+        let root = make_tagged_span(1, 0, &[], &[("_sampling_priority_v1", 2.0)]);
+        let late_child = make_tagged_span(3, 1, &[], &[("_sampling_priority_v1", -1.0)]);
+
+        let chunk = [early_child.clone(), root.clone(), late_child.clone()];
+        let attrs = extract_chunk_attrs(&chunk);
+        assert_eq!(attrs.sampling_priority, Some(2));
+
+        let chunk = [late_child, root, early_child];
+        let attrs = extract_chunk_attrs(&chunk);
+        assert_eq!(attrs.sampling_priority, Some(2));
+    }
+
+    #[test]
+    fn test_chunk_attrs_mechanism_zero_and_empty_origin_are_unset() {
+        // Mechanism 0 and an empty origin leave the field open for a later span.
+        let fallback = make_tagged_span(1, 0, &[("_dd.origin", ""), ("_dd.p.dm", "-0")], &[]);
+        let decided = make_tagged_span(2, 1, &[("_dd.origin", "lambda"), ("_dd.p.dm", "-4")], &[]);
+
+        let attrs = extract_chunk_attrs(std::slice::from_ref(&fallback));
+        assert_eq!(attrs.sampling_mechanism, None);
+        assert_eq!(attrs.origin, None);
+
+        let chunk = [fallback, decided];
+        let attrs = extract_chunk_attrs(&chunk);
+        assert_eq!(attrs.sampling_mechanism, Some(4));
+        assert_eq!(attrs.origin, Some("lambda"));
     }
 
     #[test]
@@ -1120,8 +1188,7 @@ mod tests {
 
     #[test]
     fn test_sampling_mechanism_negative_value() {
-        // `_dd.p.dm` is a signed integer stored as a string (e.g. "-4" → manual rule).
-        // The encoder must parse it, take unsigned_abs, and emit it at chunk level.
+        // A hyphen-prefixed `_dd.p.dm` ("-4") is encoded at chunk level as the mechanism 4.
         let meta = vec![(
             BytesString::from_static("_dd.p.dm"),
             BytesString::from_static("-4"),
@@ -1147,14 +1214,13 @@ mod tests {
         let expected = [chunk_key::SAMPLING_MECHANISM, 0x04];
         assert!(
             encoded.windows(2).any(|w| w == expected),
-            "sampling_mechanism should be encoded as unsigned_abs(\"-4\") = 4"
+            "sampling_mechanism should be encoded as 4"
         );
     }
 
     #[test]
     fn test_chunk_attrs_fallback_no_root_span() {
-        // Partial flush: no root span (every span has a non-zero parent and no
-        // `_dd.top_level`). Values must be accumulated from non-root spans.
+        // A chunk without a root span takes each field from the non-root span carrying it.
         let meta1 = vec![(
             BytesString::from_static("_dd.origin"),
             BytesString::from_static("lambda"),
@@ -1218,7 +1284,7 @@ mod tests {
             encoded.windows(2).any(|w| w == prio),
             "sampling_priority 2 from span 2 should appear"
         );
-        // sampling_mechanism = unsigned_abs("-3") = 3 → 0x03 preceded by SAMPLING_MECHANISM key
+        // sampling_mechanism "-3" → 0x03 preceded by SAMPLING_MECHANISM key
         let mech = [chunk_key::SAMPLING_MECHANISM, 0x03];
         assert!(
             encoded.windows(2).any(|w| w == mech),
