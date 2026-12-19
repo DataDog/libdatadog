@@ -1,0 +1,24 @@
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "libdd-api-security"
+version = "0.1.0"
+description = "Structural API Security schema extraction"
+authors.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-api-security"
+repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-api-security"
+
+[dependencies]
+serde = { workspace = true, features = ["alloc", "derive"] }
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+serde_json = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

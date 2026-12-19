@@ -49,6 +49,7 @@ libdd-agent-client                   @DataDog/apm-common-components-core
 libdd-ai-usage                       @DataDog/agent-console @DataDog/trajectory
 libdd-ai-usage-ffi                   @DataDog/agent-console @DataDog/trajectory
 libdd-alloc/                         @DataDog/libdatadog-profiling
+libdd-api-security/                  @DataDog/k9-security-ecosystems
 libdd-capabilities*/                 @DataDog/apm-common-components-core
 libdd-types*/                       @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 libdd-regex/                          @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
@@ -159,6 +160,7 @@ libdd-ai-usage/Cargo.toml                    @DataDog/agent-console @DataDog/tra
 libdd-ai-usage/CHANGELOG.md                  @DataDog/agent-console @DataDog/trajectory @DataDog/libdatadog-release
 libdd-ai-usage-ffi/Cargo.toml                @DataDog/agent-console @DataDog/trajectory @DataDog/libdatadog-release
 libdd-ai-usage-ffi/CHANGELOG.md              @DataDog/agent-console @DataDog/trajectory @DataDog/libdatadog-release
+libdd-api-security/Cargo.toml                @DataDog/k9-security-ecosystems @DataDog/libdatadog-release
 libdd-capabilities-impl/CHANGELOG.md         @DataDog/apm-common-components-core @DataDog/libdatadog-release
 libdd-capabilities-impl/Cargo.toml           @DataDog/apm-common-components-core @DataDog/libdatadog-release
 libdd-capabilities/CHANGELOG.md              @DataDog/apm-common-components-core @DataDog/libdatadog-release
