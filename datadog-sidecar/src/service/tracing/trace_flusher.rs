@@ -440,7 +440,8 @@ impl TraceFlusher {
         };
         (
             trace_utils::coalesce_send_data_with_chunk_env_version(trace_buffer, |endpoint| {
-                // Agentless stays off: only agents 7.87+ are known to read the chunk attributes.
+                // Agentless stays off: only agents advertising `v1_chunk_env_version` in `/info`
+                // are known to read the chunk attributes.
                 endpoint.api_key().is_none()
                     && v1_agent_infos
                         .get(endpoint)
@@ -879,8 +880,8 @@ mod tests {
 
     #[cfg_attr(miri, ignore)]
     #[tokio::test]
-    // Test scenario: V1 payloads differing only in env are sent as one request to an agent 7.87+,
-    // but not agentless, even with that agent's info.
+    // Test scenario: V1 payloads differing only in env are sent as one request to an agent
+    // advertising `v1_chunk_env_version`, but not agentless, even with that agent's info.
     async fn test_v1_env_merge_is_gated_on_the_agent() {
         let trace_flusher = Arc::new(TraceFlusher {
             interval_ms: AtomicU64::new(20_000),
@@ -892,7 +893,7 @@ mod tests {
                 when.path("/info");
                 then.status(200)
                     .header("content-type", "application/json")
-                    .body(r#"{"version":"7.87.0","endpoints":["/v1.0/traces"]}"#);
+                    .body(r#"{"endpoints":["/v1.0/traces"],"v1_chunk_env_version":true}"#);
             })
             .await;
         let agent_mock = server

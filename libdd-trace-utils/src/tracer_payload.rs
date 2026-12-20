@@ -108,9 +108,9 @@ impl TracerPayloadCollection {
 
     /// Like [`Self::append`], but with `chunk_env_version_supported`, V1 payloads whose `env` or
     /// `app_version` differ also merge: `other`'s chunks keep theirs as `env` / `version` chunk
-    /// attributes, which agents 7.87+ prefer over the payload-level values. `self`'s payload-level
-    /// values stay. The merge is skipped if an empty value would have to be stamped, as agents
-    /// ignore empty chunk values.
+    /// attributes, which agents advertising `v1_chunk_env_version` in `/info` prefer over the
+    /// payload-level values. `self`'s payload-level values stay. The merge is skipped if an empty
+    /// value would have to be stamped, as agents ignore empty chunk values.
     pub fn append_with_chunk_env_version(
         &mut self,
         other: &mut Self,
