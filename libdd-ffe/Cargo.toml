@@ -20,7 +20,10 @@ libdd-remote-config = { version = "10.0.0", path = "../libdd-remote-config", def
 faststr = { workspace = true, features = ["serde"] }
 hashbrown.workspace = true
 serde = { workspace = true, features = ["derive", "rc"] }
-serde_json = { workspace = true, features = ["std", "raw_value"] }
+# float_roundtrip parses every JSON number to the nearest f64. Without it, serde_json's
+# faster parser can be one ULP off, flushes the smallest subnormals to zero, and rejects
+# values just below f64::MAX as out of range, which makes the whole flag invalid.
+serde_json = { workspace = true, features = ["std", "raw_value", "float_roundtrip"] }
 chrono = { workspace = true, features = ["now", "serde"] }
 derive_more = { workspace = true, features = ["from", "into"] }
 md5.workspace = true
