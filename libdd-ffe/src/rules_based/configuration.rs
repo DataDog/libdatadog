@@ -92,4 +92,41 @@ mod tests {
         );
         assert!(!config.observe_full_evaluation_data());
     }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure configuration parsing logic")]
+    #[test]
+    fn integer_variation_negative_zero_is_served_as_zero() {
+        use crate::rules_based::{EvaluationContext, EvaluationError};
+
+        let flag = |on: &str| {
+            format!(
+                r#"{{"createdAt":"2026-01-01T00:00:00Z","environment":{{"name":"test"}},"flags":{{"f":{{"key":"f","enabled":true,"variationType":"INTEGER","variations":{{"on":{{"key":"on","value": {on} }},"off":{{"key":"off","value":1}}}},"allocations":[{{"key":"a0","rules":[],"splits":[{{"variationKey":"on","shards":[]}}],"doLog":false}}]}}}}}}"#
+            )
+        };
+        let context = EvaluationContext::new(
+            Some("alice".into()),
+            std::sync::Arc::new(Default::default()),
+        );
+        for (on, expected) in [
+            ("-0", Ok(Some(0))),
+            ("-1", Ok(Some(-1))),
+            ("1.5", Err(EvaluationError::FlagConfigurationInvalid)),
+            ("-0.0", Err(EvaluationError::FlagConfigurationInvalid)),
+        ] {
+            let config = Configuration::from_server_response(
+                UniversalFlagConfig::from_json(flag(on).into_bytes()).unwrap(),
+            );
+            let result = config.eval_flag(
+                "f",
+                &context,
+                crate::ExpectedFlagType::Integer,
+                chrono::Utc::now(),
+            );
+            assert_eq!(
+                result.map(|assignment| assignment.value.as_integer()),
+                expected,
+                "{on}"
+            );
+        }
+    }
 }

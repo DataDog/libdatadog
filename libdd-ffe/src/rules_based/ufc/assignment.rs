@@ -79,6 +79,17 @@ pub enum AssignmentValue {
     },
 }
 
+/// Parses an INTEGER variation value. Values that are not integers, such as `1.5` or `1.0`,
+/// are rejected.
+fn parse_integer(raw: &str) -> Option<i64> {
+    // `-0` is an integer in JSON's grammar, but serde_json reads it as the float -0.0 to keep
+    // its sign, so it would be rejected as not an i64. As an integer it is 0.
+    if raw.trim() == "-0" {
+        return Some(0);
+    }
+    serde_json::from_str(raw).ok()
+}
+
 impl AssignmentValue {
     pub(crate) fn from_wire(
         ty: VariationType,
@@ -88,9 +99,7 @@ impl AssignmentValue {
             VariationType::String => {
                 AssignmentValue::String(serde_json::from_str(value.get()).ok()?)
             }
-            VariationType::Integer => {
-                AssignmentValue::Integer(serde_json::from_str(value.get()).ok()?)
-            }
+            VariationType::Integer => AssignmentValue::Integer(parse_integer(value.get())?),
             VariationType::Numeric => {
                 AssignmentValue::Float(serde_json::from_str(value.get()).ok()?)
             }
@@ -426,5 +435,40 @@ mod pyo3_impl {
             }
         };
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn integer_from_wire(raw: &str) -> Option<i64> {
+        let raw: Arc<serde_json::value::RawValue> =
+            serde_json::value::RawValue::from_string(raw.to_owned())
+                .unwrap()
+                .into();
+        AssignmentValue::from_wire(VariationType::Integer, raw)?.as_integer()
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure parsing logic")]
+    #[test]
+    fn integer_variations_accept_integers_including_negative_zero() {
+        for (raw, expected) in [
+            ("0", Some(0)),
+            ("-0", Some(0)),
+            ("-1", Some(-1)),
+            ("9223372036854775807", Some(i64::MAX)),
+            ("-9223372036854775808", Some(i64::MIN)),
+            ("9223372036854775808", None),
+            ("1.5", None),
+            ("1.0", None),
+            ("-0.0", None),
+            ("-0e0", None),
+            ("-0.5", None),
+            ("\"0\"", None),
+            ("null", None),
+        ] {
+            assert_eq!(integer_from_wire(raw), expected, "{raw}");
+        }
     }
 }
