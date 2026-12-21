@@ -219,8 +219,9 @@ where
     span.metrics = read_metrics(data, dict)?;
     span.r#type = get_from_dict(data, dict)?;
 
-    // Decoded from msgpack maps (unique keys) or empty defaults: no duplicates, so mark deduped to
-    // skip the defensive dedup (and its warning) at encoding time. A later mutation re-dirties it.
+    // Mark deduped to skip the defensive dedup (and its warning) at encoding time; a later mutation
+    // re-dirties it. Note that a msgpack map on the wire may still repeat a key, and two
+    // dictionary indexes may hold equal strings, which this doesn't check (APMSP-4527).
     span.meta.mark_deduped();
     span.metrics.mark_deduped();
     span.meta_struct.mark_deduped();

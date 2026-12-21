@@ -101,7 +101,10 @@ fn huge_preallocations(cases: &[(&str, Vec<u8>)], is_err: impl Fn(&[u8]) -> bool
 }
 
 #[test]
-#[cfg_attr(miri, ignore)]
+#[cfg_attr(
+    miri,
+    ignore = "allocation-size check through a custom global allocator; no unsafe in the decoder path"
+)]
 fn v04_nested_length_prefix_does_not_drive_preallocation() {
     let mut cases = vec![
         ("meta", v04_span_field("meta", &MAP32_MAX)),
@@ -146,7 +149,10 @@ fn v04_nested_length_prefix_does_not_drive_preallocation() {
 }
 
 #[test]
-#[cfg_attr(miri, ignore)]
+#[cfg_attr(
+    miri,
+    ignore = "allocation-size check through a custom global allocator; no unsafe in the decoder path"
+)]
 fn v05_nested_length_prefix_does_not_drive_preallocation() {
     // A v0.5 span is a 12-element array; `prefix` holds service, name, resource (dictionary
     // indexes) then trace_id, span_id, parent_id, start, duration and error.

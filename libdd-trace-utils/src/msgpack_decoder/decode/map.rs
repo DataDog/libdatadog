@@ -14,8 +14,10 @@ use std::collections::HashMap;
 /// # Arguments
 ///
 /// * `len` - The number of key-value pairs to read from the buffer. It is also the capacity
-///   pre-allocated for the map, so a `len` read from untrusted input must be bounded first (e.g.
-///   with [Buffer::capped_capacity]).
+///   pre-allocated for the map, so a caller passing a `len` read from untrusted input should first
+///   reject a `len` larger than the bytes left in the buffer. Don't clamp it (e.g. with
+///   [Buffer::capped_capacity]): `len` is also the number of pairs read, so a clamped `len` would
+///   silently drop entries.
 /// * `buf` - A reference to the slice containing the encoded map data.
 /// * `read_pair` - A function that reads a key-value pair from the buffer and returns it as a
 ///   `Result<(K, V), DecodeError>`.
@@ -58,8 +60,8 @@ where
 /// Like `read_map` but returns pairs in a VecMap instead of HashMap for better
 /// cache locality when iteration order doesn't matter.
 ///
-/// Like `read_map`, `len` is also the pre-allocated capacity, so a `len` read from untrusted
-/// input must be bounded first.
+/// Like `read_map`, `len` is also the pre-allocated capacity, so a caller passing a `len` read
+/// from untrusted input should first reject one larger than the bytes left in the buffer.
 #[inline]
 pub fn read_map_vec<K, V, F, B>(
     len: usize,
@@ -72,8 +74,8 @@ where
     read_map_vec_with_capacity(len, len, buf, read_pair)
 }
 
-/// Like [read_map_vec], but pre-allocates no more entries than `buf` has bytes left, since each
-/// entry takes at least one byte: a `len` read from the wire can't force a huge allocation.
+/// Like [read_map_vec], but caps the pre-allocation with [Buffer::capped_capacity], so a `len`
+/// read from the wire can't force a huge allocation.
 #[inline]
 pub(crate) fn read_capped_map_vec<T, K, V, F>(
     len: usize,
