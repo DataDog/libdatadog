@@ -246,11 +246,11 @@ impl RateLimiter {
             * self.rate_limit as f64) as i64; // Truncates fractional tokens
 
         if tokens_to_add > 0 {
-            state.tokens += tokens_to_add;
-            // Cap tokens at max_tokens
-            if state.tokens > state.max_tokens {
-                state.tokens = state.max_tokens;
-            }
+            // Saturate, as `tokens_to_add` does: the bucket may be full here
+            state.tokens = state
+                .tokens
+                .saturating_add(tokens_to_add)
+                .min(state.max_tokens);
             // Only advance last_update by the time consumed by whole tokens, preserving
             // fractional progress toward the next token. Use u128 to avoid overflow in
             // the intermediate product; integer division guarantees consumed_ns ≤ elapsed.
@@ -445,6 +445,18 @@ mod tests {
         clock.advance(Duration::from_millis(500));
         let allowed = (0..30).filter(|_| limiter.is_allowed()).count();
         assert_eq!(allowed, 5);
+    }
+
+    #[test]
+    fn test_rate_limiter_replenish_does_not_overflow() {
+        // A huge limit over the smallest window: the tokens added after an idle period saturate
+        // to i64::MAX, while the bucket is still full.
+        let clock = Clock::mock();
+        let limiter = RateLimiter::new_with_clock(clock.clone(), i32::MAX, Some(1));
+
+        clock.advance(Duration::from_secs(10));
+        assert!(limiter.is_allowed());
+        assert!(limiter.is_allowed());
     }
 
     #[test]
