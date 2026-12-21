@@ -286,9 +286,10 @@ impl<K, V, S> VecMap<K, V, S> {
     /// `remove` drops every entry for the key); the msgpack decoders rely on this, since a msgpack
     /// map on the wire may repeat a key.
     ///
-    /// **Caution**: if the source can actually contain duplicate keys, the deduped views
-    /// ([Self::iter_unique], [Self::len_unique], [Self::as_deduped_map]) and the encoders trust the
-    /// flag and will see the duplicates; prefer [Self::dedup] if that matters.
+    /// **Caution**: if the source can actually contain duplicate keys, everything else that trusts
+    /// the flag will see the duplicates: the deduped views ([Self::iter_unique],
+    /// [Self::len_unique], [Self::as_deduped_map]), [Self::dedup] and [Self::retain_mut] (which
+    /// skip their dedup pass), and the encoders. Prefer [Self::dedup] if that matters.
     #[inline]
     pub fn mark_deduped(&mut self) {
         self.deduped = true;
