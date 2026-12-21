@@ -84,29 +84,27 @@ api_call() {
         | curl "${args[@]}" -H @- "${CRATES_IO_API}${path}"
 }
 
-verify_crate() {
+fetch_github_configs() {
     local crate="$1"
-    local response
+    GITHUB_CONFIGS_RESPONSE=""
     crates_io_throttle
-    if ! response=$(api_call GET /trusted_publishing/github_configs "" -G --data-urlencode "crate=${crate}") \
-        || [ -z "$response" ]; then
+    if ! GITHUB_CONFIGS_RESPONSE=$(api_call GET /trusted_publishing/github_configs "" -G --data-urlencode "crate=${crate}") \
+        || [ -z "$GITHUB_CONFIGS_RESPONSE" ]; then
         echo "❌ $crate: API request failed" >&2
         return 1
     fi
-    if echo "$response" | jq -e '.errors' >/dev/null 2>&1; then
-        echo "❌ $crate: $(echo "$response" | jq -r '.errors[0].detail // "API error"')" >&2
+    if printf '%s\n' "$GITHUB_CONFIGS_RESPONSE" | jq -e '.errors' >/dev/null 2>&1; then
+        echo "❌ $crate: $(printf '%s\n' "$GITHUB_CONFIGS_RESPONSE" | jq -r '.errors[0].detail // "API error"')" >&2
         return 1
     fi
-    if ! echo "$response" | jq -e '.github_configs | type == "array"' >/dev/null 2>&1; then
-        echo "❌ $crate: unexpected response: $response" >&2
+    if ! printf '%s\n' "$GITHUB_CONFIGS_RESPONSE" | jq -e '.github_configs | type == "array"' >/dev/null 2>&1; then
+        echo "❌ $crate: unexpected response: $GITHUB_CONFIGS_RESPONSE" >&2
         return 1
     fi
-    local count
-    count=$(echo "$response" | jq '.github_configs | length')
-    echo "--- $crate: $count trusted-publisher config(s)"
-    echo "$response" | jq -r '.github_configs[]
-        | "    \(.repository_owner)/\(.repository_name) @ \(.workflow_filename)\(if .environment then " (environment: \(.environment))" else "" end)"'
-    if ! echo "$response" | jq -e \
+}
+
+has_matching_config() {
+    printf '%s\n' "$1" | jq -e \
         --arg owner "$OWNER" \
         --arg repo "$REPO" \
         --arg workflow "$WORKFLOW" \
@@ -116,7 +114,18 @@ verify_crate() {
             and (.repository_name | ascii_downcase) == ($repo | ascii_downcase)
             and .workflow_filename == $workflow
             and (.environment // "") == $environment
-        )' >/dev/null; then
+        )' >/dev/null
+}
+
+verify_crate() {
+    local crate="$1"
+    fetch_github_configs "$crate" || return 1
+    local count
+    count=$(printf '%s\n' "$GITHUB_CONFIGS_RESPONSE" | jq '.github_configs | length')
+    echo "--- $crate: $count trusted-publisher config(s)"
+    printf '%s\n' "$GITHUB_CONFIGS_RESPONSE" | jq -r '.github_configs[]
+        | "    \(.repository_owner)/\(.repository_name) @ \(.workflow_filename)\(if .environment then " (environment: \(.environment))" else "" end)"'
+    if ! has_matching_config "$GITHUB_CONFIGS_RESPONSE"; then
         echo "❌ $crate: missing expected trusted-publisher config ($OWNER/$REPO @ $WORKFLOW, environment: ${ENVIRONMENT:-none})" >&2
         return 1
     fi
@@ -144,16 +153,24 @@ register_crate() {
         return 0
     fi
 
+    # POST /trusted_publishing/github_configs is not idempotent (crates.io allows
+    # duplicate rows up to the 5-config limit, then 409s), so check first.
+    fetch_github_configs "$crate" || return 1
+    if has_matching_config "$GITHUB_CONFIGS_RESPONSE"; then
+        echo "✓ $crate already registered: $OWNER/$REPO @ $WORKFLOW (environment: ${ENVIRONMENT:-none})"
+        return 0
+    fi
+
     local response
     crates_io_throttle
     if ! response=$(api_call POST /trusted_publishing/github_configs "$payload") || [ -z "$response" ]; then
         echo "❌ $crate: API request failed" >&2
         return 1
     fi
-    if echo "$response" | jq -e '.github_config' >/dev/null 2>&1; then
+    if printf '%s\n' "$response" | jq -e '.github_config' >/dev/null 2>&1; then
         echo "✓ $crate registered: $OWNER/$REPO @ $WORKFLOW (environment: ${ENVIRONMENT:-none})"
-    elif echo "$response" | jq -e '.errors' >/dev/null 2>&1; then
-        echo "❌ $crate: $(echo "$response" | jq -r '.errors[0].detail // "API error"')" >&2
+    elif printf '%s\n' "$response" | jq -e '.errors' >/dev/null 2>&1; then
+        echo "❌ $crate: $(printf '%s\n' "$response" | jq -r '.errors[0].detail // "API error"')" >&2
         return 1
     else
         echo "❌ $crate: unexpected response: $response" >&2
