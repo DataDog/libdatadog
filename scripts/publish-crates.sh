@@ -59,8 +59,9 @@ Options:
     -d, --dry-run           Validate the release without publishing: per-crate version and
                             test checks, plus the batched packaging check
     -c, --check-published   Only check if crates are already published (no build/test/publish)
-    -a, --add-tag SHA       After all crates publish successfully, create GitHub tags on this commit
+    -a, --add-tag SHA       Create GitHub tags on this commit as each crate publishes
     -t, --token TOKEN       Cargo registry token (defaults to CARGO_REGISTRY_TOKEN env var)
+    --require-package-check Fail even in --dry-run if the batched packaging check cannot run
     --skip-checks           Skip batched packaging check and nextest runs (for CI publish jobs
                             whose preceding job already validated the exact same commit)
     -v, --verbose           Enable verbose output
@@ -247,10 +248,11 @@ add_tag_to_release_branch() {
     fi
 
     # Check if tag already exists on GitHub (token on stdin via -H @-).
-    local response
-    if ! response=$(trace_off
+    local raw_response http_code response
+    if ! raw_response=$(trace_off
         printf 'Authorization: Bearer %s\n' "$GH_TOKEN_VAL" \
-            | curl -sS --max-time 30 -L \
+            | curl -sS --max-time 30 --retry 3 -L \
+                -w $'\n%{http_code}' \
                 -H "Accept: application/vnd.github+json" \
                 -H "X-GitHub-Api-Version: 2022-11-28" \
                 -H @- \
@@ -259,9 +261,25 @@ add_tag_to_release_branch() {
         return 1
     fi
 
-    if printf '%s' "$response" | jq -e '.ref' > /dev/null 2>&1; then
-        echo "Tag $tag_name already exists on GitHub, skipping" >&2
-        return 0
+    http_code=$(printf '%s\n' "$raw_response" | tail -n1)
+    response=$(printf '%s\n' "$raw_response" | sed '$d')
+
+    if [ "$http_code" = "200" ]; then
+        if printf '%s' "$response" \
+            | jq -e --arg ref "refs/tags/$tag_name" 'type == "object" and .ref == $ref' > /dev/null 2>&1; then
+            echo "Tag $tag_name already exists on GitHub, skipping" >&2
+            return 0
+        fi
+        # GitHub returns HTTP 200 with an array on prefix matches (e.g. foo-v1.0.1 vs foo-v1.0.10).
+        if ! printf '%s' "$response" | jq -e 'type == "array"' > /dev/null 2>&1; then
+            echo -e "${RED}❌ Unexpected GitHub response checking tag $tag_name (HTTP $http_code)${NC}" >&2
+            printf '%s\n' "$response" | jq . >&2 2>/dev/null || printf '%s\n' "$response" >&2
+            return 1
+        fi
+    elif [ "$http_code" != "404" ]; then
+        echo -e "${RED}❌ Failed to check existing tag $tag_name on GitHub (HTTP $http_code)${NC}" >&2
+        printf '%s\n' "$response" | jq . >&2 2>/dev/null || printf '%s\n' "$response" >&2
+        return 1
     fi
 
     echo "Creating tag $tag_name on GitHub..." >&2
@@ -508,10 +526,14 @@ publish_crate() {
 
     # Pass token via env scoped to cargo publish (never --token on argv),
     # wrapped in trace_off/trace_on so xtrace never prints it.
+    # --no-verify: verify_package_batch (or the preceding CI validate job)
+    # already compiled the exact commit without credentials, so build.rs and
+    # proc-macros never see CARGO_REGISTRY_TOKEN and uploads stay within the
+    # 30-minute OIDC token window.
     local rc=0
     crates_io_throttle
     trace_off
-    CARGO_REGISTRY_TOKEN="$TOKEN" cargo publish --package "$crate_name" --all-features || rc=$?
+    CARGO_REGISTRY_TOKEN="$TOKEN" cargo publish --package "$crate_name" --no-verify || rc=$?
     trace_on
     if [ "$rc" -eq 0 ]; then
         echo -e "${GREEN}✓ Published $crate_name v$crate_version successfully${NC}" >&2
@@ -608,6 +630,7 @@ main() {
     local dry_run=false
     local check_only=false
     local skip_checks=false
+    local require_package_check=false
     local -a tags=()
     local add_tag="${LIBDATADOG_COMMIT_SHA:-}"
 
@@ -646,6 +669,10 @@ main() {
                 TOKEN="$2"
                 trace_on
                 shift 2
+                ;;
+            --require-package-check)
+                require_package_check=true
+                shift
                 ;;
             --skip-checks)
                 skip_checks=true
@@ -725,8 +752,8 @@ main() {
         if [ "$batch_ret" -eq 1 ]; then
             exit 1
         elif [ "$batch_ret" -eq 2 ]; then
-            if [ "$dry_run" != "true" ]; then
-                echo -e "${RED}❌ ERROR: Refusing to publish a release set the packaging check could not verify${NC}" >&2
+            if [ "$dry_run" != "true" ] || [ "$require_package_check" = true ]; then
+                echo -e "${RED}❌ ERROR: Refusing to continue when the packaging check could not run${NC}" >&2
                 echo "   Nothing was uploaded to crates.io by this run." >&2
                 exit 1
             fi
@@ -737,6 +764,7 @@ main() {
     # Validate every crate first; nothing is published unless all of them pass.
     # Exit codes from validate_crate: 0 = validated, 1 = failed, 2 = skipped (already published)
     local -a validated_tags=()
+    local -a already_published_tags=()
     local -a failed_tags=()
     for tag in "${tags[@]}"; do
         local ret=0
@@ -745,6 +773,8 @@ main() {
             validated_tags+=("$tag")
         elif [ "$ret" -eq 1 ]; then
             failed_tags+=("$tag")
+        elif [ "$ret" -eq 2 ]; then
+            already_published_tags+=("$tag")
         fi
     done
 
@@ -780,6 +810,8 @@ main() {
     fi
 
     local -a published_tags=()
+    local -a tagged_tags=()
+    local -a tag_failed_tags=()
     local failed=0
     if [ "$dry_run" = "true" ]; then
         if [ ${#validated_tags[@]} -gt 0 ]; then
@@ -789,31 +821,49 @@ main() {
     else
         # Publish in the given (dependency) order and stop at the first failure: every
         # crate after it would be published without a sibling it may depend on.
+        # Tag each crate immediately after it publishes so its git tag always points
+        # to the exact commit uploaded to crates.io even if a later crate fails.
         for tag in "${validated_tags[@]}"; do
             if [ "$failed" -gt 0 ]; then
                 failed_tags+=("$tag")
             elif publish_crate "$tag"; then
                 published_tags+=("$tag")
+                if [ -n "$add_tag" ]; then
+                    if add_tag_to_release_branch "$tag" "$dry_run" "$add_tag"; then
+                        tagged_tags+=("$tag")
+                    else
+                        tag_failed_tags+=("$tag")
+                        failed=1
+                    fi
+                fi
             else
                 failed_tags+=("$tag")
                 failed=1
             fi
         done
-        failed=${#failed_tags[@]}
     fi
 
     if [ "$failed" -gt 0 ]; then
         echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
-        echo -e "${RED}🚨🚨🚨  PUBLICATION FAILED — $failed CRATE(S) DID NOT PUBLISH  🚨🚨🚨${NC}" >&2
+        echo -e "${RED}🚨🚨🚨  PUBLICATION FAILED — ${#failed_tags[@]} CRATE(S) DID NOT PUBLISH  🚨🚨🚨${NC}" >&2
         echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
         echo "" >&2
-        echo -e "  ${RED}❌ Crates NOT published by this run:${NC}" >&2
-        local j=1
-        for t in "${failed_tags[@]}"; do
-            echo -e "    ${RED}❌ $j. $t${NC}" >&2
-            ((++j))
-        done
-        echo "" >&2
+        if [ ${#failed_tags[@]} -gt 0 ]; then
+            echo -e "  ${RED}❌ Crates NOT published by this run:${NC}" >&2
+            local j=1
+            for t in "${failed_tags[@]}"; do
+                echo -e "    ${RED}❌ $j. $t${NC}" >&2
+                ((++j))
+            done
+            echo "" >&2
+        fi
+        if [ ${#tag_failed_tags[@]} -gt 0 ]; then
+            echo -e "  ${RED}❌ Crates published to crates.io whose GitHub tag creation failed:${NC}" >&2
+            for t in "${tag_failed_tags[@]}"; do
+                echo -e "    ${RED}❌ $t${NC}" >&2
+            done
+            echo "" >&2
+        fi
         echo -e "  ${RED}⛔ THIS RELEASE IS INCOMPLETE — DO NOT TREAT IT AS SUCCESSFUL.${NC}" >&2
         echo -e "  ${RED}   Scroll up to the log of the failed crate above to find the root cause.${NC}" >&2
         echo "" >&2
@@ -829,31 +879,15 @@ main() {
                 echo -e "    ${YELLOW}• $t${NC}" >&2
             done
             echo "" >&2
-            if [ -n "$add_tag" ]; then
-                echo -e "  ${YELLOW}GitHub release tags were NOT created${NC} for the crates above (tags are only" >&2
-                echo "  created after every crate in the batch succeeds)." >&2
+            if [ ${#tagged_tags[@]} -gt 0 ]; then
+                echo "  GitHub release tags created at $add_tag for:" >&2
+                for t in "${tagged_tags[@]}"; do
+                    echo -e "    ${GREEN}• $t${NC}" >&2
+                done
                 echo "" >&2
-                echo -e "  ${YELLOW}Action required:${NC} start a new release proposal for those crates so the" >&2
-                echo "  release flow can be completed (including GitHub tags if applicable)." >&2
-                echo "" >&2
-                local release_main_sha=""
-                if command -v git &>/dev/null && git rev-parse --git-dir &>/dev/null; then
-                    release_main_sha=$(git merge-base origin/main "$add_tag" 2>/dev/null \
-                        || git merge-base main "$add_tag" 2>/dev/null \
-                        || true)
-                fi
-                echo -e "  Release commit for this run on release branch: ${YELLOW}$add_tag${NC}" >&2
-                if [ -n "$release_main_sha" ]; then
-                    echo -e "  Commit on main at release branch point (merge-base with above): ${YELLOW}$release_main_sha${NC}" >&2
-                else
-                    echo "  (Could not compute merge-base with main — run from a full clone with origin/main.)" >&2
-                fi
-                echo "  You must use the same commit SHA as the one used to create the release branch so that the published crate and the tag match." >&2
-                echo "" >&2
-            else
-                echo "  Review the failed crate(s), fix the issue, and run publication again for" >&2
-                echo "  the remaining crates as needed." >&2
             fi
+            echo "  Review the failed crate(s), fix the issue, and re-run publication:" >&2
+            echo "  already-published crates and existing GitHub tags will be skipped." >&2
             echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
         fi
         exit 1
@@ -864,17 +898,24 @@ main() {
         else
             echo -e "${GREEN}✓ All crates validated — the release set is ready to publish!${NC}" >&2
         fi
+        if [ -n "$add_tag" ]; then
+            echo "" >&2
+            echo "=== Creating GitHub release tags ===" >&2
+            for tag in "${tags[@]}"; do
+                add_tag_to_release_branch "$tag" "$dry_run" "$add_tag" || exit 1
+            done
+        fi
     else
+        # Ensure already-published crates also have their GitHub tag (e.g., same-SHA
+        # rerun after a tag-API failure; existing tags from earlier commits are skipped).
+        if [ -n "$add_tag" ] && [ ${#already_published_tags[@]} -gt 0 ]; then
+            echo "" >&2
+            echo "=== Ensuring GitHub release tags for already-published crates ===" >&2
+            for tag in "${already_published_tags[@]}"; do
+                add_tag_to_release_branch "$tag" "$dry_run" "$add_tag" || exit 1
+            done
+        fi
         echo -e "${GREEN}✓ All crates published successfully!${NC}" >&2
-    fi
-
-    # Create GitHub tags only after every crate in this run succeeded (published or already on crates.io)
-    if [ -n "$add_tag" ]; then
-        echo "" >&2
-        echo "=== Creating GitHub release tags ===" >&2
-        for tag in "${tags[@]}"; do
-            add_tag_to_release_branch "$tag" "$dry_run" "$add_tag" || exit 1
-        done
     fi
 }
 

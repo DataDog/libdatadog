@@ -43,7 +43,7 @@ Options:
     --allow-no-environment     Permit an empty --environment (omits environment gate)
     --crates "C1 C2 ..."       Explicit crate list (default: all publishable workspace crates)
     --all                      All publishable workspace crates (default when no list given)
-    --verify                   Only list existing trusted-publisher configs, change nothing
+    --verify                   Verify each crate has a matching trusted-publisher config, change nothing
     --dry-run                  Print what would be registered, change nothing
 
 Environment:
@@ -106,6 +106,20 @@ verify_crate() {
     echo "--- $crate: $count trusted-publisher config(s)"
     echo "$response" | jq -r '.github_configs[]
         | "    \(.repository_owner)/\(.repository_name) @ \(.workflow_filename)\(if .environment then " (environment: \(.environment))" else "" end)"'
+    if ! echo "$response" | jq -e \
+        --arg owner "$OWNER" \
+        --arg repo "$REPO" \
+        --arg workflow "$WORKFLOW" \
+        --arg environment "$ENVIRONMENT" \
+        'any(.github_configs[];
+            (.repository_owner | ascii_downcase) == ($owner | ascii_downcase)
+            and (.repository_name | ascii_downcase) == ($repo | ascii_downcase)
+            and .workflow_filename == $workflow
+            and (.environment // "") == $environment
+        )' >/dev/null; then
+        echo "❌ $crate: missing expected trusted-publisher config ($OWNER/$REPO @ $WORKFLOW, environment: ${ENVIRONMENT:-none})" >&2
+        return 1
+    fi
 }
 
 register_crate() {
@@ -241,5 +255,5 @@ if [ "$MODE" = "verify" ]; then
 elif [ "$DRY_RUN" = true ]; then
     echo "Dry run done; no changes were made."
 else
-    echo "Registration done. A publish rehearsal (workflow_dispatch with dry_run) should follow."
+    echo "Registration done. Run --verify to confirm configs (note: workflow_dispatch dry_run only validates packaging/tests on a release/hotfix branch and skips OIDC auth)."
 fi
