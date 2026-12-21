@@ -47,13 +47,20 @@ impl HttpClient {
         mut config: HttpClientConfig,
         transport: TransportConfig,
     ) -> Result<Self, HttpClientError> {
+        let local = !matches!(transport, TransportConfig::Tcp);
         let base_url = match crate::config::normalize_base_url(config.base_url()) {
+            // TLS is not supported over a socket or pipe. The scheme is lowercase once normalized.
+            Ok(base_url) if local && base_url.starts_with("https://") => {
+                return Err(HttpClientError::InvalidConfig(
+                    "an https base_url cannot be combined with a Unix socket or named pipe \
+                     transport"
+                        .to_owned(),
+                ));
+            }
             Ok(base_url) => base_url,
             // A socket or pipe ignores the host, so any base URL is accepted. One that is not
             // http(s) is replaced so request paths still resolve to URLs the backends can send.
-            Err(_) if !matches!(transport, TransportConfig::Tcp) => {
-                crate::config::LOCAL_TRANSPORT_BASE_URL.to_owned()
-            }
+            Err(_) if local => crate::config::LOCAL_TRANSPORT_BASE_URL.to_owned(),
             Err(e) => return Err(e),
         };
         config.set_base_url(base_url);

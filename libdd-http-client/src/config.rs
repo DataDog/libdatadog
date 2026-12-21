@@ -299,7 +299,8 @@ impl HttpClientBuilder {
     ///
     /// With a Unix socket or named pipe transport the host is ignored, so any base URL is
     /// accepted: one that is not `http(s)` with a host (e.g. `unix:///var/run/datadog/apm.socket`)
-    /// is replaced by `http://localhost`.
+    /// is replaced by `http://localhost`. An `https` base URL is rejected with those transports,
+    /// since TLS is not supported over them.
     pub fn base_url(mut self, url: String) -> Self {
         self.base_url = Some(url);
         self
@@ -528,6 +529,24 @@ mod tests {
                 .build()
                 .unwrap_or_else(|e| panic!("{base_url:?}: {e}"));
             assert_eq!(client.config().base_url(), expected, "{base_url:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_unix_socket_client_rejects_an_https_base_url() {
+        ensure_crypto_provider();
+        for base_url in ["https://agent", "HTTPS://agent:8126/prefix"] {
+            let result = HttpClientBuilder::new()
+                .base_url(base_url.to_owned())
+                .timeout(Duration::from_secs(5))
+                .unix_socket("/tmp/agent.sock")
+                .build();
+            assert!(
+                matches!(result, Err(crate::HttpClientError::InvalidConfig(_))),
+                "{base_url:?}"
+            );
         }
     }
 

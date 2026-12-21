@@ -19,14 +19,16 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Read by [`crate::ddog_http_client_new`] and not retained. `base_url` and `timeout_ms` are
-/// required; for every other field, zero or empty selects the default.
+/// Read by [`crate::ddog_http_client_new`] and not retained. `timeout_ms` is required, and so is
+/// `base_url` unless `unix_socket_path` is set; for every other field, zero or empty selects the
+/// default.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct HttpClientConfig<'a> {
     /// Relative request URLs are appended to it, e.g. `http://localhost:8126`. The host is ignored
-    /// when `unix_socket_path` is set, and a base URL that is not `http(s)` with a host (e.g.
-    /// `unix:///var/run/datadog/apm.socket`) is then replaced by `http://localhost`.
+    /// when `unix_socket_path` is set: `base_url` may then be empty, and one that is not `http(s)`
+    /// with a host (e.g. `unix:///var/run/datadog/apm.socket`) is replaced by `http://localhost`.
+    /// An `https` base URL cannot be combined with `unix_socket_path`.
     pub base_url: CharSlice<'a>,
     /// Default timeout of a request.
     pub timeout_ms: u64,
@@ -70,10 +72,11 @@ impl HttpClient {
             return Err(gen_error!(HttpClientErrorCode::InvalidArgument));
         }
         let base_url = str_arg(config.base_url)?;
-        if base_url.is_empty() || config.timeout_ms == 0 {
+        let unix_socket_path = str_arg(config.unix_socket_path)?;
+        // A Unix socket client needs no base URL: the inner client then uses `http://localhost`.
+        if (base_url.is_empty() && unix_socket_path.is_empty()) || config.timeout_ms == 0 {
             return Err(gen_error!(HttpClientErrorCode::InvalidConfig));
         }
-        let unix_socket_path = str_arg(config.unix_socket_path)?;
         let proxy_url = str_arg(config.proxy_url)?;
         let no_proxy = str_arg(config.no_proxy)?;
 
@@ -374,6 +377,27 @@ mod tests {
     fn a_proxy_with_a_unix_socket_is_rejected() {
         let mut config = config(CharSlice::from("http://localhost"), 1_000);
         config.proxy_url = CharSlice::from("http://proxy:8080");
+        config.unix_socket_path = CharSlice::from("/tmp/agent.sock");
+        let runtime = runtime();
+        assert_eq!(
+            code(unsafe { HttpClient::from_config(&config, Arc::as_ptr(&runtime)) }),
+            HttpClientErrorCode::InvalidConfig
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_config_without_a_base_url_is_accepted() {
+        let mut config = config(CharSlice::default(), 1_000);
+        config.unix_socket_path = CharSlice::from("/tmp/agent.sock");
+        let runtime = runtime();
+        assert!(unsafe { HttpClient::from_config(&config, Arc::as_ptr(&runtime)) }.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_config_with_an_https_base_url_is_rejected() {
+        let mut config = config(CharSlice::from("https://agent"), 1_000);
         config.unix_socket_path = CharSlice::from("/tmp/agent.sock");
         let runtime = runtime();
         assert_eq!(
