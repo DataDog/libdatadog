@@ -535,6 +535,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "prohibitively slow under miri (~347s for 4x256-entry JSON roundtrips); FFI slice paths are covered by smaller tests in this module"
+    )]
     #[test]
     fn scalar_and_json_entry_points_agree_on_top_level_truncation() {
         let overlength = "x".repeat(257);

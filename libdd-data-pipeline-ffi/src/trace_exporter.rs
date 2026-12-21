@@ -1660,6 +1660,11 @@ mod tests {
                 CharSlice::from("http://localhost"),
             );
             assert_eq!(error, None);
+            // Log output skips the /info fetcher, whose first request loads
+            // the OS root certs through `Connector::default()` — too slow
+            // under miri.
+            let error = ddog_trace_exporter_config_set_output_to_log(Some(cfg.as_mut()), 0);
+            assert_eq!(error, None);
 
             let mut ptr: MaybeUninit<Box<TraceExporter>> = MaybeUninit::uninit();
             let ret = ddog_trace_exporter_new(

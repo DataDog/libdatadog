@@ -1003,6 +1003,10 @@ mod tests {
         assert_eq!(entries, [("A", 1), ("B", 1)]);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "prohibitively slow under miri (~549-650s for 1000 V1 payloads); coalesce and v1 msgpack decoder paths are covered by smaller tests"
+    )]
     #[test]
     fn test_coalesce_v1_many_runtimes() {
         let data = (0..1000)

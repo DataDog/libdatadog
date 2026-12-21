@@ -103,6 +103,25 @@ impl super::Backend for ReqwestBackend {
         // Limit the number of idle connections kept in the pool, as a safety resource bound.
         builder = builder.pool_max_idle_per_host(crate::config::POOL_MAX_IDLE);
 
+        // Miri's `setsockopt` shim accepts only SO_REUSEADDR/IP_TTL/TCP_NODELAY, while
+        // reqwest enables TCP keepalive (SO_KEEPALIVE, TCP_KEEPIDLE/INTVL/RETRIES) and
+        // TCP_USER_TIMEOUT by default — any of them aborts every real connect under miri.
+        // All four fold into one gate: any value left set makes hyper-util call the option.
+        #[cfg(miri)]
+        {
+            builder = builder
+                .tcp_keepalive(None)
+                .tcp_keepalive_interval(None)
+                .tcp_keepalive_retries(None);
+        }
+        #[cfg(all(
+            miri,
+            any(target_os = "android", target_os = "fuchsia", target_os = "linux")
+        ))]
+        {
+            builder = builder.tcp_user_timeout(None);
+        }
+
         if client_config.periodic() {
             builder = builder.pool_idle_timeout(crate::config::PERIODIC_POOL_IDLE_TIMEOUT);
         }
