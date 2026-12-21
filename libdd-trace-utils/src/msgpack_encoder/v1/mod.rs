@@ -1284,7 +1284,6 @@ mod tests {
             encoded.windows(2).any(|w| w == prio),
             "sampling_priority 2 from span 2 should appear"
         );
-        // sampling_mechanism "-3" → 0x03 preceded by SAMPLING_MECHANISM key
         let mech = [chunk_key::SAMPLING_MECHANISM, 0x03];
         assert!(
             encoded.windows(2).any(|w| w == mech),
