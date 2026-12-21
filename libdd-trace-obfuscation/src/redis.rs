@@ -233,8 +233,9 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             args = obfuscate_redis_args_n(args, 2);
         }
         b"LINSERT" => {
-            // Obfuscate 4th argument:
-            // • LINSERT key BEFORE|AFTER pivot value
+            // Obfuscate the pivot and the element, which are both list elements:
+            // • LINSERT key BEFORE|AFTER pivot element
+            args = obfuscate_redis_args_n(args, 2);
             args = obfuscate_redis_args_n(args, 3);
         }
         b"GEOADD" => {
@@ -300,6 +301,12 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             // • EVALSHA_RO sha1 numkeys [key [key ...]] [arg [arg ...]]
             // • FCALL function numkeys [key [key ...]] [arg [arg ...]]
             // • FCALL_RO function numkeys [key [key ...]] [arg [arg ...]]
+            //
+            // The script itself is kept on purpose, and so are the script of SCRIPT LOAD and the
+            // library code of FUNCTION LOAD. Scripts are code: values are meant to be passed as
+            // arguments, which are obfuscated here. Users need the script to tell which one ran,
+            // and Redis itself shows scripts unredacted in SLOWLOG and MONITOR. Don't obfuscate
+            // them.
             if args.len() >= 3 => {
                 args = obfuscate_redis_script_args(args);
             }
@@ -308,6 +315,29 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             // • MSET key value [key value ...]
             // • MSETNX key value [key value ...]
             args = obfuscate_redis_args_step(args, 0, 2);
+        }
+        b"COMMAND"
+            if args.len() >= 3
+                && (args[0].eq_ignore_ascii_case("GETKEYS")
+                    || args[0].eq_ignore_ascii_case("GETKEYSANDFLAGS")) =>
+        {
+            // Obfuscate the command whose keys are extracted as if it had been sent on its own,
+            // so that its keys are kept and its values are obfuscated.
+            // • COMMAND GETKEYS command [arg [arg ...]]
+            // • COMMAND GETKEYSANDFLAGS command [arg [arg ...]]
+            if args[1].eq_ignore_ascii_case("COMMAND") {
+                // COMMAND has no keys, so Redis rejects this. Obfuscate everything rather than
+                // recurse, which also limits the recursion to a single level.
+                args[2] = "?";
+                args.truncate(3);
+            } else {
+                str.push(' ');
+                str.push_str(args[0]);
+                str.push(' ');
+                let inner_cmd = args[1];
+                args.drain(..2);
+                return obfuscate_redis_cmd(str, inner_cmd, args);
+            }
         }
         b"CONFIG" => {
             // Obfuscate every value of the SET sub-command.
@@ -320,6 +350,9 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             // Obfuscate every value of the SET and CONFIG SET sub-commands.
             // • SENTINEL SET master-name option value [option value ...]
             // • SENTINEL CONFIG SET parameter value [parameter value ...]
+            // SENTINEL DEBUG [parameter value ...] is kept on purpose: Redis only accepts a fixed
+            // set of timer parameters with positive integer values (milliseconds), so there's
+            // nothing sensitive to hide.
             if args[0].eq_ignore_ascii_case("SET")
                 || (args[0].eq_ignore_ascii_case("CONFIG")
                     && args.get(1).is_some_and(|arg| arg.eq_ignore_ascii_case("SET")))
@@ -332,6 +365,21 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             // • BITFIELD key [GET type offset] [SET type offset value] [INCRBY type offset
             // increment] [OVERFLOW WRAP|SAT|FAIL]
             args = obfuscate_redis_bitfield(args);
+        }
+        b"SSCAN" | b"ZSCAN" => {
+            // Obfuscate the MATCH pattern, which is matched against member values.
+            // • SSCAN key cursor [MATCH pattern] [COUNT count]
+            // • ZSCAN key cursor [MATCH pattern] [COUNT count]
+            // COUNT isn't skipped, so that a malformed COUNT without a value can't hide a
+            // following MATCH pattern.
+            let mut i = 2;
+            while i < args.len() {
+                if args[i].eq_ignore_ascii_case("MATCH") {
+                    args = obfuscate_redis_args_n(args, i + 1);
+                    i += 1;
+                }
+                i += 1;
+            }
         }
         b"ZRANGEBYLEX" | b"ZREVRANGEBYLEX" | b"ZLEXCOUNT" | b"ZREMRANGEBYLEX" => {
             // Obfuscate the lexicographical range, made of member values.
@@ -450,6 +498,8 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
         b"FUNCTION" => {
             // Obfuscate the serialized value of the RESTORE sub-command.
             // • FUNCTION RESTORE serialized-value [FLUSH|APPEND|REPLACE]
+            // The library code of FUNCTION LOAD is kept on purpose, like the EVAL script: see the
+            // EVAL case.
             if args[0].eq_ignore_ascii_case("RESTORE") {
                 args = obfuscate_redis_args_n(args, 1);
             }
@@ -881,8 +931,8 @@ mod tests {
     [test_obfuscate_redis_string_46] ["ZINCRBY key increment member"] ["ZINCRBY key increment ?"];
     [test_obfuscate_redis_string_47] ["SMOVE source destination member"] ["SMOVE source destination ?"];
     [test_obfuscate_redis_string_48] ["RESTORE key ttl serialized-value [REPLACE]"] ["RESTORE key ttl ? [REPLACE]"];
-    [test_obfuscate_redis_string_49] ["LINSERT key BEFORE pivot value"] ["LINSERT key BEFORE pivot ?"];
-    [test_obfuscate_redis_string_50] ["LINSERT key AFTER pivot value"] ["LINSERT key AFTER pivot ?"];
+    [test_obfuscate_redis_string_49] ["LINSERT key BEFORE pivot value"] ["LINSERT key BEFORE ? ?"];
+    [test_obfuscate_redis_string_50] ["LINSERT key AFTER pivot value"] ["LINSERT key AFTER ? ?"];
     [test_obfuscate_redis_string_51] ["HMSET key field value field value"] ["HMSET key field ? field ?"];
     [test_obfuscate_redis_string_52] ["HMSET key field value \n HMSET key field value\n\n "] ["HMSET key field ?\nHMSET key field ?"];
     [test_obfuscate_redis_string_53] ["HMSET key field"] ["HMSET key field"];
@@ -935,6 +985,19 @@ SET k ?"];
     [test_obfuscate_redis_string_sentinel_config_get] ["SENTINEL CONFIG GET sentinel-pass"] ["SENTINEL CONFIG GET sentinel-pass"];
     [test_obfuscate_redis_string_sentinel_other] ["SENTINEL GET-MASTER-ADDR-BY-NAME mymaster"] ["SENTINEL GET-MASTER-ADDR-BY-NAME mymaster"];
     [test_obfuscate_redis_string_sentinel_config_only] ["SENTINEL CONFIG"] ["SENTINEL CONFIG"];
+    [test_obfuscate_redis_string_sentinel_debug] ["SENTINEL DEBUG ping-period 1000"] ["SENTINEL DEBUG ping-period 1000"];
+    [test_obfuscate_redis_string_eval_script_kept] ["EVAL \"return redis.call('set',KEYS[1],ARGV[1])\" 1 key value"] ["EVAL \"return redis.call('set',KEYS[1],ARGV[1])\" 1 key ?"];
+    [test_obfuscate_redis_string_linsert_no_element] ["LINSERT key BEFORE pivot"] ["LINSERT key BEFORE ?"];
+    [test_obfuscate_redis_string_command_getkeys] ["COMMAND GETKEYS SET key value"] ["COMMAND GETKEYS SET key ?"];
+    [test_obfuscate_redis_string_command_getkeysandflags] ["command getkeysandflags LINSERT key BEFORE pivot element"] ["command getkeysandflags LINSERT key BEFORE ? ?"];
+    [test_obfuscate_redis_string_command_getkeys_auth] ["COMMAND GETKEYS AUTH s3cret"] ["COMMAND GETKEYS AUTH ?"];
+    [test_obfuscate_redis_string_command_getkeys_command] ["COMMAND GETKEYS COMMAND GETKEYS SET key value"] ["COMMAND GETKEYS COMMAND ?"];
+    [test_obfuscate_redis_string_command_getkeys_no_args] ["COMMAND GETKEYS DBSIZE"] ["COMMAND GETKEYS DBSIZE"];
+    [test_obfuscate_redis_string_command_info] ["COMMAND INFO get set"] ["COMMAND INFO get set"];
+    [test_obfuscate_redis_string_sscan_match] ["SSCAN key 0 MATCH alice* COUNT 10"] ["SSCAN key 0 MATCH ? COUNT 10"];
+    [test_obfuscate_redis_string_zscan_match_lowercase] ["zscan key 0 count 10 match alice*"] ["zscan key 0 count 10 match ?"];
+    [test_obfuscate_redis_string_sscan_count_without_value] ["SSCAN key 0 COUNT MATCH alice*"] ["SSCAN key 0 COUNT MATCH ?"];
+    [test_obfuscate_redis_string_sscan_no_match] ["SSCAN key 0 COUNT 10"] ["SSCAN key 0 COUNT 10"];
     [test_obfuscate_redis_string_publish] ["PUBLISH channel message"] ["PUBLISH channel ?"];
     [test_obfuscate_redis_string_spublish_lowercase] ["spublish channel message"] ["spublish channel ?"];
     [test_obfuscate_redis_string_publish_no_message] ["PUBLISH channel"] ["PUBLISH channel"];
@@ -1088,5 +1151,120 @@ SET k ?"];
     fn test_name() {
         let result = remove_all_redis_args(input);
         assert_eq!(result, expected);
+    }
+
+    /// A line of `tests/data/redis_go_parity.jsonl`.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct RedisGoParityCase {
+        /// Which Go function produced `out`: `quantize` (`QuantizeRedisString`), `obfuscate`
+        /// (`ObfuscateRedisString`) or `remove_all_args` (`RemoveAllRedisArgs`).
+        #[serde(rename = "fn")]
+        func: String,
+        #[serde(rename = "in")]
+        input: String,
+        /// What Go returns for `input`, with a default obfuscator config.
+        out: String,
+    }
+
+    /// The Agent's Redis obfuscation test cases, as `(file line number, case)`.
+    ///
+    /// `tests/data/redis_go_parity.jsonl` is a byte-for-byte copy of
+    /// `pkg/obfuscate/testdata/redis_obfuscation.jsonl` in DataDog/datadog-agent, which is the
+    /// source of truth: change cases there, never here. `scripts/update-redis-go-parity.sh`
+    /// refreshes the copy and the agent SHA pinned in `.github/workflows/verify-proto-files.yml`,
+    /// which checks on every PR that the copy matches that SHA. A weekly job diffs it against the
+    /// agent's `main`. Where we differ from Go, `REDIS_GO_PARITY_EXCEPTIONS` says what we return
+    /// instead, and why.
+    fn redis_go_parity() -> Vec<(usize, RedisGoParityCase)> {
+        include_str!("../tests/data/redis_go_parity.jsonl")
+            .lines()
+            .enumerate()
+            .map(|(i, line)| {
+                let case = serde_json::from_str(line)
+                    .unwrap_or_else(|err| panic!("redis_go_parity.jsonl:{}: {err}: {line}", i + 1));
+                (i + 1, case)
+            })
+            .collect()
+    }
+
+    /// The Rust function that matches each Go function of the corpus.
+    fn redis_go_parity_fn(func: &str) -> Option<fn(&str) -> String> {
+        match func {
+            "quantize" => Some(quantize_redis_string),
+            "obfuscate" => Some(obfuscate_redis_string),
+            "remove_all_args" => Some(remove_all_redis_args),
+            _ => None,
+        }
+    }
+
+    /// A corpus case where we deliberately return something other than Go.
+    struct RedisGoParityException {
+        /// The corpus `fn` of the case.
+        func: &'static str,
+        /// The corpus `in` of the case.
+        input: &'static str,
+        /// What we return instead of the corpus `out`.
+        ours: &'static str,
+        /// Why we differ from Go.
+        reason: &'static str,
+    }
+
+    /// Where we differ from `redis_go_parity`. The test fails when an entry matches Go or no
+    /// corpus line, so this list can only shrink. Empty: we match Go on every case today. Add an
+    /// entry only for a deliberate difference or a known gap.
+    const REDIS_GO_PARITY_EXCEPTIONS: &[RedisGoParityException] = &[];
+
+    #[cfg_attr(miri, ignore = "pure redis string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_redis_matches_go() {
+        use core::fmt::Write;
+
+        let cases = redis_go_parity();
+        let mut errors = String::new();
+        let mut used = vec![false; REDIS_GO_PARITY_EXCEPTIONS.len()];
+        for (line, case) in &cases {
+            let (func, input) = (case.func.as_str(), case.input.as_str());
+            let Some(rust_fn) = redis_go_parity_fn(func) else {
+                panic!("redis_go_parity.jsonl:{line}: unknown fn {func:?}");
+            };
+            let exception = REDIS_GO_PARITY_EXCEPTIONS
+                .iter()
+                .position(|e| e.func == func && e.input == input);
+            let want = match exception {
+                Some(e) => {
+                    used[e] = true;
+                    let exception = &REDIS_GO_PARITY_EXCEPTIONS[e];
+                    if exception.ours == case.out {
+                        let _ = writeln!(
+                            errors,
+                            "redis_go_parity.jsonl:{line}: {func} {input:?}: exception matches \
+                             Go, remove it (was: {})",
+                            exception.reason
+                        );
+                    }
+                    exception.ours
+                }
+                None => case.out.as_str(),
+            };
+            let got = rust_fn(input);
+            if got != want {
+                let _ = writeln!(
+                    errors,
+                    "redis_go_parity.jsonl:{line}: {func} {input:?}\n  expected {want:?}\n  \
+                     got      {got:?}"
+                );
+            }
+        }
+        for (exception, used) in REDIS_GO_PARITY_EXCEPTIONS.iter().zip(used) {
+            if !used {
+                let _ = writeln!(
+                    errors,
+                    "{} {:?}: exception without a corpus line",
+                    exception.func, exception.input
+                );
+            }
+        }
+        assert!(errors.is_empty(), "{errors}");
     }
 }

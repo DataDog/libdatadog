@@ -129,7 +129,7 @@ impl UniversalFlagConfig {
                 return Err(ProtobufConfigurationError::ResourceLimit);
             }
             let value = value.unwrap_or_else(|reason| {
-                log::debug!("rejected protobuf flag configuration {key:?}: {reason:?}");
+                tracing::debug!("rejected protobuf flag configuration {key:?}: {reason:?}");
                 Value::Null
             });
             flags.insert(key.clone(), value);

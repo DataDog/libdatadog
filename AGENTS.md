@@ -105,7 +105,9 @@ and opens a mirror PR titled `<original title> 🪩 #<N>`. Both PRs get the
 `external` label. The mirror branch is disposable: re-running the script
 deletes and rebuilds it from scratch.
 
-* `--sha` is required for a real run and must match the PR head at run time.
+* `--sha` is required for a real run. It must be the **full 40-character** hash of
+  the commit that was reviewed, and it must equal the PR head at run time;
+  abbreviated hashes are rejected because several commits can share a prefix.
   Commits pushed after your review abort the run instead of being mirrored.
 * `--dry-run` prints the plan, including the current head SHA and warnings
   for commits that change CI files. It needs no `--sha`.
@@ -180,7 +182,7 @@ All code source files (e.g. `.rs`, `.sh`) and TOML files (e.g. `Cargo.toml`) mus
   ```bash
   cargo run --bin release -- --out output-folder
   ```
-  Feature flags control what's built: `crashtracker`, `profiling`, `telemetry`, `data-pipeline`, `symbolizer`, `library-config`, `log`, `ddsketch`, `ffe`, `http-client`
+  Feature flags control what's built: `crashtracker`, `profiling`, `telemetry`, `data-pipeline`, `symbolizer`, `library-config`, `log`, `ddsketch`, `ffe`, `http-client`, `trace-semantics`
 
   `--file-version <major.minor.patch>` overrides the `FileVersion` embedded in the Windows artifacts' `VERSIONINFO` resource, forwarded to the build as `LIBDATADOG_PACKAGE_VERSION`. It exists for redistributors that ship these artifacts under a version of their own (libdatadog-dotnet), because `FileVersion` is what Windows Installer compares when deciding whether to replace a file on upgrade. Omit it — as every libdatadog build and all of CI does — and both `FileVersion` and `ProductVersion` are the workspace release version. It has no effect on non-Windows targets.
 - **tools** — dev binaries: header dedup, FFI test runner, JUnit attribute injection

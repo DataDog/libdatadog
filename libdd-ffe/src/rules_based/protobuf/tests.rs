@@ -147,7 +147,10 @@ fn invalid_protobuf_regex_diagnostics_do_not_log_rule_values() {
                 .is_ok()
         );
         let logs = crate::test_logging::captured_logs();
-        assert!(logs.iter().any(|record| record.level == log::Level::Warn));
+        assert!(
+            logs.iter()
+                .any(|record| record.level == tracing::Level::WARN)
+        );
         assert!(
             logs.iter()
                 .all(|record| !record.message.contains("private-regex-canary"))

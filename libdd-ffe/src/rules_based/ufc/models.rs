@@ -450,7 +450,7 @@ impl Condition {
                 let regex_string = match condition.value.singleton() {
                     Some(SingleConditionValue::String(s)) => s,
                     _ => {
-                        log::warn!(
+                        tracing::warn!(
                             "failed to parse condition: {:?} condition with non-string condition value",
                             condition.operator
                         );
@@ -462,7 +462,7 @@ impl Condition {
                     .or_insert_with_key(|pattern| Regex::new(pattern).ok().map(Arc::new))
                     .clone()
                     .ok_or_else(|| {
-                        log::warn!("failed to parse condition: failed to compile regex");
+                        tracing::warn!("failed to parse condition: failed to compile regex");
                         EvaluationError::ConfigurationParseError
                     })?;
 
@@ -486,7 +486,7 @@ impl Condition {
                 // numeric comparison only
                 let Some(condition_value) = condition.value.singleton().and_then(|v| v.as_number())
                 else {
-                    log::warn!("failed to parse condition: comparison value is not a number");
+                    tracing::warn!("failed to parse condition: comparison value is not a number");
                     return Err(EvaluationError::ConfigurationParseError);
                 };
                 ConditionCheck::Comparison {
@@ -499,7 +499,7 @@ impl Condition {
                 let values = match condition.value {
                     ConditionValue::Multiple(v) => v,
                     _ => {
-                        log::warn!(
+                        tracing::warn!(
                             "failed to parse condition: membership condition with non-array value"
                         );
                         return Err(EvaluationError::ConfigurationParseError);
@@ -513,7 +513,7 @@ impl Condition {
             ConditionOperator::IsNull => {
                 let Some(expected_null) = condition.value.singleton().and_then(|v| v.as_boolean())
                 else {
-                    log::warn!(
+                    tracing::warn!(
                         "failed to parse condition: IS_NULL condition with non-boolean condition value"
                     );
                     return Err(EvaluationError::ConfigurationParseError);
@@ -538,7 +538,7 @@ impl Condition {
                 let semver_string = match condition.value.singleton() {
                     Some(SingleConditionValue::String(s)) => s,
                     _ => {
-                        log::warn!(
+                        tracing::warn!(
                             "failed to parse condition: {:?} condition with non-string condition value",
                             condition.operator
                         );
@@ -546,7 +546,7 @@ impl Condition {
                     }
                 };
                 let comparand = ExtendedVersion::parse(&semver_string).ok_or_else(|| {
-                    log::warn!("failed to parse condition: invalid semver");
+                    tracing::warn!("failed to parse condition: invalid semver");
                     EvaluationError::ConfigurationParseError
                 })?;
                 ConditionCheck::SemverComparison {
@@ -897,7 +897,10 @@ mod tests {
             crate::test_logging::start_log_capture();
             assert!(super::Condition::try_from(condition).is_err());
             let logs = crate::test_logging::captured_logs();
-            assert!(logs.iter().any(|record| record.level == log::Level::Warn));
+            assert!(
+                logs.iter()
+                    .any(|record| record.level == tracing::Level::WARN)
+            );
             assert!(
                 logs.iter()
                     .all(|record| !record.message.contains("private-condition-canary"))

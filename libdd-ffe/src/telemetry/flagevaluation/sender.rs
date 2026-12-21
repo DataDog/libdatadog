@@ -106,13 +106,13 @@ pub async fn send_flag_evaluation_batch<C: HttpClientCapability + SleepCapabilit
     let result = match encode_flag_evaluation_payloads(batch, config.payload_size_limit) {
         Ok(result) => result,
         Err(e) => {
-            log::debug!("ffe flagevaluation sender failed to encode batch payload: {e:?}");
+            tracing::debug!("ffe flagevaluation sender failed to encode batch payload: {e:?}");
             return None;
         }
     };
 
     if result.dropped_oversized_rows > 0 {
-        log::warn!(
+        tracing::warn!(
             "ffe flagevaluation sender dropped {} flag evaluation row(s) because they exceeded the {} byte EVP payload limit after degradation",
             result.dropped_oversized_rows,
             config.payload_size_limit
@@ -135,7 +135,7 @@ async fn send_payload<C: HttpClientCapability + SleepCapability>(
     let builder = match endpoint.to_request_builder(&config.user_agent) {
         Ok(b) => b.with_entity_headers(),
         Err(e) => {
-            log::debug!("ffe flagevaluation sender failed to build request: {e:?}");
+            tracing::debug!("ffe flagevaluation sender failed to build request: {e:?}");
             return;
         }
     };
@@ -154,7 +154,7 @@ async fn send_payload<C: HttpClientCapability + SleepCapability>(
     let req = match builder.body(Bytes::from(payload)) {
         Ok(r) => r,
         Err(e) => {
-            log::debug!("ffe flagevaluation sender failed to construct request body: {e:?}");
+            tracing::debug!("ffe flagevaluation sender failed to construct request body: {e:?}");
             return;
         }
     };
@@ -164,7 +164,7 @@ async fn send_payload<C: HttpClientCapability + SleepCapability>(
         biased;
         result = client.request(req) => result,
         _ = client.sleep(timeout) => {
-            log::debug!("ffe flagevaluation sender request timed out after {timeout:?}");
+            tracing::debug!("ffe flagevaluation sender request timed out after {timeout:?}");
             return;
         }
     };
@@ -174,15 +174,17 @@ async fn send_payload<C: HttpClientCapability + SleepCapability>(
             let status = resp.status();
             if !status.is_success() {
                 let body_preview = truncate(resp.body().as_ref(), 256);
-                log::warn!("ffe flagevaluation sender non-2xx response {status}: {body_preview}");
+                tracing::warn!(
+                    "ffe flagevaluation sender non-2xx response {status}: {body_preview}"
+                );
             } else {
-                log::debug!(
+                tracing::debug!(
                     "ffe flagevaluation sender sent flag evaluation batch, status={status}"
                 );
             }
         }
         Err(e) => {
-            log::debug!("ffe flagevaluation sender request failed: {e:?}");
+            tracing::debug!("ffe flagevaluation sender request failed: {e:?}");
         }
     }
 }
@@ -552,7 +554,7 @@ mod tests {
             assert!(
                 records
                     .iter()
-                    .any(|record| record.level == log::Level::Warn
+                    .any(|record| record.level == tracing::Level::WARN
                         && record.message.contains(pattern)),
                 "expected warn log containing {pattern:?}; got {:?}",
                 records
@@ -563,7 +565,7 @@ mod tests {
             assert!(
                 !records
                     .iter()
-                    .any(|record| record.level == log::Level::Debug
+                    .any(|record| record.level == tracing::Level::DEBUG
                         && record.message.contains(pattern)),
                 "expected no debug log containing {pattern:?}"
             );

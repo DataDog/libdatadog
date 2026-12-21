@@ -31,7 +31,7 @@ pub fn features_map(raw: &str) -> BTreeMap<String, Value> {
         Ok(parsed) => parsed,
         Err(_) => {
             // serde errors can quote the rejected input, which is customer data.
-            log::debug!("ffe features must be a JSON object; omitting features");
+            tracing::debug!("ffe features must be a JSON object; omitting features");
             return BTreeMap::new();
         }
     };
@@ -47,7 +47,7 @@ pub fn features_map(raw: &str) -> BTreeMap<String, Value> {
         let separator = usize::from(!features.is_empty());
         let entry_len = encoded_entry_len(&key, &value);
         if encoded_len + separator + entry_len > MAX_FEATURES_BYTES {
-            log::debug!("ffe features exceed {MAX_FEATURES_BYTES} bytes; truncating");
+            tracing::debug!("ffe features exceed {MAX_FEATURES_BYTES} bytes; truncating");
             break;
         }
         encoded_len += separator + entry_len;
@@ -147,7 +147,7 @@ mod tests {
         }
         let logs = crate::test_logging::captured_logs();
         assert_eq!(logs.len(), 3);
-        assert!(logs.iter().all(|log| log.level == log::Level::Debug
+        assert!(logs.iter().all(|log| log.level == tracing::Level::DEBUG
             && log.message == "ffe features must be a JSON object; omitting features"));
     }
 

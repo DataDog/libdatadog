@@ -6,7 +6,6 @@
 use super::{MAX_CONTEXT_DEPTH, MAX_CONTEXT_FIELDS, MAX_FIELD_LENGTH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Finite context-loss reasons shared with the other FFE SDKs.
@@ -219,12 +218,7 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-pub(super) fn protected_targeting_key(value: &str) -> String {
-    if value.is_empty() {
-        return String::new();
-    }
-    format!("sha256_{:x}", Sha256::digest(value.as_bytes()))
-}
+pub(super) use crate::privacy::protected_targeting_key;
 
 /// OpenFeature error codes only: evaluator text can contain customer data even
 /// when the customer consented to collecting evaluation context.
