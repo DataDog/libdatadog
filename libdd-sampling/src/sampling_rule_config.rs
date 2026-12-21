@@ -3,30 +3,26 @@
 
 use serde::de::value::MapAccessDeserializer;
 use serde::de::{MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::marker::PhantomData;
 use std::ops::Deref;
 use std::str::FromStr;
 
-/// Configuration for a single sampling rule
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(remote = "Self")]
+/// Configuration for a single sampling rule. It deserializes from a JSON object only.
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct SamplingRuleConfig {
     /// The sample rate to apply (0.0-1.0)
     pub sample_rate: f64,
 
     /// Optional service name pattern to match
-    #[serde(default)]
     pub service: Option<String>,
 
     /// Optional span name pattern to match
-    #[serde(default)]
     pub name: Option<String>,
 
     /// Optional resource name pattern to match
-    #[serde(default)]
     pub resource: Option<String>,
 
     /// Tags that must match (key-value pairs).
@@ -35,21 +31,31 @@ pub struct SamplingRuleConfig {
     /// wire shape `[{"key": "env", "value_glob": "prod"}]`. Internally both
     /// normalize to the map shape; the list-shape entries are required to
     /// have both `key` and `value_glob` (missing either rejects the rule).
-    #[serde(default, deserialize_with = "deserialize_tags")]
     pub tags: HashMap<String, String>,
 
     /// Where this rule comes from (customer, dynamic, default).
     /// Not exposed in the public `datadog-opentelemetry` API — set automatically
     /// during conversion from the public `SamplingRuleConfig` type.
-    #[serde(default = "default_provenance")]
     pub provenance: String,
 }
 
-impl Serialize for SamplingRuleConfig {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        // The inherent function, derived under `#[serde(remote = "Self")]`
-        SamplingRuleConfig::serialize(self, serializer)
-    }
+/// The fields of [`SamplingRuleConfig`], for its derived deserializer. serde checks that they
+/// match the struct, and the derived function stays private, so that a path call can't skip the
+/// object check of [`deserialize_rule`].
+#[derive(Deserialize)]
+#[serde(remote = "SamplingRuleConfig")]
+struct SamplingRuleConfigFields {
+    sample_rate: f64,
+    #[serde(default)]
+    service: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    resource: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_tags")]
+    tags: HashMap<String, String>,
+    #[serde(default = "default_provenance")]
+    provenance: String,
 }
 
 impl<'de> Deserialize<'de> for SamplingRuleConfig {
@@ -60,8 +66,7 @@ impl<'de> Deserialize<'de> for SamplingRuleConfig {
 
 impl<'de> DeserializeRuleFields<'de> for SamplingRuleConfig {
     fn deserialize_fields<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        // The inherent function, derived under `#[serde(remote = "Self")]`
-        SamplingRuleConfig::deserialize(deserializer)
+        SamplingRuleConfigFields::deserialize(deserializer)
     }
 }
 
@@ -145,7 +150,7 @@ where
     deserializer.deserialize_any(TagsVisitor)
 }
 
-/// A sampling rule, deserialized from its fields with a derive under `#[serde(remote = "Self")]`.
+/// A sampling rule, deserialized from its fields by a derive on a private remote mirror.
 pub(crate) trait DeserializeRuleFields<'de>: Sized {
     fn deserialize_fields<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
 }
@@ -421,6 +426,10 @@ mod tests {
                 "{rules}"
             );
         }
+        // A path call resolves to the trait implementation, not to a derived inherent function
+        let path_call =
+            SamplingRuleConfig::deserialize(&mut serde_json::Deserializer::from_str("[0.5]"));
+        assert!(path_call.is_err());
     }
 
     #[cfg_attr(miri, ignore = "pure serde config parsing; no unsafe in crate")]
