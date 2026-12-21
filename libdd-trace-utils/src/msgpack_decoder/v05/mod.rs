@@ -151,13 +151,13 @@ where
     let trace_count = rmp::decode::read_array_len(data.as_mut_slice())
         .map_err(|_| DecodeError::InvalidFormat("Unable to read trace len".to_string()))?;
 
-    let mut traces: Vec<Vec<Span<T>>> = Vec::with_capacity(trace_count as usize);
+    let mut traces: Vec<Vec<Span<T>>> = Vec::with_capacity(data.capped_capacity_u32(trace_count));
     let start_len = data.len();
 
     for _ in 0..trace_count {
         let span_count = rmp::decode::read_array_len(data.as_mut_slice())
             .map_err(|_| DecodeError::InvalidFormat("Unable to read span len".to_string()))?;
-        let mut trace: Vec<Span<T>> = Vec::with_capacity(span_count as usize);
+        let mut trace: Vec<Span<T>> = Vec::with_capacity(data.capped_capacity_u32(span_count));
 
         for _ in 0..span_count {
             let span = deserialize_span(data, &dict)?;
@@ -174,7 +174,7 @@ fn deserialize_dict<T: DeserializableTraceData>(
     let dict_len = rmp::decode::read_array_len(data.as_mut_slice())
         .map_err(|_| DecodeError::InvalidFormat("Unable to read dictionary len".to_string()))?;
 
-    let mut dict: Vec<T::Text> = Vec::with_capacity(dict_len as usize);
+    let mut dict: Vec<T::Text> = Vec::with_capacity(data.capped_capacity_u32(dict_len));
     for _ in 0..dict_len {
         let str = data.read_string()?;
         dict.push(str);
@@ -247,7 +247,7 @@ where
     let len = rmp::decode::read_map_len(buf.as_mut_slice())
         .map_err(|_| DecodeError::InvalidFormat("Unable to get map len for str map".to_owned()))?;
 
-    let mut map = VecMap::with_capacity(len.try_into().unwrap_or_default());
+    let mut map = VecMap::with_capacity(buf.capped_capacity_u32(len));
     for _ in 0..len {
         let key = get_from_dict(buf, dict)?;
         let value = get_from_dict(buf, dict)?;
@@ -269,7 +269,7 @@ where
 
     let len = read_map_len(buf)?;
 
-    let mut map = VecMap::with_capacity(len);
+    let mut map = VecMap::with_capacity(buf.capped_capacity(len));
     for _ in 0..len {
         let k = get_from_dict(buf, dict)?;
         let v = read_number(buf)?;

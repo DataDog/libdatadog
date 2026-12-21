@@ -13,7 +13,9 @@ use std::collections::HashMap;
 ///
 /// # Arguments
 ///
-/// * `len` - The number of key-value pairs to read from the buffer.
+/// * `len` - The number of key-value pairs to read from the buffer. It is also the capacity
+///   pre-allocated for the map, so a `len` read from untrusted input must be bounded first (e.g.
+///   with [Buffer::capped_capacity]).
 /// * `buf` - A reference to the slice containing the encoded map data.
 /// * `read_pair` - A function that reads a key-value pair from the buffer and returns it as a
 ///   `Result<(K, V), DecodeError>`.
@@ -55,6 +57,9 @@ where
 ///
 /// Like `read_map` but returns pairs in a VecMap instead of HashMap for better
 /// cache locality when iteration order doesn't matter.
+///
+/// Like `read_map`, `len` is also the pre-allocated capacity, so a `len` read from untrusted
+/// input must be bounded first.
 #[inline]
 pub fn read_map_vec<K, V, F, B>(
     len: usize,
@@ -64,7 +69,36 @@ pub fn read_map_vec<K, V, F, B>(
 where
     F: Fn(&mut B) -> Result<(K, V), DecodeError>,
 {
-    let mut map = VecMap::with_capacity(len);
+    read_map_vec_with_capacity(len, len, buf, read_pair)
+}
+
+/// Like [read_map_vec], but pre-allocates no more entries than `buf` has bytes left, since each
+/// entry takes at least one byte: a `len` read from the wire can't force a huge allocation.
+#[inline]
+pub(crate) fn read_capped_map_vec<T, K, V, F>(
+    len: usize,
+    buf: &mut Buffer<T>,
+    read_pair: F,
+) -> Result<VecMap<K, V>, DecodeError>
+where
+    T: DeserializableTraceData,
+    F: Fn(&mut Buffer<T>) -> Result<(K, V), DecodeError>,
+{
+    let capacity = buf.capped_capacity(len);
+    read_map_vec_with_capacity(len, capacity, buf, read_pair)
+}
+
+#[inline]
+fn read_map_vec_with_capacity<K, V, F, B>(
+    len: usize,
+    capacity: usize,
+    buf: &mut B,
+    read_pair: F,
+) -> Result<VecMap<K, V>, DecodeError>
+where
+    F: Fn(&mut B) -> Result<(K, V), DecodeError>,
+{
+    let mut map = VecMap::with_capacity(capacity);
     for _ in 0..len {
         let (k, v) = read_pair(buf)?;
         map.insert(k, v);

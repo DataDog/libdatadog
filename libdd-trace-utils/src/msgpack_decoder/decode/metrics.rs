@@ -3,7 +3,7 @@
 
 use crate::msgpack_decoder::decode::buffer::Buffer;
 use crate::msgpack_decoder::decode::error::DecodeError;
-use crate::msgpack_decoder::decode::map::{read_map_len, read_map_vec};
+use crate::msgpack_decoder::decode::map::{read_capped_map_vec, read_map_len};
 use crate::msgpack_decoder::decode::number::read_number;
 use crate::msgpack_decoder::decode::string::handle_null_marker;
 use crate::span::DeserializableTraceData;
@@ -28,5 +28,5 @@ pub fn read_metrics<T: DeserializableTraceData>(
 
     let len = read_map_len(buf)?;
 
-    read_map_vec(len, buf, read_metric_pair)
+    read_capped_map_vec(len, buf, read_metric_pair)
 }
