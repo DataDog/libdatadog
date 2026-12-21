@@ -1,10 +1,13 @@
-# Replaces the libddprof-build GitLab `publish_cargo_crates` job: the job's
-# GitHub OIDC identity is exchanged for a short-lived publish-only token, so
-# no crates.io secret is stored anywhere.
+# Replaces the libddprof-build GitLab `publish_cargo_crates` job: the publish
+# job's GitHub OIDC identity is exchanged for a short-lived publish-only token,
+# so no crates.io secret is stored anywhere.
 #
 # crates.io trusted-publisher registration (per crate) must reference: owner
 # `DataDog`, repository `libdatadog`, workflow filename `publish-crates.yml`,
 # environment `crates-io-publish`.
+#
+# Configure the `crates-io-publish` GitHub Environment with required reviewers
+# and a deployment branch policy limited to `release/*/*` and `hotfix/*/*`.
 #
 # The `release/*/*` pattern excludes the FFI release branches (`release/vX.Y.Z`,
 # one segment) and the `release-testing/**` prefixes: those never run this.
@@ -22,39 +25,37 @@ on: # yamllint disable-line rule:truthy
         description: "Validate and package without publishing"
         required: false
         type: boolean
-        default: false
+        default: true
 
 concurrency:
-  group: publish-crates
+  group: publish-crates-${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && 'dry-run' || 'live' }}
   cancel-in-progress: false
 
 permissions: {}
 
 jobs:
-  publish:
+  validate:
     # Only proposal merges carry a proposal commit title; regular fix pushes
     # to hotfix branches must not publish anything.
     if: >-
       ${{
         github.event_name != 'push' ||
-        contains(github.event.head_commit.message, 'chore(release): proposal')
+        startsWith(github.event.head_commit.message, 'chore(release): proposal for ')
       }}
     runs-on: ubuntu-latest
-    # Required reviewers on this environment are the publish approval gate.
-    environment: crates-io-publish
     permissions:
-      contents: write
+      contents: read
       id-token: write
-      pull-requests: write
-    env:
-      LIBDATADOG_COMMIT_SHA: ${{ github.sha }}
-      LIBDATADOG_COMMIT_BRANCH: ${{ github.ref_name }}
-      LIBDATADOG_COMMIT_TITLE: ${{ github.event.head_commit.message }}
+    outputs:
+      skip: ${{ steps.crates.outputs.skip }}
+      tags: ${{ steps.crates.outputs.tags }}
+      stable_version: ${{ steps.stable-version.outputs.version }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
         with:
           fetch-depth: 0
           fetch-tags: true
+          persist-credentials: false
 
       - name: Get Datadog credentials via dd-sts
         id: dd-sts
@@ -70,11 +71,26 @@ jobs:
           DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
         run: ./scripts/exclude-from-green-ci.sh
 
+      - name: Verify ref for live publish
+        if: ${{ inputs.dry_run != true }}
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REF_NAME" =~ ^(release|hotfix)/[^/]+/[^/]+$ ]]; then
+            echo "::error::Live publish is only allowed on release/*/* or hotfix/*/* branches (got: $REF_NAME)."
+            exit 1
+          fi
+
       - name: Read stable version from ci-toolchain.toml
         id: stable-version
-        run: echo "version=$(grep -Po '^stable = "\K[^"]+' ci-toolchain.toml)" >> $GITHUB_OUTPUT
+        run: |
+          set -euo pipefail
+          VERSION="$(grep -Po '^stable = "\K[^"]+' ci-toolchain.toml)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "RUSTUP_TOOLCHAIN=${VERSION}" >> "$GITHUB_ENV"
 
-      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c #stable
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
         with:
           toolchain: ${{ steps.stable-version.outputs.version }}
 
@@ -82,13 +98,6 @@ jobs:
         uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # 2.90.17
         with:
           tool: nextest@0.9.96
-
-      # The minted token is valid for 30 minutes; the whole publish run must
-      # fit in that window or a fresh token must be minted for the remainder.
-      - name: Get crates.io token via trusted publishing
-        id: crates-auth
-        if: ${{ inputs.dry_run != true }}
-        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
 
       - name: Resolve crates to publish
         id: crates
@@ -106,69 +115,149 @@ jobs:
           fi
           echo "Comparing crate versions: $BASE..$GITHUB_SHA"
 
-          mapfile -t CRATES < <(
+          RAW_CRATES="$(
             GIT_VERSION_BASE="$BASE" GIT_VERSION_HEAD="$GITHUB_SHA" \
               ./scripts/crates-to-package.sh
-          )
-          if [ "${#CRATES[@]}" -eq 0 ]; then
+          )"
+          if [ -z "$RAW_CRATES" ]; then
             echo "No crates had a version bump vs $BASE; nothing to publish."
-            echo "skip=true" >> $GITHUB_OUTPUT
+            echo "skip=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          mapfile -t CRATES <<< "$RAW_CRATES"
           echo "Changed crates: ${CRATES[*]}"
 
+          # publication-order.sh expands transitive workspace dependencies;
+          # filter back to CRATES while keeping its topological order.
           PUBLICATION_ORDER="$(./scripts/publication-order.sh --format=json "${CRATES[@]}")"
-          mapfile -t TAGS < <(echo "$PUBLICATION_ORDER" | jq -r '.[] | "\(.name)-v\(.version)"')
+          CRATES_JSON="$(printf '%s\n' "${CRATES[@]}" | jq -R . | jq -s .)"
+          RAW_TAGS="$(
+            jq -r --argjson wanted "$CRATES_JSON" \
+              '.[] | select(.name as $n | $wanted | index($n) != null) | "\(.name)-v\(.version)"' \
+              <<< "$PUBLICATION_ORDER"
+          )"
+          if [ -z "$RAW_TAGS" ]; then
+            echo "::error::Failed to resolve publication tags for: ${CRATES[*]}"
+            exit 1
+          fi
+          mapfile -t TAGS <<< "$RAW_TAGS"
+
+          DELIM="EOF_$(openssl rand -hex 16)"
           {
-            echo "tags<<EOF"
+            echo "tags<<${DELIM}"
             printf '%s\n' "${TAGS[@]}"
-            echo "EOF"
+            echo "${DELIM}"
             echo "skip=false"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Publish crates
+      - name: Validate crates (dry-run)
         if: ${{ steps.crates.outputs.skip != 'true' }}
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          # Dry runs never contact the publish endpoint; the dummy only passes
-          # the script's token-presence check.
-          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token || 'unused-in-dry-run' }}
-          DRY_RUN: ${{ inputs.dry_run }}
-          # Env, not run-block interpolation: the tags derive from the pushed
-          # branch's Cargo.toml, so interpolating them into the script would
-          # allow manifest content to inject shell syntax.
+          # Env, not run-block interpolation: tags derive from the pushed
+          # branch's Cargo.toml, so interpolating them would allow shell injection.
           TAGS: ${{ steps.crates.outputs.tags }}
         run: |
           set -euo pipefail
-          # The auth action does not mask its own output.
-          echo "::add-mask::$CARGO_REGISTRY_TOKEN"
           mapfile -t TAGS <<< "$TAGS"
-          DRY_RUN_FLAG=""
-          if [ "$DRY_RUN" = "true" ]; then
-            echo "Running in DRY-RUN mode: crates will be validated but not published."
-            DRY_RUN_FLAG="--dry-run"
-          fi
-          ./scripts/publish-crates.sh --add-tag "$GITHUB_SHA" $DRY_RUN_FLAG "${TAGS[@]}"
+          ./scripts/publish-crates.sh --dry-run --add-tag "$GITHUB_SHA" "${TAGS[@]}"
 
-      # Hotfix branches are long-lived and never merge back to main.
-      - name: Open merge-back PR
+      - name: Rehearse merge-back PR (dry-run)
         if: >-
           ${{
             steps.crates.outputs.skip != 'true' &&
-            !startsWith(github.ref_name, 'hotfix/')
+            inputs.dry_run == true &&
+            startsWith(github.ref_name, 'release/')
           }}
         env:
-          GITHUB_TOKEN: ${{ github.token }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          LIBDATADOG_COMMIT_BRANCH: ${{ github.ref_name }}
         run: |
           set -euo pipefail
-          FROM_COMMIT_TITLE="$(printf '%s\n' "$LIBDATADOG_COMMIT_TITLE" | sed 's/^chore(release): //')"
-          DRY_RUN_FLAG=""
-          [ "$DRY_RUN" = "true" ] && DRY_RUN_FLAG="--dry-run"
+          COMMIT_SUBJECT="$(git log -1 --format=%s "$GITHUB_SHA")"
+          FROM_COMMIT_TITLE="$(printf '%s\n' "$COMMIT_SUBJECT" | sed 's/^chore(release): //')"
           ./scripts/create_pr_to_merge_release_branch.sh \
             --head "$LIBDATADOG_COMMIT_BRANCH" \
             --base main \
             --title "chore(release): merge release branch to main" \
             --body "$FROM_COMMIT_TITLE" \
             --draft \
-            $DRY_RUN_FLAG
+            --dry-run
+
+  publish:
+    needs: validate
+    if: ${{ needs.validate.outputs.skip != 'true' && inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    # Required reviewers on this environment are the publish approval gate.
+    environment: crates-io-publish
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+          persist-credentials: false
+
+      - name: Verify release/hotfix ref
+        env:
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REF_NAME" =~ ^(release|hotfix)/[^/]+/[^/]+$ ]]; then
+            echo "::error::Refusing to publish from unexpected branch: $REF_NAME"
+            exit 1
+          fi
+
+      - name: Configure stable toolchain
+        env:
+          STABLE_VERSION: ${{ needs.validate.outputs.stable_version }}
+        run: echo "RUSTUP_TOOLCHAIN=${STABLE_VERSION}" >> "$GITHUB_ENV"
+
+      - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
+        with:
+          toolchain: ${{ needs.validate.outputs.stable_version }}
+
+      - name: Get GitHub App token via dd-octo-sts
+        id: octo-sts
+        uses: DataDog/dd-octo-sts-action@acaa02eee7e3bb0839e4272dacb37b8f3b58ba80 # v1.0.3
+        with:
+          scope: DataDog/libdatadog
+          policy: self.publish-crates
+
+      # The minted token is valid for 30 minutes; minting it here (after the
+      # validate job has finished packaging and nextest) leaves the full window
+      # for uploads.
+      - name: Get crates.io token via trusted publishing
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish crates
+        env:
+          GITHUB_TOKEN: ${{ steps.octo-sts.outputs.token }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+          TAGS: ${{ needs.validate.outputs.tags }}
+        run: |
+          set -euo pipefail
+          # The auth action does not mask its own output.
+          if [ -n "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "::add-mask::$CARGO_REGISTRY_TOKEN"
+          fi
+          mapfile -t TAGS <<< "$TAGS"
+          ./scripts/publish-crates.sh --skip-checks --add-tag "$GITHUB_SHA" "${TAGS[@]}"
+
+      # Hotfix branches are long-lived and never merge back to main.
+      - name: Open merge-back PR
+        if: ${{ startsWith(github.ref_name, 'release/') }}
+        env:
+          GITHUB_TOKEN: ${{ steps.octo-sts.outputs.token }}
+          LIBDATADOG_COMMIT_BRANCH: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          COMMIT_SUBJECT="$(git log -1 --format=%s "$GITHUB_SHA")"
+          FROM_COMMIT_TITLE="$(printf '%s\n' "$COMMIT_SUBJECT" | sed 's/^chore(release): //')"
+          ./scripts/create_pr_to_merge_release_branch.sh \
+            --head "$LIBDATADOG_COMMIT_BRANCH" \
+            --base main \
+            --title "chore(release): merge release branch to main" \
+            --body "$FROM_COMMIT_TITLE" \
+            --draft

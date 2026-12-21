@@ -22,15 +22,14 @@ DEFAULT_WORKFLOW="publish-crates.yml"
 DEFAULT_ENVIRONMENT="crates-io-publish"
 
 # crates.io allows at most one API request per second (https://crates.io/data-access).
-CRATES_IO_MIN_INTERVAL_US=1000000
-CRATES_IO_LAST_REQUEST_US=0
+CRATES_IO_REQUEST_SENT=false
 
 CRATES_IO_API="https://crates.io/api/v1"
 CRATES_IO_UA="https://github.com/DataDog/libdatadog"
 
 usage() {
     cat << EOF
-Usage: $(basename "$0") [OPTIONS] --all | --crates "<crate>..." 
+Usage: $(basename "$0") [OPTIONS] [--all | --crates "<crate>..."]
 
 Registers (or verifies) crates.io trusted-publisher configs pointing at the
 publish-crates.yml workflow of DataDog/libdatadog.
@@ -39,8 +38,9 @@ Options:
     -h, --help                 Show this help message
     --owner OWNER              GitHub repository owner (default: $DEFAULT_OWNER)
     --repo REPO                GitHub repository name (default: $DEFAULT_REPO)
-    --workflow FILENAME         Workflow filename, without path (default: $DEFAULT_WORKFLOW)
+    --workflow FILENAME        Workflow filename, without path (default: $DEFAULT_WORKFLOW)
     --environment NAME         GitHub Actions environment (default: $DEFAULT_ENVIRONMENT)
+    --allow-no-environment     Permit an empty --environment (omits environment gate)
     --crates "C1 C2 ..."       Explicit crate list (default: all publishable workspace crates)
     --all                      All publishable workspace crates (default when no list given)
     --verify                   Only list existing trusted-publisher configs, change nothing
@@ -48,47 +48,57 @@ Options:
 
 Environment:
     CRATES_TOKEN               crates.io API token with the trusted-publishing
-                              scope, owned by a crate owner (required unless
-                              --dry-run / --verify on public endpoints)
+                               scope, owned by a crate owner (required unless --dry-run)
 EOF
 }
 
-crates_io_throttle() {
-    if [ "$CRATES_IO_LAST_REQUEST_US" -ne 0 ]; then
-        sleep "$(printf '%d.%06d' $(( CRATES_IO_MIN_INTERVAL_US / 1000000 )) $(( CRATES_IO_MIN_INTERVAL_US % 1000000 )))"
+require_opt_arg() {
+    if [ "$2" -lt 2 ]; then
+        echo "Option $1 requires a value" >&2
+        usage >&2
+        exit 1
     fi
-    CRATES_IO_LAST_REQUEST_US=$(( ${EPOCHREALTIME/[.,]/} ))
+}
+
+crates_io_throttle() {
+    if [ "$CRATES_IO_REQUEST_SENT" = true ]; then
+        sleep 1
+    fi
+    CRATES_IO_REQUEST_SENT=true
 }
 
 api_call() {
-    # $1 = method, $2 = path, $3 = JSON body (optional), $4 = authenticated (0/1)
-    local method="$1" path="$2" body="${3:-}" authenticated="${4:-1}"
+    # $1 = method, $2 = path, $3 = JSON body (optional), $4.. = extra curl args
+    local method="$1" path="$2" body="${3:-}"
+    shift 3 2>/dev/null || shift $#
     local -a args=(-sS --max-time 15 -X "$method"
         -H "User-Agent: $CRATES_IO_UA"
         -H "Content-Type: application/json")
     [ -n "$body" ] && args+=(-d "$body")
-    crates_io_throttle
-    if [ "$authenticated" = "1" ]; then
-        if [[ -z "${CRATES_TOKEN+x}" || ${#CRATES_TOKEN} -eq 0 ]]; then
-            echo "❌ CRATES_TOKEN is not set (needs a trusted-publishing scoped API token)" >&2
-            exit 1
-        fi
-        # Raw Authorization header, no Bearer prefix: that is how the crates.io
-        # API expects its tokens. On stdin (-H @-) so it never appears in
-        # curl's argv.
-        printf 'Authorization: %s\n' "$CRATES_TOKEN" \
-            | curl "${args[@]}" -H @- "${CRATES_IO_API}${path}"
-    else
-        curl "${args[@]}" "${CRATES_IO_API}${path}"
+    if [ $# -gt 0 ]; then
+        args+=("$@")
     fi
+    # Raw Authorization header, no Bearer prefix: that is how the crates.io
+    # API expects its tokens. On stdin (-H @-) so it never appears in curl's argv.
+    printf 'Authorization: %s\n' "$CRATES_TOKEN" \
+        | curl "${args[@]}" -H @- "${CRATES_IO_API}${path}"
 }
 
 verify_crate() {
     local crate="$1"
     local response
-    response=$(api_call GET "/trusted_publishing/github_configs?crate=${crate}" "" 1)
+    crates_io_throttle
+    if ! response=$(api_call GET /trusted_publishing/github_configs "" -G --data-urlencode "crate=${crate}") \
+        || [ -z "$response" ]; then
+        echo "❌ $crate: API request failed" >&2
+        return 1
+    fi
     if echo "$response" | jq -e '.errors' >/dev/null 2>&1; then
         echo "❌ $crate: $(echo "$response" | jq -r '.errors[0].detail // "API error"')" >&2
+        return 1
+    fi
+    if ! echo "$response" | jq -e '.github_configs | type == "array"' >/dev/null 2>&1; then
+        echo "❌ $crate: unexpected response: $response" >&2
         return 1
     fi
     local count
@@ -121,7 +131,11 @@ register_crate() {
     fi
 
     local response
-    response=$(api_call POST /trusted_publishing/github_configs "$payload" 1)
+    crates_io_throttle
+    if ! response=$(api_call POST /trusted_publishing/github_configs "$payload") || [ -z "$response" ]; then
+        echo "❌ $crate: API request failed" >&2
+        return 1
+    fi
     if echo "$response" | jq -e '.github_config' >/dev/null 2>&1; then
         echo "✓ $crate registered: $OWNER/$REPO @ $WORKFLOW (environment: ${ENVIRONMENT:-none})"
     elif echo "$response" | jq -e '.errors' >/dev/null 2>&1; then
@@ -137,22 +151,31 @@ OWNER="$DEFAULT_OWNER"
 REPO="$DEFAULT_REPO"
 WORKFLOW="$DEFAULT_WORKFLOW"
 ENVIRONMENT="$DEFAULT_ENVIRONMENT"
+ALLOW_NO_ENVIRONMENT=false
 MODE="register"
 DRY_RUN=false
+ALL_FLAG=false
+CRATES_ARG_SET=false
 EXPLICIT_CRATES=()
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
-        --owner) OWNER="$2"; shift 2 ;;
-        --repo) REPO="$2"; shift 2 ;;
-        --workflow) WORKFLOW="$2"; shift 2 ;;
-        --environment) ENVIRONMENT="$2"; shift 2 ;;
-        --crates) read -r -a EXPLICIT_CRATES <<< "$2"; shift 2 ;;
-        --all) shift ;;
+        --owner) require_opt_arg "$1" "$#"; OWNER="$2"; shift 2 ;;
+        --repo) require_opt_arg "$1" "$#"; REPO="$2"; shift 2 ;;
+        --workflow) require_opt_arg "$1" "$#"; WORKFLOW="$2"; shift 2 ;;
+        --environment) require_opt_arg "$1" "$#"; ENVIRONMENT="$2"; shift 2 ;;
+        --allow-no-environment) ALLOW_NO_ENVIRONMENT=true; shift ;;
+        --crates)
+            require_opt_arg "$1" "$#"
+            CRATES_ARG_SET=true
+            read -r -a EXPLICIT_CRATES <<< "$2"
+            shift 2
+            ;;
+        --all) ALL_FLAG=true; shift ;;
         --verify) MODE="verify"; shift ;;
         --dry-run) DRY_RUN=true; shift ;;
-        *) echo "Unknown option: $1" >&2; usage; exit 1 ;;
+        *) echo "Unknown option: $1" >&2; usage >&2; exit 1 ;;
     esac
 done
 
@@ -161,10 +184,30 @@ if [ "$MODE" = "verify" ] && [ "$DRY_RUN" = true ]; then
     exit 1
 fi
 
-if [ ${#EXPLICIT_CRATES[@]} -eq 0 ]; then
+if [ "$ALL_FLAG" = true ] && [ "$CRATES_ARG_SET" = true ]; then
+    echo "--all and --crates are mutually exclusive" >&2
+    exit 1
+fi
+
+if [ "$MODE" = "register" ] && [ -z "$ENVIRONMENT" ] && [ "$ALLOW_NO_ENVIRONMENT" != true ]; then
+    echo "--environment cannot be empty unless --allow-no-environment is passed" >&2
+    exit 1
+fi
+
+if [ "$DRY_RUN" != true ]; then
+    if [[ -z "${CRATES_TOKEN+x}" || ${#CRATES_TOKEN} -eq 0 ]]; then
+        echo "❌ CRATES_TOKEN is not set (needs a trusted-publishing scoped API token)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$CRATES_ARG_SET" = false ]; then
     # Publishable workspace crates, same rule as crates-to-package.sh:
     # publish unset (null) or a non-empty registry allowlist.
-    mapfile -t EXPLICIT_CRATES < <(cargo metadata --no-deps --format-version=1 \
+    metadata=$(cargo metadata --no-deps --format-version=1)
+    while IFS= read -r crate_name; do
+        [ -n "$crate_name" ] && EXPLICIT_CRATES+=("$crate_name")
+    done < <(printf '%s\n' "$metadata" \
         | jq -r '.packages[] | select(.publish == null or (.publish | type == "array" and length > 0)) | .name' \
         | sort -u)
 fi
@@ -195,6 +238,8 @@ fi
 echo ""
 if [ "$MODE" = "verify" ]; then
     echo "Verification done."
+elif [ "$DRY_RUN" = true ]; then
+    echo "Dry run done; no changes were made."
 else
     echo "Registration done. A publish rehearsal (workflow_dispatch with dry_run) should follow."
 fi

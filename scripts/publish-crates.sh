@@ -3,8 +3,12 @@
 # Copyright 2021-Present Datadog, Inc. https://www.datadoghq.com/
 # SPDX-License-Identifier: Apache-2.0
 
-set -e
-set -u
+set -euo pipefail
+
+if (( BASH_VERSINFO[0] < 4 )); then
+    echo "❌ ERROR: Bash 4.0+ is required (found ${BASH_VERSION})" >&2
+    exit 1
+fi
 
 RED='\033[0;31m'
 GREEN='\033[0;32m'
@@ -13,15 +17,32 @@ BLUE='\033[0;34m'
 NC='\033[0m'
 
 LIBDATADOG_OWNERS="github:datadog:libdatadog-owners"
+TAG_REGEX='^([A-Za-z][A-Za-z0-9_-]*)-v([0-9]+\.[0-9]+\.[0-9]+)$'
 
-# Toolchain used only for the packaging check (see verify_package_batch).
-PACKAGE_CHECK_TOOLCHAIN="1.92.0"
+resolve_package_check_toolchain() {
+    if [ -n "${PACKAGE_CHECK_TOOLCHAIN:-}" ]; then
+        printf '%s\n' "$PACKAGE_CHECK_TOOLCHAIN"
+        return 0
+    fi
+    if [ -n "${RUSTUP_TOOLCHAIN:-}" ]; then
+        printf '%s\n' "$RUSTUP_TOOLCHAIN"
+        return 0
+    fi
+    local script_dir repo_root stable_ver=""
+    script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+    repo_root="$(cd "${script_dir}/.." && pwd)"
+    if [ -f "${repo_root}/ci-toolchain.toml" ]; then
+        stable_ver="$(awk -F'"' '/^stable[[:space:]]*=/ {print $2; exit}' "${repo_root}/ci-toolchain.toml")"
+    fi
+    printf '%s\n' "${stable_ver:-1.92.0}"
+}
+
+PACKAGE_CHECK_TOOLCHAIN="$(resolve_package_check_toolchain)"
 
 declare -A ALREADY_PUBLISHED_CACHE
 
 # crates.io allows at most one API request per second (https://crates.io/data-access).
-CRATES_IO_MIN_INTERVAL_US=1000000
-CRATES_IO_LAST_REQUEST_US=0
+CRATES_IO_REQUEST_SENT=false
 
 usage() {
     cat << EOF
@@ -38,17 +59,23 @@ Options:
     -d, --dry-run           Validate the release without publishing: per-crate version and
                             test checks, plus the batched packaging check
     -c, --check-published   Only check if crates are already published (no build/test/publish)
-    -a, --add-tag SHA      After all crates publish successfully, create GitHub tags on this commit
+    -a, --add-tag SHA       After all crates publish successfully, create GitHub tags on this commit
     -t, --token TOKEN       Cargo registry token (defaults to CARGO_REGISTRY_TOKEN env var)
+    --skip-checks           Skip batched packaging check and nextest runs (for CI publish jobs
+                            whose preceding job already validated the exact same commit)
     -v, --verbose           Enable verbose output
 
-Every run first packages the whole release set as one batch (needs rustup; installs
-Rust $PACKAGE_CHECK_TOOLCHAIN), then validates and tests each crate. Crates are uploaded
-one by one, in the given order, only once every check has passed. A real publication
-also stops if the packaging check cannot run at all.
+Every run (unless --skip-checks) first packages the whole release set as one batch
+(needs rustup; uses Rust $PACKAGE_CHECK_TOOLCHAIN), then validates and tests each crate.
+Crates are uploaded one by one, in the given order, only once every check has passed.
+A real publication also stops if the packaging check cannot run at all.
 
 Environment Variables:
-    CARGO_REGISTRY_TOKEN    Token for publishing to crates.io (required unless --token provided)
+    CARGO_REGISTRY_TOKEN    Token for publishing to crates.io (required unless --token, --dry-run, or --check-published)
+    GITHUB_TOKEN            GitHub token for creating tags via --add-tag (required when --add-tag is used without --dry-run)
+    CARGO_OWNER_TOKEN       Optional crates.io token with change-owners scope for set_ownership
+    LIBDATADOG_COMMIT_SHA   Default commit SHA for --add-tag when --add-tag is not passed explicitly
+    PACKAGE_CHECK_TOOLCHAIN Optional Rust toolchain override for verify_package_batch (default: $PACKAGE_CHECK_TOOLCHAIN)
 
 Examples:
     $(basename "$0") libdd-common-v1.0.0 libdd-telemetry-v2.0.0
@@ -59,32 +86,32 @@ Examples:
 EOF
 }
 
-check_command() {
-    local cmd=$1
-    if ! command -v "$cmd" &> /dev/null; then
-        echo -e "${RED}❌ ERROR: Required command '$cmd' is not installed${NC}" >&2
-        return 1
+require_opt_arg() {
+    if [ "$2" -lt 2 ]; then
+        echo -e "${RED}Option $1 requires a value${NC}" >&2
+        usage >&2
+        exit 1
     fi
 }
 
 check_dependencies() {
     local check_only=${1:-false}
     local -a required_commands
-    
+
     if [ "$check_only" = true ]; then
         required_commands=("curl" "jq")
     else
         required_commands=("curl" "jq" "cargo" "git")
     fi
-    
+
     local missing_commands=()
-    
+
     for cmd in "${required_commands[@]}"; do
         if ! command -v "$cmd" &> /dev/null; then
             missing_commands+=("$cmd")
         fi
     done
-    
+
     if [ ${#missing_commands[@]} -gt 0 ]; then
         echo -e "${RED}❌ ERROR: Missing required dependencies:${NC}" >&2
         for cmd in "${missing_commands[@]}"; do
@@ -96,17 +123,16 @@ check_dependencies() {
     fi
 }
 
-# Call before every crates.io API request: sleeps a full interval unless it is the first one.
+# Call before every crates.io API request: sleeps 1 second unless it is the first one.
 crates_io_throttle() {
-    if [ "$CRATES_IO_LAST_REQUEST_US" -ne 0 ]; then
-        sleep "$(printf '%d.%06d' $(( CRATES_IO_MIN_INTERVAL_US / 1000000 )) $(( CRATES_IO_MIN_INTERVAL_US % 1000000 )))"
+    if [ "$CRATES_IO_REQUEST_SENT" = true ]; then
+        sleep 1
     fi
-    CRATES_IO_LAST_REQUEST_US=$(( ${EPOCHREALTIME/[.,]/} ))
+    CRATES_IO_REQUEST_SENT=true
 }
 
-# --verbose enables xtrace globally, but some commands below carry tokens in
-# their argv, which xtrace prints in full. Wrap exactly those calls in
-# trace_off/trace_on; tracing resumes right after.
+# --verbose enables xtrace globally, but some commands below handle tokens,
+# which xtrace would print in full. Wrap those calls in trace_off/trace_on.
 XTRACE_WAS_ON=
 trace_off() {
     XTRACE_WAS_ON=
@@ -118,7 +144,8 @@ trace_on() {
     return 0
 }
 
-# Check if a crate version is already published on crates.io
+# Check if a crate version is already published on crates.io.
+# Returns: 0 = already published, 1 = not published, 2 = API/network error.
 check_already_published() {
     local crate_name=$1
     local version=$2
@@ -130,27 +157,41 @@ check_already_published() {
 
     echo "--- Checking if $crate_name v$version is already published ---" >&2
 
-    local response
+    local raw_response http_code response
     crates_io_throttle
-    response=$(curl -s "https://crates.io/api/v1/crates/$crate_name" -H "User-Agent: https://github.com/DataDog/libdatadog")
+    if ! raw_response=$(curl -sS --max-time 30 -w $'\n%{http_code}' \
+        "https://crates.io/api/v1/crates/$crate_name" \
+        -H "User-Agent: https://github.com/DataDog/libdatadog"); then
+        echo -e "${RED}❌ ERROR: Failed to query crates.io for $crate_name${NC}" >&2
+        return 2
+    fi
+
+    http_code=$(printf '%s\n' "$raw_response" | tail -n1)
+    response=$(printf '%s\n' "$raw_response" | sed '$d')
 
     local result
-    if echo "$response" | jq -e '.errors' > /dev/null 2>&1; then
-        # Crate doesn't exist yet on crates.io
+    if [ "$http_code" = "404" ]; then
         echo -e "${GREEN}✓ Crate $crate_name not found on crates.io - ready for first publication${NC}" >&2
-        result=1  # Not published
-    else
-        # Crate exists, check if this specific version is published
+        result=1
+    elif [ "$http_code" = "200" ]; then
+        if ! printf '%s' "$response" | jq -e '.versions | type == "array"' > /dev/null 2>&1; then
+            echo -e "${RED}❌ ERROR: Unexpected crates.io response for $crate_name${NC}" >&2
+            return 2
+        fi
         local published_version
-        published_version=$(echo "$response" | jq -r --arg version "$version" '.versions[] | select(.num == $version) | .num')
+        published_version=$(printf '%s' "$response" \
+            | jq -r --arg version "$version" '.versions[] | select(.num == $version) | .num')
 
         if [ -n "$published_version" ]; then
             echo -e "${YELLOW}⚠️  Version $version of $crate_name is already published on crates.io${NC}" >&2
-            result=0  # Already published
+            result=0
         else
             echo -e "${GREEN}✓ Version $version is not yet published - ready for publication${NC}" >&2
-            result=1  # Not published
+            result=1
         fi
+    else
+        echo -e "${RED}❌ ERROR: crates.io returned HTTP $http_code while checking $crate_name${NC}" >&2
+        return 2
     fi
 
     ALREADY_PUBLISHED_CACHE["$cache_key"]="$result"
@@ -163,19 +204,23 @@ set_ownership() {
 
     # Trusted-publishing tokens are publish-only; ownership changes need a
     # change-owners scoped token (CARGO_OWNER_TOKEN).
-    if [[ -z "${CARGO_OWNER_TOKEN+x}" || ${#CARGO_OWNER_TOKEN} -eq 0 ]]; then
+    if [[ ${#OWNER_TOKEN} -eq 0 ]]; then
         echo "Skipping ownership operations (CARGO_OWNER_TOKEN not set)" >&2
         return 0
     fi
 
     crates_io_throttle
-    if ! cargo owner --list "$crate" --token "$CARGO_OWNER_TOKEN" 2>&1 | grep -q "^$username"; then
+    if ! cargo owner --list "$crate" 2>&1 | grep -q "^${username}[[:space:]]*$"; then
         crates_io_throttle
         trace_off
-        cargo owner --add "$username" "$crate" --token "$CARGO_OWNER_TOKEN"
+        local owner_rc=0
+        CARGO_REGISTRY_TOKEN="$OWNER_TOKEN" cargo owner --add "$username" "$crate" || owner_rc=$?
         trace_on
+        if [ "$owner_rc" -ne 0 ]; then
+            echo -e "${YELLOW}⚠️  Warning: Failed to add owner $username to $crate${NC}" >&2
+        fi
     else
-        echo "User already owns $crate, skipping..."
+        echo "User already owns $crate, skipping..." >&2
     fi
 }
 
@@ -201,16 +246,20 @@ add_tag_to_release_branch() {
         return 0
     fi
 
-    # Check if tag already exists on GitHub
-    # trace_off inside the subshell keeps the token out of the trace.
-    response=$(trace_off
-        curl -s -L \
-        -H "Accept: application/vnd.github+json" \
-        -H "Authorization: Bearer $GITHUB_TOKEN" \
-        -H "X-GitHub-Api-Version: 2022-11-28" \
-        "$libdatadog_repository/git/ref/tags/$tag_name")
-    
-    if echo "$response" | jq -e '.ref' > /dev/null 2>&1; then
+    # Check if tag already exists on GitHub (token on stdin via -H @-).
+    local response
+    if ! response=$(trace_off
+        printf 'Authorization: Bearer %s\n' "$GH_TOKEN_VAL" \
+            | curl -sS --max-time 30 -L \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -H @- \
+                "$libdatadog_repository/git/ref/tags/$tag_name"); then
+        echo -e "${RED}❌ Failed to check existing tag $tag_name on GitHub${NC}" >&2
+        return 1
+    fi
+
+    if printf '%s' "$response" | jq -e '.ref' > /dev/null 2>&1; then
         echo "Tag $tag_name already exists on GitHub, skipping" >&2
         return 0
     fi
@@ -221,31 +270,31 @@ add_tag_to_release_branch() {
     # from POST /git/tags: GitHub verifies whatever the ref resolves to, and it does
     # not sign tag objects, so an annotated tag reads as unverified even on a signed
     # commit. This endpoint needs the full SHA, which --add-tag always is.
-    local json_payload=$(jq -n \
+    local json_payload
+    json_payload=$(jq -n \
         --arg ref "refs/tags/$tag_name" \
         --arg sha "$add_tag_commit_sha" \
         '{ref: $ref, sha: $sha}')
 
-    echo "Debug: JSON payload for refs: $json_payload" >&2
-    
-    # trace_off inside the subshell keeps the token out of the trace.
-    response=$(trace_off
-        curl -s -L \
-        -X POST \
-        -H "Accept: application/vnd.github+json" \
-        -H "Authorization: Bearer $GITHUB_TOKEN" \
-        -H "X-GitHub-Api-Version: 2022-11-28" \
-        "$libdatadog_repository/git/refs" \
-        -d "$json_payload")
+    if ! response=$(trace_off
+        printf 'Authorization: Bearer %s\n' "$GH_TOKEN_VAL" \
+            | curl -sS --max-time 30 -L \
+                -X POST \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -H @- \
+                "$libdatadog_repository/git/refs" \
+                -d "$json_payload"); then
+        echo -e "${RED}❌ Failed to create tag reference $tag_name${NC}" >&2
+        return 1
+    fi
 
-    echo "Create tag ref response: $response" >&2
-    
-    if echo "$response" | jq -e '.ref' > /dev/null 2>&1; then
+    if printf '%s' "$response" | jq -e '.ref' > /dev/null 2>&1; then
         echo -e "${GREEN}✓ Tag $tag_name created successfully on GitHub${NC}" >&2
         return 0
     else
         echo -e "${RED}❌ Failed to create tag reference${NC}" >&2
-        echo "$response" | jq . >&2
+        printf '%s\n' "$response" | jq . >&2 2>/dev/null || printf '%s\n' "$response" >&2
         return 1
     fi
 }
@@ -277,6 +326,9 @@ ensure_package_check_toolchain() {
 }
 
 # Verify the whole release set can be packaged and built as published crates.
+# cargo >= 1.92 is required: earlier versions (including the workspace MSRV 1.91.1)
+# cannot resolve unpublished sibling crates in the same workspace batch by version
+# requirement when running `cargo publish --dry-run`.
 # Returns: 0 = verified (or nothing to verify), 1 = the set cannot be packaged,
 #          2 = the check could not run, so the set is simply unverified.
 verify_package_batch() {
@@ -290,15 +342,22 @@ verify_package_batch() {
     # already-published version exists and then packages and verifies its local source
     # anyway, so keeping it in the batch would reject a release over a packaging-only
     # failure in a crate the real publication skips and resolves from crates.io.
-    # Tag format and manifest versions are validated later, by validate_crate.
     local -a crates=()
     for tag in "${tags[@]}"; do
-        local crate_name="${tag%-v*}"
-        local crate_version="${tag##*-v}"
+        if [[ ! "$tag" =~ $TAG_REGEX ]]; then
+            echo -e "${RED}❌ ERROR: Invalid tag format: $tag${NC}" >&2
+            return 1
+        fi
+        local crate_name="${BASH_REMATCH[1]}"
+        local crate_version="${BASH_REMATCH[2]}"
 
-        if check_already_published "$crate_name" "$crate_version"; then
+        local pub_rc=0
+        check_already_published "$crate_name" "$crate_version" || pub_rc=$?
+        if [ "$pub_rc" -eq 0 ]; then
             echo "Excluding $crate_name v$crate_version from the packaging check (already published)" >&2
             continue
+        elif [ "$pub_rc" -eq 2 ]; then
+            return 1
         fi
 
         crates+=("$crate_name")
@@ -328,7 +387,7 @@ verify_package_batch() {
     echo "Running: rustup run $PACKAGE_CHECK_TOOLCHAIN cargo ${cargo_args[*]}" >&2
     echo "" >&2
 
-    # No --token: a dry run never contacts the publish endpoint, so no secret reaches the log.
+    # No token: a dry run never contacts the publish endpoint, so no secret reaches the log.
     if rustup run "$PACKAGE_CHECK_TOOLCHAIN" cargo "${cargo_args[@]}"; then
         echo -e "${GREEN}✓ Release set packages and builds against the versions being released${NC}" >&2
         echo "" >&2
@@ -346,15 +405,16 @@ verify_package_batch() {
     return 1
 }
 
-# Validate one crate without publishing it: tag format, manifest version and tests.
+# Validate one crate without publishing it: tag format, manifest version, and (unless
+# skip_checks=true) tests.
 # Returns: 0 = ready to publish, 1 = failed, 2 = skipped (already published).
 validate_crate() {
     local tag=$1
-    
+    local skip_checks=${2:-false}
+
     echo "Processing tag: $tag" >&2
-    
-    # Extract crate name and version
-    if [[ "$tag" =~ ^(.+)-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+
+    if [[ "$tag" =~ $TAG_REGEX ]]; then
         local crate_name="${BASH_REMATCH[1]}"
         local crate_version="${BASH_REMATCH[2]}"
         echo "Crate: $crate_name" >&2
@@ -363,39 +423,51 @@ validate_crate() {
         echo -e "${YELLOW}⚠️  WARNING: Tag $tag does not match expected format - skipping${NC}" >&2
         return 1
     fi
-    
-    # Validate version from tag corresponds to the one in the Cargo.toml
+
     echo "--- Validating Cargo.toml version ---" >&2
-    local manifest_version
-    manifest_version=$(cargo metadata --format-version=1 --no-deps | jq -e -r '.packages[] | select(.name == "'"$crate_name"'") | .version')
-    
+    local metadata manifest_version
+    if ! metadata=$(cargo metadata --format-version=1 --no-deps); then
+        echo -e "${RED}❌ ERROR: cargo metadata failed${NC}" >&2
+        return 1
+    fi
+    manifest_version=$(printf '%s' "$metadata" \
+        | jq -e -r --arg name "$crate_name" '.packages[] | select(.name == $name) | .version' 2>/dev/null || true)
+
     if [ -z "$manifest_version" ]; then
         echo -e "${RED}❌ ERROR: Crate $crate_name not found in workspace${NC}" >&2
         return 1
     fi
-    
+
     if [ "$crate_version" != "$manifest_version" ]; then
         echo -e "${RED}❌ ERROR: Version mismatch!${NC}" >&2
         echo "   Tag version: $crate_version" >&2
         echo "   Cargo.toml version: $manifest_version" >&2
         return 1
     fi
-    
+
     echo -e "${GREEN}✓ Version matches Cargo.toml${NC}" >&2
     echo "" >&2
-    
-    # Check if already published
-    if check_already_published "$crate_name" "$crate_version"; then
+
+    local pub_rc=0
+    check_already_published "$crate_name" "$crate_version" || pub_rc=$?
+    if [ "$pub_rc" -eq 0 ]; then
         echo "Skipping publication (already published)..." >&2
         echo "" >&2
         return 2
+    elif [ "$pub_rc" -eq 2 ]; then
+        return 1
     fi
     echo "" >&2
-    
-    # Run tests with different feature configurations
+
+    if [ "$skip_checks" = true ]; then
+        echo "Skipping nextest runs (--skip-checks)" >&2
+        echo -e "${GREEN}✓ $crate_name v$crate_version validated${NC}" >&2
+        echo "" >&2
+        return 0
+    fi
+
     echo "--- Running tests before publication ---" >&2
-    
-    # Test with no default features
+
     echo "Testing with --no-default-features..." >&2
     if cargo nextest run --locked --package "$crate_name" --no-default-features --no-tests pass -E '!test(tracing_integration_tests::)'; then
         echo -e "${GREEN}✓ Tests passed with --no-default-features${NC}" >&2
@@ -404,8 +476,7 @@ validate_crate() {
         echo "   (This is non-blocking - continuing with publication)" >&2
     fi
     echo "" >&2
-    
-    # Test with all features
+
     echo "Testing with --all-features..." >&2
     if cargo nextest run --locked --package "$crate_name" --all-features --no-tests pass -E '!test(tracing_integration_tests::)'; then
         echo -e "${GREEN}✓ Tests passed with --all-features${NC}" >&2
@@ -415,7 +486,7 @@ validate_crate() {
         return 1
     fi
     echo "" >&2
-    
+
     echo -e "${GREEN}✓ $crate_name v$crate_version validated${NC}" >&2
     echo "" >&2
     return 0
@@ -435,14 +506,12 @@ publish_crate() {
         return 1
     fi
 
-    # Array, not a string: keeps the token out of word splitting and out of any echo.
-    # trace_off also covers the construction: xtrace expands `local` arguments.
-    local rc
-    trace_off
-    local -a publish_cmd=(cargo publish --package "$crate_name" --token "$TOKEN" --all-features)
-
+    # Pass token via env scoped to cargo publish (never --token on argv),
+    # wrapped in trace_off/trace_on so xtrace never prints it.
+    local rc=0
     crates_io_throttle
-    if "${publish_cmd[@]}"; then rc=0; else rc=1; fi
+    trace_off
+    CARGO_REGISTRY_TOKEN="$TOKEN" cargo publish --package "$crate_name" --all-features || rc=$?
     trace_on
     if [ "$rc" -eq 0 ]; then
         echo -e "${GREEN}✓ Published $crate_name v$crate_version successfully${NC}" >&2
@@ -460,71 +529,74 @@ publish_crate() {
     fi
 }
 
+# Returns: 0 = published, 1 = not published, 2 = invalid tag or API error.
 check_crate_only() {
     local tag=$1
-    
+
     echo "Processing tag: $tag" >&2
-    
-    # Extract crate name and version
-    if [[ "$tag" =~ ^(.+)-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+
+    if [[ "$tag" =~ $TAG_REGEX ]]; then
         local crate_name="${BASH_REMATCH[1]}"
         local crate_version="${BASH_REMATCH[2]}"
         echo "Crate: $crate_name" >&2
         echo "Version: $crate_version" >&2
     else
         echo -e "${YELLOW}⚠️  WARNING: Tag $tag does not match expected format - skipping${NC}" >&2
-        return 1
+        return 2
     fi
-    
-    
+
     echo "" >&2
 
-    # Check if already published
-    if check_already_published "$crate_name" "$crate_version"; then
+    local pub_rc=0
+    check_already_published "$crate_name" "$crate_version" || pub_rc=$?
+    if [ "$pub_rc" -eq 0 ]; then
         echo -e "${GREEN}✓ Crate is published on crates.io${NC}" >&2
         echo "" >&2
         return 0
-    else
+    elif [ "$pub_rc" -eq 1 ]; then
         echo -e "${YELLOW}⚠️  Crate is NOT published on crates.io${NC}" >&2
         echo "" >&2
         return 1
+    else
+        echo "" >&2
+        return 2
     fi
 }
 
 check_publication_status() {
     local -a sorted_tags=("$@")
-    
+
     echo "=== Checking publication status ===" >&2
     echo "" >&2
-    
+
     local published=0
     local not_published=0
     local failed=0
-    
+
     for tag in "${sorted_tags[@]}"; do
-        if check_crate_only "$tag"; then
+        local rc=0
+        check_crate_only "$tag" || rc=$?
+        if [ "$rc" -eq 0 ]; then
             ((++published))
+        elif [ "$rc" -eq 1 ]; then
+            ((++not_published))
         else
-            if [[ "$tag" =~ ^(.+)-v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
-                ((++not_published))
-            else
-                ((++failed))
-            fi
+            ((++failed))
         fi
     done
-    
+
     echo "=========================================" >&2
     echo "=== Publication Check Summary ===" >&2
     echo "=========================================" >&2
     echo "Total tags: ${#sorted_tags[@]}" >&2
     echo -e "${GREEN}Published: $published${NC}" >&2
     echo -e "${YELLOW}Not published: $not_published${NC}" >&2
-    if [ $failed -gt 0 ]; then
-        echo -e "${RED}Invalid: $failed${NC}" >&2
+    if [ "$failed" -gt 0 ]; then
+        echo -e "${RED}Invalid/Failed: $failed${NC}" >&2
     fi
     echo "" >&2
-    
-    if [ $not_published -gt 0 ]; then
+
+    if [ "$not_published" -gt 0 ] || [ "$failed" -gt 0 ]; then
         exit 1
     else
         echo -e "${GREEN}✓ All crates are published on crates.io!${NC}" >&2
@@ -535,15 +607,20 @@ check_publication_status() {
 main() {
     local dry_run=false
     local check_only=false
-    local verbose=false
+    local skip_checks=false
     local -a tags=()
     local add_tag="${LIBDATADOG_COMMIT_SHA:-}"
 
-    # Global on purpose: xtrace prints function call arguments, so the token
-    # must not travel through publish_crate/set_ownership parameters.
+    # Read secrets into globals and scrub env immediately so build.rs, proc-macros,
+    # and tests never inherit tokens. Globals (not function args) keep tokens out
+    # of xtrace function-call logs.
     trace_off
     TOKEN="${CARGO_REGISTRY_TOKEN:-}"
+    GH_TOKEN_VAL="${GITHUB_TOKEN:-}"
+    OWNER_TOKEN="${CARGO_OWNER_TOKEN:-}"
+    unset CARGO_REGISTRY_TOKEN GITHUB_TOKEN CARGO_OWNER_TOKEN
     trace_on
+
     while [[ $# -gt 0 ]]; do
         case $1 in
             -h|--help)
@@ -559,23 +636,28 @@ main() {
                 shift
                 ;;
             -a|--add-tag)
+                require_opt_arg "$1" "$#"
                 add_tag="$2"
                 shift 2
                 ;;
             -t|--token)
+                require_opt_arg "$1" "$#"
                 trace_off
                 TOKEN="$2"
                 trace_on
                 shift 2
                 ;;
+            --skip-checks)
+                skip_checks=true
+                shift
+                ;;
             -v|--verbose)
-                verbose=true
                 set -x
                 shift
                 ;;
             -*)
                 echo -e "${RED}Unknown option: $1${NC}" >&2
-                usage
+                usage >&2
                 exit 1
                 ;;
             *)
@@ -584,14 +666,14 @@ main() {
                 ;;
         esac
     done
-    
+
     if [ ${#tags[@]} -eq 0 ]; then
         echo -e "${RED}❌ ERROR: No tags provided${NC}" >&2
-        echo ""
-        usage
+        echo "" >&2
+        usage >&2
         exit 1
     fi
-    
+
     local -a unique_tags=()
     local -A seen_tags=()
     for tag in "${tags[@]}"; do
@@ -605,44 +687,66 @@ main() {
     tags=("${unique_tags[@]}")
 
     check_dependencies "$check_only"
-    
-    # Check-only mode: just check publication status
+
     if [ "$check_only" = true ]; then
         check_publication_status "${tags[@]}"
     fi
-    
+
+    # Fail fast on missing credentials before running checks or publishing anything.
+    if [ "$dry_run" != "true" ]; then
+        if [[ ${#TOKEN} -eq 0 ]]; then
+            echo -e "${RED}❌ ERROR: CARGO_REGISTRY_TOKEN is not set${NC}" >&2
+            exit 1
+        fi
+        if [ -n "$add_tag" ] && [[ ${#GH_TOKEN_VAL} -eq 0 ]]; then
+            echo -e "${RED}❌ ERROR: GITHUB_TOKEN is not set (required by --add-tag)${NC}" >&2
+            exit 1
+        fi
+    fi
+
+    # Validate tag syntax before any crates.io API calls.
+    local invalid_tags=0
+    for tag in "${tags[@]}"; do
+        if [[ ! "$tag" =~ $TAG_REGEX ]]; then
+            echo -e "${RED}❌ ERROR: Invalid tag format: $tag (expected {crate-name}-v{major}.{minor}.{patch})${NC}" >&2
+            ((++invalid_tags))
+        fi
+    done
+    if [ "$invalid_tags" -gt 0 ]; then
+        exit 1
+    fi
+
     # Verify the whole release set can be packaged before checking or publishing any crate.
     # A dry run may go on unverified when the check cannot run; a real publication may not.
     local package_check_skipped=false
-    local batch_ret=0
-    verify_package_batch "${tags[@]}" || batch_ret=$?
-    if [ $batch_ret -eq 1 ]; then
-        exit 1
-    elif [ $batch_ret -eq 2 ]; then
-        if [ "$dry_run" != "true" ]; then
-            echo -e "${RED}❌ ERROR: Refusing to publish a release set the packaging check could not verify${NC}" >&2
-            echo "   Nothing was uploaded to crates.io by this run." >&2
+    if [ "$skip_checks" != true ]; then
+        local batch_ret=0
+        verify_package_batch "${tags[@]}" || batch_ret=$?
+        if [ "$batch_ret" -eq 1 ]; then
             exit 1
+        elif [ "$batch_ret" -eq 2 ]; then
+            if [ "$dry_run" != "true" ]; then
+                echo -e "${RED}❌ ERROR: Refusing to publish a release set the packaging check could not verify${NC}" >&2
+                echo "   Nothing was uploaded to crates.io by this run." >&2
+                exit 1
+            fi
+            package_check_skipped=true
         fi
-        package_check_skipped=true
     fi
 
     # Validate every crate first; nothing is published unless all of them pass.
     # Exit codes from validate_crate: 0 = validated, 1 = failed, 2 = skipped (already published)
     local -a validated_tags=()
     local -a failed_tags=()
-    set +e
     for tag in "${tags[@]}"; do
-        validate_crate "$tag"
-        local ret=$?
-        if [ $ret -eq 0 ]; then
+        local ret=0
+        validate_crate "$tag" "$skip_checks" || ret=$?
+        if [ "$ret" -eq 0 ]; then
             validated_tags+=("$tag")
-        elif [ $ret -eq 1 ]; then
+        elif [ "$ret" -eq 1 ]; then
             failed_tags+=("$tag")
         fi
-        # ret == 2 means skipped; don't count in summary
     done
-    set -e
 
     echo "=========================================" >&2
     echo "=== Validation Summary ===" >&2
@@ -657,7 +761,6 @@ main() {
         echo "" >&2
     fi
     if [ ${#failed_tags[@]} -gt 0 ]; then
-        # Nothing was uploaded, so none of the partial-publication guidance below applies.
         echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
         echo -e "${RED}🚨 VALIDATION FAILED — ${#failed_tags[@]} CRATE(S) DID NOT PASS${NC}" >&2
         echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
@@ -686,9 +789,8 @@ main() {
     else
         # Publish in the given (dependency) order and stop at the first failure: every
         # crate after it would be published without a sibling it may depend on.
-        set +e
         for tag in "${validated_tags[@]}"; do
-            if [ $failed -gt 0 ]; then
+            if [ "$failed" -gt 0 ]; then
                 failed_tags+=("$tag")
             elif publish_crate "$tag"; then
                 published_tags+=("$tag")
@@ -697,11 +799,10 @@ main() {
                 failed=1
             fi
         done
-        set -e
         failed=${#failed_tags[@]}
     fi
 
-    if [ $failed -gt 0 ]; then
+    if [ "$failed" -gt 0 ]; then
         echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
         echo -e "${RED}🚨🚨🚨  PUBLICATION FAILED — $failed CRATE(S) DID NOT PUBLISH  🚨🚨🚨${NC}" >&2
         echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
@@ -717,7 +818,7 @@ main() {
         echo -e "  ${RED}   Scroll up to the log of the failed crate above to find the root cause.${NC}" >&2
         echo "" >&2
         echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
-        
+
         if [ ${#published_tags[@]} -gt 0 ]; then
             echo "" >&2
             echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}" >&2
@@ -749,7 +850,6 @@ main() {
                 fi
                 echo "  You must use the same commit SHA as the one used to create the release branch so that the published crate and the tag match." >&2
                 echo "" >&2
-                
             else
                 echo "  Review the failed crate(s), fix the issue, and run publication again for" >&2
                 echo "  the remaining crates as needed." >&2
@@ -778,6 +878,4 @@ main() {
     fi
 }
 
-# Run main function
 main "$@"
-
