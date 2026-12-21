@@ -402,6 +402,21 @@ mod tests {
 
     #[cfg_attr(miri, ignore = "pure serde config parsing; no unsafe in crate")]
     #[test]
+    fn test_parsed_sampling_rules_tags_shapes() {
+        let expected = HashMap::from([("env".to_string(), "prod".to_string())]);
+        for rules in [
+            r#"[{"sample_rate": 0.5, "tags": {"env": "prod"}}]"#,
+            r#"[{"sample_rate": 0.5, "tags": [{"key": "env", "value_glob": "prod"}]}]"#,
+        ] {
+            let parsed: ParsedSamplingRules = rules.parse().unwrap();
+            assert_eq!(parsed[0].tags, expected, "{rules}");
+        }
+        let missing_value = r#"[{"sample_rate": 0.5, "tags": [{"key": "env"}]}]"#;
+        assert!(missing_value.parse::<ParsedSamplingRules>().is_err());
+    }
+
+    #[cfg_attr(miri, ignore = "pure serde config parsing; no unsafe in crate")]
+    #[test]
     fn test_parsed_sampling_rules_deref() {
         let json = r#"[{"sample_rate": 0.5}]"#;
         let parsed: ParsedSamplingRules = json.parse().unwrap();
