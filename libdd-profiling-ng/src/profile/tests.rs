@@ -582,3 +582,68 @@ fn labels_can_be_converted_as_they_are_added() {
         "the failed samples left no labels"
     );
 }
+
+/// Endpoints and endpoint hit counts live in the profile (not the string
+/// table), saturate on overflow, and are cleared by reset.
+#[cfg_attr(
+    miri,
+    ignore = "safe profile logic; dyn_profile_with_local_tables covers the tables it reaches"
+)]
+#[test]
+fn endpoints_and_counts_are_kept_until_reset() {
+    let t = Tables::new();
+    let sample_type = SampleType {
+        name: t.strings.intern("wall-time").unwrap(),
+        unit: t.strings.intern("nanoseconds").unwrap(),
+    };
+    let strings_before = t.strings.len();
+    let mut profile: DynProfile<'_> = Profile::try_new(
+        &t.strings as &dyn Resolve<str>,
+        &t.functions as &dyn Resolve<Function>,
+        &t.mappings as &dyn Resolve<Mapping>,
+        &t.locations as &dyn Resolve<Location>,
+        &t.stacks as &dyn Resolve<[LocationIndex]>,
+        &[sample_type],
+        0,
+    )
+    .unwrap();
+
+    // Span id 0 means "no span": rejected without allocating.
+    // (Falls Option B / No-Op gewählt wird: `Ok(())` statt `Err(Error::InvalidInput)`.)
+    assert_eq!(
+        profile.set_endpoint(0, "GET /ignored"),
+        Err(Error::InvalidInput)
+    );
+    assert_eq!(profile.endpoint(0), None);
+    assert!(profile.log.own_strings.is_empty());
+
+    // Span endpoints can be set and overwritten; unknown ids return None.
+    profile.set_endpoint(42, "GET /old").unwrap();
+    profile.set_endpoint(42, "GET /users").unwrap();
+    assert_eq!(profile.endpoint(42), Some("GET /users"));
+    assert_eq!(profile.endpoint(99), None);
+
+    // Hit counts sum in insertion order, share `own_strings` with endpoints,
+    // and saturate instead of wrapping.
+    profile.add_endpoint_count("GET /users", 2).unwrap();
+    profile.add_endpoint_count("GET /users", 3).unwrap();
+    profile
+        .add_endpoint_count("POST /checkout", i64::MAX - 1)
+        .unwrap();
+    profile.add_endpoint_count("POST /checkout", 10).unwrap();
+
+    let counts: Vec<_> = profile.endpoint_counts().collect();
+    assert_eq!(
+        counts,
+        [("GET /users", 5), ("POST /checkout", i64::MAX)]
+    );
+    // "GET /old", "GET /users", "POST /checkout" -> 3 strings in profile, 0 in shared table.
+    assert_eq!(profile.log.own_strings.len(), 3);
+    assert_eq!(t.strings.len(), strings_before);
+
+    // Reset clears both maps and profile-owned strings.
+    profile.reset(1_000).unwrap();
+    assert_eq!(profile.endpoint(42), None);
+    assert_eq!(profile.endpoint_counts().count(), 0);
+    assert!(profile.log.own_strings.is_empty());
+}
