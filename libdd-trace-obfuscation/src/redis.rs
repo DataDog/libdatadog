@@ -281,17 +281,11 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             args = obfuscate_redis_xadd(args);
         }
         b"HSETEX" => {
-            // Every 2nd argument after the FIELDS numfields block.
+            // Every 2nd argument of the numfields field/value pairs. The condition and
+            // expiration flags can appear before or after the FIELDS block.
             // • HSETEX key [FNX|FXX] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT
             // unix-time-milliseconds|KEEPTTL] FIELDS numfields field value [field value ...]
-            if let Some(i) = args
-                .iter()
-                .skip(1)
-                .position(|arg| arg.eq_ignore_ascii_case("FIELDS"))
-            {
-                // `i` is relative to `skip(1)`, so the FIELDS index is `i + 1`.
-                args = obfuscate_redis_args_step(args, i + 3, 2);
-            }
+            args = obfuscate_redis_hsetex(args);
         }
         b"EVAL" | b"EVAL_RO" | b"EVALSHA" | b"EVALSHA_RO" | b"FCALL" | b"FCALL_RO"
             // Obfuscate all arguments after the keys.
@@ -582,19 +576,57 @@ fn obfuscate_redis_msetex(mut args: Vec<&str>) -> Vec<&str> {
     // Tracers join arguments with unquoted spaces, so a numkeys lower than the real number of
     // pairs leaves values after the pairs. Anything there that isn't a known flag means
     // numkeys is wrong: fail closed by obfuscating everything after the pairs.
-    if skip_redis_msetex_flags(&args, pairs_end) < args.len() {
+    if skip_redis_expire_flags(&args, pairs_end, ["NX", "XX"]) < args.len() {
         return obfuscate_redis_args_from(args, pairs_end);
     }
     args
 }
 
-/// Returns the index of the first argument from `i` that isn't an `MSETEX` condition or
-/// expiration flag (with its value), or `args.len()` if there is none.
-fn skip_redis_msetex_flags(args: &[&str], mut i: usize) -> usize {
+/// Obfuscates every value of an `HSETEX` command. Like Redis, accepts the condition and
+/// expiration flags both before and after the `FIELDS` block.
+/// • HSETEX key [FNX|FXX] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT
+///   unix-time-milliseconds|KEEPTTL] FIELDS numfields field value [field value ...]
+fn obfuscate_redis_hsetex(mut args: Vec<&str>) -> Vec<&str> {
+    let fields = skip_redis_expire_flags(&args, 1, ["FNX", "FXX"]);
+    let Some(arg) = args.get(fields) else {
+        // No FIELDS block, so no values.
+        return args;
+    };
+    if !arg.eq_ignore_ascii_case("FIELDS") {
+        // Unknown argument, like the SETEX-style `HSETEX key seconds field value` of some other
+        // servers: fail closed by obfuscating everything after the key.
+        return obfuscate_redis_args_from(args, 1);
+    }
+    let Some(numfields) = args.get(fields + 1) else {
+        return args;
+    };
+    // Like Go's strconv.Atoi, an unparsable or out of range numfields is invalid.
+    let numfields = match numfields.parse::<i64>() {
+        Ok(numfields) if numfields > 0 => numfields,
+        // numfields is invalid, likely missing: fail closed by obfuscating everything after it.
+        _ => return obfuscate_redis_args_from(args, fields + 2),
+    };
+    // clamp numfields so that a huge value can't overflow pairs_end
+    let numfields = usize::try_from(numfields).map_or(args.len(), |n| n.min(args.len()));
+    let pairs_end = (fields + 2 + 2 * numfields).min(args.len());
+    for i in (fields + 3..pairs_end).step_by(2) {
+        args[i] = "?";
+    }
+    if skip_redis_expire_flags(&args, pairs_end, ["FNX", "FXX"]) < args.len() {
+        // Unknown arguments after the pairs, likely because numfields is wrong: fail closed by
+        // obfuscating everything after the pairs.
+        return obfuscate_redis_args_from(args, pairs_end);
+    }
+    args
+}
+
+/// Returns the index of the first argument from `i` that is neither one of the `conditions`
+/// flags nor an expiration flag (with its value), or `args.len()` if there is none. `MSETEX`
+/// takes the `NX` and `XX` conditions, `HSETEX` takes `FNX` and `FXX`.
+fn skip_redis_expire_flags(args: &[&str], mut i: usize, conditions: [&str; 2]) -> usize {
     while let Some(arg) = args.get(i) {
-        if ["NX", "XX", "KEEPTTL"]
-            .iter()
-            .any(|flag| arg.eq_ignore_ascii_case(flag))
+        if arg.eq_ignore_ascii_case("KEEPTTL")
+            || conditions.iter().any(|flag| arg.eq_ignore_ascii_case(flag))
         {
             i += 1;
         } else if ["EX", "PX", "EXAT", "PXAT"]
@@ -1020,6 +1052,12 @@ SET k ?"];
     [test_obfuscate_redis_string_hsetex_options] ["hsetex key fnx ex 60 fields 2 f1 v1 f2 v2"] ["hsetex key fnx ex 60 fields 2 f1 ? f2 ?"];
     [test_obfuscate_redis_string_hsetex_key_named_fields] ["HSETEX fields KEEPTTL FIELDS 1 field value"] ["HSETEX fields KEEPTTL FIELDS 1 field ?"];
     [test_obfuscate_redis_string_hsetex_no_value] ["HSETEX key FIELDS 1 field"] ["HSETEX key FIELDS 1 field"];
+    [test_obfuscate_redis_string_hsetex_flags_after_fields] ["HSETEX key FIELDS 1 field value FXX PX 500"] ["HSETEX key FIELDS 1 field ? FXX PX 500"];
+    [test_obfuscate_redis_string_hsetex_missing_numfields] ["HSETEX key FIELDS email alice@example.com"] ["HSETEX key FIELDS email ?"];
+    [test_obfuscate_redis_string_hsetex_negative_numfields] ["HSETEX key FIELDS -1 field value"] ["HSETEX key FIELDS -1 ?"];
+    [test_obfuscate_redis_string_hsetex_out_of_range_numfields] ["HSETEX key FIELDS 9223372036854775808 field value"] ["HSETEX key FIELDS 9223372036854775808 ?"];
+    [test_obfuscate_redis_string_hsetex_dangling_expiration] ["HSETEX key FIELDS 1 f v EX"] ["HSETEX key FIELDS 1 f ? EX"];
+    [test_obfuscate_redis_string_hsetex_fields_only] ["HSETEX key FIELDS"] ["HSETEX key FIELDS"];
     [test_obfuscate_redis_string_eval] [r#"EVAL "return redis.call('set', KEYS[1], ARGV[1])" 1 key value"#] [r#"EVAL "return redis.call('set', KEYS[1], ARGV[1])" 1 key ?"#];
     [test_obfuscate_redis_string_evalsha] ["EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 a1 a2"] ["EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 ?"];
     [test_obfuscate_redis_string_fcall_lowercase] ["fcall myfunc 0 a1 a2"] ["fcall myfunc 0 ?"];

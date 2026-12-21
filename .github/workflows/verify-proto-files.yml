@@ -6,7 +6,7 @@ env:
   DATADOG_AGENT_TAG: "14f65ca3802739e69ea2951a60c87814c21f7161"
   # datadog-agent commit that libdd-trace-obfuscation/tests/data/redis_go_parity.jsonl is copied
   # from, independent of DATADOG_AGENT_TAG. Bump it with scripts/update-redis-go-parity.sh.
-  DATADOG_AGENT_REDIS_CORPUS_SHA: "a7ed26cb0238598772226bfe13d9952b35f81e54"
+  DATADOG_AGENT_REDIS_CORPUS_SHA: "0651e14b20d4a6642d1979d44f957214c68243d6"
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
 jobs:
