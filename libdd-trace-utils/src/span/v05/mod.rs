@@ -34,16 +34,14 @@ pub struct Span {
 }
 
 /// Serializes a slice of [`SpanLink`]s into the JSON array the Datadog agent and backend
-/// expect under the `_dd.span_links` meta key.
-///
-/// This matches the agent's `transform.MarshalLinks`
-/// (datadog-agent `pkg/trace/transform/transform.go`), the canonical producer of
-/// `_dd.span_links`:
+/// expect under the `_dd.span_links` meta key:
 /// - `trace_id` is the full 128-bit id hex-encoded as 32 lowercase chars (high 64 bits first, then
 ///   low 64 bits).
 /// - `span_id` is the 64-bit id hex-encoded as 16 lowercase chars.
 /// - `tracestate` and `attributes` are only emitted when non-empty.
-/// - `flags` is only emitted when not zero, with [`SPAN_LINK_FLAGS_SET_SENTINEL`] masked off.
+/// - `flags` is emitted whenever the raw value is non-zero, with [`SPAN_LINK_FLAGS_SET_SENTINEL`]
+///   masked off: a link whose flags are only the sentinel (set, but to zero) emits `"flags": 0`,
+///   and a link with no flags omits the key.
 struct SpanLinksSerializerV05<'a, T: TraceData>(&'a [SpanLink<T>]);
 struct SpanLinkSerializerV05<'a, T: TraceData>(&'a SpanLink<T>);
 
