@@ -163,7 +163,7 @@ set_ownership() {
 
     # Trusted-publishing tokens are publish-only; ownership changes need a
     # change-owners scoped token (CARGO_OWNER_TOKEN).
-    if [[ ${#CARGO_OWNER_TOKEN} -eq 0 ]]; then
+    if [[ -z "${CARGO_OWNER_TOKEN+x}" || ${#CARGO_OWNER_TOKEN} -eq 0 ]]; then
         echo "Skipping ownership operations (CARGO_OWNER_TOKEN not set)" >&2
         return 0
     fi

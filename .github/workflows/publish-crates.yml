@@ -45,6 +45,7 @@ jobs:
     permissions:
       contents: write
       id-token: write
+      pull-requests: write
     env:
       LIBDATADOG_COMMIT_SHA: ${{ github.sha }}
       LIBDATADOG_COMMIT_BRANCH: ${{ github.ref_name }}
@@ -105,8 +106,10 @@ jobs:
           fi
           echo "Comparing crate versions: $BASE..$GITHUB_SHA"
 
-          GIT_VERSION_BASE="$BASE" GIT_VERSION_HEAD="$GITHUB_SHA" \
-            mapfile -t CRATES < <(./scripts/crates-to-package.sh)
+          mapfile -t CRATES < <(
+            GIT_VERSION_BASE="$BASE" GIT_VERSION_HEAD="$GITHUB_SHA" \
+              ./scripts/crates-to-package.sh
+          )
           if [ "${#CRATES[@]}" -eq 0 ]; then
             echo "No crates had a version bump vs $BASE; nothing to publish."
             echo "skip=true" >> $GITHUB_OUTPUT

@@ -63,13 +63,13 @@ crates_io_throttle() {
 api_call() {
     # $1 = method, $2 = path, $3 = JSON body (optional), $4 = authenticated (0/1)
     local method="$1" path="$2" body="${3:-}" authenticated="${4:-1}"
-    local -a args=(curl -sS --max-time 15 -X "$method"
+    local -a args=(-sS --max-time 15 -X "$method"
         -H "User-Agent: $CRATES_IO_UA"
         -H "Content-Type: application/json")
     [ -n "$body" ] && args+=(-d "$body")
     crates_io_throttle
     if [ "$authenticated" = "1" ]; then
-        if [[ ${#CRATES_TOKEN} -eq 0 ]]; then
+        if [[ -z "${CRATES_TOKEN+x}" || ${#CRATES_TOKEN} -eq 0 ]]; then
             echo "❌ CRATES_TOKEN is not set (needs a trusted-publishing scoped API token)" >&2
             exit 1
         fi
