@@ -6,13 +6,13 @@ use core::task::{Context, Poll};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
-use hyper_util::client::legacy::connect::{HttpConnector, proxy::Tunnel};
+use hyper_util::client::legacy::connect::proxy::Tunnel;
 use hyper_util::client::proxy::matcher::Matcher;
 
 use super::Connector;
 use super::conn_stream::{ConnStream, ConnStreamError};
 #[cfg(feature = "tls-core")]
-use super::https;
+use super::{HttpConnector, https};
 
 /// Whether `Connector::with_proxy` can actually route through the proxy at
 /// `url`. hyper-util's matcher silently drops some URLs `http::Uri` accepts
@@ -105,7 +105,7 @@ impl HttpProxyConnector {
 
         // No crypto provider is available, proxy only via http
         if !require_tls && intercept.uri().scheme_str() == Some("http") {
-            let mut tunnel = Tunnel::new(intercept.uri().clone(), HttpConnector::new());
+            let mut tunnel = Tunnel::new(intercept.uri().clone(), super::new_http_connector());
             if let Some(auth) = intercept.basic_auth() {
                 tunnel = tunnel.with_auth(auth.clone());
             }

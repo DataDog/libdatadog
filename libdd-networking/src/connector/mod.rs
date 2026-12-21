@@ -5,8 +5,6 @@
 use futures::future::BoxFuture;
 #[cfg(feature = "http-client")]
 use futures::{FutureExt, future};
-#[cfg(feature = "http-client")]
-use hyper_util::client::legacy::connect;
 
 #[cfg(feature = "http-client")]
 use core::future::Future;
@@ -28,6 +26,11 @@ pub mod errors;
 mod conn_stream;
 #[cfg(feature = "http-client")]
 use conn_stream::{ConnStream, ConnStreamError};
+
+#[cfg(feature = "http-client")]
+mod resolver;
+#[cfg(feature = "http-client")]
+use resolver::{HttpConnector, new_http_connector};
 
 #[cfg(any(
     all(feature = "tls-core", not(feature = "use_webpki_roots")),
@@ -60,9 +63,9 @@ mod vectored_write_tests;
 // `proxy::HttpProxyConnector` is crate internal, and the field anyway not pub.
 #[allow(private_interfaces)]
 pub enum Connector {
-    Http(connect::HttpConnector),
+    Http(HttpConnector),
     #[cfg(feature = "tls-core")]
-    Https(hyper_rustls::HttpsConnector<connect::HttpConnector>),
+    Https(hyper_rustls::HttpsConnector<HttpConnector>),
     #[cfg(feature = "hyper-proxy")]
     Proxy(Box<proxy::HttpProxyConnector>),
 }
@@ -118,7 +121,7 @@ impl Connector {
             return Connector::Https(https::build_https_connector(tls_config));
         }
 
-        Connector::Http(connect::HttpConnector::new())
+        Connector::Http(new_http_connector())
     }
 
     fn build_conn_stream(
@@ -237,12 +240,16 @@ pub(crate) mod https {
 
     pub(super) fn build_https_connector(
         tls_config: ClientConfig,
-    ) -> hyper_rustls::HttpsConnector<hyper_util::client::legacy::connect::HttpConnector> {
+    ) -> hyper_rustls::HttpsConnector<super::HttpConnector> {
+        let mut http = super::new_http_connector();
+        // As in `HttpsConnectorBuilder::build`: the TLS layer handles https URIs, so the inner
+        // connector must accept them.
+        http.enforce_http(false);
         hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(tls_config)
             .https_or_http()
             .enable_http1()
-            .build()
+            .wrap_connector(http)
     }
 }
 
