@@ -195,6 +195,19 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
                 args[1] = "?";
                 args.drain(2..);
             }
+        b"CLIENT" => {
+            // Obfuscate the username of the USER filter, like ACL does.
+            // • CLIENT KILL ip:port
+            // • CLIENT KILL [ID client-id] [TYPE type] [USER username] [ADDR ip:port] [LADDR
+            //   ip:port] [SKIPME yes|no] [MAXAGE maxage] ...
+            if args[0].eq_ignore_ascii_case("KILL") {
+                for i in (1..args.len().saturating_sub(1)).step_by(2) {
+                    if args[i].eq_ignore_ascii_case("USER") {
+                        args[i + 1] = "?";
+                    }
+                }
+            }
+        }
         b"APPEND" | b"GETSET" | b"LPOS" | b"GEORADIUSBYMEMBER" | b"GEORADIUSBYMEMBER_RO"
         | b"PUBLISH" | b"SETNX" | b"SISMEMBER" | b"SPUBLISH" | b"ZRANK"
         | b"ZREVRANK" | b"ZSCORE" => {
@@ -285,6 +298,10 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             // expiration flags can appear before or after the FIELDS block.
             // • HSETEX key [FNX|FXX] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT
             // unix-time-milliseconds|KEEPTTL] FIELDS numfields field value [field value ...]
+            // Valkey also accepts the NX|XX key condition:
+            // • HSETEX key [NX|XX] [FNX|FXX] [EX seconds|PX milliseconds|EXAT
+            // unix-time-seconds|PXAT unix-time-milliseconds|KEEPTTL] FIELDS numfields field value
+            // [field value ...]
             args = obfuscate_redis_hsetex(args);
         }
         b"EVAL" | b"EVAL_RO" | b"EVALSHA" | b"EVALSHA_RO" | b"FCALL" | b"FCALL_RO"
@@ -576,18 +593,19 @@ fn obfuscate_redis_msetex(mut args: Vec<&str>) -> Vec<&str> {
     // Tracers join arguments with unquoted spaces, so a numkeys lower than the real number of
     // pairs leaves values after the pairs. Anything there that isn't a known flag means
     // numkeys is wrong: fail closed by obfuscating everything after the pairs.
-    if skip_redis_expire_flags(&args, pairs_end, ["NX", "XX"]) < args.len() {
+    if skip_redis_expire_flags(&args, pairs_end, REDIS_MSETEX_CONDITIONS) < args.len() {
         return obfuscate_redis_args_from(args, pairs_end);
     }
     args
 }
 
 /// Obfuscates every value of an `HSETEX` command. Like Redis, accepts the condition and
-/// expiration flags both before and after the `FIELDS` block.
-/// • HSETEX key [FNX|FXX] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT
+/// expiration flags both before and after the `FIELDS` block, and Valkey's `NX`/`XX` key
+/// condition besides `FNX`/`FXX`.
+/// • HSETEX key [NX|XX] [FNX|FXX] [EX seconds|PX milliseconds|EXAT unix-time-seconds|PXAT
 ///   unix-time-milliseconds|KEEPTTL] FIELDS numfields field value [field value ...]
 fn obfuscate_redis_hsetex(mut args: Vec<&str>) -> Vec<&str> {
-    let fields = skip_redis_expire_flags(&args, 1, ["FNX", "FXX"]);
+    let fields = skip_redis_expire_flags(&args, 1, REDIS_HSETEX_CONDITIONS);
     let Some(arg) = args.get(fields) else {
         // No FIELDS block, so no values.
         return args;
@@ -600,7 +618,8 @@ fn obfuscate_redis_hsetex(mut args: Vec<&str>) -> Vec<&str> {
     let Some(numfields) = args.get(fields + 1) else {
         return args;
     };
-    // Like Go's strconv.Atoi, an unparsable or out of range numfields is invalid.
+    // Like the Agent's strconv.ParseInt(numfields, 10, 64), an unparsable or out of range
+    // numfields is invalid. Parsing 64 bits keeps the output independent of the platform's usize.
     let numfields = match numfields.parse::<i64>() {
         Ok(numfields) if numfields > 0 => numfields,
         // numfields is invalid, likely missing: fail closed by obfuscating everything after it.
@@ -612,7 +631,7 @@ fn obfuscate_redis_hsetex(mut args: Vec<&str>) -> Vec<&str> {
     for i in (fields + 3..pairs_end).step_by(2) {
         args[i] = "?";
     }
-    if skip_redis_expire_flags(&args, pairs_end, ["FNX", "FXX"]) < args.len() {
+    if skip_redis_expire_flags(&args, pairs_end, REDIS_HSETEX_CONDITIONS) < args.len() {
         // Unknown arguments after the pairs, likely because numfields is wrong: fail closed by
         // obfuscating everything after the pairs.
         return obfuscate_redis_args_from(args, pairs_end);
@@ -620,10 +639,18 @@ fn obfuscate_redis_hsetex(mut args: Vec<&str>) -> Vec<&str> {
     args
 }
 
+/// Condition flags accepted by `MSETEX`.
+const REDIS_MSETEX_CONDITIONS: &[&str] = &["NX", "XX"];
+/// Condition flags accepted by `HSETEX`: `FNX` and `FXX` in Redis, also `NX` and `XX` in Valkey.
+const REDIS_HSETEX_CONDITIONS: &[&str] = &["NX", "XX", "FNX", "FXX"];
+
 /// Returns the index of the first argument from `i` that is neither one of the `conditions`
-/// flags nor an expiration flag (with its value), or `args.len()` if there is none. `MSETEX`
-/// takes the `NX` and `XX` conditions, `HSETEX` takes `FNX` and `FXX`.
-fn skip_redis_expire_flags(args: &[&str], mut i: usize, conditions: [&str; 2]) -> usize {
+/// flags nor an expiration flag (with its value), or `args.len()` if there is none.
+///
+/// An expiration flag only counts as one when its argument is an integer, as Redis requires:
+/// otherwise the flag is returned as an unknown argument, so a field or value that happens to be
+/// named `EX` can't keep the value after it.
+fn skip_redis_expire_flags(args: &[&str], mut i: usize, conditions: &[&str]) -> usize {
     while let Some(arg) = args.get(i) {
         if arg.eq_ignore_ascii_case("KEEPTTL")
             || conditions.iter().any(|flag| arg.eq_ignore_ascii_case(flag))
@@ -633,6 +660,13 @@ fn skip_redis_expire_flags(args: &[&str], mut i: usize, conditions: [&str; 2]) -
             .iter()
             .any(|flag| arg.eq_ignore_ascii_case(flag))
         {
+            // Like the Agent's strconv.ParseInt(value, 10, 64).
+            if args
+                .get(i + 1)
+                .is_some_and(|value| value.parse::<i64>().is_err())
+            {
+                return i;
+            }
             i += 2; // seconds|milliseconds|unix-time
         } else {
             return i;
@@ -739,7 +773,8 @@ fn obfuscate_redis_xadd(mut args: Vec<&str>) -> Vec<&str> {
 /// • EVAL script numkeys [key [key ...]] [arg [arg ...]]
 fn obfuscate_redis_script_args(mut args: Vec<&str>) -> Vec<&str> {
     let mut start = 2;
-    // Like Go's strconv.Atoi, an unparsable or out of range numkeys counts as no keys.
+    // Like the Agent's strconv.ParseInt(numkeys, 10, 64), an unparsable or out of range numkeys
+    // counts as no keys. Parsing 64 bits keeps the output independent of the platform's usize.
     if let Ok(numkeys) = args[1].parse::<i64>()
         && numkeys > 0
     {
@@ -1058,6 +1093,9 @@ SET k ?"];
     [test_obfuscate_redis_string_hsetex_out_of_range_numfields] ["HSETEX key FIELDS 9223372036854775808 field value"] ["HSETEX key FIELDS 9223372036854775808 ?"];
     [test_obfuscate_redis_string_hsetex_dangling_expiration] ["HSETEX key FIELDS 1 f v EX"] ["HSETEX key FIELDS 1 f ? EX"];
     [test_obfuscate_redis_string_hsetex_fields_only] ["HSETEX key FIELDS"] ["HSETEX key FIELDS"];
+    [test_obfuscate_redis_string_hsetex_non_numeric_expiration] ["hsetex key fields 1 f v exat later"] ["hsetex key fields 1 f ? ?"];
+    [test_obfuscate_redis_string_hsetex_negative_expiration] ["HSETEX key FIELDS 1 f v EX -1"] ["HSETEX key FIELDS 1 f ? EX -1"];
+    [test_obfuscate_redis_string_hsetex_valkey_condition_after_fields] ["HSETEX key FIELDS 1 f v NX FXX"] ["HSETEX key FIELDS 1 f ? NX FXX"];
     [test_obfuscate_redis_string_eval] [r#"EVAL "return redis.call('set', KEYS[1], ARGV[1])" 1 key value"#] [r#"EVAL "return redis.call('set', KEYS[1], ARGV[1])" 1 key ?"#];
     [test_obfuscate_redis_string_evalsha] ["EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 a1 a2"] ["EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 ?"];
     [test_obfuscate_redis_string_fcall_lowercase] ["fcall myfunc 0 a1 a2"] ["fcall myfunc 0 ?"];
@@ -1115,6 +1153,11 @@ SET k ?"];
     [test_obfuscate_redis_string_msetex_dangling_expiration] ["MSETEX 1 k v EX"] ["MSETEX 1 k ? EX"];
     [test_obfuscate_redis_string_msetex_invalid_numkeys] ["MSETEX notanumber k1 v1"] ["MSETEX notanumber ?"];
     [test_obfuscate_redis_string_msetex_overflowing_numkeys] ["MSETEX 18446744073709551615 k1 v1"] ["MSETEX 18446744073709551615 ?"];
+    [test_obfuscate_redis_string_msetex_no_field_condition] ["MSETEX 1 k v FNX"] ["MSETEX 1 k ? ?"];
+    [test_obfuscate_redis_string_msetex_out_of_range_expiration] ["MSETEX 1 k v PX 9223372036854775808"] ["MSETEX 1 k ? ?"];
+    [test_obfuscate_redis_string_client_kill_user] ["CLIENT KILL USER alice"] ["CLIENT KILL USER ?"];
+    [test_obfuscate_redis_string_client_kill_user_as_value] ["CLIENT KILL ADDR user USER bob"] ["CLIENT KILL ADDR user USER ?"];
+    [test_obfuscate_redis_string_client_list_user] ["CLIENT LIST USER alice"] ["CLIENT LIST USER alice"];
     [test_obfuscate_redis_string_saddex] ["SADDEX key MNX EX 60 MEMBERS 2 m1 m2"] ["SADDEX key MNX EX 60 MEMBERS 2 ?"];
     [test_obfuscate_redis_string_saddex_key_named_members] ["saddex members members 1 m1"] ["saddex members members 1 ?"];
     [test_obfuscate_redis_string_saddex_no_members] ["SADDEX key m1 m2"] ["SADDEX key ?"];

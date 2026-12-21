@@ -174,12 +174,20 @@
 {"fn":"obfuscate","in":"hsetex key fields 2 f1 v1 f2 v2 fnx keepttl","out":"hsetex key fields 2 f1 ? f2 ? fnx keepttl"}
 {"fn":"obfuscate","in":"HSETEX key FIELDS 2 f1 v1 f2","out":"HSETEX key FIELDS 2 f1 ? f2"}
 {"fn":"obfuscate","in":"HSETEX key FIELDS 9223372036854775807 field value","out":"HSETEX key FIELDS 9223372036854775807 field ?"}
+{"fn":"obfuscate","in":"HSETEX key FIELDS 9223372036854775808 field value","out":"HSETEX key FIELDS 9223372036854775808 ?"}
+{"fn":"obfuscate","in":"HSETEX key FIELDS 4294967296 field value","out":"HSETEX key FIELDS 4294967296 field ?"}
 {"fn":"obfuscate","in":"HSETEX session:42 EX 3600 token s3cret","out":"HSETEX session:42 ?"}
 {"fn":"obfuscate","in":"hsetex user:1 60 email alice@example.com","out":"hsetex user:1 ?"}
 {"fn":"obfuscate","in":"HSETEX user:1 FIELDS email alice@example.com name alice","out":"HSETEX user:1 FIELDS email ?"}
 {"fn":"obfuscate","in":"HSETEX key FIELDS 0 field value","out":"HSETEX key FIELDS 0 ?"}
 {"fn":"obfuscate","in":"HSETEX key FIELDS 1 f1 v1 f2 v2","out":"HSETEX key FIELDS 1 f1 ? ?"}
 {"fn":"obfuscate","in":"HSETEX key EX 60","out":"HSETEX key EX 60"}
+{"fn":"obfuscate","in":"HSETEX key FIELDS 1 f1 v1 EX s3cret","out":"HSETEX key FIELDS 1 f1 ? ?"}
+{"fn":"obfuscate","in":"HSETEX key FIELDS 1 f1 v1 px s3cret v2","out":"HSETEX key FIELDS 1 f1 ? ?"}
+{"fn":"obfuscate","in":"HSETEX key EX s3cret FIELDS 1 f v","out":"HSETEX key ?"}
+{"fn":"obfuscate","in":"HSETEX key FIELDS 1 field value PXAT 1767225600000","out":"HSETEX key FIELDS 1 field ? PXAT 1767225600000"}
+{"fn":"obfuscate","in":"HSETEX key NX FNX EX 60 FIELDS 1 field value","out":"HSETEX key NX FNX EX 60 FIELDS 1 field ?"}
+{"fn":"obfuscate","in":"hsetex key fields 1 field value xx keepttl","out":"hsetex key fields 1 field ? xx keepttl"}
 {"fn":"obfuscate","in":"EVAL \"return redis.call('set', KEYS[1], ARGV[1])\" 1 key value","out":"EVAL \"return redis.call('set', KEYS[1], ARGV[1])\" 1 key ?"}
 {"fn":"obfuscate","in":"EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 a1 a2","out":"EVALSHA 1b936e3fe509bcbc9cd0664897bbe8fd0ac95f9e 2 k1 k2 ?"}
 {"fn":"obfuscate","in":"fcall myfunc 0 a1 a2","out":"fcall myfunc 0 ?"}
@@ -188,6 +196,7 @@
 {"fn":"obfuscate","in":"EVALSHA_RO sha 1 key arg","out":"EVALSHA_RO sha 1 key ?"}
 {"fn":"obfuscate","in":"EVAL script 2 k1 k2","out":"EVAL script 2 k1 k2"}
 {"fn":"obfuscate","in":"EVAL script 9223372036854775807 k1 k2","out":"EVAL script 9223372036854775807 k1 k2"}
+{"fn":"obfuscate","in":"FCALL myfunc 4294967296 k1 k2","out":"FCALL myfunc 4294967296 k1 k2"}
 {"fn":"obfuscate","in":"EVAL script notanumber k1 a1","out":"EVAL script notanumber ?"}
 {"fn":"obfuscate","in":"EVAL script -1 a1","out":"EVAL script -1 ?"}
 {"fn":"obfuscate","in":"EVAL script 1","out":"EVAL script 1"}
@@ -249,6 +258,9 @@
 {"fn":"obfuscate","in":"MSETEX 3 k1 v1 k2 v2","out":"MSETEX 3 ?"}
 {"fn":"obfuscate","in":"MSETEX 0 key value","out":"MSETEX 0 ?"}
 {"fn":"obfuscate","in":"MSETEX k1 v1 k2 v2","out":"MSETEX k1 ?"}
+{"fn":"obfuscate","in":"MSETEX 1 k1 v1 ex s3cret","out":"MSETEX 1 k1 ? ?"}
+{"fn":"obfuscate","in":"MSETEX 4294967297 k1 v1","out":"MSETEX 4294967297 ?"}
+{"fn":"obfuscate","in":"MSETEX 18446744073709551615 k1 v1","out":"MSETEX 18446744073709551615 ?"}
 {"fn":"obfuscate","in":"saddex online:users mnx ex 300 members 2 alice@example.com bob","out":"saddex online:users mnx ex 300 members 2 ?"}
 {"fn":"obfuscate","in":"SEXPIRE key 60 NX MEMBERS 2 member1 member2","out":"SEXPIRE key 60 NX MEMBERS 2 ?"}
 {"fn":"obfuscate","in":"SEXPIREAT key 1767225600 GT MEMBERS 1 alice@example.com","out":"SEXPIREAT key 1767225600 GT MEMBERS 1 ?"}
@@ -359,7 +371,10 @@
 {"fn":"obfuscate","in":"CLIENT HELP","out":"CLIENT HELP"}
 {"fn":"obfuscate","in":"CLIENT ID","out":"CLIENT ID"}
 {"fn":"obfuscate","in":"CLIENT INFO","out":"CLIENT INFO"}
-{"fn":"obfuscate","in":"CLIENT KILL ID 42 TYPE pubsub USER alice ADDR 10.0.0.1:52340 SKIPME yes MAXAGE 3600","out":"CLIENT KILL ID 42 TYPE pubsub USER alice ADDR 10.0.0.1:52340 SKIPME yes MAXAGE 3600"}
+{"fn":"obfuscate","in":"CLIENT KILL ID 42 TYPE pubsub USER alice ADDR 10.0.0.1:52340 SKIPME yes MAXAGE 3600","out":"CLIENT KILL ID 42 TYPE pubsub USER ? ADDR 10.0.0.1:52340 SKIPME yes MAXAGE 3600"}
+{"fn":"obfuscate","in":"client kill user alice user bob","out":"client kill user ? user ?"}
+{"fn":"obfuscate","in":"CLIENT KILL 10.0.0.1:52340","out":"CLIENT KILL 10.0.0.1:52340"}
+{"fn":"obfuscate","in":"CLIENT KILL USER","out":"CLIENT KILL USER"}
 {"fn":"obfuscate","in":"CLIENT NO-EVICT ON","out":"CLIENT NO-EVICT ON"}
 {"fn":"obfuscate","in":"CLIENT NO-TOUCH ON","out":"CLIENT NO-TOUCH ON"}
 {"fn":"obfuscate","in":"CLIENT PAUSE 1000 WRITE","out":"CLIENT PAUSE 1000 WRITE"}
