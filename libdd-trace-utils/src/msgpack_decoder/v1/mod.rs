@@ -1349,4 +1349,110 @@ mod tests {
             Err(DecodeError::InvalidFormat(m)) if m.contains("Double")
         ));
     }
+
+    /// A payload with one span whose only attribute, `nested`, is the `[type, value]` written
+    /// by `write_typed_value`.
+    fn payload_with_attribute(write_typed_value: impl FnOnce(&mut ByteBuf)) -> Vec<u8> {
+        let mut buf = ByteBuf::new();
+        encode::write_map_len(&mut buf, 1).unwrap();
+        wkey(&mut buf, trace_key::CHUNKS);
+        encode::write_array_len(&mut buf, 1).unwrap();
+        encode::write_map_len(&mut buf, 2).unwrap();
+        wkey(&mut buf, chunk_key::TRACE_ID);
+        encode::write_bin(&mut buf, &[1u8; 16]).unwrap();
+        wkey(&mut buf, chunk_key::SPANS);
+        encode::write_array_len(&mut buf, 1).unwrap();
+        encode::write_map_len(&mut buf, 3).unwrap();
+        wkey(&mut buf, span_key::SPAN_ID);
+        encode::write_uint(&mut buf, 1).unwrap();
+        wkey(&mut buf, span_key::START);
+        encode::write_uint(&mut buf, 100).unwrap();
+        wkey(&mut buf, span_key::ATTRIBUTES);
+        encode::write_array_len(&mut buf, 3).unwrap();
+        encode::write_str(&mut buf, "nested").unwrap();
+        write_typed_value(&mut buf);
+        buf.into_vec()
+    }
+
+    /// An attribute made of `depth` nested one-element arrays around an int: the int sits at
+    /// AnyValue depth `depth` (the attribute value itself is depth 0).
+    fn nested_array_attribute(depth: usize) -> Vec<u8> {
+        payload_with_attribute(|buf| {
+            for _ in 0..depth {
+                encode::write_uint(buf, u64::from(ANY_VALUE_KEY_ARRAY)).unwrap();
+                encode::write_array_len(buf, TYPED_VALUE_STRIDE).unwrap();
+            }
+            encode::write_uint(buf, u64::from(ANY_VALUE_KEY_INT64)).unwrap();
+            encode::write_sint(buf, 1).unwrap();
+        })
+    }
+
+    /// An attribute made of `lists` nested one-entry key-value lists around an int. As in the
+    /// agent, a list is one level deeper than the value holding it and its values one more, so
+    /// the int sits at AnyValue depth `2 * lists`.
+    fn nested_key_value_list_attribute(lists: usize) -> Vec<u8> {
+        payload_with_attribute(|buf| {
+            for _ in 0..lists {
+                encode::write_uint(buf, u64::from(ANY_VALUE_KEY_KEY_VALUE_LIST)).unwrap();
+                encode::write_array_len(buf, FLAT_ATTR_STRIDE).unwrap();
+                encode::write_str(buf, "k").unwrap();
+            }
+            encode::write_uint(buf, u64::from(ANY_VALUE_KEY_INT64)).unwrap();
+            encode::write_sint(buf, 1).unwrap();
+        })
+    }
+
+    fn is_depth_error(result: Result<(TracerPayloadBytes, usize), DecodeError>) -> bool {
+        matches!(result, Err(DecodeError::InvalidFormat(m)) if m.contains("nesting depth"))
+    }
+
+    #[test]
+    fn attribute_nesting_up_to_max_depth_decodes() {
+        // The agent accepts AnyValue nesting up to depth 64.
+        let (payload, _) = from_bytes(Bytes::from(nested_array_attribute(64))).unwrap();
+        let mut value = payload.chunks[0].spans[0].attributes.get("nested").unwrap();
+        for _ in 0..64 {
+            match value {
+                AttributeValue::Array(items) => value = &items[0],
+                other => panic!("expected an array, got {other:?}"),
+            }
+        }
+        assert!(matches!(value, AttributeValue::Int(1)));
+
+        let (payload, _) = from_bytes(Bytes::from(nested_key_value_list_attribute(32))).unwrap();
+        let mut value = payload.chunks[0].spans[0].attributes.get("nested").unwrap();
+        for _ in 0..32 {
+            match value {
+                AttributeValue::KeyValueList(map) => value = map.get("k").unwrap(),
+                other => panic!("expected a key-value list, got {other:?}"),
+            }
+        }
+        assert!(matches!(value, AttributeValue::Int(1)));
+    }
+
+    #[test]
+    fn attribute_nesting_beyond_max_depth_is_rejected() {
+        assert!(is_depth_error(from_bytes(Bytes::from(
+            nested_array_attribute(65)
+        ))));
+        assert!(is_depth_error(from_bytes(Bytes::from(
+            nested_key_value_list_attribute(33)
+        ))));
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "slow under miri; the depth limit is covered by the test above"
+    )]
+    #[test]
+    fn deeply_nested_attribute_is_rejected_without_overflowing_the_stack() {
+        // Without a depth limit, this ~200 KiB payload overflows the test thread's stack and
+        // aborts the process.
+        assert!(is_depth_error(from_bytes(Bytes::from(
+            nested_array_attribute(100_000)
+        ))));
+        assert!(is_depth_error(from_bytes(Bytes::from(
+            nested_key_value_list_attribute(50_000)
+        ))));
+    }
 }

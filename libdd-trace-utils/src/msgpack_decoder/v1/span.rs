@@ -115,10 +115,35 @@ where
     Ok(span)
 }
 
+/// Maximum nesting depth of an attribute value (`Array` and `KeyValueList` nest), counted as the
+/// agent does: a top-level attribute value is at depth 0, an `Array` element one level deeper
+/// than the array, and a `KeyValueList` one level deeper than the value holding it, with its
+/// values one level deeper still. Matches the agent's `maxAnyValueDepth` (itself the OTEL limit)
+/// and keeps a hostile payload from overflowing the stack.
+const MAX_ANY_VALUE_DEPTH: usize = 64;
+
+fn nesting_too_deep() -> DecodeError {
+    DecodeError::InvalidFormat(format!(
+        "V1 AnyValue nesting depth exceeds maximum of {MAX_ANY_VALUE_DEPTH}"
+    ))
+}
+
 /// Reads a V1 attributes map encoded as a flat array of `[key, type_uint8, value, ...]` triplets.
 pub(super) fn read_attributes_map<T: DeserializableTraceData>(
     buf: &mut Buffer<T>,
     table: &mut StringTable<T>,
+) -> Result<VecMap<T::Text, AttributeValue<T>>, DecodeError>
+where
+    T::Text: Clone,
+{
+    read_attributes_map_at_depth(buf, table, 0)
+}
+
+/// [read_attributes_map] for a map whose values sit at nesting depth `value_depth`.
+fn read_attributes_map_at_depth<T: DeserializableTraceData>(
+    buf: &mut Buffer<T>,
+    table: &mut StringTable<T>,
+    value_depth: usize,
 ) -> Result<VecMap<T::Text, AttributeValue<T>>, DecodeError>
 where
     T::Text: Clone,
@@ -138,7 +163,7 @@ where
 
     for _ in 0..entries {
         let key = read_interned_string(buf, table)?;
-        let value = read_typed_attribute_value(buf, table)?;
+        let value = read_typed_attribute_value(buf, table, value_depth)?;
         map.insert(key, value);
     }
 
@@ -164,14 +189,18 @@ fn read_double(buf: &mut &[u8]) -> Result<f64, DecodeError> {
 }
 
 /// Reads `[type_uint8, value]` and dispatches by type discriminant. Recurses into `Array` and
-/// `KeyValueList`.
-pub(super) fn read_typed_attribute_value<T: DeserializableTraceData>(
+/// `KeyValueList`, failing once the nesting `depth` of the value exceeds [MAX_ANY_VALUE_DEPTH].
+fn read_typed_attribute_value<T: DeserializableTraceData>(
     buf: &mut Buffer<T>,
     table: &mut StringTable<T>,
+    depth: usize,
 ) -> Result<AttributeValue<T>, DecodeError>
 where
     T::Text: Clone,
 {
+    if depth > MAX_ANY_VALUE_DEPTH {
+        return Err(nesting_too_deep());
+    }
     let ty = decode::read_int::<u8, _>(buf.as_mut_slice()).map_err(|_| {
         DecodeError::InvalidFormat("V1 attribute type discriminant read failure".to_owned())
     })?;
@@ -208,13 +237,22 @@ where
             let n = (array_len_with_stride / TYPED_VALUE_STRIDE) as usize;
             let mut items = Vec::with_capacity(buf.capped_capacity(n));
             for _ in 0..n {
-                items.push(read_typed_attribute_value(buf, table)?);
+                items.push(read_typed_attribute_value(buf, table, depth + 1)?);
             }
             Ok(AttributeValue::Array(items))
         }
-        ANY_VALUE_KEY_KEY_VALUE_LIST => Ok(AttributeValue::KeyValueList(read_attributes_map(
-            buf, table,
-        )?)),
+        ANY_VALUE_KEY_KEY_VALUE_LIST => {
+            // The list is one level deeper than this value, and its values one more.
+            let list_depth = depth + 1;
+            if list_depth > MAX_ANY_VALUE_DEPTH {
+                return Err(nesting_too_deep());
+            }
+            Ok(AttributeValue::KeyValueList(read_attributes_map_at_depth(
+                buf,
+                table,
+                list_depth + 1,
+            )?))
+        }
         unknown => Err(DecodeError::InvalidFormat(format!(
             "Unknown V1 AnyValue type discriminant: {unknown}"
         ))),
