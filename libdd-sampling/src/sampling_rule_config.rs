@@ -1,9 +1,12 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use serde::de::value::MapAccessDeserializer;
+use serde::de::{DeserializeOwned, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Display;
+use std::marker::PhantomData;
 use std::ops::Deref;
 use std::str::FromStr;
 
@@ -121,6 +124,38 @@ where
     deserializer.deserialize_any(TagsVisitor)
 }
 
+/// Parses a JSON array of rules, each a JSON object. A derived struct deserializer also accepts
+/// the struct written as an array of its field values, which would make `[[]]` a rule with every
+/// field defaulted, that matches everything.
+pub(crate) fn rules_from_str<T: DeserializeOwned>(s: &str) -> Result<Vec<T>, serde_json::Error> {
+    struct Object<T>(T);
+
+    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+            struct ObjectVisitor<T>(PhantomData<T>);
+
+            impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+                type Value = T;
+
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("a rule object")
+                }
+
+                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+                    T::deserialize(MapAccessDeserializer::new(map))
+                }
+            }
+
+            deserializer
+                .deserialize_map(ObjectVisitor(PhantomData))
+                .map(Object)
+        }
+    }
+
+    let rules: Vec<Object<T>> = serde_json::from_str(s)?;
+    Ok(rules.into_iter().map(|rule| rule.0).collect())
+}
+
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ParsedSamplingRules {
     pub rules: Vec<SamplingRuleConfig>,
@@ -148,8 +183,9 @@ impl FromStr for ParsedSamplingRules {
             return Ok(ParsedSamplingRules::default());
         }
         // DD_TRACE_SAMPLING_RULES is expected to be a JSON array of SamplingRuleConfig objects.
-        let rules_vec: Vec<SamplingRuleConfig> = serde_json::from_str(s)?;
-        Ok(ParsedSamplingRules { rules: rules_vec })
+        Ok(ParsedSamplingRules {
+            rules: rules_from_str(s)?,
+        })
     }
 }
 
@@ -354,6 +390,14 @@ mod tests {
     fn test_parsed_sampling_rules_invalid_json() {
         let result: Result<ParsedSamplingRules, _> = "not json".parse();
         assert!(result.is_err());
+    }
+
+    #[cfg_attr(miri, ignore = "pure serde config parsing; no unsafe in crate")]
+    #[test]
+    fn test_parsed_sampling_rules_rejects_non_object_rules() {
+        for rules in ["[[0.5]]", r#"[[0.5, "web"]]"#, "[1]"] {
+            assert!(rules.parse::<ParsedSamplingRules>().is_err(), "{rules}");
+        }
     }
 
     #[cfg_attr(miri, ignore = "pure serde config parsing; no unsafe in crate")]

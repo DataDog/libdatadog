@@ -13,6 +13,7 @@ use crate::glob_matcher::GlobMatcher;
 use crate::rate_limiter::{Clock, RateLimiter};
 use crate::rate_sampler::RateSampler;
 use crate::sampling_rule::SamplingRule;
+use crate::sampling_rule_config::rules_from_str;
 use crate::types::{SpanProperties, SpanSamplingData};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -103,7 +104,7 @@ impl FromStr for ParsedSpanSamplingRules {
             return Ok(Self::default());
         }
         Ok(Self {
-            rules: serde_json::from_str(s)?,
+            rules: rules_from_str(s)?,
         })
     }
 }
@@ -403,6 +404,13 @@ mod tests {
         );
         assert!("".parse::<ParsedSpanSamplingRules>().unwrap().is_empty());
         assert!("{".parse::<ParsedSpanSamplingRules>().is_err());
+    }
+
+    #[test]
+    fn test_parse_rejects_non_object_rules() {
+        for rules in ["[[]]", r#"[["web"]]"#, "[1]"] {
+            assert!(rules.parse::<ParsedSpanSamplingRules>().is_err(), "{rules}");
+        }
     }
 
     #[test]
