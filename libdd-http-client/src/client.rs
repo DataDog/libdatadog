@@ -47,7 +47,16 @@ impl HttpClient {
         mut config: HttpClientConfig,
         transport: TransportConfig,
     ) -> Result<Self, HttpClientError> {
-        config.set_base_url(crate::config::normalize_base_url(config.base_url())?);
+        let base_url = match crate::config::normalize_base_url(config.base_url()) {
+            Ok(base_url) => base_url,
+            // A socket or pipe ignores the host, so any base URL is accepted. One that is not
+            // http(s) is replaced so request paths still resolve to URLs the backends can send.
+            Err(_) if !matches!(transport, TransportConfig::Tcp) => {
+                crate::config::LOCAL_TRANSPORT_BASE_URL.to_owned()
+            }
+            Err(e) => return Err(e),
+        };
+        config.set_base_url(base_url);
         Ok(Self {
             backend: BackendImpl::new(&config, transport)?,
             config,

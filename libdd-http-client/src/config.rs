@@ -123,6 +123,9 @@ impl ProxyConfig {
     }
 }
 
+/// Base URL of a Unix socket or named pipe client whose configured base URL is not `http(s)`.
+pub(crate) const LOCAL_TRANSPORT_BASE_URL: &str = "http://localhost";
+
 /// Reduces `base_url` to `scheme://authority[/path]` without a trailing slash.
 ///
 /// Returns [`crate::HttpClientError::InvalidConfig`] unless it is an `http` or `https` URL with a
@@ -293,6 +296,10 @@ impl HttpClientBuilder {
     /// Set the base URL. [`HttpClientBuilder::build`] normalizes it to
     /// `scheme://authority[/path]` (no trailing slash, query or fragment) and returns
     /// [`crate::HttpClientError::InvalidConfig`] unless it is an `http` or `https` URL with a host.
+    ///
+    /// With a Unix socket or named pipe transport the host is ignored, so any base URL is
+    /// accepted: one that is not `http(s)` with a host (e.g. `unix:///var/run/datadog/apm.socket`)
+    /// is replaced by `http://localhost`.
     pub fn base_url(mut self, url: String) -> Self {
         self.base_url = Some(url);
         self
@@ -482,6 +489,60 @@ mod tests {
                 "{input}"
             );
         }
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_tcp_client_rejects_a_base_url_that_is_not_http() {
+        ensure_crypto_provider();
+        for base_url in ["unix:///var/run/datadog/apm.socket", "localhost:8126", ""] {
+            let result = HttpClientBuilder::new()
+                .base_url(base_url.to_owned())
+                .timeout(Duration::from_secs(5))
+                .build();
+            assert!(
+                matches!(result, Err(crate::HttpClientError::InvalidConfig(_))),
+                "{base_url:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_unix_socket_client_accepts_any_base_url() {
+        ensure_crypto_provider();
+        for (base_url, expected) in [
+            (
+                "unix:///var/run/datadog/apm.socket",
+                LOCAL_TRANSPORT_BASE_URL,
+            ),
+            ("localhost:8126", LOCAL_TRANSPORT_BASE_URL),
+            ("", LOCAL_TRANSPORT_BASE_URL),
+            ("http://agent:8126/prefix/", "http://agent:8126/prefix"),
+        ] {
+            let client = HttpClientBuilder::new()
+                .base_url(base_url.to_owned())
+                .timeout(Duration::from_secs(5))
+                .unix_socket("/tmp/agent.sock")
+                .build()
+                .unwrap_or_else(|e| panic!("{base_url:?}: {e}"));
+            assert_eq!(client.config().base_url(), expected, "{base_url:?}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_named_pipe_client_accepts_any_base_url() {
+        ensure_crypto_provider();
+        let client = HttpClientBuilder::new()
+            .base_url(r"windows:\\.\pipe\agent".to_owned())
+            .timeout(Duration::from_secs(5))
+            .windows_named_pipe(r"\\.\pipe\agent")
+            .build()
+            .unwrap();
+        assert_eq!(client.config().base_url(), LOCAL_TRANSPORT_BASE_URL);
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure builder validation logic")]

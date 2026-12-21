@@ -25,7 +25,8 @@ use std::time::Duration;
 #[derive(Copy, Clone, Debug)]
 pub struct HttpClientConfig<'a> {
     /// Relative request URLs are appended to it, e.g. `http://localhost:8126`. The host is ignored
-    /// when `unix_socket_path` is set.
+    /// when `unix_socket_path` is set, and a base URL that is not `http(s)` with a host (e.g.
+    /// `unix:///var/run/datadog/apm.socket`) is then replaced by `http://localhost`.
     pub base_url: CharSlice<'a>,
     /// Default timeout of a request.
     pub timeout_ms: u64,
