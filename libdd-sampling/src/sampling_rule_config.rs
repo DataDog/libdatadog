@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use serde::de::value::MapAccessDeserializer;
-use serde::de::{DeserializeOwned, MapAccess, Visitor};
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::marker::PhantomData;
@@ -12,6 +12,7 @@ use std::str::FromStr;
 
 /// Configuration for a single sampling rule
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(remote = "Self")]
 pub struct SamplingRuleConfig {
     /// The sample rate to apply (0.0-1.0)
     pub sample_rate: f64,
@@ -42,6 +43,26 @@ pub struct SamplingRuleConfig {
     /// during conversion from the public `SamplingRuleConfig` type.
     #[serde(default = "default_provenance")]
     pub provenance: String,
+}
+
+impl Serialize for SamplingRuleConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The inherent function, derived under `#[serde(remote = "Self")]`
+        SamplingRuleConfig::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SamplingRuleConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_rule(deserializer)
+    }
+}
+
+impl<'de> DeserializeRuleFields<'de> for SamplingRuleConfig {
+    fn deserialize_fields<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // The inherent function, derived under `#[serde(remote = "Self")]`
+        SamplingRuleConfig::deserialize(deserializer)
+    }
 }
 
 impl Default for SamplingRuleConfig {
@@ -124,36 +145,34 @@ where
     deserializer.deserialize_any(TagsVisitor)
 }
 
-/// Parses a JSON array of rules, each a JSON object. A derived struct deserializer also accepts
+/// A sampling rule, deserialized from its fields with a derive under `#[serde(remote = "Self")]`.
+pub(crate) trait DeserializeRuleFields<'de>: Sized {
+    fn deserialize_fields<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error>;
+}
+
+/// Deserializes a sampling rule from an object only. A derived struct deserializer also accepts
 /// the struct written as an array of its field values, which would make `[[]]` a rule with every
 /// field defaulted, that matches everything.
-pub(crate) fn rules_from_str<T: DeserializeOwned>(s: &str) -> Result<Vec<T>, serde_json::Error> {
-    struct Object<T>(T);
+pub(crate) fn deserialize_rule<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: DeserializeRuleFields<'de>,
+{
+    struct RuleVisitor<T>(PhantomData<T>);
 
-    impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
-        fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-            struct ObjectVisitor<T>(PhantomData<T>);
+    impl<'de, T: DeserializeRuleFields<'de>> Visitor<'de> for RuleVisitor<T> {
+        type Value = T;
 
-            impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
-                type Value = T;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a sampling rule object")
+        }
 
-                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                    f.write_str("a rule object")
-                }
-
-                fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
-                    T::deserialize(MapAccessDeserializer::new(map))
-                }
-            }
-
-            deserializer
-                .deserialize_map(ObjectVisitor(PhantomData))
-                .map(Object)
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<T, A::Error> {
+            T::deserialize_fields(MapAccessDeserializer::new(map))
         }
     }
 
-    let rules: Vec<Object<T>> = serde_json::from_str(s)?;
-    Ok(rules.into_iter().map(|rule| rule.0).collect())
+    deserializer.deserialize_map(RuleVisitor(PhantomData))
 }
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -183,9 +202,8 @@ impl FromStr for ParsedSamplingRules {
             return Ok(ParsedSamplingRules::default());
         }
         // DD_TRACE_SAMPLING_RULES is expected to be a JSON array of SamplingRuleConfig objects.
-        Ok(ParsedSamplingRules {
-            rules: rules_from_str(s)?,
-        })
+        let rules_vec: Vec<SamplingRuleConfig> = serde_json::from_str(s)?;
+        Ok(ParsedSamplingRules { rules: rules_vec })
     }
 }
 
@@ -397,6 +415,11 @@ mod tests {
     fn test_parsed_sampling_rules_rejects_non_object_rules() {
         for rules in ["[[0.5]]", r#"[[0.5, "web"]]"#, "[1]"] {
             assert!(rules.parse::<ParsedSamplingRules>().is_err(), "{rules}");
+            // As Remote Config parses them
+            assert!(
+                serde_json::from_str::<Vec<SamplingRuleConfig>>(rules).is_err(),
+                "{rules}"
+            );
         }
     }
 

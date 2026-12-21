@@ -13,9 +13,9 @@ use crate::glob_matcher::GlobMatcher;
 use crate::rate_limiter::{Clock, RateLimiter};
 use crate::rate_sampler::RateSampler;
 use crate::sampling_rule::SamplingRule;
-use crate::sampling_rule_config::rules_from_str;
+use crate::sampling_rule_config::{DeserializeRuleFields, deserialize_rule};
 use crate::types::{SpanProperties, SpanSamplingData};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Deref;
@@ -26,6 +26,7 @@ const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 /// Configuration of a single span sampling rule, an element of `DD_SPAN_SAMPLING_RULES`. A span
 /// matches the rule if it matches all its patterns.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(remote = "Self")]
 pub struct SpanSamplingRuleConfig {
     /// Glob pattern of the service name, any service if `None`. An empty pattern only matches
     /// an empty service.
@@ -59,6 +60,26 @@ pub struct SpanSamplingRuleConfig {
 
 fn default_sample_rate() -> f64 {
     1.0
+}
+
+impl Serialize for SpanSamplingRuleConfig {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        // The inherent function, derived under `#[serde(remote = "Self")]`
+        SpanSamplingRuleConfig::serialize(self, serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for SpanSamplingRuleConfig {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserialize_rule(deserializer)
+    }
+}
+
+impl<'de> DeserializeRuleFields<'de> for SpanSamplingRuleConfig {
+    fn deserialize_fields<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // The inherent function, derived under `#[serde(remote = "Self")]`
+        SpanSamplingRuleConfig::deserialize(deserializer)
+    }
 }
 
 impl Default for SpanSamplingRuleConfig {
@@ -104,7 +125,7 @@ impl FromStr for ParsedSpanSamplingRules {
             return Ok(Self::default());
         }
         Ok(Self {
-            rules: rules_from_str(s)?,
+            rules: serde_json::from_str(s)?,
         })
     }
 }
