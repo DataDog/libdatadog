@@ -249,8 +249,7 @@ struct ChunkAttrs<'a> {
 ///
 /// - Priority: a root span (`parent_id == 0`) carrying the metric sets it. Any other span sets it
 ///   only while it is unset. A root without the metric keeps the value.
-/// - Mechanism: the first non-zero `_dd.p.dm`, with its leading hyphen stripped. Mechanism 0 counts
-///   as unset.
+/// - Mechanism: the first parseable `_dd.p.dm`, with its leading hyphen stripped.
 /// - Origin: the first non-empty `_dd.origin`.
 fn extract_chunk_attrs<'a, T: TraceData>(spans: &'a [Span<T>]) -> ChunkAttrs<'a>
 where
@@ -292,14 +291,10 @@ where
                 .filter(|o| !o.is_empty());
         }
         if sampling_mechanism.is_none() {
-            sampling_mechanism = span
-                .meta
-                .get("_dd.p.dm")
-                .and_then(|v| {
-                    let dm: &str = v.borrow();
-                    dm.strip_prefix('-').unwrap_or(dm).parse::<u32>().ok()
-                })
-                .filter(|m| *m != 0);
+            sampling_mechanism = span.meta.get("_dd.p.dm").and_then(|v| {
+                let dm: &str = v.borrow();
+                dm.strip_prefix('-').unwrap_or(dm).parse::<u32>().ok()
+            });
         }
     }
 
@@ -971,18 +966,30 @@ mod tests {
     }
 
     #[test]
-    fn test_chunk_attrs_mechanism_zero_and_empty_origin_are_unset() {
-        // Mechanism 0 and an empty origin leave the field open for a later span.
-        let fallback = make_tagged_span(1, 0, &[("_dd.origin", ""), ("_dd.p.dm", "-0")], &[]);
-        let decided = make_tagged_span(2, 1, &[("_dd.origin", "lambda"), ("_dd.p.dm", "-4")], &[]);
+    fn test_chunk_attrs_mechanism_zero_wins_as_first_carrier() {
+        // A "-0" decision maker sets mechanism 0, and a later non-zero value does not replace it.
+        let zero = make_tagged_span(1, 0, &[("_dd.p.dm", "-0")], &[]);
+        let nonzero = make_tagged_span(2, 1, &[("_dd.p.dm", "-4")], &[]);
 
-        let attrs = extract_chunk_attrs(std::slice::from_ref(&fallback));
-        assert_eq!(attrs.sampling_mechanism, None);
+        let attrs = extract_chunk_attrs(std::slice::from_ref(&zero));
+        assert_eq!(attrs.sampling_mechanism, Some(0));
+
+        let chunk = [zero, nonzero];
+        let attrs = extract_chunk_attrs(&chunk);
+        assert_eq!(attrs.sampling_mechanism, Some(0));
+    }
+
+    #[test]
+    fn test_chunk_attrs_empty_origin_is_unset() {
+        // An empty `_dd.origin` leaves the origin open for a later span.
+        let empty = make_tagged_span(1, 0, &[("_dd.origin", "")], &[]);
+        let filled = make_tagged_span(2, 1, &[("_dd.origin", "lambda")], &[]);
+
+        let attrs = extract_chunk_attrs(std::slice::from_ref(&empty));
         assert_eq!(attrs.origin, None);
 
-        let chunk = [fallback, decided];
+        let chunk = [empty, filled];
         let attrs = extract_chunk_attrs(&chunk);
-        assert_eq!(attrs.sampling_mechanism, Some(4));
         assert_eq!(attrs.origin, Some("lambda"));
     }
 
