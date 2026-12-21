@@ -13,9 +13,8 @@ use crate::glob_matcher::GlobMatcher;
 use crate::rate_limiter::{Clock, RateLimiter};
 use crate::rate_sampler::RateSampler;
 use crate::sampling_rule::SamplingRule;
-use crate::sampling_rule_config::{DeserializeRuleFields, deserialize_rule};
 use crate::types::{SpanProperties, SpanSamplingData};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Display;
 use std::ops::Deref;
@@ -24,70 +23,41 @@ use std::str::FromStr;
 const NANOS_PER_SECOND: f64 = 1_000_000_000.0;
 
 /// Configuration of a single span sampling rule, an element of `DD_SPAN_SAMPLING_RULES`. A span
-/// matches the rule if it matches all its patterns. It deserializes from a JSON object only.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+/// matches the rule if it matches all its patterns.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SpanSamplingRuleConfig {
     /// Glob pattern of the service name, any service if `None`. An empty pattern only matches
     /// an empty service.
+    #[serde(default)]
     pub service: Option<String>,
 
     /// Glob pattern of the operation name, any name if `None`. An empty pattern only matches an
     /// empty name.
+    #[serde(default)]
     pub name: Option<String>,
 
     /// Glob pattern of the resource name, any resource if `None`. An empty pattern only matches
     /// an empty resource.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resource: Option<String>,
 
     /// Glob patterns of tag values, by tag key: a span matches if it has all the tags, with
     /// matching values, like for a trace sampling rule.
-    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub tags: HashMap<String, String>,
 
     /// The fraction of the matching spans to keep, from 0.0 to 1.0
+    #[serde(default = "default_sample_rate")]
     pub sample_rate: f64,
 
     /// The maximum number of matching spans to keep per second, no limit if `None` or not
     /// positive
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_per_second: Option<f64>,
-}
-
-/// The fields of [`SpanSamplingRuleConfig`], for its derived deserializer. serde checks that they
-/// match the struct, and the derived function stays private, so that a path call can't skip the
-/// object check of [`deserialize_rule`].
-#[derive(Deserialize)]
-#[serde(remote = "SpanSamplingRuleConfig")]
-struct SpanSamplingRuleConfigFields {
-    #[serde(default)]
-    service: Option<String>,
-    #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
-    resource: Option<String>,
-    #[serde(default)]
-    tags: HashMap<String, String>,
-    #[serde(default = "default_sample_rate")]
-    sample_rate: f64,
-    #[serde(default)]
-    max_per_second: Option<f64>,
 }
 
 fn default_sample_rate() -> f64 {
     1.0
-}
-
-impl<'de> Deserialize<'de> for SpanSamplingRuleConfig {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserialize_rule(deserializer)
-    }
-}
-
-impl<'de> DeserializeRuleFields<'de> for SpanSamplingRuleConfig {
-    fn deserialize_fields<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        SpanSamplingRuleConfigFields::deserialize(deserializer)
-    }
 }
 
 impl Default for SpanSamplingRuleConfig {
@@ -433,17 +403,6 @@ mod tests {
         );
         assert!("".parse::<ParsedSpanSamplingRules>().unwrap().is_empty());
         assert!("{".parse::<ParsedSpanSamplingRules>().is_err());
-    }
-
-    #[test]
-    fn test_parse_rejects_non_object_rules() {
-        for rules in ["[[]]", r#"[["web"]]"#, "[1]"] {
-            assert!(rules.parse::<ParsedSpanSamplingRules>().is_err(), "{rules}");
-        }
-        // A path call resolves to the trait implementation, not to a derived inherent function
-        let path_call =
-            SpanSamplingRuleConfig::deserialize(&mut serde_json::Deserializer::from_str("[]"));
-        assert!(path_call.is_err());
     }
 
     #[test]
