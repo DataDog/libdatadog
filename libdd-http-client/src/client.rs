@@ -44,9 +44,10 @@ impl HttpClient {
     }
 
     pub(crate) fn from_config_and_transport(
-        config: HttpClientConfig,
+        mut config: HttpClientConfig,
         transport: TransportConfig,
     ) -> Result<Self, HttpClientError> {
+        config.set_base_url(crate::config::normalize_base_url(config.base_url())?);
         Ok(Self {
             backend: BackendImpl::new(&config, transport)?,
             config,
@@ -64,6 +65,8 @@ impl HttpClient {
     /// [`HttpClientError::InvalidConfig`] are retried with exponential
     /// backoff.
     pub async fn send(&self, mut request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
+        self.resolve_url(&mut request)?;
+        self.apply_default_headers(&mut request);
         // The backends set the multipart Content-Type (with its boundary): drop any existing one.
         if !request.multipart_parts().is_empty() {
             request
@@ -74,6 +77,42 @@ impl HttpClient {
             Some(retry) => self.send_with_retry(request, retry).await,
             None => self.send_once(request).await,
         }
+    }
+
+    /// Joins a request path (`/...`) onto the base URL. An absolute `http(s)` URL is kept as is
+    /// (the backend checks that its scheme matches the base URL's). Anything else is rejected.
+    fn resolve_url(&self, request: &mut HttpRequest) -> Result<(), HttpClientError> {
+        let url = request.url();
+        if has_prefix_ignore_case(url, "https://") || has_prefix_ignore_case(url, "http://") {
+            Ok(())
+        } else if url.starts_with('/') && !url.starts_with("//") {
+            request.url = format!("{}{url}", self.config.base_url());
+            Ok(())
+        } else {
+            Err(HttpClientError::InvalidConfig(format!(
+                "request URL '{url}' must be an absolute http(s) URL or a path starting with '/'"
+            )))
+        }
+    }
+
+    /// Request headers replace the defaults of the same name (case-insensitive).
+    fn apply_default_headers(&self, request: &mut HttpRequest) {
+        let defaults = self.config.default_headers();
+        if defaults.is_empty() {
+            return;
+        }
+        let headers = request.headers_mut();
+        let mut merged: Vec<(String, String)> = defaults
+            .iter()
+            .filter(|(name, _)| {
+                !headers
+                    .iter()
+                    .any(|(request_name, _)| request_name.eq_ignore_ascii_case(name))
+            })
+            .cloned()
+            .collect();
+        merged.append(headers);
+        *headers = merged;
     }
 
     async fn send_once(&self, request: HttpRequest) -> Result<HttpResponse, HttpClientError> {
@@ -107,6 +146,11 @@ impl HttpClient {
             HttpClientError::IoError("retry loop ended unexpectedly".to_owned())
         }))
     }
+}
+
+fn has_prefix_ignore_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
 }
 
 #[cfg(test)]
@@ -155,5 +199,84 @@ mod tests {
         // With the real reqwest backend, connecting to localhost with no server
         // should fail with ConnectionFailed.
         assert!(result.is_err());
+    }
+
+    fn merged(defaults: &[(&str, &str)], request: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut builder = HttpClient::builder()
+            .base_url("http://localhost:8126".to_owned())
+            .timeout(Duration::from_secs(3))
+            .default_headers(defaults.iter().copied());
+        builder = builder.default_header("X-Last", "d");
+        ensure_crypto_provider();
+        let client = builder.build().unwrap();
+        let mut req = HttpRequest::new(crate::HttpMethod::Get, "http://localhost:8126/".to_owned())
+            .with_headers(request.iter().copied());
+        client.apply_default_headers(&mut req);
+        req.headers().to_vec()
+    }
+
+    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
+        items
+            .iter()
+            .map(|(n, v)| (n.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn request_headers_replace_the_defaults_of_the_same_name_case_insensitively() {
+        assert_eq!(
+            merged(
+                &[("X-Override", "default"), ("X-Keep", "default")],
+                &[("x-override", "request"), ("X-Extra", "1")]
+            ),
+            pairs(&[
+                ("X-Keep", "default"),
+                ("X-Last", "d"),
+                ("x-override", "request"),
+                ("X-Extra", "1")
+            ])
+        );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn a_repeated_request_header_is_kept_as_many_times_as_given() {
+        assert_eq!(
+            merged(&[("X-A", "default")], &[("x-a", "1"), ("X-A", "2")]),
+            pairs(&[("X-Last", "d"), ("x-a", "1"), ("X-A", "2")])
+        );
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn request_urls_are_resolved_against_the_base_url() {
+        ensure_crypto_provider();
+        let client =
+            HttpClient::new("http://base:1/prefix/".to_owned(), Duration::from_secs(3)).unwrap();
+        let resolve = |url: &str| {
+            let mut req = HttpRequest::new(crate::HttpMethod::Get, url.to_owned());
+            client.resolve_url(&mut req).map(|()| req.url().to_owned())
+        };
+        for (url, expected) in [
+            ("/v0.4/traces?a=1", "http://base:1/prefix/v0.4/traces?a=1"),
+            ("http://other:1/x?a=1", "http://other:1/x?a=1"),
+            ("HTTP://Other/x", "HTTP://Other/x"),
+            ("HTTPS://Other/x", "HTTPS://Other/x"),
+        ] {
+            assert_eq!(resolve(url).unwrap(), expected);
+        }
+        for url in [
+            "v0.4/traces",
+            "",
+            "ftp://base/x",
+            "//base/x",
+            " http://base/x",
+        ] {
+            assert!(
+                matches!(resolve(url), Err(HttpClientError::InvalidConfig(_))),
+                "{url:?}"
+            );
+        }
     }
 }

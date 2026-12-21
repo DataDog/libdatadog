@@ -79,6 +79,17 @@ impl ProxyConfig {
         self
     }
 
+    /// Add the entries of a comma-separated `NO_PROXY`-style list. Entries are trimmed and empty
+    /// ones skipped.
+    pub fn with_no_proxy_list(self, list: &str) -> Self {
+        self.with_no_proxy(
+            list.split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned),
+        )
+    }
+
     /// Whether any proxy destination is configured (a lone `no_proxy` list
     /// with no proxy URL has nothing to bypass and counts as empty).
     pub fn is_empty(&self) -> bool {
@@ -110,6 +121,28 @@ impl ProxyConfig {
     pub(crate) fn no_proxy_joined(&self) -> String {
         self.no_proxy.join(",")
     }
+}
+
+/// Reduces `base_url` to `scheme://authority[/path]` without a trailing slash.
+///
+/// Returns [`crate::HttpClientError::InvalidConfig`] unless it is an `http` or `https` URL with a
+/// host.
+pub(crate) fn normalize_base_url(base_url: &str) -> Result<String, crate::HttpClientError> {
+    let invalid = || {
+        crate::HttpClientError::InvalidConfig(
+            "base_url must be an http or https URL with a host".to_owned(),
+        )
+    };
+    let parsed = url::Url::parse(base_url).map_err(|_| invalid())?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
+        return Err(invalid());
+    }
+    Ok(format!(
+        "{}://{}{}",
+        parsed.scheme(),
+        parsed.authority(),
+        parsed.path().trim_end_matches('/')
+    ))
 }
 
 /// Transport configuration for the HTTP backend.
@@ -155,6 +188,7 @@ pub struct HttpClientConfig {
     follow_redirects: bool,
     /// Proxy configuration; none by default.
     proxy: ProxyConfig,
+    default_headers: Vec<(String, String)>,
 }
 
 impl HttpClientConfig {
@@ -169,7 +203,17 @@ impl HttpClientConfig {
             periodic: false,
             follow_redirects: false,
             proxy: ProxyConfig::default(),
+            default_headers: Vec::new(),
         }
+    }
+
+    pub(crate) fn set_base_url(&mut self, base_url: String) {
+        self.base_url = base_url;
+    }
+
+    /// The headers added to every request unless the request sets one of the same name.
+    pub fn default_headers(&self) -> &[(String, String)] {
+        &self.default_headers
     }
 
     /// The base URL for this client.
@@ -221,6 +265,7 @@ pub struct HttpClientBuilder {
     periodic: bool,
     follow_redirects: bool,
     proxy: ProxyConfig,
+    default_headers: Vec<(String, String)>,
 }
 
 impl Default for HttpClientBuilder {
@@ -234,6 +279,7 @@ impl Default for HttpClientBuilder {
             periodic: false,
             follow_redirects: false,
             proxy: ProxyConfig::default(),
+            default_headers: Vec::new(),
         }
     }
 }
@@ -244,7 +290,9 @@ impl HttpClientBuilder {
         Self::default()
     }
 
-    /// Set the base URL.
+    /// Set the base URL. [`HttpClientBuilder::build`] normalizes it to
+    /// `scheme://authority[/path]` (no trailing slash, query or fragment) and returns
+    /// [`crate::HttpClientError::InvalidConfig`] unless it is an `http` or `https` URL with a host.
     pub fn base_url(mut self, url: String) -> Self {
         self.base_url = Some(url);
         self
@@ -334,10 +382,29 @@ impl HttpClientBuilder {
         self
     }
 
+    /// Add a header sent with every request. A header of the same name (case-insensitive) set on
+    /// a request replaces it.
+    pub fn default_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.default_headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Add several default headers. See [`HttpClientBuilder::default_header`].
+    pub fn default_headers<K, V>(mut self, it: impl IntoIterator<Item = (K, V)>) -> Self
+    where
+        K: Into<String>,
+        V: Into<String>,
+    {
+        self.default_headers
+            .extend(it.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
+
     /// Build the [`crate::HttpClient`].
     ///
     /// Returns [`crate::HttpClientError::InvalidConfig`] if required fields
-    /// (base URL, timeout) were not set.
+    /// (base URL, timeout) were not set, or if a proxy is combined with a Unix socket or named
+    /// pipe transport.
     pub fn build(self) -> Result<crate::HttpClient, crate::HttpClientError> {
         let base_url = self.base_url.ok_or_else(|| {
             crate::HttpClientError::InvalidConfig("base_url is required".to_owned())
@@ -345,6 +412,11 @@ impl HttpClientBuilder {
         let timeout = self.timeout.ok_or_else(|| {
             crate::HttpClientError::InvalidConfig("timeout is required".to_owned())
         })?;
+        if !self.proxy.is_empty() && !matches!(self.transport, TransportConfig::Tcp) {
+            return Err(crate::HttpClientError::InvalidConfig(
+                "a proxy cannot be combined with a Unix socket or named pipe transport".to_owned(),
+            ));
+        }
         let config = HttpClientConfig {
             base_url,
             timeout,
@@ -353,6 +425,7 @@ impl HttpClientBuilder {
             periodic: self.periodic,
             follow_redirects: self.follow_redirects,
             proxy: self.proxy,
+            default_headers: self.default_headers,
         };
         crate::HttpClient::from_config_and_transport(config, self.transport)
     }
@@ -364,6 +437,68 @@ mod tests {
 
     fn ensure_crypto_provider() {
         let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure builder validation logic")]
+    #[test]
+    fn a_proxy_cannot_be_combined_with_a_unix_socket() {
+        let result = HttpClientBuilder::new()
+            .base_url("http://localhost:8126".to_owned())
+            .timeout(Duration::from_secs(3))
+            .proxy(ProxyConfig::all("http://proxy:3128"))
+            .unix_socket("/tmp/x.sock")
+            .build();
+        assert!(matches!(
+            result,
+            Err(crate::HttpClientError::InvalidConfig(_))
+        ));
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure builder validation logic")]
+    #[test]
+    fn base_url_is_normalized() {
+        for (input, expected) in [
+            ("http://localhost:8126", "http://localhost:8126"),
+            ("http://localhost:8126/", "http://localhost:8126"),
+            ("HTTPS://Host:443/p/?q=1#f", "https://host/p"),
+            ("http://base/prefix/", "http://base/prefix"),
+        ] {
+            assert_eq!(normalize_base_url(input).unwrap(), expected, "{input}");
+        }
+        for input in [
+            "",
+            "localhost:8126",
+            "ftp://host",
+            "http://",
+            "/path",
+            "unix:///x",
+        ] {
+            assert!(
+                matches!(
+                    normalize_base_url(input),
+                    Err(crate::HttpClientError::InvalidConfig(_))
+                ),
+                "{input}"
+            );
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure builder validation logic")]
+    #[test]
+    fn no_proxy_list_is_split_trimmed_and_stripped_of_empty_entries() {
+        let proxy = ProxyConfig::all("http://proxy:3128")
+            .with_no_proxy_list(" localhost, ,127.0.0.1,,.internal.corp ");
+        assert_eq!(
+            proxy.no_proxy(),
+            ["localhost", "127.0.0.1", ".internal.corp"]
+        );
+        assert!(
+            ProxyConfig::default()
+                .with_no_proxy_list("")
+                .no_proxy()
+                .is_empty()
+        );
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure debug formatting check")]
