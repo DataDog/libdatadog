@@ -49,8 +49,11 @@ pub(crate) fn decode_span_into<T: DeserializableTraceData>(
         fill_span(span, buffer)?;
     }
 
-    // Decoded from msgpack maps (unique keys) or empty defaults: no duplicates, so mark deduped to
-    // skip the defensive dedup (and its warning) at encoding time. A later mutation re-dirties it.
+    // Decoded from msgpack maps or empty defaults. Keys are expected to be unique, so mark
+    // deduped to skip the defensive dedup (and its warning) at encoding time; a later mutation
+    // re-dirties it. A wire map may still repeat a key (e.g. a tracer appending `_dd.origin`
+    // after user tags): `get` and `remove` stay correct, only the deduped views and the encoders
+    // see the repeat as received.
     span.meta.mark_deduped();
     span.metrics.mark_deduped();
     span.meta_struct.mark_deduped();
