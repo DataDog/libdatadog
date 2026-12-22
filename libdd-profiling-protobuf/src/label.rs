@@ -9,6 +9,7 @@ use std::io::{self, Write};
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 #[cfg_attr(feature = "bolero", derive(bolero::generator::TypeGenerator))]
+#[cfg_attr(kani, derive(kani::Arbitrary))]
 pub struct Label {
     /// An annotation for a sample, e.g. "allocation_size".
     pub key: Record<StringOffset, 1, OPT_ZERO>,
@@ -98,5 +99,30 @@ mod tests {
         }
 
         bolero::check!().with_type::<Label>().for_each(test);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    use super::*;
+    use crate::kani_proofs::check_len_matches_encode;
+
+    /// `Label::proto_len` matches the bytes `encode` writes, for every field value, and is 0
+    /// exactly for the default label.
+    #[kani::proof]
+    #[kani::unwind(11)]
+    fn label_len_matches_encode() {
+        let label: Label = kani::any();
+        check_len_matches_encode(&label);
+        // Every field is `OPT_ZERO`, so an empty encoding means the default, which lets an
+        // `OPT_ZERO` record of it drop it.
+        assert_eq!(label.proto_len() == 0, label == Label::default());
+        kani::cover!(label == Label::default());
+        kani::cover!(
+            !label.key.value.is_zero()
+                && !label.str.value.is_zero()
+                && label.num.value != 0
+                && !label.num_unit.value.is_zero()
+        );
     }
 }
