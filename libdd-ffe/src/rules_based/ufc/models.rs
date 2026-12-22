@@ -50,7 +50,14 @@ pub struct Environment {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct EnvironmentWire {
     /// Stable identifier of the environment. Absent in legacy configurations.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    ///
+    /// Deserialized leniently: an absent, `null`, empty, or non-string value becomes `None`
+    /// instead of failing the parse of the whole configuration.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_environment_id",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub id: Option<Str>,
     /// Name of the environment.
     pub name: Str,
@@ -68,6 +75,18 @@ where
     // then keep only a real boolean. Anything else becomes `false`.
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(value.as_bool().unwrap_or(false))
+}
+
+/// Deserializes an environment ID, keeping only a non-empty JSON string.
+///
+/// An empty ID means absent, matching the protobuf decoder, so both formats expose the same
+/// identity.
+fn deserialize_lenient_environment_id<'de, D>(deserializer: D) -> Result<Option<Str>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_str().filter(|id| !id.is_empty()).map(Str::from))
 }
 
 fn deserialize_lenient_reason<'de, D>(

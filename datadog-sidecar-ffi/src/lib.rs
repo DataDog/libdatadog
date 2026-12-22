@@ -2610,6 +2610,74 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore)]
+    fn ffe_flag_evaluation_batch_v2_sends_per_event_environment_identity() {
+        use datadog_sidecar::service::sidecar_interface::SidecarInterfaceRequest;
+        use libdd_ipc::SeqpacketConn;
+
+        let (conn, peer) = SeqpacketConn::socketpair().unwrap();
+        let mut transport = Box::new(SidecarTransport::from(conn));
+        let context = FfeTelemetryContext {
+            service: CharSlice::from("checkout"),
+            env: CharSlice::from("prod"),
+            version: CharSlice::from("1"),
+        };
+        let events = [
+            FfeFlagEvaluationV2 {
+                event: ffi_flag_evaluation(""),
+                environment_id: CharSlice::from("env-a"),
+                environment_name: CharSlice::from("A"),
+            },
+            FfeFlagEvaluationV2 {
+                event: ffi_flag_evaluation(""),
+                environment_id: CharSlice::from("env-b"),
+                environment_name: CharSlice::from("B"),
+            },
+            FfeFlagEvaluationV2 {
+                event: ffi_flag_evaluation(""),
+                environment_id: CharSlice::empty(),
+                environment_name: CharSlice::from("Legacy"),
+            },
+        ];
+
+        // SAFETY: the transport, context and events are live for the call.
+        let result = unsafe {
+            ddog_sidecar_send_ffe_flag_evaluation_batch_v2(
+                &mut transport,
+                &context,
+                Slice::from(&events[..]),
+            )
+        };
+        assert!(matches!(result, MaybeError::None));
+
+        let mut buf = vec![0; libdd_ipc::max_message_size()];
+        let (len, _) = peer.try_recv_raw(&mut buf).unwrap();
+        let SidecarInterfaceRequest::EnqueueActions { actions, .. } =
+            libdd_ipc::codec::decode(&buf[..len]).unwrap()
+        else {
+            panic!("wrong request")
+        };
+        let [SidecarAction::FfeFlagEvaluationBatch(batch)] = &actions[..] else {
+            panic!("wrong actions")
+        };
+        let environments: Vec<_> = batch
+            .flag_evaluations
+            .iter()
+            .map(|event| event.environment.clone())
+            .collect();
+        assert_eq!(
+            environments,
+            [("env-a", "A"), ("env-b", "B"), ("", "Legacy")].map(|(id, name)| Some(
+                FlagEvaluationEnvironment {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                }
+            ))
+        );
+    }
+
+    #[test]
     fn ffe_flag_evaluation_carries_consent_and_sanitizes_errors() {
         for consent in [false, true] {
             let mut event = ffi_flag_evaluation(r#"{"email":"context-canary"}"#);

@@ -2482,6 +2482,50 @@ mod tests {
         assert_eq!(stats.rows_dropped_degraded_cap, 0);
     }
 
+    #[cfg_attr(miri, ignore)] // large cap-boundary fixture is prohibitively slow under Miri
+    #[test]
+    fn coalescer_keeps_environment_identities_apart_in_degraded_tier() {
+        let coalescer = FlagEvaluationEvpCoalescer::<String>::default();
+        let mut events = Vec::with_capacity(PER_FLAG_CAP + 2);
+        for index in 0..(PER_FLAG_CAP + 2) {
+            let mut event = FfeFlagEvaluationEventV2::from(full_event());
+            event.event.evaluation_count = 1;
+            event.event.targeting_key = Some(format!("user-{index}"));
+            let id = if index % 2 == 0 { "env-a" } else { "env-b" };
+            event.environment = Some(FlagEvaluationEnvironment {
+                id: id.to_owned(),
+                name: id.to_owned(),
+            });
+            events.push(event);
+        }
+
+        coalescer.enqueue_v2(
+            "agent".to_owned(),
+            FfeFlagEvaluationBatchV2 {
+                context: context(),
+                flag_evaluations: events,
+            },
+        );
+
+        let batches = coalescer.take_batches_v2();
+        assert_eq!(batches.len(), 1);
+        let mut degraded: Vec<_> = batches[0]
+            .1
+            .flag_evaluations
+            .iter()
+            .filter(|event| event.event.targeting_key.is_none() && event.event.context.is_none())
+            .map(|event| {
+                (
+                    event.environment.as_ref().map(|env| env.id.as_str()),
+                    event.event.evaluation_count,
+                )
+            })
+            .collect();
+        degraded.sort();
+        // The two overflow rows keep their own environment instead of merging into one.
+        assert_eq!(degraded, [(Some("env-a"), 1), (Some("env-b"), 1)]);
+    }
+
     #[cfg_attr(miri, ignore = "no unsafe in path; pure payload encoding logic")]
     #[test]
     fn coalescer_counts_degraded_cap_drops_by_evaluation_count() {

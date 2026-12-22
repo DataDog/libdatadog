@@ -116,6 +116,11 @@ mod tests {
                 "Production",
             ),
             (r#"{ "name": "Legacy" }"#, None, "Legacy"),
+            // Empty or mistyped IDs are treated as absent instead of failing the parse.
+            (r#"{ "id": "", "name": "Empty" }"#, None, "Empty"),
+            (r#"{ "id": null, "name": "Null" }"#, None, "Null"),
+            (r#"{ "id": 42, "name": "Number" }"#, None, "Number"),
+            (r#"{ "id": {}, "name": "Object" }"#, None, "Object"),
         ] {
             let json = format!(
                 r#"{{

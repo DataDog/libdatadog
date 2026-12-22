@@ -1781,8 +1781,8 @@ mod tests {
         DynamicInstrumentationConfigState, EvpProducerIdentity, EvpTransportConfig,
         EvpTransportMode, FfeEvaluationMetric, FfeExposure, FfeExposureBatch,
         FfeFlagEvaluationBatch, FfeFlagEvaluationBatchV2, FfeFlagEvaluationEvent,
-        FfeTelemetryContext, FlagKey, RuntimeMetadata, sender::SidecarSender,
-        sidecar_interface::SidecarInterfaceChannel,
+        FfeTelemetryContext, FlagEvaluationEnvironment, FlagKey, RuntimeMetadata,
+        sender::SidecarSender, sidecar_interface::SidecarInterfaceChannel,
     };
     use httpmock::{Method::POST, MockServer};
     use libdd_ffe::telemetry::flagevaluation::EVP_FLAGEVALUATION_PATH;
@@ -2659,6 +2659,47 @@ mod tests {
         ] {
             let mut batch = ffe_flag_evaluation_batch();
             batch.context = context;
+            handler
+                .enqueue_actions(vec![SidecarAction::FfeFlagEvaluationBatch(batch)])
+                .await;
+        }
+        handler
+            .flush(SidecarFlushOptions {
+                flag_evaluations: true,
+                ..Default::default()
+            })
+            .await;
+        output.assert_calls_async(1).await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn flagevaluation_keeps_evaluation_time_environment_across_configuration_switch() {
+        let http = MockServer::start_async().await;
+        let output = http
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path(EVP_FLAGEVALUATION_PATH)
+                    .body_includes(r#""environment":{"id":"env-a","name":"A"}"#)
+                    .body_includes(r#""environment":{"id":"env-b","name":"B"}"#);
+                then.status(202);
+            })
+            .await;
+        let mut handler = test_handler(SidecarServer::default());
+        configure_session(&handler, InstanceId::new("session", "runtime"), |session| {
+            set_trace_endpoint(session, http.url("/"));
+        });
+        // Application attribution rewrites the batch context; it must leave identity alone.
+        handler
+            .set_application(Some(test_application("checkout")), 0)
+            .await;
+        for (id, name) in [("env-a", "A"), ("env-b", "B")] {
+            let mut batch = ffe_flag_evaluation_batch();
+            batch.context = FfeTelemetryContext::default();
+            batch.flag_evaluations[0].environment = Some(FlagEvaluationEnvironment {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            });
             handler
                 .enqueue_actions(vec![SidecarAction::FfeFlagEvaluationBatch(batch)])
                 .await;

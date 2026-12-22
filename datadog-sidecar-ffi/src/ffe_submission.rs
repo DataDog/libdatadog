@@ -974,4 +974,45 @@ mod tests {
             FfeSubmissionStatus::Unavailable
         );
     }
+
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore)]
+    fn v2_submission_sends_environment_identity() {
+        let (conn, peer) = libdd_ipc::SeqpacketConn::socketpair().unwrap();
+        let mut transport = SidecarTransport::from(conn);
+        let source = FfeFlagEvaluationV2 {
+            event: event(false),
+            environment_id: "11111111-1111-4111-8111-111111111111".into(),
+            environment_name: "Production".into(),
+        };
+        // SAFETY: every reference and slice is live for the call.
+        let status = unsafe {
+            ddog_sidecar_try_submit_ffe_flag_evaluation_v2(
+                Some(&mut transport),
+                &metadata(),
+                &source,
+                Slice::empty(),
+                &FfeSnapshotState::default(),
+            )
+        };
+        assert_eq!(status, FfeSubmissionStatus::Accepted);
+
+        let mut buf = vec![0; libdd_ipc::max_message_size()];
+        let (len, _) = peer.try_recv_raw(&mut buf).unwrap();
+        let decoded: SidecarInterfaceRequest = libdd_ipc::codec::decode(&buf[..len]).unwrap();
+        let SidecarInterfaceRequest::EnqueueActions { actions, .. } = decoded else {
+            panic!("wrong request")
+        };
+        let SidecarAction::FfeFlagEvaluationBatch(batch) = &actions[0] else {
+            panic!("wrong action")
+        };
+        assert_eq!(
+            batch.flag_evaluations[0].environment,
+            Some(service::FlagEvaluationEnvironment {
+                id: "11111111-1111-4111-8111-111111111111".to_owned(),
+                name: "Production".to_owned(),
+            })
+        );
+    }
 }
