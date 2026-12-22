@@ -392,10 +392,10 @@ dependencies = [
  "axum-core",
  "bytes",
  "futures-util",
- "http 1.1.0",
+ "http",
  "http-body",
  "http-body-util",
- "itoa 1.0.11",
+ "itoa",
  "matchit",
  "memchr",
  "mime",
@@ -416,7 +416,7 @@ checksum = "08c78f31d7b1291f7ee735c1c6780ccde7785daae9a9206026862dab7d8792d1"
 dependencies = [
  "bytes",
  "futures-core",
- "http 1.1.0",
+ "http",
  "http-body",
  "http-body-util",
  "mime",
@@ -1249,7 +1249,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ac574ff4d437a7b5ad237ef331c17ccca63c46479e5b5453eb8e10bb99a759fe"
 dependencies = [
  "csv-core",
- "itoa 1.0.11",
+ "itoa",
  "ryu",
  "serde",
 ]
@@ -1398,7 +1398,7 @@ dependencies = [
  "datadog-sidecar-macros",
  "flate2",
  "futures",
- "http 1.1.0",
+ "http",
  "httpmock",
  "libc",
  "libdd-capabilities",
@@ -1457,7 +1457,7 @@ dependencies = [
  "build_common",
  "cc",
  "datadog-sidecar",
- "http 1.1.0",
+ "http",
  "httpmock",
  "libc",
  "libdd-crashtracker",
@@ -1540,11 +1540,11 @@ dependencies = [
 
 [[package]]
 name = "derp"
-version = "0.0.14"
+version = "0.0.15"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c9b84cfd9b6fa437e498215e5625e9e3ae3bf9bb54d623028a181c40820db169"
+checksum = "071e692e5a98cc563dd1ccb9fcc1a019c92717d88d7bae0d88d7d0ca2b8e1e0c"
 dependencies = [
- "untrusted 0.7.1",
+ "untrusted",
 ]
 
 [[package]]
@@ -2064,7 +2064,7 @@ dependencies = [
  "fnv",
  "futures-core",
  "futures-sink",
- "http 1.1.0",
+ "http",
  "indexmap 2.12.1",
  "slab",
  "tokio",
@@ -2165,7 +2165,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "headers-core",
- "http 1.1.0",
+ "http",
  "httpdate",
  "mime",
  "sha1",
@@ -2177,7 +2177,7 @@ version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "54b4a22553d4242c49fddb9ba998a99962b5cc6f22cb5a3482bec22522403ce4"
 dependencies = [
- "http 1.1.0",
+ "http",
 ]
 
 [[package]]
@@ -2262,24 +2262,13 @@ dependencies = [
 
 [[package]]
 name = "http"
-version = "0.2.12"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "601cbb57e577e2f5ef5be8e7b83f0f63994f25aa94d673e54a92d5c516d101f1"
-dependencies = [
- "bytes",
- "fnv",
- "itoa 1.0.11",
-]
-
-[[package]]
-name = "http"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "21b9ddb458710bc376481b842f5da65cdf31522de232c1ca8146abce2a358258"
 dependencies = [
  "bytes",
  "fnv",
- "itoa 1.0.11",
+ "itoa",
 ]
 
 [[package]]
@@ -2289,7 +2278,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1efedce1fb8e6913f23e0c92de8e62cd5b772a67e7b3946df930a62566c93184"
 dependencies = [
  "bytes",
- "http 1.1.0",
+ "http",
 ]
 
 [[package]]
@@ -2300,7 +2289,7 @@ checksum = "793429d76616a256bcb62c2a2ec2bed781c8307e797e2598c50010f2bee2544f"
 dependencies = [
  "bytes",
  "futures-util",
- "http 1.1.0",
+ "http",
  "http-body",
  "pin-project-lite",
 ]
@@ -2334,7 +2323,7 @@ dependencies = [
  "futures-timer",
  "futures-util",
  "headers",
- "http 1.1.0",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2370,11 +2359,11 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "h2",
- "http 1.1.0",
+ "http",
  "http-body",
  "httparse",
  "httpdate",
- "itoa 1.0.11",
+ "itoa",
  "pin-project-lite",
  "smallvec",
  "tokio",
@@ -2387,7 +2376,7 @@ version = "0.27.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3c93eb611681b207e1fe55d5a71ecf91572ec8a6705cdb6857f7d8d5242cf58"
 dependencies = [
- "http 1.1.0",
+ "http",
  "hyper",
  "hyper-util",
  "rustls",
@@ -2422,7 +2411,7 @@ dependencies = [
  "futures-channel",
  "futures-core",
  "futures-util",
- "http 1.1.0",
+ "http",
  "http-body",
  "hyper",
  "ipnet",
@@ -2693,12 +2682,6 @@ dependencies = [
 
 [[package]]
 name = "itoa"
-version = "0.4.8"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b71991ff56294aa922b450139ee08b3bfc70982c6b2c7562771375cf73542dd4"
-
-[[package]]
-name = "itoa"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "49f1f14873335454500d59611f1cf4a4b0f786f9ac11f4312a78e4cf2566695b"
@@ -2828,7 +2811,7 @@ dependencies = [
  "bytes",
  "futures-channel",
  "futures-util",
- "http 1.1.0",
+ "http",
  "thiserror 2.0.17",
 ]
 
@@ -2838,7 +2821,7 @@ version = "9.1.0"
 dependencies = [
  "anyhow",
  "bytes",
- "http 1.1.0",
+ "http",
  "http-body-util",
  "libdd-capabilities",
  "libdd-networking",
@@ -2861,7 +2844,7 @@ dependencies = [
  "cxx-build",
  "errno",
  "goblin",
- "http 1.1.0",
+ "http",
  "libc",
  "libdd-capabilities",
  "libdd-capabilities-impl",
@@ -2930,7 +2913,7 @@ dependencies = [
  "either",
  "futures",
  "h2",
- "http 1.1.0",
+ "http",
  "http-body-util",
  "httpmock",
  "hyper",
@@ -2978,7 +2961,7 @@ dependencies = [
  "anyhow",
  "bytes",
  "futures",
- "http 1.1.0",
+ "http",
  "libdd-capabilities",
  "libdd-host-identity",
  "libdd-regex",
@@ -3045,7 +3028,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "cadence",
- "http 1.1.0",
+ "http",
  "libdd-networking",
  "libdd-process-utils",
  "libdd-shared-runtime",
@@ -3072,7 +3055,7 @@ dependencies = [
  "flate2",
  "futures-util",
  "hashbrown 0.17.1",
- "http 1.1.0",
+ "http",
  "http-body-util",
  "httpdate",
  "httpmock",
@@ -3142,7 +3125,7 @@ dependencies = [
 name = "libdd-host-identity"
 version = "1.0.0"
 dependencies = [
- "http 1.1.0",
+ "http",
  "indexmap 2.12.1",
  "libc",
  "libdd-env",
@@ -3158,7 +3141,7 @@ version = "2.0.0"
 dependencies = [
  "bytes",
  "fastrand",
- "http 1.1.0",
+ "http",
  "http-body-util",
  "httpmock",
  "hyper",
@@ -3281,7 +3264,7 @@ dependencies = [
  "bytes",
  "constcat",
  "futures",
- "http 1.1.0",
+ "http",
  "libdd-capabilities",
  "libdd-capabilities-impl",
  "libdd-data-pipeline",
@@ -3346,7 +3329,7 @@ dependencies = [
  "bytes",
  "futures",
  "hex",
- "http 1.1.0",
+ "http",
  "http-body",
  "http-body-util",
  "httparse",
@@ -3419,7 +3402,7 @@ dependencies = [
  "cxx",
  "cxx-build",
  "hashbrown 0.17.1",
- "http 1.1.0",
+ "http",
  "indexmap 2.12.1",
  "libdd-alloc",
  "libdd-host-identity",
@@ -3569,7 +3552,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.2.15",
  "hashbrown 0.17.1",
- "http 1.1.0",
+ "http",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -3653,7 +3636,7 @@ dependencies = [
  "embedded-io-async",
  "futures",
  "hashbrown 0.17.1",
- "http 1.1.0",
+ "http",
  "httpmock",
  "libc",
  "libdd-capabilities",
@@ -3802,7 +3785,7 @@ dependencies = [
  "criterion",
  "futures",
  "hashbrown 0.17.1",
- "http 1.1.0",
+ "http",
  "httpmock",
  "libdd-capabilities",
  "libdd-capabilities-impl",
@@ -3844,13 +3827,13 @@ dependencies = [
  "getrandom 0.2.15",
  "hashbrown 0.17.1",
  "hex",
- "http 1.1.0",
+ "http",
  "http-body",
  "http-body-util",
  "httpmock",
  "hyper",
  "indexmap 2.12.1",
- "itoa 1.0.11",
+ "itoa",
  "libdd-capabilities",
  "libdd-capabilities-impl",
  "libdd-host-identity",
@@ -3888,7 +3871,7 @@ version = "3.0.0"
 dependencies = [
  "anyhow",
  "bytes",
- "http 1.1.0",
+ "http",
  "httpmock",
  "libdd-capabilities-impl",
  "libdd-host-identity",
@@ -3905,17 +3888,16 @@ dependencies = [
 
 [[package]]
 name = "libdd-tuf"
-version = "0.3.1"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4f7e7c44ae16b25063087e576b0ec25b46ef3a84c8a2239ea85ef7685fd46fb6"
+checksum = "392234c9db598ab365fbab665165ec39ecd1780c65bbc8311b85fad835a37624"
 dependencies = [
  "chrono",
  "data-encoding",
  "derp",
  "futures-io",
  "futures-util",
- "http 0.2.12",
- "itoa 0.4.8",
+ "itoa",
  "log",
  "percent-encoding",
  "ring",
@@ -3923,9 +3905,8 @@ dependencies = [
  "serde_derive",
  "serde_json",
  "tempfile",
- "thiserror 1.0.68",
- "untrusted 0.7.1",
- "url",
+ "thiserror 2.0.17",
+ "untrusted",
 ]
 
 [[package]]
@@ -3937,7 +3918,7 @@ dependencies = [
  "bytes",
  "const_format",
  "hex",
- "http 1.1.0",
+ "http",
  "proptest",
  "serde",
  "static_assertions",
@@ -3964,7 +3945,7 @@ dependencies = [
 name = "libdd-wasm-tests"
 version = "0.0.1"
 dependencies = [
- "http 1.1.0",
+ "http",
  "wasm-bindgen-test",
  "zrip",
 ]
@@ -4244,7 +4225,7 @@ dependencies = [
  "bytes",
  "encoding_rs",
  "futures-util",
- "http 1.1.0",
+ "http",
  "httparse",
  "memchr",
  "mime",
@@ -5309,7 +5290,7 @@ dependencies = [
  "futures-core",
  "futures-util",
  "hickory-resolver",
- "http 1.1.0",
+ "http",
  "http-body",
  "http-body-util",
  "hyper",
@@ -5371,7 +5352,7 @@ dependencies = [
  "cfg-if",
  "getrandom 0.2.15",
  "libc",
- "untrusted 0.9.0",
+ "untrusted",
  "windows-sys 0.52.0",
 ]
 
@@ -5535,7 +5516,7 @@ dependencies = [
  "aws-lc-rs",
  "ring",
  "rustls-pki-types",
- "untrusted 0.9.0",
+ "untrusted",
 ]
 
 [[package]]
@@ -5777,7 +5758,7 @@ version = "1.0.132"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d726bfaff4b320266d395898905d0eba0345aae23b54aee3a737e260fd46db03"
 dependencies = [
- "itoa 1.0.11",
+ "itoa",
  "memchr",
  "ryu",
  "serde",
@@ -6313,7 +6294,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "743bd48c283afc0388f9b8827b976905fb217ad9e647fae3a379a9283c4def2c"
 dependencies = [
  "deranged",
- "itoa 1.0.11",
+ "itoa",
  "num-conv",
  "powerfmt",
  "serde_core",
@@ -6502,7 +6483,7 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "h2",
- "http 1.1.0",
+ "http",
  "http-body",
  "http-body-util",
  "hyper",
@@ -6583,7 +6564,7 @@ dependencies = [
  "bitflags",
  "bytes",
  "futures-util",
- "http 1.1.0",
+ "http",
  "http-body",
  "iri-string",
  "pin-project-lite",
@@ -6747,12 +6728,6 @@ checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "untrusted"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a156c684c91ea7d62626509bce3cb4e1d9ed5c4d978f7b4352658f96a4c26b4a"
-
-[[package]]
-name = "untrusted"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ecb6da28b8a351d773b68d5825ac39017e680750f980f3a1a85cd8dd28a47c1"
@@ -6823,7 +6798,7 @@ checksum = "9170e001f458781e92711d2ad666110f153e4e50bfd5cbd02db6547625714187"
 dependencies = [
  "float-cmp",
  "halfbrown",
- "itoa 1.0.11",
+ "itoa",
  "ryu",
 ]
 
@@ -7523,7 +7498,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33b729a08a9a6be689bbad3e2bf8015926db54b6622cc89c3a5f7dc174b9e918"
 dependencies = [
  "indexmap 2.12.1",
- "itoa 1.0.11",
+ "itoa",
  "libyaml-rs",
  "ryu",
  "serde",
