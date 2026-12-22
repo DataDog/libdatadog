@@ -11,6 +11,7 @@ use libdd_trace_protobuf::pb::{
     self, attribute_any_value::AttributeAnyValueType,
     attribute_array_value::AttributeArrayValueType,
 };
+use libdd_trace_semantics::{Concept, ValueType};
 use libdd_trace_utils::span::{
     SpanText, TraceData, v1,
     v04::{self, AttributeAnyValue, AttributeArrayValue},
@@ -506,13 +507,15 @@ pub fn obfuscate_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig) {
 
     match span.typ() {
         "web" | "http" => {
-            apply_string_attr(span, TAG_HTTPURL, |u| {
-                obfuscate_url(
-                    u,
-                    config.http.remove_query_string,
-                    config.http.remove_path_digits,
-                )
-            });
+            for key in distinct_string_entry_names(Concept::HTTP_URL) {
+                apply_string_attr(span, key, |u| {
+                    obfuscate_url(
+                        u,
+                        config.http.remove_query_string,
+                        config.http.remove_path_digits,
+                    )
+                });
+            }
         }
         "memcached" if config.memcached.enabled => {
             apply_string_attr(span, TAG_MEMCACHED_COMMAND, |c| {
@@ -578,7 +581,10 @@ fn obfuscate_trait_sql_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig
         S::Text::from(obfuscate_sql_resource(span.resource(), &config.sql, dbms))
     });
 
-    for key in SQL_QUERY_ATTRIBUTES {
+    let sql_keys = core::iter::once(TAG_SQLQUERY)
+        .chain(distinct_string_entry_names(Concept::DB_STATEMENT).filter(|&k| k != TAG_SQLQUERY));
+
+    for key in sql_keys {
         let Some(raw_val) = span.attribute_str(key) else {
             continue;
         };
@@ -607,6 +613,21 @@ fn obfuscate_trait_sql_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig
 /// Obfuscates the fields of a [`v1::Span`], see [`obfuscate_span`].
 pub fn obfuscate_v1_span<T: TraceData>(span: &mut v1::Span<T>, config: &ObfuscationConfig) {
     obfuscate_span(span, config);
+}
+
+/// Yields each distinct `ValueType::String` attribute name for `concept`, ignoring `when`
+/// conditions so sensitive values are always scrubbed.
+fn distinct_string_entry_names(concept: Concept) -> impl Iterator<Item = &'static str> {
+    let entries = concept.entries();
+    entries.iter().enumerate().filter_map(move |(i, entry)| {
+        if entry.value_type != ValueType::String {
+            return None;
+        }
+        let already_seen = entries[..i]
+            .iter()
+            .any(|prev| prev.value_type == ValueType::String && prev.name == entry.name);
+        (!already_seen).then_some(entry.name)
+    })
 }
 
 /// Runs an obfuscator over a `String`-valued attribute, writing it back only on a hit. Other
@@ -1647,12 +1668,16 @@ mod v04_tests {
 
 #[cfg(test)]
 mod v1_tests {
-    use super::{obfuscate_v1_chunk_attributes, obfuscate_v1_span, sql_test_cases};
+    use super::{
+        Concept, distinct_string_entry_names, obfuscate_v1_chunk_attributes, obfuscate_v1_span,
+        sql_test_cases,
+    };
     use crate::obfuscation_config::{
         CreditCardConfig, HttpConfig, MemcachedConfig, ObfuscationConfig, RedisConfig,
     };
     use crate::replacer;
     use libdd_tinybytes::BytesString;
+    use libdd_trace_model::Attributes;
     use libdd_trace_utils::span::v1::{AttributeValue, SpanBytes, SpanEventBytes, TraceChunkBytes};
 
     fn bs(s: &str) -> BytesString {
@@ -1963,5 +1988,76 @@ mod v1_tests {
             chunk.attributes.get("cc"),
             Some(AttributeValue::String(s)) if s.as_str() == "?"
         ));
+    }
+
+    #[test]
+    fn obfuscate_v1_sql_scrubs_all_db_statement_entries_and_sql_query() {
+        let mut span = test_span();
+        span.r#type = bs("sql");
+        span.resource = bs("SELECT * FROM users WHERE id = 42");
+        span.attributes.insert(
+            bs("sql.query"),
+            AttributeValue::String(bs("SELECT * FROM users WHERE id = 42")),
+        );
+        span.attributes.insert(
+            bs("db.statement"),
+            AttributeValue::String(bs("SELECT * FROM orders WHERE id = 99")),
+        );
+        span.attributes.insert(
+            bs("db.query.text"),
+            AttributeValue::String(bs("SELECT * FROM items WHERE id = 7")),
+        );
+        // `mongodb.query` must not be touched by SQL obfuscation.
+        span.attributes.insert(
+            bs("mongodb.query"),
+            AttributeValue::String(bs(r#"{"find":"users","filter":{"id":42}}"#)),
+        );
+
+        obfuscate_v1_span(&mut span, &ObfuscationConfig::default());
+
+        assert_eq!(span.resource.as_str(), "SELECT * FROM users WHERE id = ?");
+        assert_eq!(
+            span.attribute_str("sql.query"),
+            Some("SELECT * FROM users WHERE id = ?")
+        );
+        assert_eq!(
+            span.attribute_str("db.statement"),
+            Some("SELECT * FROM orders WHERE id = ?")
+        );
+        assert_eq!(
+            span.attribute_str("db.query.text"),
+            Some("SELECT * FROM items WHERE id = ?")
+        );
+        assert_eq!(
+            span.attribute_str("mongodb.query"),
+            Some(r#"{"find":"users","filter":{"id":42}}"#)
+        );
+
+        // Empty `sql.query` is removed while empty `db.statement` / `db.query.text` stay.
+        let mut empty = test_span();
+        empty.r#type = bs("sql");
+        empty.resource = bs("SELECT 1");
+        empty
+            .attributes
+            .insert(bs("sql.query"), AttributeValue::String(bs("")));
+        empty
+            .attributes
+            .insert(bs("db.statement"), AttributeValue::String(bs("")));
+        empty
+            .attributes
+            .insert(bs("db.query.text"), AttributeValue::String(bs("")));
+        obfuscate_v1_span(&mut empty, &ObfuscationConfig::default());
+        assert_eq!(empty.attribute_str("sql.query"), None);
+        assert_eq!(empty.attribute_str("db.statement"), Some(""));
+        assert_eq!(empty.attribute_str("db.query.text"), Some(""));
+    }
+
+    #[test]
+    fn distinct_string_entry_names_dedups_and_filters_string_entries() {
+        let names: Vec<_> = distinct_string_entry_names(Concept::HTTP_STATUS_CODE).collect();
+        assert_eq!(names, ["http.status_code", "http.response.status_code"]);
+
+        let sql_names: Vec<_> = distinct_string_entry_names(Concept::DB_STATEMENT).collect();
+        assert_eq!(sql_names, ["db.statement", "db.query.text"]);
     }
 }

@@ -14,6 +14,7 @@ use crate::span::trace_utils::SDK_OTLP_EXPORT_KEY;
 use crate::span::v04::{Span, SpanEvent, SpanLink};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
 use hashbrown::HashMap;
+use libdd_trace_semantics::Concept;
 use std::borrow::Borrow;
 
 use libdd_trace_protobuf::opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest as ProtoReq;
@@ -183,13 +184,22 @@ pub(super) struct SpanResourceAttributes<'a> {
 
 impl<'a> SpanResourceAttributes<'a> {
     // A span's semantic attributes can override the resource fallback for env/version.
+    // Presence-only (empty strings still count as present) and ignores `when` conditions.
     pub fn for_span(mut self, contains: impl Fn(&str) -> bool) -> Self {
         if self.env.is_some()
-            && (contains("deployment.environment.name") || contains("deployment.environment"))
+            && Concept::DEPLOYMENT_ENVIRONMENT
+                .entries()
+                .iter()
+                .any(|entry| contains(entry.name))
         {
             self.env = None;
         }
-        if self.version.is_some() && contains("service.version") {
+        if self.version.is_some()
+            && Concept::SERVICE_VERSION
+                .entries()
+                .iter()
+                .any(|entry| contains(entry.name))
+        {
             self.version = None;
         }
         self
@@ -815,6 +825,65 @@ mod tests {
                         "{key}={value}, fallback={fallback}, span fallback={span_fallback}"
                     );
                     assert_eq!(mapped.dropped_attributes_count, 0);
+                }
+            }
+        }
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "mapper dedup logic; only sibling tinybytes unsafe in path, covered by libdd-tinybytes miri tests"
+    )]
+    #[test]
+    fn span_semantic_override_presence_retains_dd_tag_even_when_empty() {
+        use crate::otlp_encoder::map_traces_to_otlp_v1;
+        use crate::span::v1::{AttributeValue, Span as SpanV1, TraceChunk};
+
+        for (key, value, override_key, override_value) in [
+            ("env", "prod", "deployment.environment.name", "staging"),
+            ("env", "prod", "deployment.environment.name", ""),
+            ("env", "prod", "deployment.environment", "staging"),
+            ("env", "prod", "deployment.environment", ""),
+            ("version", "1.0.0", "service.version", "2.0.0"),
+            ("version", "1.0.0", "service.version", ""),
+        ] {
+            let info = OtlpResourceInfo {
+                env: value.into(),
+                app_version: value.into(),
+                resource_attributes: [(key.into(), value.into())].into(),
+                ..Default::default()
+            };
+            let mut span = Span::<BytesData>::default();
+            span.meta.insert(key.into(), value.into());
+            span.meta.insert(override_key.into(), override_value.into());
+            let mut span_v1 = SpanV1::<BytesData>::default();
+            match key {
+                "env" => span_v1.env = value.into(),
+                "version" => span_v1.version = value.into(),
+                _ => unreachable!(),
+            }
+            span_v1.attributes.insert(
+                override_key.into(),
+                AttributeValue::String(override_value.into()),
+            );
+
+            let chunks = [vec![span]];
+            let chunks_v1 = [TraceChunk {
+                spans: vec![span_v1],
+                ..Default::default()
+            }];
+            for semantics in [false, true] {
+                for request in [
+                    map_traces_to_otlp(&chunks, &info, semantics),
+                    map_traces_to_otlp_v1(&chunks_v1, &info, semantics),
+                ] {
+                    let mapped = &request.resource_spans[0].scope_spans[0].spans[0];
+                    assert!(
+                        mapped
+                            .attributes
+                            .contains(&proto_kv(key.into(), ProtoValue::StringValue(value.into()))),
+                        "expected {key}={value} retained when {override_key}={override_value:?} (semantics={semantics})"
+                    );
                 }
             }
         }

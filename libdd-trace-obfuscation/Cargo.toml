@@ -1,3 +1,6 @@
+# Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
 [package]
 name = "libdd-trace-obfuscation"
 version = "13.0.0"
@@ -21,6 +24,7 @@ log.workspace = true
 fluent-uri.workspace = true
 libdd-trace-protobuf = { version = "5.2.0", path = "../libdd-trace-protobuf" }
 libdd-trace-model = { version = "1.1.0", path = "../libdd-trace-model" }
+libdd-trace-semantics = { version = "1.0.0", path = "../libdd-trace-semantics" }
 libdd-trace-utils = { version = "17.0.0", path = "../libdd-trace-utils", default-features = false }
 libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 libdd-env = { version = "1.0.0", path = "../libdd-env" }
