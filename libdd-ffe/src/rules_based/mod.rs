@@ -5,10 +5,15 @@ mod attributes;
 mod configuration;
 mod error;
 mod eval;
+#[cfg(feature = "protobuf")]
+mod protobuf;
 mod sharder;
 mod str;
 mod timestamp;
 mod ufc;
+
+#[cfg(feature = "protobuf")]
+pub use protobuf::ProtobufConfigurationError;
 
 pub use attributes::Attribute;
 pub use configuration::Configuration;

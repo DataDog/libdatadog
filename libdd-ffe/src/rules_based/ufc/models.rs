@@ -60,6 +60,16 @@ where
     Ok(value.as_bool().unwrap_or(false))
 }
 
+fn deserialize_lenient_reason<'de, D>(
+    deserializer: D,
+) -> Result<Option<super::AssignmentReason>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
+}
+
 /// `TryParse` allows the subfield to fail parsing without failing the parsing of the whole
 /// structure.
 ///
@@ -157,9 +167,16 @@ pub(crate) struct VariationWire {
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct AllocationWire {
+    /// libdd-ffe extension preserving protobuf's exclusive time range end.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub end_at_exclusive: bool,
     pub key: Str,
     #[serde(default)]
-    pub rules: Option<Box<[RuleWire]>>,
+    pub rules: Option<Box<[RuleWire<ConditionWire>]>>,
     #[serde(default)]
     pub start_at: Option<Timestamp>,
     #[serde(default)]
@@ -178,8 +195,24 @@ fn default_do_log() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
-pub(crate) struct RuleWire {
-    pub conditions: Vec<Condition>,
+pub(crate) struct RuleWire<C = Condition> {
+    pub conditions: Vec<C>,
+}
+
+// Dropped after one configuration is compiled. Cache failures too, so invalid
+// flags cannot repeatedly compile the same pattern.
+pub(super) type RegexCache = HashMap<Str, Option<Arc<Regex>>>;
+
+impl RuleWire<ConditionWire> {
+    pub(super) fn compile(self, regexes: &mut RegexCache) -> Result<RuleWire, EvaluationError> {
+        Ok(RuleWire {
+            conditions: self
+                .conditions
+                .into_iter()
+                .map(|condition| Condition::compile(condition, regexes))
+                .collect::<Result<_, _>>()?,
+        })
+    }
 }
 
 /// `Condition` is a check that given user `attribute` matches the condition `value` under the given
@@ -206,7 +239,7 @@ pub(crate) enum ConditionCheck {
         expected_match: bool,
         // Compile user-supplied regexes during ingestion so a failure rejects only the containing
         // flag before evaluation.
-        regex: Regex,
+        regex: Arc<Regex>,
     },
     Membership {
         expected_membership: bool,
@@ -377,6 +410,15 @@ impl TryFrom<ConditionWire> for Condition {
     type Error = EvaluationError;
 
     fn try_from(condition: ConditionWire) -> Result<Self, Self::Error> {
+        Self::compile(condition, &mut RegexCache::new())
+    }
+}
+
+impl Condition {
+    fn compile(
+        condition: ConditionWire,
+        regexes: &mut RegexCache,
+    ) -> Result<Self, EvaluationError> {
         if let Some(reference) = condition.flag_evaluation {
             if condition.attribute.is_some() || reference.key.is_empty() {
                 return Err(EvaluationError::ConfigurationParseError);
@@ -415,15 +457,14 @@ impl TryFrom<ConditionWire> for Condition {
                         return Err(EvaluationError::ConfigurationParseError);
                     }
                 };
-                let regex = match Regex::new(&regex_string) {
-                    Ok(regex) => regex,
-                    Err(err) => {
-                        tracing::warn!(
-                            "failed to parse condition: failed to compile regex {regex_string:?}: {err:?}"
-                        );
-                        return Err(EvaluationError::ConfigurationParseError);
-                    }
-                };
+                let regex = regexes
+                    .entry(regex_string)
+                    .or_insert_with_key(|pattern| Regex::new(pattern).ok().map(Arc::new))
+                    .clone()
+                    .ok_or_else(|| {
+                        tracing::warn!("failed to parse condition: failed to compile regex");
+                        EvaluationError::ConfigurationParseError
+                    })?;
 
                 ConditionCheck::Regex {
                     expected_match,
@@ -445,10 +486,7 @@ impl TryFrom<ConditionWire> for Condition {
                 // numeric comparison only
                 let Some(condition_value) = condition.value.singleton().and_then(|v| v.as_number())
                 else {
-                    tracing::warn!(
-                        "failed to parse condition: comparison value is not a number: {:?}",
-                        condition.value
-                    );
+                    tracing::warn!("failed to parse condition: comparison value is not a number");
                     return Err(EvaluationError::ConfigurationParseError);
                 };
                 ConditionCheck::Comparison {
@@ -462,8 +500,7 @@ impl TryFrom<ConditionWire> for Condition {
                     ConditionValue::Multiple(v) => v,
                     _ => {
                         tracing::warn!(
-                            "failed to parse condition: membership condition with non-array value: {:?}",
-                            condition.value
+                            "failed to parse condition: membership condition with non-array value"
                         );
                         return Err(EvaluationError::ConfigurationParseError);
                     }
@@ -509,10 +546,7 @@ impl TryFrom<ConditionWire> for Condition {
                     }
                 };
                 let comparand = ExtendedVersion::parse(&semver_string).ok_or_else(|| {
-                    tracing::warn!(
-                        "failed to parse condition: invalid semver {:?}",
-                        semver_string
-                    );
+                    tracing::warn!("failed to parse condition: invalid semver");
                     EvaluationError::ConfigurationParseError
                 })?;
                 ConditionCheck::SemverComparison {
@@ -793,6 +827,15 @@ where
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct SplitWire {
+    /// libdd-ffe extension preserving the protobuf assignment reason. Backend `reason` fields
+    /// are ignored, as they were before protobuf support.
+    #[serde(
+        rename = "protobufReason",
+        default,
+        deserialize_with = "deserialize_lenient_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<super::AssignmentReason>,
     pub shards: Vec<ShardWire>,
     pub variation_key: Str,
     #[serde(default)]
@@ -805,6 +848,14 @@ pub(crate) struct SplitWire {
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct ShardWire {
+    /// libdd-ffe extension: protobuf salts already contain any separator. Full-range shards
+    /// with this flag are kept, so they still require a targeting key.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub salt_includes_separator: bool,
     pub salt: String,
     pub total_shards: NonZeroU32,
     pub ranges: Box<[ShardRange]>,
@@ -826,6 +877,89 @@ impl ShardRange {
 #[cfg(test)]
 mod tests {
     use super::{Feature, FeatureValue, TryParse, UniversalFlagConfigWire};
+
+    #[test]
+    fn invalid_condition_diagnostics_do_not_log_rule_values() {
+        for (operator, value) in [
+            ("MATCHES", serde_json::json!("private-condition-canary[")),
+            (
+                "NOT_MATCHES",
+                serde_json::json!("private-condition-canary["),
+            ),
+            ("GT", serde_json::json!("private-condition-canary")),
+            ("ONE_OF", serde_json::json!("private-condition-canary")),
+            ("SEMVER_EQ", serde_json::json!("private-condition-canary")),
+        ] {
+            let condition: super::ConditionWire = serde_json::from_value(serde_json::json!({
+                "attribute":"country", "operator":operator, "value":value,
+            }))
+            .unwrap();
+            crate::test_logging::start_log_capture();
+            assert!(super::Condition::try_from(condition).is_err());
+            let logs = crate::test_logging::captured_logs();
+            assert!(
+                logs.iter()
+                    .any(|record| record.level == tracing::Level::WARN)
+            );
+            assert!(
+                logs.iter()
+                    .all(|record| !record.message.contains("private-condition-canary"))
+            );
+        }
+    }
+
+    #[test]
+    fn protobuf_json_extensions_do_not_reject_previously_ignored_values() {
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("FUTURE_REASON"),
+            serde_json::json!(42),
+            serde_json::json!({"future":true}),
+        ] {
+            let allocation: super::AllocationWire = serde_json::from_value(serde_json::json!({
+                "key":"allocation", "endAtExclusive":value, "splits":[{
+                    "variationKey":"on", "protobufReason":value, "shards":[{
+                        "salt":"salt", "saltIncludesSeparator":value, "totalShards":100,
+                        "ranges":[{"start":0,"end":100}]
+                    }]
+                }]
+            }))
+            .unwrap();
+            assert!(!allocation.end_at_exclusive);
+            assert!(allocation.splits[0].reason.is_none());
+            assert!(!allocation.splits[0].shards[0].salt_includes_separator);
+        }
+    }
+
+    #[test]
+    fn known_protobuf_json_extensions_round_trip() {
+        let value = serde_json::json!({
+            "key":"allocation", "endAtExclusive":true, "splits":[{
+                "variationKey":"on", "protobufReason":"UNKNOWN", "shards":[{
+                    "salt":"salt", "saltIncludesSeparator":true, "totalShards":100,
+                    "ranges":[{"start":0,"end":100}]
+                }]
+            }]
+        });
+        let allocation: super::AllocationWire = serde_json::from_value(value).unwrap();
+        let roundtrip: super::AllocationWire =
+            serde_json::from_slice(&serde_json::to_vec(&allocation).unwrap()).unwrap();
+        assert!(roundtrip.end_at_exclusive);
+        assert_eq!(
+            roundtrip.splits[0].reason,
+            Some(super::super::AssignmentReason::Unknown)
+        );
+        assert!(roundtrip.splits[0].shards[0].salt_includes_separator);
+    }
+
+    #[test]
+    fn backend_split_reasons_do_not_override_derived_reasons() {
+        let allocation: super::AllocationWire = serde_json::from_value(serde_json::json!({
+            "key":"allocation", "splits":[{"variationKey":"on", "reason":"STATIC", "shards":[]}]
+        }))
+        .unwrap();
+        assert!(allocation.splits[0].reason.is_none());
+    }
 
     fn parse_features(features_json: &str) -> Vec<Feature> {
         let json = format!(

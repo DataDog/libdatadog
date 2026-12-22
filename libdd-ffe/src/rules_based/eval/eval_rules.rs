@@ -101,7 +101,7 @@ mod tests {
     fn matches_regex() {
         let check = ConditionCheck::Regex {
             expected_match: true,
-            regex: "^test.*".try_into().unwrap(),
+            regex: std::sync::Arc::new("^test.*".try_into().unwrap()),
         };
         assert!(check.eval(Some(&"test@example.com".into())));
         assert!(!check.eval(Some(&"example@test.com".into())));
@@ -113,7 +113,7 @@ mod tests {
     fn not_matches_regex() {
         let check = ConditionCheck::Regex {
             expected_match: false,
-            regex: "^test.*".try_into().unwrap(),
+            regex: std::sync::Arc::new("^test.*".try_into().unwrap()),
         };
         assert!(!check.eval(Some(&"test@example.com".into())));
         assert!(check.eval(Some(&"example@test.com".into())));

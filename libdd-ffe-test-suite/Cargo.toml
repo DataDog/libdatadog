@@ -15,6 +15,10 @@ name = "dependent-flags"
 harness = false
 path = "benches/dependent_flags.rs"
 
+[features]
+# Runs the canonical protobuf parity test; enabled by --all-features CI jobs.
+protobuf = ["libdd-ffe/protobuf"]
+
 [dev-dependencies]
 libdd-ffe = { path = "../libdd-ffe", features = ["flagevaluation-evp"] }
 chrono = { workspace = true, features = ["now", "serde"] }
