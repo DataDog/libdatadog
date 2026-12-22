@@ -2263,3 +2263,70 @@ fn unconditional_rules_skip_unsupported_or_malformed_leaf_suffixes() {
         assert_eq!(result.allocation_key.as_str(), "allocation");
     }
 }
+
+#[test]
+fn protobuf_timestamp_seconds_contract_boundaries() {
+    for (seconds, valid) in [
+        (-62_135_596_800_i64, true),
+        (253_402_300_799, true),
+        (-62_135_596_801, false),
+        (253_402_300_800, false),
+    ] {
+        let mut wire = fixture();
+        wire.created_at = Some(prost_types::Timestamp { seconds, nanos: 0 });
+        let result = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec());
+        if valid {
+            assert!(result.is_ok(), "valid seconds={seconds}");
+        } else {
+            assert!(
+                matches!(result, Err(ProtobufConfigurationError::Timestamp)),
+                "invalid seconds={seconds}"
+            );
+        }
+    }
+}
+
+#[test]
+fn protobuf_timestamp_activation_seconds_obey_future_opt_out() {
+    let subject = EvaluationContext::new(
+        Some("subject".into()),
+        Arc::new(HashMap::from([
+            ("country".into(), "US".into()),
+            (
+                "dd_experimentation_opt_out_at".into(),
+                "2020-01-01T00:00:00Z".into(),
+            ),
+        ])),
+    );
+    for seconds in [-62_135_596_801_i64, 253_402_300_800] {
+        let mut wire = fixture();
+        for allocation in &mut wire.flags.get_mut("test-flag").unwrap().allocations {
+            allocation.randomization_activated_at =
+                Some(prost_types::Timestamp { seconds, nanos: 0 });
+        }
+        let config = compile(&wire);
+        assert!(
+            config
+                .eval_flag(
+                    "test-flag",
+                    &context("US"),
+                    ExpectedFlagType::Boolean,
+                    Utc::now()
+                )
+                .is_ok()
+        );
+        let result = config.eval_flag_with_options(
+            "test-flag",
+            &subject,
+            ExpectedFlagType::Boolean,
+            Utc::now(),
+            EvaluationOptions {
+                experimentation_opt_out_mode: ExperimentationOptOutMode::FutureExperimentsOnly,
+            },
+        );
+        assert!(
+            matches!(result, Err(EvaluationError::FlagConfigurationInvalid)),
+            "seconds={seconds}, result={result:?}"
+        );
+    }
+}

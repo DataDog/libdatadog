@@ -153,6 +153,9 @@ impl UniversalFlagConfig {
 
 fn timestamp(value: Option<&prost_types::Timestamp>) -> Checked<String> {
     let (seconds, nanos) = value.map_or((0, 0), |value| (value.seconds, value.nanos));
+    if !(-62_135_596_800..=253_402_300_799).contains(&seconds) {
+        return Err(Reject::Malformed);
+    }
     let nanos = u32::try_from(nanos)
         .ok()
         .filter(|nanos| *nanos < 1_000_000_000)
