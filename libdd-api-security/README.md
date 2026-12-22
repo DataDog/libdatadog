@@ -18,11 +18,11 @@ use libdd_api_security::{SchemaOptions, extract_schema, extract_schema_json};
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut deserializer = serde_json::Deserializer::from_str(r#"{"id": 42, "active": true}"#);
     let schema = extract_schema(&mut deserializer, SchemaOptions::new())?;
+    assert_eq!(schema.to_json()?, r#"[{"active":[2],"id":[4]}]"#);
     assert_eq!(
-        serde_json::to_string(&schema)?,
-        r#"[{"active":[2],"id":[4]}]"#,
+        extract_schema_json(r#"["a", "b"]"#, SchemaOptions::new())?,
+        r#"[[[8]],{"len":2}]"#,
     );
-    assert_eq!(extract_schema_json(r#"["a", "b"]"#)?, r#"[[[8]],{"len":2}]"#);
     Ok(())
 }
 ```
@@ -32,11 +32,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 - `extract_schema(deserializer, options)` and `SchemaSeed` extract a `Schema`
   directly from any Serde `Deserializer` (streaming format deserializers such as
   `serde_json::Deserializer`, or in-memory values such as `&serde_json::Value`).
-- `extract_schema_from_json(&str)` streams JSON text directly into a `Schema`.
-  Unescaped keys borrow from the input; escaped keys are owned.
-- `extract_schema_json(&str)` and `extract_schema_json_with_options(&str, SchemaOptions)`
-  parse JSON text and return compact schema JSON, returning `SchemaError`
-  (`InvalidJson`, `Serialization`).
+- `extract_schema_from_json(&str, SchemaOptions)` streams JSON text directly
+  into a `Schema`, borrowing unescaped keys, rejecting trailing data, and
+  enabling `serde_json` `arbitrary_precision` handling.
+- `extract_schema_json(&str, SchemaOptions)` parses JSON text and returns
+  compact schema JSON, returning `SchemaError` (`InvalidJson`, `Serialization`).
 
 Serialize `Schema` with `Schema::to_json()` for compact JSON, or directly with
 Serde. `SchemaOptions` configures `numbers_as_float` (represent integers as
@@ -73,6 +73,6 @@ cargo check -p libdd-api-security
 cargo nextest run -p libdd-api-security
 cargo test -p libdd-api-security --doc
 cargo +stable clippy -p libdd-api-security --all-targets -- -D warnings
-cargo +nightly-2026-07-26 fmt --all -- --check
+cargo +nightly-2026-08-21 fmt --all -- --check
 ./scripts/run-ast-grep.sh
 ```

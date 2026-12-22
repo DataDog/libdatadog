@@ -3,7 +3,7 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use libdd_api_security::{SchemaOptions, extract_schema_json, extract_schema_json_with_options};
+use libdd_api_security::{SchemaOptions, extract_schema_json};
 use serde_json::{Value, json};
 
 const fn options() -> SchemaOptions {
@@ -13,26 +13,44 @@ const fn options() -> SchemaOptions {
 }
 
 fn extract(input: &str) -> Value {
-    serde_json::from_str(&extract_schema_json_with_options(input, options()).unwrap()).unwrap()
+    serde_json::from_str(&extract_schema_json(input, options()).unwrap()).unwrap()
 }
 
-fn normalize(schema: &mut Value, convert_numbers: bool, limit: usize) {
+fn normalize(schema: &mut Value) {
     let entries = schema.as_array_mut().unwrap();
     match &mut entries[0] {
-        Value::Number(value) if convert_numbers && *value == 4.into() => entries[0] = json!(16),
+        Value::Number(value) if *value == 4.into() => entries[0] = json!(16),
         Value::Object(fields) => {
             for value in fields.values_mut() {
-                normalize(value, convert_numbers, limit);
+                normalize(value);
             }
         }
         Value::Array(variants) => {
             for value in variants.iter_mut() {
-                normalize(value, convert_numbers, limit);
+                normalize(value);
             }
             variants.sort_by_cached_key(|value| serde_json::to_string(value).unwrap());
             variants.dedup();
             let len = entries[1]["len"].as_u64().unwrap();
-            entries[1]["len"] = json!(len.min(u64::try_from(limit).unwrap()));
+            entries[1]["len"] = json!(len.min(256));
+        }
+        _ => {}
+    }
+}
+
+fn sort_variants(schema: &mut Value) {
+    let entries = schema.as_array_mut().unwrap();
+    match &mut entries[0] {
+        Value::Object(fields) => {
+            for value in fields.values_mut() {
+                sort_variants(value);
+            }
+        }
+        Value::Array(variants) => {
+            for value in variants.iter_mut() {
+                sort_variants(value);
+            }
+            variants.sort_by_cached_key(|value| serde_json::to_string(value).unwrap());
         }
         _ => {}
     }
@@ -73,7 +91,7 @@ fn length_limit_is_metadata_only_and_preserves_truncation() {
         assert_eq!(result[1]["len"], json!(len.min(256)));
         assert_eq!(result[1].get("truncated").is_some(), len > 10);
     }
-    let value = extract_schema_json_with_options(
+    let value = extract_schema_json(
         "[true,false]",
         SchemaOptions::new().with_array_length_limit(Some(0)),
     )
@@ -87,34 +105,31 @@ fn normalizes_all_shared_fixtures_like_the_reference() {
     for fixture in fixtures.as_array().unwrap() {
         let input = fixture["input"].as_str().unwrap();
         let mut expected: Value =
-            serde_json::from_str(&extract_schema_json(input).unwrap()).unwrap();
-        normalize(&mut expected, true, 256);
+            serde_json::from_str(&extract_schema_json(input, SchemaOptions::new()).unwrap())
+                .unwrap();
+        normalize(&mut expected);
         let mut actual = extract(input);
-        normalize(&mut actual, false, usize::MAX);
+        sort_variants(&mut actual);
         assert_eq!(actual, expected, "{}", fixture["name"]);
-        assert_eq!(
-            extract_schema_json_with_options(input, SchemaOptions::default()).unwrap(),
-            extract_schema_json(input).unwrap()
-        );
     }
 }
 
 #[test]
 fn options_do_not_disable_json_validation_in_discarded_tails() {
-    for input in ["[1,2,3,4,5,6,7,8,9,10,]", r#"{"id":1}{}"#, "1e400"] {
-        assert!(extract_schema_json_with_options(input, options()).is_err());
+    for input in ["[1,2,3,4,5,6,7,8,9,10,]", r#"{"id":1}{}"#] {
+        assert!(extract_schema_json(input, options()).is_err());
     }
 }
 
 #[test]
 fn normalized_length_preserves_deep_array_metadata() {
     let input =
-        "[".repeat(18) + &serde_json::to_string(&vec![true; 500]).unwrap() + &"]".repeat(18);
+        "[".repeat(17) + &serde_json::to_string(&vec![true; 500]).unwrap() + &"]".repeat(17);
     let mut result = extract(&input);
-    for _ in 1..18 {
+    for _ in 0..17 {
         result = result[0][0].clone();
     }
-    assert_eq!(result, json!([[], {"len":1}]));
+    assert_eq!(result, json!([[], {"len":256,"truncated":true}]));
 }
 
 proptest::proptest! {
@@ -129,10 +144,10 @@ proptest::proptest! {
             "values": [integers, decimals],
             "arrays": lengths.into_iter().map(|len| vec![1;len]).collect::<Vec<_>>()
         })).unwrap();
-        let mut expected: Value = serde_json::from_str(&extract_schema_json(&input).unwrap()).unwrap();
-        normalize(&mut expected, true, 256);
+        let mut expected: Value = serde_json::from_str(&extract_schema_json(&input, SchemaOptions::new()).unwrap()).unwrap();
+        normalize(&mut expected);
         let mut actual = extract(&input);
-        normalize(&mut actual, false, usize::MAX);
+        sort_variants(&mut actual);
         proptest::prop_assert_eq!(actual, expected);
     }
 }

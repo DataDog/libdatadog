@@ -166,14 +166,31 @@ pub enum SchemaError {
 
 /// Stream JSON text directly into a [`Schema`], borrowing unescaped keys.
 ///
+/// Unlike calling [`extract_schema`] on a `serde_json::Deserializer` directly,
+/// this helper rejects trailing tokens after the root value and enables
+/// [`SchemaSeed::with_serde_json_arbitrary_precision`] so downstream
+/// `serde_json/arbitrary_precision` feature unification does not change results.
+///
 /// # Errors
 ///
-/// Fails if input is invalid JSON or has trailing data.
-pub fn extract_schema_from_json(input: &str) -> Result<Schema<'_>, serde_json::Error> {
-    parse_json(input, SchemaOptions::default())
+/// Returns [`SchemaError::InvalidJson`] if input is invalid JSON or has trailing data.
+pub fn extract_schema_from_json(
+    input: &str,
+    options: SchemaOptions,
+) -> Result<Schema<'_>, SchemaError> {
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    let schema = SchemaSeed::new(options)
+        .with_serde_json_arbitrary_precision(true)
+        .deserialize(&mut deserializer)
+        .map_err(SchemaError::InvalidJson)?;
+    deserializer.end().map_err(SchemaError::InvalidJson)?;
+    Ok(schema)
 }
 
 /// Parse JSON text and return its schema as compact JSON.
+///
+/// Applies [`SchemaOptions`] before deduplication and enforces the same
+/// trailing-data and `arbitrary_precision` handling as [`extract_schema_from_json`].
 ///
 /// # Errors
 ///
@@ -182,38 +199,17 @@ pub fn extract_schema_from_json(input: &str) -> Result<Schema<'_>, serde_json::E
 /// # Examples
 ///
 /// ```
-/// use libdd_api_security::extract_schema_json;
+/// use libdd_api_security::{SchemaOptions, extract_schema_json};
 /// assert_eq!(
-///     extract_schema_json(r#"["a", "b"]"#)?,
+///     extract_schema_json(r#"["a", "b"]"#, SchemaOptions::new())?,
 ///     r#"[[[8]],{"len":2}]"#
 /// );
 /// # Ok::<(), libdd_api_security::SchemaError>(())
 /// ```
-pub fn extract_schema_json(input: &str) -> Result<String, SchemaError> {
-    extract_schema_json_with_options(input, SchemaOptions::default())
+pub fn extract_schema_json(input: &str, options: SchemaOptions) -> Result<String, SchemaError> {
+    extract_schema_from_json(input, options)?.to_json()
 }
 
-/// Like [`extract_schema_json`], applying [`SchemaOptions`] before deduplication.
-///
-/// # Errors
-///
-/// Returns the same [`SchemaError`] variants as [`extract_schema_json`].
-pub fn extract_schema_json_with_options(
-    input: &str,
-    options: SchemaOptions,
-) -> Result<String, SchemaError> {
-    let schema = parse_json(input, options).map_err(SchemaError::InvalidJson)?;
-    schema.to_json()
-}
-
-fn parse_json(input: &str, options: SchemaOptions) -> Result<Schema<'_>, serde_json::Error> {
-    let mut deserializer = serde_json::Deserializer::from_str(input);
-    let schema = SchemaSeed::new(options)
-        .with_serde_json_arbitrary_precision(true)
-        .deserialize(&mut deserializer)?;
-    deserializer.end()?;
-    Ok(schema)
-}
 pub(crate) fn insert_variant<'a>(variants: &mut Vec<Schema<'a>>, value: Schema<'a>) {
     let Some((last, prefix)) = variants.split_last() else {
         variants.reserve_exact(1);

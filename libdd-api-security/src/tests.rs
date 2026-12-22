@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    Field, MAX_ARRAY_NODES, MAX_CONTAINER_DEPTH, MAX_RECORD_NODES, ScalarType, Schema,
+    Field, MAX_ARRAY_NODES, MAX_CONTAINER_DEPTH, MAX_RECORD_NODES, ScalarType, Schema, SchemaError,
     SchemaOptions, SchemaSeed, extract_schema_from_json, insert_variant,
 };
 use alloc::borrow::Cow;
@@ -527,7 +527,7 @@ fn json_text_produces_the_expected_schema() {
             schema: array_schema(vec![Schema::Scalar(ScalarType::Integer)], 2),
         },
     ]);
-    let result = extract_schema_from_json(input);
+    let result = extract_schema_from_json(input, SchemaOptions::new());
     assert!(
         matches!(&result, Ok(schema) if schema == &expected),
         "result: {result:?}"
@@ -535,20 +535,36 @@ fn json_text_produces_the_expected_schema() {
 }
 
 #[test]
+fn extract_schema_from_json_applies_options() {
+    let options = SchemaOptions::new()
+        .with_numbers_as_float(true)
+        .with_array_length_limit(Some(2));
+    let result = extract_schema_from_json("[1, 2.5, 3]", options);
+    assert!(
+        matches!(
+            &result,
+            Ok(schema) if schema == &array_schema(vec![Schema::Scalar(ScalarType::Float)], 2)
+        ),
+        "result: {result:?}"
+    );
+}
+
+#[test]
 fn json_null_is_a_successful_schema() {
     assert!(matches!(
-        extract_schema_from_json("null"),
+        extract_schema_from_json("null", SchemaOptions::new()),
         Ok(Schema::Scalar(ScalarType::Null))
     ));
 }
 
 #[test]
 fn malformed_json_preserves_the_error_location() {
-    let result = extract_schema_from_json("{\n  \"id\": }\n");
+    let result = extract_schema_from_json("{\n  \"id\": }\n", SchemaOptions::new());
     assert!(
         matches!(
             &result,
-            Err(error) if error.is_syntax() && error.line() == 2 && error.column() == 9
+            Err(SchemaError::InvalidJson(error))
+                if error.is_syntax() && error.line() == 2 && error.column() == 9
         ),
         "result: {result:?}"
     );
@@ -557,14 +573,17 @@ fn malformed_json_preserves_the_error_location() {
 #[test]
 fn json_text_rejects_trailing_data() {
     for input in ["true false", r#"{"id":1}{"id":2}"#, "[] trailing"] {
-        assert!(extract_schema_from_json(input).is_err(), "input: {input}");
+        assert!(
+            extract_schema_from_json(input, SchemaOptions::new()).is_err(),
+            "input: {input}"
+        );
     }
 }
 
 #[test]
 fn malformed_json_beyond_the_array_selection_limit_is_rejected() {
     let input = "[0,0,0,0,0,0,0,0,0,0,invalid]";
-    assert!(extract_schema_from_json(input).is_err());
+    assert!(extract_schema_from_json(input, SchemaOptions::new()).is_err());
 }
 
 #[test]
@@ -941,16 +960,16 @@ fn sorted_and_unsorted_record_inputs_produce_identical_schemas() {
     let sorted = r#"{"a":1,"b":true,"c":"x"}"#;
     let reversed = r#"{"c":"x","b":true,"a":1}"#;
     let with_dup = r#"{"a":1,"b":true,"a":"ignored","c":"x"}"#;
-    let s1 = extract_schema_from_json(sorted);
-    let s2 = extract_schema_from_json(reversed);
-    let s3 = extract_schema_from_json(with_dup);
+    let s1 = extract_schema_from_json(sorted, SchemaOptions::new());
+    let s2 = extract_schema_from_json(reversed, SchemaOptions::new());
+    let s3 = extract_schema_from_json(with_dup, SchemaOptions::new());
     assert!(matches!((&s1, &s2, &s3), (Ok(a), Ok(b), Ok(c)) if a == b && b == c));
 }
 
 #[test]
 fn literal_arbitrary_precision_token_key_stays_an_object() {
     let input = r#"{"$serde_json::private::Number":"1.5"}"#;
-    let result = extract_schema_from_json(input);
+    let result = extract_schema_from_json(input, SchemaOptions::new());
     assert!(
         matches!(
             &result,
@@ -964,7 +983,7 @@ fn literal_arbitrary_precision_token_key_stays_an_object() {
 
     let deep = format!("{}{input}{}", "[".repeat(17), "]".repeat(17));
     assert_eq!(
-        extract_schema_from_json(&deep).ok(),
+        extract_schema_from_json(&deep, SchemaOptions::new()).ok(),
         Some(nest_array_schemas(object_schema(vec![]), 17))
     );
 }
