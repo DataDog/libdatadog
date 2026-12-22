@@ -7,12 +7,15 @@ pub mod cxx;
 mod error_data;
 mod errors_intake;
 mod experimental;
+pub(crate) mod http;
 mod metadata;
 mod os_info;
+mod otel_process_ctx;
 mod otel_thread_ctx;
 mod proc_info;
 mod sig_info;
 mod spans;
+mod spans_to_close;
 mod stacktrace;
 mod telemetry;
 pub(crate) mod test_utils;
@@ -26,17 +29,32 @@ pub use builder::*;
 pub use error_data::*;
 pub use errors_intake::*;
 pub use experimental::*;
-use libdd_common::Endpoint;
+use libdd_types::Endpoint;
 pub use metadata::Metadata;
 pub use os_info::*;
+pub use otel_process_ctx::*;
 pub use otel_thread_ctx::*;
 pub use proc_info::*;
 pub use sig_info::*;
 pub use spans::*;
+pub use spans_to_close::*;
 pub use stacktrace::*;
 pub use telemetry::*;
 pub use ucontext::*;
 pub use unknown_value::*;
+
+/// Endpoint used when the crashtracker configuration does not provide one.
+///
+/// Environment variables are deliberately not consulted: callers should set the endpoint in the
+/// configuration. This picks the agent's default APM Unix socket if it exists, and otherwise
+/// `http://localhost:8126`.
+pub(crate) fn default_agent_endpoint() -> Endpoint {
+    if libdd_telemetry::config::Settings::detect_agent_uds_socket() {
+        Endpoint::from_slice("unix:///var/run/datadog/apm.socket")
+    } else {
+        Endpoint::from_slice("http://localhost:8126")
+    }
+}
 
 use anyhow::Context;
 use schemars::JsonSchema;
@@ -67,6 +85,11 @@ macro_rules! parse_tags {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct CrashInfo {
+    /// Spans the crash ends, from `DD_CRASHTRACK_BEGIN_SPANS_TO_CLOSE` blocks.
+    /// The receiver finishes and submits them; never serialized.
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub spans_to_close: Vec<SpansToClose>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub counters: HashMap<String, i64>,
     pub data_schema_version: String,
@@ -103,6 +126,28 @@ impl CrashInfo {
 
     pub fn demangle_names(&mut self) -> anyhow::Result<()> {
         self.error.demangle_names()
+    }
+
+    /// The crash's error type, as reported to errors intake and on the spans the crash ended:
+    /// the signal name, else the error kind.
+    pub(crate) fn error_type(&self) -> String {
+        match &self.sig_info {
+            Some(sig_info) => format!("{:?}", sig_info.si_signo_human_readable),
+            None => format!("{:?}", self.error.kind),
+        }
+    }
+
+    /// The crash's error message, as reported to errors intake and on the spans the crash ended:
+    /// the collector's message, else one naming the signal.
+    pub(crate) fn error_message(&self) -> Option<String> {
+        self.error.message.clone().or_else(|| {
+            self.sig_info.as_ref().map(|sig_info| {
+                format!(
+                    "Process terminated with {:?} ({:?})",
+                    sig_info.si_code_human_readable, sig_info.si_signo_human_readable
+                )
+            })
+        })
     }
 
     /// Returns a comma-separated ddtags string for this crash report.
@@ -185,7 +230,7 @@ impl CrashInfo {
         Ok(())
     }
 
-    pub fn upload_to_endpoint(&self, endpoint: &Option<Endpoint>) -> anyhow::Result<()> {
+    pub fn upload_to_endpoint(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -193,15 +238,10 @@ impl CrashInfo {
         rt.block_on(async { self.async_upload_to_endpoint(endpoint).await })
     }
 
-    pub async fn async_upload_to_endpoint(
-        &self,
-        endpoint: &Option<Endpoint>,
-    ) -> anyhow::Result<()> {
+    pub async fn async_upload_to_endpoint(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         // If we're debugging to a file, dump the actual crashinfo into a json
-        if let Some(endpoint) = endpoint
-            && Some("file") == endpoint.url.scheme_str()
-        {
-            let path = libdd_common::decode_uri_path_in_authority(&endpoint.url)
+        if Some("file") == endpoint.url().scheme_str() {
+            let path = libdd_types::decode_uri_path_in_authority(endpoint.url())
                 .context("crash output file path was not correctly formatted")?;
             self.to_file(&path)?;
         }
@@ -213,13 +253,13 @@ impl CrashInfo {
         Ok(())
     }
 
-    async fn upload_to_telemetry(&self, endpoint: &Option<Endpoint>) -> anyhow::Result<()> {
+    async fn upload_to_telemetry(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         let uploader = TelemetryCrashUploader::new(&self.metadata, endpoint)?;
         uploader.upload_crash_info(self).await?;
         Ok(())
     }
 
-    async fn upload_to_errors_intake(&self, endpoint: &Option<Endpoint>) -> anyhow::Result<()> {
+    async fn upload_to_errors_intake(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         let uploader = ErrorsIntakeUploader::new(endpoint)?;
         if uploader.is_enabled() {
             uploader.upload_crash_info(self).await?;
@@ -234,6 +274,7 @@ mod tests {
     use std::fs;
 
     use super::*;
+    #[cfg_attr(miri, ignore = "pure schemars/serde schema comparison; no unsafe")]
     #[test]
     fn test_schema_matches_rfc() {
         let rfc_schema_filename = concat!(
@@ -310,6 +351,7 @@ mod tests {
             );
 
             Self {
+                spans_to_close: vec![],
                 counters,
                 data_schema_version: CrashInfo::current_schema_version(),
                 error: ErrorData::test_instance(seed),

@@ -2,6 +2,23 @@
 
 
 
+## [1.1.4](https://github.com/datadog/libdatadog/compare/libdd-profiling-heap-sampler-v1.1.3..libdd-profiling-heap-sampler-v1.1.4) - 2026-12-15
+
+### Changed
+
+- Remove if-let chain clippy lint skip for profiling owned crates ([#2756](https://github.com/datadog/libdatadog/issues/2756)) - ([4c7817b](https://github.com/datadog/libdatadog/commit/4c7817b0356ef4eaa8a26a3cdcb7d434f73576b3))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+
+
+## [1.1.3](https://github.com/datadog/libdatadog/compare/libdd-profiling-heap-sampler-v1.1.2..libdd-profiling-heap-sampler-v1.1.3) - 2026-10-28
+
+### Changed
+
+- Bump MSRV from 1.87.0 to 1.91.1 ([#2734](https://github.com/datadog/libdatadog/issues/2734)) - ([1c6b398](https://github.com/datadog/libdatadog/commit/1c6b398b6caf0cfa2deaf1f493c08248719f2dc4))
+
+
+
 ## [1.1.2](https://github.com/datadog/libdatadog/compare/libdd-profiling-heap-sampler-v1.1.1..libdd-profiling-heap-sampler-v1.1.2) - 2026-10-23
 
 ### Changed

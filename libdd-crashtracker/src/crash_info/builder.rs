@@ -119,9 +119,17 @@ pub struct CrashInfoBuilder {
     pub log_messages: Option<Vec<String>>,
     pub metadata: Option<Metadata>,
     pub os_info: Option<OsInfo>,
+    pub otel_process_context: Option<OtelProcessContext>,
     pub otel_thread_contexts: Option<Vec<OtelThreadContext>>,
+    #[cfg(all(
+        target_os = "linux",
+        feature = "otel-ctx",
+        any(feature = "collector", feature = "receiver")
+    ))]
+    pub otel_tls_resolution: Option<crate::otel_tls_reader::OtelTlsResolution>,
     pub proc_info: Option<ProcInfo>,
     pub sig_info: Option<SigInfo>,
+    pub spans_to_close: Vec<SpansToClose>,
     pub span_ids: Option<Vec<Span>>,
     pub timestamp: Option<DateTime<Utc>>,
     pub trace_ids: Option<Vec<Span>>,
@@ -132,6 +140,7 @@ pub struct CrashInfoBuilder {
 impl Default for CrashInfoBuilder {
     fn default() -> Self {
         Self {
+            spans_to_close: vec![],
             counters: None,
             error: ErrorDataBuilder::default(),
             experimental: None,
@@ -141,7 +150,14 @@ impl Default for CrashInfoBuilder {
             log_messages: None,
             metadata: None,
             os_info: None,
+            otel_process_context: None,
             otel_thread_contexts: None,
+            #[cfg(all(
+                target_os = "linux",
+                feature = "otel-ctx",
+                any(feature = "collector", feature = "receiver")
+            ))]
+            otel_tls_resolution: None,
             proc_info: None,
             sig_info: None,
             span_ids: None,
@@ -155,11 +171,38 @@ impl Default for CrashInfoBuilder {
 
 impl CrashInfoBuilder {
     pub fn build(self) -> anyhow::Result<CrashInfo> {
+        let spans_to_close = self.spans_to_close;
         let counters = self.counters.unwrap_or_default();
         let data_schema_version = CrashInfo::current_schema_version().to_string();
         let (error, incomplete_error) = self.error.build()?;
-        let otel_thread_contexts = self.otel_thread_contexts.unwrap_or_default();
+        let otel_process_context = self.otel_process_context;
+        let mut otel_thread_contexts = self.otel_thread_contexts.unwrap_or_default();
+
+        // Resolve thread context attribute key indices using the process
+        // context's threadlocal.attribute_key_map, if both are available.
+        // During collection the key field holds the numeric index as a string;
+        // here we replace it with the real key name from the map.
+        if let Some(key_map) = otel_process_context
+            .as_ref()
+            .and_then(OtelProcessContext::threadlocal_attribute_key_map)
+        {
+            for thread_ctx in &mut otel_thread_contexts {
+                for attr in &mut thread_ctx.attributes {
+                    if let Ok(idx) = attr.key.parse::<usize>()
+                        && let Some(name) = key_map.get(idx)
+                    {
+                        attr.key = name.clone();
+                    }
+                }
+            }
+        }
+
         let mut experimental = self.experimental;
+        if otel_process_context.is_some() {
+            experimental
+                .get_or_insert_with(Experimental::default)
+                .otel_process_context = otel_process_context;
+        }
         if !otel_thread_contexts.is_empty() {
             experimental
                 .get_or_insert_with(Experimental::default)
@@ -179,6 +222,7 @@ impl CrashInfoBuilder {
         let ucontext = self.ucontext;
         let uuid = self.uuid;
         Ok(CrashInfo {
+            spans_to_close,
             counters,
             data_schema_version,
             error,
@@ -339,6 +383,11 @@ impl CrashInfoBuilder {
         Ok(())
     }
 
+    pub fn with_otel_process_context(&mut self, ctx: OtelProcessContext) -> anyhow::Result<()> {
+        self.otel_process_context = Some(ctx);
+        Ok(())
+    }
+
     pub fn with_otel_thread_contexts(
         &mut self,
         contexts: Vec<OtelThreadContext>,
@@ -397,6 +446,12 @@ impl CrashInfoBuilder {
 
     pub fn with_threads(&mut self, threads: Vec<ThreadData>) -> anyhow::Result<()> {
         self.error.with_threads(threads)
+    }
+
+    /// Keeps spans the crash ends, for the receiver to finish and submit.
+    pub fn with_spans_to_close(&mut self, spans: SpansToClose) -> anyhow::Result<()> {
+        self.spans_to_close.push(spans);
+        Ok(())
     }
 
     pub fn with_timestamp(&mut self, timestamp: DateTime<Utc>) -> anyhow::Result<()> {
@@ -461,6 +516,7 @@ mod tests {
     use super::*;
     use crate::crash_info::test_utils::TestInstance;
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_crash_info_builder_to_crash_ping() {
         let sig_info = SigInfo::test_instance(42);
@@ -480,6 +536,7 @@ mod tests {
         assert!(crash_ping.message().contains("crash processing started"));
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_with_message() {
         let mut builder = CrashInfoBuilder::new();
@@ -501,6 +558,7 @@ mod tests {
         assert!(crash_ping.message().contains(&test_message));
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_has_data_empty() {
         // A fresh builder has a freshly generated uuid, which must not count as
@@ -508,6 +566,7 @@ mod tests {
         assert!(!CrashInfoBuilder::new().has_data());
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_has_data_after_setting() {
         let mut builder = CrashInfoBuilder::new();
@@ -523,12 +582,14 @@ mod tests {
         assert!(builder.has_data());
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_has_message_empty() {
         let builder = CrashInfoBuilder::new();
         assert!(!builder.has_message());
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_has_message_after_setting() {
         let mut builder = CrashInfoBuilder::new();
@@ -536,6 +597,7 @@ mod tests {
         assert!(builder.has_message());
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_message_overwrite() {
         let mut builder = CrashInfoBuilder::new();
@@ -562,6 +624,7 @@ mod tests {
         assert_eq!(report.error.message.as_deref(), Some("second message"));
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_message_with_special_characters() {
         let mut builder = CrashInfoBuilder::new();
@@ -580,6 +643,7 @@ mod tests {
         assert_eq!(report.error.message.as_deref(), Some(special_message));
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_very_long_message() {
         let mut builder = CrashInfoBuilder::new();
@@ -600,6 +664,7 @@ mod tests {
         assert!(report.error.message.as_ref().unwrap().len() >= 10000);
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_no_frames_is_incomplete() {
         // When we receive an end stacktrace marker but no frames were collected,
@@ -618,6 +683,7 @@ mod tests {
         assert!(stack.incomplete);
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_with_stack_set_complete_with_frames() {
         // When we have frames and call set_complete, it should mark them complete
@@ -637,6 +703,7 @@ mod tests {
         assert!(!stack.incomplete);
     }
 
+    #[cfg_attr(miri, ignore = "builder/serde struct logic; no unsafe in path")]
     #[test]
     fn test_crash_info_builder_empty_stack_is_incomplete() {
         // When no frames were captured, the stack and CrashInfo should be marked

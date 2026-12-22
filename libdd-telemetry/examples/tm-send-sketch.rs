@@ -47,14 +47,14 @@ pub async fn push_telemetry(config: &Config, telemetry: &Telemetry<'_>) -> anyho
     let timeout = Duration::from_millis(
         config
             .endpoint()
-            .map(|e| e.timeout_ms)
-            .unwrap_or(libdd_common::Endpoint::DEFAULT_TIMEOUT),
+            .map(|e| e.timeout_ms())
+            .unwrap_or(libdd_types::Endpoint::DEFAULT_TIMEOUT),
     );
     let client = NativeCapabilities::new_client();
     let sleeper = <NativeCapabilities as SleepCapability>::new();
     let req = request_builder(config)?
         .method(http::Method::POST)
-        .header(CONTENT_TYPE, libdd_common::header::APPLICATION_JSON)
+        .header(CONTENT_TYPE, libdd_types::header::APPLICATION_JSON)
         .body(Bytes::from(serde_json::to_vec(telemetry)?))?;
 
     let resp = select! {
@@ -124,7 +124,7 @@ async fn async_main() {
 
     let req = build_request(&app, &host, &payload);
 
-    let mut config = Config::from_env();
+    let mut config = Config::default();
     config.direct_submission_enabled = true;
     config.debug_enabled = true;
     let api_key = std::env::var("DD_API_KEY").unwrap();

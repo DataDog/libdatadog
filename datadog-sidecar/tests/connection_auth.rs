@@ -42,6 +42,8 @@ impl Sidecar {
                 authorizer: ConnectionAuthorizer::new(policy),
                 drain_only_own_process: false,
                 enable_cdn_fetching: false,
+                allow_liveness_watch: false,
+                exit_on_failure: false,
             };
             let acquire = move || {
                 let async_listener = listener.into_async_listener()?;

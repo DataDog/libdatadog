@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use chrono::{DateTime, Utc};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::rules_based::{
@@ -102,14 +103,27 @@ pub fn get_assignment(
     now: DateTime<Utc>,
 ) -> Result<Assignment, EvaluationError> {
     let Some(config) = configuration else {
-        log::trace!(
+        tracing::trace!(
             flag_key,
-            targeting_key = subject.targeting_key();
-            "returning default assignment because of: {}", EvaluationError::ConfigurationMissing);
+            targeting_key = traced_targeting_key(subject, false).as_deref(),
+            "returning default assignment because of: {}",
+            EvaluationError::ConfigurationMissing
+        );
         return Err(EvaluationError::ConfigurationMissing);
     };
 
     config.eval_flag(flag_key, subject, expected_type, now)
+}
+
+/// The targeting key for trace events, protected like `flagevaluation` output unless the
+/// configuration opts in to full evaluation data. Tracing evaluates it only for enabled events.
+fn traced_targeting_key(context: &EvaluationContext, full_data: bool) -> Option<Cow<'_, str>> {
+    let key = context.targeting_key()?.as_str();
+    Some(if full_data {
+        Cow::Borrowed(key)
+    } else {
+        Cow::Owned(crate::privacy::protected_targeting_key(key))
+    })
 }
 
 impl Configuration {
@@ -155,20 +169,23 @@ impl Configuration {
         options: EvaluationOptions,
     ) -> EvaluationResult {
         let trace = self.eval_flag_with_trace_impl(flag_key, context, expected_type, now, options);
+        let full_data = self.observe_full_evaluation_data();
         match &trace.result {
             Ok(assignment) => {
-                log::trace!(
+                tracing::trace!(
                     flag_key,
-                    targeting_key = context.targeting_key(),
-                    assignment:? = assignment.value;
-                    "evaluated a flag");
+                    targeting_key = traced_targeting_key(context, full_data).as_deref(),
+                    assignment = ?assignment.value,
+                    "evaluated a flag"
+                );
             }
 
             Err(err) => {
-                log::trace!(
+                tracing::trace!(
                     flag_key,
-                    targeting_key = context.targeting_key();
-                    "returning default assignment because of: {err}");
+                    targeting_key = traced_targeting_key(context, full_data).as_deref(),
+                    "returning default assignment because of: {err}"
+                );
             }
         }
 
@@ -538,7 +555,7 @@ impl EvaluationSession<'_> {
                     // The checked value is an integer in 0..=255, so this conversion is lossless.
                     depth as u16
                 } else {
-                    log::debug!(
+                    tracing::debug!(
                         "Invalid evaluatorParams.maxDependencyDepth; using default of {DEFAULT_MAX_DEPENDENCY_DEPTH}"
                     );
                     DEFAULT_MAX_DEPENDENCY_DEPTH
@@ -611,7 +628,13 @@ impl Allocation {
     fn is_active(&self, now: Timestamp, exclusion: ExperimentationExclusion) -> bool {
         !(exclusion != ExperimentationExclusion::None && exclusion.excludes(self)
             || self.start_at.is_some_and(|t| now < t)
-            || self.end_at.is_some_and(|t| now > t))
+            || self.end_at.is_some_and(|t| {
+                if self.end_at_exclusive {
+                    now >= t
+                } else {
+                    now > t
+                }
+            }))
     }
 
     fn assignment(&self, split: &Split) -> Assignment {
@@ -626,16 +649,23 @@ impl Allocation {
         }
     }
 
+    /// An explicit split reason (`protobufReason`) takes precedence. Otherwise, the reason
+    /// depends only on the allocation's rules and dates and on whether the selected split
+    /// declares shards. Full-range shards count as shards even when compilation drops
+    /// them, and the number of splits does not matter.
     fn assignment_reason(&self, split: &Split) -> AssignmentReason {
+        if let Some(reason) = split.reason {
+            return reason;
+        }
         let has_time_bounds = self.start_at.is_some() || self.end_at.is_some();
         if !self.rules.is_empty() {
             AssignmentReason::TargetingMatch
-        } else if has_time_bounds && self.splits.len() == 1 && split.shards.is_empty() {
-            AssignmentReason::Default
-        } else if self.splits.len() == 1 && !self.splits[0].has_shards {
-            AssignmentReason::Static
-        } else {
+        } else if split.has_shards {
             AssignmentReason::Split
+        } else if has_time_bounds {
+            AssignmentReason::Default
+        } else {
+            AssignmentReason::Static
         }
     }
 
@@ -696,6 +726,7 @@ mod opt_out_tests {
         EvaluationContext::new(None, Arc::new(attributes))
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; opt-out timestamp validation logic")]
     #[test]
     fn opt_out_timestamp_validation_and_disabled_mode() {
         let immediate = EvaluationOptions {
@@ -733,6 +764,7 @@ mod opt_out_tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; opt-out timestamp validation logic")]
     #[test]
     fn opt_out_timestamp_syntax_is_explicit_and_errors_are_redacted() {
         let immediate = EvaluationOptions {
@@ -765,6 +797,7 @@ mod opt_out_tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; opt-out timestamp validation logic")]
     #[test]
     fn opt_out_skips_before_targeting_and_preserves_ordinary_fallback() {
         let config = Configuration::from_server_response(
@@ -847,6 +880,7 @@ mod opt_out_tests {
         )
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; opt-out timestamp validation logic")]
     #[test]
     fn future_cutoff_preserves_precision_and_exposure_selection() {
         let subject = context(Some(json!("2026-10-19T12:00:00Z")));
@@ -902,6 +936,7 @@ mod opt_out_tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; opt-out timestamp validation logic")]
     #[test]
     fn inactive_policy_does_not_call_allocation_exclusion() {
         // D017: observe the production boundary, not a count inferred from the policy.
@@ -937,6 +972,7 @@ mod opt_out_tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; opt-out timestamp validation logic")]
     #[test]
     fn malformed_activation_is_scoped_to_effective_future_mode() {
         for activation in [json!("bad"), json!(42), json!(true), json!([]), json!({})] {
@@ -987,6 +1023,7 @@ mod opt_out_tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; opt-out timestamp validation logic")]
     #[test]
     fn future_invalid_context_precedes_flag_lookup() {
         let config = future_configuration(json!("2026-10-19T00:00:00Z"));
@@ -1020,6 +1057,7 @@ mod tests {
         AssignmentReason, AssignmentValue, FeatureValue, UniversalFlagConfig,
     };
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure allocation selection logic")]
     #[test]
     fn assignment_carries_features_of_selected_split() {
         let config = UniversalFlagConfig::from_json(
@@ -1087,6 +1125,7 @@ mod tests {
         assert!(assignment.features_slice().is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure allocation selection logic")]
     #[test]
     fn invalid_flag_does_not_poison_valid_neighbor() {
         let config = UniversalFlagConfig::from_json(
@@ -1145,5 +1184,185 @@ mod tests {
             AssignmentValue::String(ref value) if value.as_str() == "valid"
         ));
         assert_eq!(assignment.reason, AssignmentReason::Static);
+    }
+
+    // Pins the reason rule in this crate, so it does not depend on the fixture submodule pin.
+    #[cfg_attr(miri, ignore = "pure allocation selection logic; no unsafe in path")]
+    #[test]
+    fn assignment_reason_follows_selected_split_shards_and_dates() {
+        use serde_json::{Value, json};
+
+        let shards =
+            |ranges: Value| json!([{"salt": "reason", "totalShards": 10000, "ranges": ranges}]);
+        let full_range = shards(json!([{"start": 0, "end": 10000}]));
+        let covering_ranges = shards(json!([
+            {"start": 0, "end": 5000},
+            {"start": 5000, "end": 10000}
+        ]));
+        let zero_percent = shards(json!([{"start": 0, "end": 0}]));
+        let only = |shards: &Value| json!([{"variationKey": "on", "shards": shards}]);
+        let after_zero_percent = json!([
+            {"variationKey": "off", "shards": zero_percent},
+            {"variationKey": "on", "shards": []}
+        ]);
+        let start = Some("2020-01-01T00:00:00Z");
+        let end = Some("2040-01-01T00:00:00Z");
+
+        // (flag key, startAt, endAt, splits, expected reason)
+        let cases = [
+            (
+                "full-range",
+                None,
+                None,
+                only(&full_range),
+                AssignmentReason::Split,
+            ),
+            (
+                "dated-full-range",
+                start,
+                end,
+                only(&full_range),
+                AssignmentReason::Split,
+            ),
+            (
+                "dated-covering-ranges",
+                start,
+                end,
+                only(&covering_ranges),
+                AssignmentReason::Split,
+            ),
+            (
+                "after-zero-percent",
+                None,
+                None,
+                after_zero_percent.clone(),
+                AssignmentReason::Static,
+            ),
+            (
+                "dated-after-zero-percent",
+                start,
+                end,
+                after_zero_percent,
+                AssignmentReason::Default,
+            ),
+            (
+                "unsharded",
+                None,
+                None,
+                only(&json!([])),
+                AssignmentReason::Static,
+            ),
+            (
+                "start-only",
+                start,
+                None,
+                only(&json!([])),
+                AssignmentReason::Default,
+            ),
+            (
+                "end-only",
+                None,
+                end,
+                only(&json!([])),
+                AssignmentReason::Default,
+            ),
+        ];
+
+        let mut flags = serde_json::Map::new();
+        for (key, start_at, end_at, splits, _) in &cases {
+            let mut allocation = json!({"key": key, "splits": splits, "doLog": true});
+            if let Some(start_at) = start_at {
+                allocation["startAt"] = json!(start_at);
+            }
+            if let Some(end_at) = end_at {
+                allocation["endAt"] = json!(end_at);
+            }
+            flags.insert(
+                key.to_string(),
+                json!({
+                    "key": key,
+                    "enabled": true,
+                    "variationType": "STRING",
+                    "variations": {
+                        "on": {"key": "on", "value": "on"},
+                        "off": {"key": "off", "value": "off"}
+                    },
+                    "allocations": [allocation]
+                }),
+            );
+        }
+        let ufc = json!({
+            "createdAt": "2026-08-11T00:00:00Z",
+            "environment": {"name": "test"},
+            "flags": flags
+        });
+        let config = Configuration::from_server_response(
+            UniversalFlagConfig::from_json(serde_json::to_vec(&ufc).unwrap()).unwrap(),
+        );
+        let context = EvaluationContext::new(Some("alice".into()), Arc::new(HashMap::new()));
+        let now = "2030-01-01T00:00:00Z".parse().unwrap();
+
+        for (key, _, _, _, expected) in cases {
+            let assignment = config
+                .eval_flag(key, &context, ExpectedFlagType::String, now)
+                .unwrap_or_else(|error| panic!("{key}: {error:?}"));
+            assert_eq!(assignment.variation_key.as_str(), "on", "{key}");
+            assert_eq!(assignment.reason, expected, "{key}");
+        }
+    }
+
+    #[test]
+    fn json_end_at_stays_inclusive_unless_marked_exclusive() {
+        use serde_json::json;
+
+        for exclusive in [None, Some(false), Some(true)] {
+            let mut allocation = json!({
+                "key": "dated",
+                "endAt": "2030-01-01T00:00:00Z",
+                "splits": [{"variationKey": "on", "shards": []}],
+                "doLog": true
+            });
+            if let Some(exclusive) = exclusive {
+                allocation["endAtExclusive"] = json!(exclusive);
+            }
+            let ufc = json!({
+                "createdAt": "2026-08-11T00:00:00Z",
+                "environment": {"name": "test"},
+                "flags": {"flag": {
+                    "key": "flag",
+                    "enabled": true,
+                    "variationType": "STRING",
+                    "variations": {
+                        "on": {"key": "on", "value": "on"},
+                        "off": {"key": "off", "value": "off"}
+                    },
+                    "allocations": [
+                        allocation,
+                        {"key": "fallback", "splits": [{"variationKey": "off", "shards": []}], "doLog": true}
+                    ]
+                }}
+            });
+            let config = Configuration::from_server_response(
+                UniversalFlagConfig::from_json(serde_json::to_vec(&ufc).unwrap()).unwrap(),
+            );
+            let context = EvaluationContext::new(None, Arc::new(HashMap::new()));
+            let at_end: Timestamp = "2030-01-01T00:00:00Z".parse().unwrap();
+            for (offset, selected) in [(-1, true), (0, exclusive != Some(true)), (1, false)] {
+                let now = at_end + chrono::Duration::nanoseconds(offset);
+                let assignment = config
+                    .eval_flag("flag", &context, ExpectedFlagType::String, now)
+                    .unwrap();
+                assert_eq!(
+                    assignment.variation_key.as_str(),
+                    if selected { "on" } else { "off" },
+                    "exclusive={exclusive:?}, offset={offset}"
+                );
+                assert_eq!(
+                    assignment.allocation_key.as_str(),
+                    if selected { "dated" } else { "fallback" },
+                    "exclusive={exclusive:?}, offset={offset}"
+                );
+            }
+        }
     }
 }

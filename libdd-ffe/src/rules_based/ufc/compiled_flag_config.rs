@@ -10,6 +10,7 @@ use crate::rules_based::{Str, Timestamp, error::EvaluationError, sharder::PreSal
 use super::{
     AllocationWire, AssignmentValue, Environment, EnvironmentWire, Feature, FlagWire, RuleWire,
     ShardRange, ShardWire, SplitWire, TryParse, UniversalFlagConfigWire, VariationType,
+    models::RegexCache,
 };
 
 #[derive(Debug)]
@@ -50,6 +51,7 @@ pub(crate) struct Flag {
 
 #[derive(Debug)]
 pub(crate) struct Allocation {
+    pub end_at_exclusive: bool,
     pub key: Str,
     pub start_at: Option<Timestamp>,
     pub end_at: Option<Timestamp>,
@@ -61,6 +63,7 @@ pub(crate) struct Allocation {
 
 #[derive(Debug)]
 pub(crate) struct Split {
+    pub reason: Option<super::AssignmentReason>,
     pub shards: Vec<Shard>,
     pub has_shards: bool,
     pub variation_key: Str,
@@ -95,6 +98,7 @@ impl From<UniversalFlagConfigWire> for CompiledFlagsConfig {
             id: environment_id,
             name: environment_name,
         } = config.environment;
+        let mut regexes = RegexCache::new();
         let flags = config
             .flags
             .into_iter()
@@ -103,7 +107,7 @@ impl From<UniversalFlagConfigWire> for CompiledFlagsConfig {
                     key,
                     Option::from(flag)
                         .ok_or(EvaluationError::FlagConfigurationInvalid)
-                        .and_then(compile_flag)
+                        .and_then(|flag| compile_flag(flag, &mut regexes))
                         .map_err(per_flag_config_error),
                 )
             })
@@ -131,7 +135,23 @@ fn per_flag_config_error(err: EvaluationError) -> EvaluationError {
     }
 }
 
-fn compile_flag(flag: FlagWire) -> Result<Flag, EvaluationError> {
+fn compile_flag(mut flag: FlagWire, regexes: &mut RegexCache) -> Result<Flag, EvaluationError> {
+    // Conditions were previously compiled by serde before checking enabled or
+    // variations. Preserve that error precedence while sharing regex compilation.
+    let rules = flag
+        .allocations
+        .iter_mut()
+        .map(|allocation| {
+            allocation
+                .rules
+                .take()
+                .unwrap_or_default()
+                .into_vec()
+                .into_iter()
+                .map(|rule| rule.compile(regexes))
+                .collect::<Result<Box<[_]>, _>>()
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     if !flag.enabled {
         return Err(EvaluationError::FlagDisabled);
     }
@@ -153,10 +173,8 @@ fn compile_flag(flag: FlagWire) -> Result<Flag, EvaluationError> {
             Some(TryParse::ParseFailed(_))
         )
     });
-    let has_dependencies = flag
-        .allocations
+    let has_dependencies = rules
         .iter()
-        .filter_map(|allocation| allocation.rules.as_ref())
         .flat_map(|rules| rules.iter())
         .flat_map(|rule| &rule.conditions)
         .any(|condition| {
@@ -168,7 +186,8 @@ fn compile_flag(flag: FlagWire) -> Result<Flag, EvaluationError> {
     let allocations = flag
         .allocations
         .into_iter()
-        .map(|allocation| compile_allocation(allocation, &variation_values))
+        .zip(rules)
+        .map(|(allocation, rules)| compile_allocation(allocation, rules, &variation_values))
         .collect::<Result<_, _>>()?;
 
     Ok(Flag {
@@ -181,6 +200,7 @@ fn compile_flag(flag: FlagWire) -> Result<Flag, EvaluationError> {
 
 fn compile_allocation(
     allocation: AllocationWire,
+    rules: Box<[RuleWire]>,
     variation_values: &HashMap<Str, AssignmentValue>,
 ) -> Result<Allocation, EvaluationError> {
     let splits = allocation
@@ -189,6 +209,7 @@ fn compile_allocation(
         .map(|split| compile_split(split, variation_values))
         .collect::<Result<_, _>>()?;
     Ok(Allocation {
+        end_at_exclusive: allocation.end_at_exclusive,
         key: allocation.key,
         start_at: allocation.start_at,
         end_at: allocation.end_at,
@@ -198,7 +219,7 @@ fn compile_allocation(
                 TryParse::Parsed(timestamp) => Some(timestamp.0),
                 TryParse::ParseFailed(_) => None,
             }),
-        rules: allocation.rules.unwrap_or_default(),
+        rules,
         splits,
         do_log: allocation.do_log,
     })
@@ -225,6 +246,7 @@ fn compile_split(
         .ok_or(EvaluationError::ConfigurationParseError)?;
 
     Ok(Split {
+        reason: split.reason,
         shards,
         has_shards,
         variation_key: split.variation_key,
@@ -235,17 +257,66 @@ fn compile_split(
 }
 
 fn compile_shard(shard: ShardWire) -> Option<Shard> {
-    if shard.ranges.contains(&ShardRange {
-        start: 0,
-        end: shard.total_shards.get(),
-    }) {
+    // Protobuf shards always require a targeting key, even when the range is full.
+    if !shard.salt_includes_separator
+        && shard.ranges.contains(&ShardRange {
+            start: 0,
+            end: shard.total_shards.get(),
+        })
+    {
         // The shard is "insignificant" because it always matches, so we don't need to waste time
         // checking it.
         None
     } else {
         Some(Shard {
-            sharder: PreSaltedSharder::new(&[shard.salt.as_bytes(), b"-"], shard.total_shards),
+            sharder: if shard.salt_includes_separator {
+                PreSaltedSharder::new(&[shard.salt.as_bytes()], shard.total_shards)
+            } else {
+                PreSaltedSharder::new(&[shard.salt.as_bytes(), b"-"], shard.total_shards)
+            },
             ranges: shard.ranges,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invalid_conditions_still_reject_disabled_flags() {
+        for (operator, value) in [
+            ("MATCHES", serde_json::json!("[")),
+            ("GT", serde_json::json!("invalid")),
+            ("ONE_OF", serde_json::json!(false)),
+            ("SEMVER_EQ", serde_json::json!("invalid")),
+        ] {
+            let flag = serde_json::json!({
+                "key":"disabled", "enabled":false, "variationType":"BOOLEAN",
+                "variations":{}, "allocations":[{
+                    "key":"allocation", "splits":[], "rules":[{"conditions":[{
+                        "attribute":"country", "operator":operator, "value":value
+                    }]}]
+                }]
+            });
+            let mut valid = flag.clone();
+            valid["allocations"][0]["rules"] = serde_json::json!([]);
+            let flags = UniversalFlagConfig::from_json(
+                serde_json::to_vec(&serde_json::json!({
+                    "createdAt":"2024-07-18T00:00:00Z", "environment":{"name":"test"},
+                    "flags":{"invalid":flag,"valid":valid}
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            assert!(matches!(
+                flags.compiled.flags["invalid"],
+                Err(EvaluationError::FlagConfigurationInvalid)
+            ));
+            assert!(matches!(
+                flags.compiled.flags["valid"],
+                Err(EvaluationError::FlagDisabled)
+            ));
+        }
     }
 }

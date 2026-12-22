@@ -11,6 +11,7 @@ use std::{
 use libdd_regex::Regex;
 use serde::{Deserialize, Serialize};
 
+use super::MembershipValues;
 use crate::rules_based::timestamp::OptOutTimestamp;
 use crate::rules_based::{EvaluationError, FlagType, Str, Timestamp};
 
@@ -67,6 +68,16 @@ where
     // then keep only a real boolean. Anything else becomes `false`.
     let value = serde_json::Value::deserialize(deserializer)?;
     Ok(value.as_bool().unwrap_or(false))
+}
+
+fn deserialize_lenient_reason<'de, D>(
+    deserializer: D,
+) -> Result<Option<super::AssignmentReason>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).ok())
 }
 
 /// `TryParse` allows the subfield to fail parsing without failing the parsing of the whole
@@ -166,9 +177,16 @@ pub(crate) struct VariationWire {
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct AllocationWire {
+    /// libdd-ffe extension preserving protobuf's exclusive time range end.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub end_at_exclusive: bool,
     pub key: Str,
     #[serde(default)]
-    pub rules: Option<Box<[RuleWire]>>,
+    pub rules: Option<Box<[RuleWire<ConditionWire>]>>,
     #[serde(default)]
     pub start_at: Option<Timestamp>,
     #[serde(default)]
@@ -187,8 +205,24 @@ fn default_do_log() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
-pub(crate) struct RuleWire {
-    pub conditions: Vec<Condition>,
+pub(crate) struct RuleWire<C = Condition> {
+    pub conditions: Vec<C>,
+}
+
+// Dropped after one configuration is compiled. Cache failures too, so invalid
+// flags cannot repeatedly compile the same pattern.
+pub(super) type RegexCache = HashMap<Str, Option<Arc<Regex>>>;
+
+impl RuleWire<ConditionWire> {
+    pub(super) fn compile(self, regexes: &mut RegexCache) -> Result<RuleWire, EvaluationError> {
+        Ok(RuleWire {
+            conditions: self
+                .conditions
+                .into_iter()
+                .map(|condition| Condition::compile(condition, regexes))
+                .collect::<Result<_, _>>()?,
+        })
+    }
 }
 
 /// `Condition` is a check that given user `attribute` matches the condition `value` under the given
@@ -215,11 +249,11 @@ pub(crate) enum ConditionCheck {
         expected_match: bool,
         // Compile user-supplied regexes during ingestion so a failure rejects only the containing
         // flag before evaluation.
-        regex: Regex,
+        regex: Arc<Regex>,
     },
     Membership {
         expected_membership: bool,
-        values: Box<[Box<str>]>,
+        values: MembershipValues,
     },
     Null {
         expected_null: bool,
@@ -352,7 +386,7 @@ impl From<Condition> for ConditionWire {
                 } else {
                     ConditionOperator::NotOneOf
                 },
-                ConditionValue::Multiple(values),
+                ConditionValue::Multiple(values.into_values()),
             ),
             ConditionCheck::Null { expected_null } => {
                 (ConditionOperator::IsNull, expected_null.into())
@@ -386,6 +420,15 @@ impl TryFrom<ConditionWire> for Condition {
     type Error = EvaluationError;
 
     fn try_from(condition: ConditionWire) -> Result<Self, Self::Error> {
+        Self::compile(condition, &mut RegexCache::new())
+    }
+}
+
+impl Condition {
+    fn compile(
+        condition: ConditionWire,
+        regexes: &mut RegexCache,
+    ) -> Result<Self, EvaluationError> {
         if let Some(reference) = condition.flag_evaluation {
             if condition.attribute.is_some() || reference.key.is_empty() {
                 return Err(EvaluationError::ConfigurationParseError);
@@ -417,22 +460,21 @@ impl TryFrom<ConditionWire> for Condition {
                 let regex_string = match condition.value.singleton() {
                     Some(SingleConditionValue::String(s)) => s,
                     _ => {
-                        log::warn!(
+                        tracing::warn!(
                             "failed to parse condition: {:?} condition with non-string condition value",
                             condition.operator
                         );
                         return Err(EvaluationError::ConfigurationParseError);
                     }
                 };
-                let regex = match Regex::new(&regex_string) {
-                    Ok(regex) => regex,
-                    Err(err) => {
-                        log::warn!(
-                            "failed to parse condition: failed to compile regex {regex_string:?}: {err:?}"
-                        );
-                        return Err(EvaluationError::ConfigurationParseError);
-                    }
-                };
+                let regex = regexes
+                    .entry(regex_string)
+                    .or_insert_with_key(|pattern| Regex::new(pattern).ok().map(Arc::new))
+                    .clone()
+                    .ok_or_else(|| {
+                        tracing::warn!("failed to parse condition: failed to compile regex");
+                        EvaluationError::ConfigurationParseError
+                    })?;
 
                 ConditionCheck::Regex {
                     expected_match,
@@ -454,10 +496,7 @@ impl TryFrom<ConditionWire> for Condition {
                 // numeric comparison only
                 let Some(condition_value) = condition.value.singleton().and_then(|v| v.as_number())
                 else {
-                    log::warn!(
-                        "failed to parse condition: comparison value is not a number: {:?}",
-                        condition.value
-                    );
+                    tracing::warn!("failed to parse condition: comparison value is not a number");
                     return Err(EvaluationError::ConfigurationParseError);
                 };
                 ConditionCheck::Comparison {
@@ -470,22 +509,21 @@ impl TryFrom<ConditionWire> for Condition {
                 let values = match condition.value {
                     ConditionValue::Multiple(v) => v,
                     _ => {
-                        log::warn!(
-                            "failed to parse condition: membership condition with non-array value: {:?}",
-                            condition.value
+                        tracing::warn!(
+                            "failed to parse condition: membership condition with non-array value"
                         );
                         return Err(EvaluationError::ConfigurationParseError);
                     }
                 };
                 ConditionCheck::Membership {
                     expected_membership,
-                    values,
+                    values: MembershipValues::new(values),
                 }
             }
             ConditionOperator::IsNull => {
                 let Some(expected_null) = condition.value.singleton().and_then(|v| v.as_boolean())
                 else {
-                    log::warn!(
+                    tracing::warn!(
                         "failed to parse condition: IS_NULL condition with non-boolean condition value"
                     );
                     return Err(EvaluationError::ConfigurationParseError);
@@ -510,7 +548,7 @@ impl TryFrom<ConditionWire> for Condition {
                 let semver_string = match condition.value.singleton() {
                     Some(SingleConditionValue::String(s)) => s,
                     _ => {
-                        log::warn!(
+                        tracing::warn!(
                             "failed to parse condition: {:?} condition with non-string condition value",
                             condition.operator
                         );
@@ -518,10 +556,7 @@ impl TryFrom<ConditionWire> for Condition {
                     }
                 };
                 let comparand = ExtendedVersion::parse(&semver_string).ok_or_else(|| {
-                    log::warn!(
-                        "failed to parse condition: invalid semver {:?}",
-                        semver_string
-                    );
+                    tracing::warn!("failed to parse condition: invalid semver");
                     EvaluationError::ConfigurationParseError
                 })?;
                 ConditionCheck::SemverComparison {
@@ -802,6 +837,15 @@ where
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct SplitWire {
+    /// libdd-ffe extension preserving the protobuf assignment reason. Backend `reason` fields
+    /// are ignored, as they were before protobuf support.
+    #[serde(
+        rename = "protobufReason",
+        default,
+        deserialize_with = "deserialize_lenient_reason",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reason: Option<super::AssignmentReason>,
     pub shards: Vec<ShardWire>,
     pub variation_key: Str,
     #[serde(default)]
@@ -814,6 +858,14 @@ pub(crate) struct SplitWire {
 #[serde(rename_all = "camelCase")]
 #[allow(missing_docs)]
 pub(crate) struct ShardWire {
+    /// libdd-ffe extension: protobuf salts already contain any separator. Full-range shards
+    /// with this flag are kept, so they still require a targeting key.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_lenient_bool",
+        skip_serializing_if = "std::ops::Not::not"
+    )]
+    pub salt_includes_separator: bool,
     pub salt: String,
     pub total_shards: NonZeroU32,
     pub ranges: Box<[ShardRange]>,
@@ -835,6 +887,89 @@ impl ShardRange {
 #[cfg(test)]
 mod tests {
     use super::{Feature, FeatureValue, TryParse, UniversalFlagConfigWire};
+
+    #[test]
+    fn invalid_condition_diagnostics_do_not_log_rule_values() {
+        for (operator, value) in [
+            ("MATCHES", serde_json::json!("private-condition-canary[")),
+            (
+                "NOT_MATCHES",
+                serde_json::json!("private-condition-canary["),
+            ),
+            ("GT", serde_json::json!("private-condition-canary")),
+            ("ONE_OF", serde_json::json!("private-condition-canary")),
+            ("SEMVER_EQ", serde_json::json!("private-condition-canary")),
+        ] {
+            let condition: super::ConditionWire = serde_json::from_value(serde_json::json!({
+                "attribute":"country", "operator":operator, "value":value,
+            }))
+            .unwrap();
+            crate::test_logging::start_log_capture();
+            assert!(super::Condition::try_from(condition).is_err());
+            let logs = crate::test_logging::captured_logs();
+            assert!(
+                logs.iter()
+                    .any(|record| record.level == tracing::Level::WARN)
+            );
+            assert!(
+                logs.iter()
+                    .all(|record| !record.message.contains("private-condition-canary"))
+            );
+        }
+    }
+
+    #[test]
+    fn protobuf_json_extensions_do_not_reject_previously_ignored_values() {
+        for value in [
+            serde_json::Value::Null,
+            serde_json::json!("FUTURE_REASON"),
+            serde_json::json!(42),
+            serde_json::json!({"future":true}),
+        ] {
+            let allocation: super::AllocationWire = serde_json::from_value(serde_json::json!({
+                "key":"allocation", "endAtExclusive":value, "splits":[{
+                    "variationKey":"on", "protobufReason":value, "shards":[{
+                        "salt":"salt", "saltIncludesSeparator":value, "totalShards":100,
+                        "ranges":[{"start":0,"end":100}]
+                    }]
+                }]
+            }))
+            .unwrap();
+            assert!(!allocation.end_at_exclusive);
+            assert!(allocation.splits[0].reason.is_none());
+            assert!(!allocation.splits[0].shards[0].salt_includes_separator);
+        }
+    }
+
+    #[test]
+    fn known_protobuf_json_extensions_round_trip() {
+        let value = serde_json::json!({
+            "key":"allocation", "endAtExclusive":true, "splits":[{
+                "variationKey":"on", "protobufReason":"UNKNOWN", "shards":[{
+                    "salt":"salt", "saltIncludesSeparator":true, "totalShards":100,
+                    "ranges":[{"start":0,"end":100}]
+                }]
+            }]
+        });
+        let allocation: super::AllocationWire = serde_json::from_value(value).unwrap();
+        let roundtrip: super::AllocationWire =
+            serde_json::from_slice(&serde_json::to_vec(&allocation).unwrap()).unwrap();
+        assert!(roundtrip.end_at_exclusive);
+        assert_eq!(
+            roundtrip.splits[0].reason,
+            Some(super::super::AssignmentReason::Unknown)
+        );
+        assert!(roundtrip.splits[0].shards[0].salt_includes_separator);
+    }
+
+    #[test]
+    fn backend_split_reasons_do_not_override_derived_reasons() {
+        let allocation: super::AllocationWire = serde_json::from_value(serde_json::json!({
+            "key":"allocation", "splits":[{"variationKey":"on", "reason":"STATIC", "shards":[]}]
+        }))
+        .unwrap();
+        assert!(allocation.splits[0].reason.is_none());
+    }
 
     fn parse_features(features_json: &str) -> Vec<Feature> {
         let json = format!(
@@ -865,6 +1000,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; serde parsing of server responses")]
     #[test]
     fn features_parse_with_mixed_value_types() {
         let features = parse_features(
@@ -893,6 +1029,7 @@ mod tests {
         assert_eq!(features[3].value, FeatureValue::Number(3.0));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; serde parsing of server responses")]
     #[test]
     fn features_field_is_lenient() {
         // A missing, `null`, non-list or malformed `features` field never fails the flag.
@@ -912,6 +1049,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; serde parsing of server responses")]
     #[test]
     fn features_skip_entries_with_unrepresentable_numbers() {
         let features = parse_features(
@@ -925,6 +1063,7 @@ mod tests {
         assert_eq!(features[0].key.as_str(), "valid");
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; serde parsing of server responses")]
     #[test]
     fn features_skip_invalid_entries() {
         let features = parse_features(
@@ -947,6 +1086,7 @@ mod tests {
         assert_eq!(features[0].destinations.len(), 1);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; serde parsing of server responses")]
     #[test]
     fn features_keep_first_valid_entry_on_repeated_key() {
         let features = parse_features(
@@ -967,6 +1107,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; serde parsing of server responses")]
     #[test]
     fn observe_full_evaluation_data_defaults_to_false_when_absent() {
         let ufc: UniversalFlagConfigWire = serde_json::from_str(
@@ -982,6 +1123,7 @@ mod tests {
         assert!(!ufc.observe_full_evaluation_data);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; serde parsing of server responses")]
     #[test]
     fn observe_full_evaluation_data_parses_when_present() {
         let ufc: UniversalFlagConfigWire = serde_json::from_str(
@@ -1000,6 +1142,7 @@ mod tests {
 
     /// A malformed value for this field must never discard the rest of the configuration. Each
     /// case must parse, fall back to `false`, and keep the sibling flag usable.
+    #[cfg_attr(miri, ignore = "no unsafe in path; serde parsing of server responses")]
     #[test]
     fn observe_full_evaluation_data_falls_back_to_false_when_malformed() {
         for malformed in [r#"null"#, r#""true""#, r#"1"#, r#"{}"#, r#"[]"#] {
@@ -1032,6 +1175,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; serde parsing of server responses")]
     #[test]
     fn parse_partially_if_unexpected() {
         let ufc: UniversalFlagConfigWire = serde_json::from_str(

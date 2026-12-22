@@ -2,6 +2,53 @@
 
 
 
+## [15.0.0](https://github.com/datadog/libdatadog/compare/libdd-data-pipeline-v14.0.0..libdd-data-pipeline-v15.0.0) - 2026-12-15
+
+### Added
+
+- Extract host identity modules into libdd-host-identity ([#2862](https://github.com/datadog/libdatadog/issues/2862)) - ([3f992e6](https://github.com/datadog/libdatadog/commit/3f992e63a3156a3b16100f624e5352a0afd008e4))
+- Default peer tags from the trace semantics registry ([#2981](https://github.com/datadog/libdatadog/issues/2981)) - ([1213245](https://github.com/datadog/libdatadog/commit/1213245fc82f0aaa5161af68286278709230d576))
+- Buffer and export v1 trace chunks ([#2978](https://github.com/datadog/libdatadog/issues/2978)) - ([4fd7312](https://github.com/datadog/libdatadog/commit/4fd7312460dc382b9e9761b6d8dd8bc3aafce60e))
+- Expose native V1 span and chunk construction ([#3041](https://github.com/datadog/libdatadog/issues/3041)) - ([2d436d3](https://github.com/datadog/libdatadog/commit/2d436d344b9545022f5c55789325fd6cd142cb9c))
+- Add FFI to set the trace exporter telemetry handle ([#2973](https://github.com/datadog/libdatadog/issues/2973)) - ([c08e44a](https://github.com/datadog/libdatadog/commit/c08e44aaa63027fe99ca93ce7a17c433d605fce9))
+- Feature gate libdd-networking dep ([#2958](https://github.com/datadog/libdatadog/issues/2958)) - ([b7173a3](https://github.com/datadog/libdatadog/commit/b7173a354d2f6030f2976bb613f830b2353cd0ba))
+- V1 trace builder and send FFI for tracers ([#2311](https://github.com/datadog/libdatadog/issues/2311)) - ([2be3260](https://github.com/datadog/libdatadog/commit/2be326050b04425d52db1006454539365ba66eb3))
+- Spawn the telemetry worker on a shared runtime ([#3031](https://github.com/datadog/libdatadog/issues/3031)) - ([b121d33](https://github.com/datadog/libdatadog/commit/b121d337826da02580e6570196f1117dcf1a1132))
+- Add read-only span and trace chunk traits ([#2654](https://github.com/datadog/libdatadog/issues/2654)) - ([ac6320b](https://github.com/datadog/libdatadog/commit/ac6320b454a17435dbc83924064beba115e8f4c9))
+- Add libdd-regex crate with the regex engine facade ([#2783](https://github.com/datadog/libdatadog/issues/2783)) - ([863dd1d](https://github.com/datadog/libdatadog/commit/863dd1deba35a6415026c185a6e2d0fb9f008858))
+- Cap criterion sampling on slow iteration benches ([#2719](https://github.com/datadog/libdatadog/issues/2719)) - ([87f5bd2](https://github.com/datadog/libdatadog/commit/87f5bd2684508cb49873dacd3b56965c78aee689))
+
+### Changed
+
+- Remove if-let chain clippy lint skip for core owned crates ([#2759](https://github.com/datadog/libdatadog/issues/2759)) - ([b6ec984](https://github.com/datadog/libdatadog/commit/b6ec984212da57d8ec957e80865a9b386e3bcc2a))
+- Make the trace buffer generic over the chunk type ([#2977](https://github.com/datadog/libdatadog/issues/2977)) - ([edfe353](https://github.com/datadog/libdatadog/commit/edfe353178c793122feec6a2ed9075a876800632))
+- Extract libdd-networking ([#2770](https://github.com/datadog/libdatadog/issues/2770)) - ([b5a4992](https://github.com/datadog/libdatadog/commit/b5a49924a1d8abaf2837753f46f85bc1791bd23b))
+- Split file between v1 and v04 methods ([#2970](https://github.com/datadog/libdatadog/issues/2970)) - ([ebe456a](https://github.com/datadog/libdatadog/commit/ebe456a7aff41de9bad1271adb4a9b38026df4b9))
+- Rename libdd-common to libdd-types ([#2930](https://github.com/datadog/libdatadog/issues/2930)) - ([293742f](https://github.com/datadog/libdatadog/commit/293742f96c434424b2c20ddce16a1993293da7a0))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+- Decouple libdd-networking from libdd-host-identity ([#2864](https://github.com/datadog/libdatadog/issues/2864)) - ([7aec360](https://github.com/datadog/libdatadog/commit/7aec36023e0ea3e2272757da721ccb5d25aa79db))
+- Fix initial version so the crates can be published ([#2915](https://github.com/datadog/libdatadog/issues/2915)) - ([3e62b8e](https://github.com/datadog/libdatadog/commit/3e62b8e5440749c86dcbd8784506576e0e367ef7))
+
+### Fixed
+
+- Support OTLP traces over Unix sockets ([#2878](https://github.com/datadog/libdatadog/issues/2878)) - ([b73233f](https://github.com/datadog/libdatadog/commit/b73233fd9c963569868e0f32eb1c2f9a63ee4fc9))
+- Don't store an empty agent rates payload version 🪩 #2829 ([#2847](https://github.com/datadog/libdatadog/issues/2847)) - ([9afa537](https://github.com/datadog/libdatadog/commit/9afa5377b8f04575b33ccdd6087d2b8203d66949))
+- Emit configured global tags as resource attributes ([#2726](https://github.com/datadog/libdatadog/issues/2726)) - ([720d059](https://github.com/datadog/libdatadog/commit/720d059ca0f38e41b9133e6aac8b0b3045b507fd))
+- Let a pause cancel the agent info fetch 🪩 #2850 ([#2910](https://github.com/datadog/libdatadog/issues/2910)) - ([6c8fefc](https://github.com/datadog/libdatadog/commit/6c8fefc556e7cc6d085dcecc74684b0dd36802dc))
+- Avoid waiting for metric buffer space ([#2626](https://github.com/datadog/libdatadog/issues/2626)) - ([396d962](https://github.com/datadog/libdatadog/commit/396d9622a7e1411bc0c2912e8bd74dae653b9952))
+- Add sdk marker attribute to v1 ([#2894](https://github.com/datadog/libdatadog/issues/2894)) - ([b250a4d](https://github.com/datadog/libdatadog/commit/b250a4d56bbe079e951caf08235fb813423c74af))
+- Preserve session tokens on trace stats requests ([#2794](https://github.com/datadog/libdatadog/issues/2794)) - ([f42b3ab](https://github.com/datadog/libdatadog/commit/f42b3ab225cf53a6d91ab1fb5c2b61c538776346))
+
+
+
+## [14.0.0](https://github.com/datadog/libdatadog/compare/libdd-data-pipeline-v13.0.0..libdd-data-pipeline-v14.0.0) - 2026-10-28
+
+### Changed
+
+- Bump MSRV from 1.87.0 to 1.91.1 ([#2734](https://github.com/datadog/libdatadog/issues/2734)) - ([1c6b398](https://github.com/datadog/libdatadog/commit/1c6b398b6caf0cfa2deaf1f493c08248719f2dc4))
+
+
+
 ## [13.0.0](https://github.com/datadog/libdatadog/compare/libdd-data-pipeline-v12.0.0..libdd-data-pipeline-v13.0.0) - 2026-10-23
 
 ### Added

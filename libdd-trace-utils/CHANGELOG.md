@@ -2,6 +2,64 @@
 
 
 
+## [17.0.0](https://github.com/datadog/libdatadog/compare/libdd-trace-utils-v16.0.0..libdd-trace-utils-v17.0.0) - 2026-12-15
+
+### Added
+
+- Extract host identity modules into libdd-host-identity ([#2862](https://github.com/datadog/libdatadog/issues/2862)) - ([3f992e6](https://github.com/datadog/libdatadog/commit/3f992e63a3156a3b16100f624e5352a0afd008e4))
+- Feature gate libdd-networking dep ([#2958](https://github.com/datadog/libdatadog/issues/2958)) - ([b7173a3](https://github.com/datadog/libdatadog/commit/b7173a354d2f6030f2976bb613f830b2353cd0ba))
+- V1 trace builder and send FFI for tracers ([#2311](https://github.com/datadog/libdatadog/issues/2311)) - ([2be3260](https://github.com/datadog/libdatadog/commit/2be326050b04425d52db1006454539365ba66eb3))
+- Add mutable span and trace chunk traits ([#2774](https://github.com/datadog/libdatadog/issues/2774)) - ([29973c7](https://github.com/datadog/libdatadog/commit/29973c79bee29283025e4ae95dd5350955a311a8))
+- Add read-only span and trace chunk traits ([#2654](https://github.com/datadog/libdatadog/issues/2654)) - ([ac6320b](https://github.com/datadog/libdatadog/commit/ac6320b454a17435dbc83924064beba115e8f4c9))
+- Add heap-based slab allocator ([#3020](https://github.com/datadog/libdatadog/issues/3020)) - ([0fcb7ac](https://github.com/datadog/libdatadog/commit/0fcb7acc81891671aec470bb20c7ac234d4dacd3))
+- Send V1 payloads to the agentless intake as protobuf ([#2846](https://github.com/datadog/libdatadog/issues/2846)) - ([5a1de1c](https://github.com/datadog/libdatadog/commit/5a1de1c2b3c16ae873142b6bcb855cb320273de3))
+- Stabilize vec_map benchmarks ([#2976](https://github.com/datadog/libdatadog/issues/2976)) - ([c530d24](https://github.com/datadog/libdatadog/commit/c530d24acbe1f698cd89de2d6b9c1f93b95df285))
+- More group with less samples, and agents.md doc to make future benches rationally thought ([#2900](https://github.com/datadog/libdatadog/issues/2900)) - ([31af5b8](https://github.com/datadog/libdatadog/commit/31af5b861893a64eebf6b991a1a2c553b5fb8930))
+- Add libdd-regex crate with the regex engine facade ([#2783](https://github.com/datadog/libdatadog/issues/2783)) - ([863dd1d](https://github.com/datadog/libdatadog/commit/863dd1deba35a6415026c185a6e2d0fb9f008858))
+
+### Changed
+
+- Remove if-let chain clippy lint skip for core owned crates ([#2759](https://github.com/datadog/libdatadog/issues/2759)) - ([b6ec984](https://github.com/datadog/libdatadog/commit/b6ec984212da57d8ec957e80865a9b386e3bcc2a))
+- Extract libdd-networking ([#2770](https://github.com/datadog/libdatadog/issues/2770)) - ([b5a4992](https://github.com/datadog/libdatadog/commit/b5a49924a1d8abaf2837753f46f85bc1791bd23b))
+- Optimize v0.4 msgpack decoding and SpanConcentrator hot paths ([#2942](https://github.com/datadog/libdatadog/issues/2942)) - ([9cee53a](https://github.com/datadog/libdatadog/commit/9cee53a542d788707e3ac409a0084a0d88dc247f))
+- Reuse payload-scoped ScratchBump in V1 downgrade encoders ([#3064](https://github.com/datadog/libdatadog/issues/3064)) - ([901e94a](https://github.com/datadog/libdatadog/commit/901e94a98c94381e04e2629175ca40c506533ed1))
+- Share V1 downgrade attribute flattening and dedup helpers ([#3060](https://github.com/datadog/libdatadog/issues/3060)) - ([1c52740](https://github.com/datadog/libdatadog/commit/1c527400bb9fb1a70c1299dd194ff916a3feebfc))
+- Skip dedup and promoted-key re-filtering on scalar-only spans ([#3058](https://github.com/datadog/libdatadog/issues/3058)) - ([a74b97d](https://github.com/datadog/libdatadog/commit/a74b97da5245fce46a0b94449444f4bd9a6897d1))
+- Avoid intermediate Vec allocations in JSON V1 serializers ([#3054](https://github.com/datadog/libdatadog/issues/3054)) - ([c617b7d](https://github.com/datadog/libdatadog/commit/c617b7d62299fc429e604bde4003bb1adaee519f))
+- Borrow scalar attribute keys, values, and bytes in V1 downgrade ([#3057](https://github.com/datadog/libdatadog/issues/3057)) - ([42becf2](https://github.com/datadog/libdatadog/commit/42becf238316384a847c83ca6e264394c32d00b7))
+- Remove per-span HashSet allocations in JSON log V1 encoder ([#3055](https://github.com/datadog/libdatadog/issues/3055)) - ([8181122](https://github.com/datadog/libdatadog/commit/81811221cab6f0b12dbe0cfe39b39b2bf2663ea2))
+- Cover Bytes/Array/KeyValueList in V1 integration tests ([#2892](https://github.com/datadog/libdatadog/issues/2892)) - ([b634cc8](https://github.com/datadog/libdatadog/commit/b634cc81acd6d18f41bd9d30ea16a26cb53dfcec))
+- Rename libdd-common to libdd-types ([#2930](https://github.com/datadog/libdatadog/issues/2930)) - ([293742f](https://github.com/datadog/libdatadog/commit/293742f96c434424b2c20ddce16a1993293da7a0))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+- Decouple libdd-networking from libdd-host-identity ([#2864](https://github.com/datadog/libdatadog/issues/2864)) - ([7aec360](https://github.com/datadog/libdatadog/commit/7aec36023e0ea3e2272757da721ccb5d25aa79db))
+- Fix initial version so the crates can be published ([#2915](https://github.com/datadog/libdatadog/issues/2915)) - ([3e62b8e](https://github.com/datadog/libdatadog/commit/3e62b8e5440749c86dcbd8784506576e0e367ef7))
+- Make benchmarks and tests faster ([#2861](https://github.com/datadog/libdatadog/issues/2861)) - ([b53eaef](https://github.com/datadog/libdatadog/commit/b53eaefa4f61ce2e2950f9834a7b61c86e0b8d40))
+
+### Fixed
+
+- Emit configured global tags as resource attributes ([#2726](https://github.com/datadog/libdatadog/issues/2726)) - ([720d059](https://github.com/datadog/libdatadog/commit/720d059ca0f38e41b9133e6aac8b0b3045b507fd))
+- Normalize agentless V1 traces and fix the intake URL ([#2879](https://github.com/datadog/libdatadog/issues/2879)) - ([2163bc1](https://github.com/datadog/libdatadog/commit/2163bc1bc739f6e4e59c74142e8ffdcf387c361a))
+- Match the agent's V1 normalizer ([#2934](https://github.com/datadog/libdatadog/issues/2934)) - ([483deb8](https://github.com/datadog/libdatadog/commit/483deb870dfb935d10f7e16af52ebf354b00b327))
+- Repair invalid UTF-8 in the v1 decoder ([#2960](https://github.com/datadog/libdatadog/issues/2960)) - ([e8fa326](https://github.com/datadog/libdatadog/commit/e8fa326e00c80a9898710c946a5809111c2e8813))
+- Coalesce V1 payloads from interleaved runtimes ([#2874](https://github.com/datadog/libdatadog/issues/2874)) - ([49d7bca](https://github.com/datadog/libdatadog/commit/49d7bcaf85776321bd1cb3d6ac428c7159aa4fb2))
+- Count two items per element in v0.4→V1 span event array attributes ([#2840](https://github.com/datadog/libdatadog/issues/2840)) - ([e7637a5](https://github.com/datadog/libdatadog/commit/e7637a50430544329180f56e57b99981835e9f8c))
+- Accept float32-encoded doubles in the v1 decoder ([#2839](https://github.com/datadog/libdatadog/issues/2839)) - ([275cd7f](https://github.com/datadog/libdatadog/commit/275cd7fe230f27e38418e5b495ba0f4ad7717b9c))
+
+
+
+## [16.0.0](https://github.com/datadog/libdatadog/compare/libdd-trace-utils-v15.0.0..libdd-trace-utils-v16.0.0) - 2026-10-28
+
+### Changed
+
+- Preparatory cleanup for restructure ([#2722](https://github.com/datadog/libdatadog/issues/2722)) - ([87970b5](https://github.com/datadog/libdatadog/commit/87970b50f5b7c6cf4379ad5c461811336513d300))
+- Bump MSRV from 1.87.0 to 1.91.1 ([#2734](https://github.com/datadog/libdatadog/issues/2734)) - ([1c6b398](https://github.com/datadog/libdatadog/commit/1c6b398b6caf0cfa2deaf1f493c08248719f2dc4))
+
+### Fixed
+
+- Bump zstd to 0.14.3 for RUSTSEC-2026-0391 ([#2731](https://github.com/datadog/libdatadog/issues/2731)) - ([8ff2e32](https://github.com/datadog/libdatadog/commit/8ff2e32bd1e2e00bf2f1807f7388c84f040ea214))
+
+
+
 ## [15.0.0](https://github.com/datadog/libdatadog/compare/libdd-trace-utils-v14.0.0..libdd-trace-utils-v15.0.0) - 2026-10-23
 
 ### Added

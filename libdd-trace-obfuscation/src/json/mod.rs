@@ -195,8 +195,9 @@ impl JsonObfuscationScratch {
 /// callback given to [`Self::obfuscate_with`] or [`Self::obfuscate_into`]. Entry points that take
 /// no callback obfuscate those values like any other.
 ///
-/// Multiple concatenated JSON objects in the input are each obfuscated independently. On a syntax
-/// error the output so far is returned with `...` appended.
+/// Multiple concatenated JSON objects in the input are each obfuscated independently. A bare value
+/// after a complete document is obfuscated like any other value. On a syntax error the output so
+/// far is returned with `...` appended.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct JsonObfuscator {
@@ -514,6 +515,11 @@ where
                     // input instead of being copied into a buffer character by character.
                     let end = i + c.len_utf8();
                     if op == Op::BeginLiteral {
+                        // A literal at the top level is a document of its own. Nothing else marks
+                        // where it starts when the document before it was a bare literal too.
+                        if self.closures.is_empty() {
+                            self.phase = ParserPhase::AwaitingValue;
+                        }
                         self.begin_literal(i..end);
                     } else if let Some(literal) = self.phase.literal_mut() {
                         literal.end = end;
@@ -546,15 +552,18 @@ where
 
     /// Starts the next key or value, inside `keep` if a kept subtree is still open.
     ///
-    /// A key follows at the top level and inside an object, but not inside an array.
+    /// A key follows inside an object, but not inside an array or at the top level.
     fn begin_next_token(&mut self, keep: Option<KeptSubtree>) {
-        let expects_key = matches!(self.closures.last(), None | Some(ClosureKind::Object));
-        self.phase = if expects_key {
-            ParserPhase::AwaitingKey { keep }
-        } else if let Some(scope) = keep {
-            ParserPhase::KeepingValue(scope)
-        } else {
-            ParserPhase::AwaitingValue
+        self.phase = match self.closures.last() {
+            Some(ClosureKind::Object) => ParserPhase::AwaitingKey { keep },
+            Some(ClosureKind::Array) => match keep {
+                Some(scope) => ParserPhase::KeepingValue(scope),
+                None => ParserPhase::AwaitingValue,
+            },
+            // A document just ended. Whatever follows starts a new document, so it is a value,
+            // never a key: a bare literal there is obfuscated instead of being copied as a key.
+            // No kept subtree outlives the document that opened it.
+            None => ParserPhase::AwaitingValue,
         };
     }
 
@@ -807,6 +816,7 @@ mod tests {
         [test_keep_multiple_keys]         [&["_index","title"]][r#"{"hits":[{"_index":"bookdb_index","_type":"book","_score":0.9,"_source":{"summary":"text","title":"ES in Action","publish_date":"2015-12-03"},"highlight":{"title":["ES Action"]}}]}"#] [r#"{"hits":[{"_index":"bookdb_index","_type":"?","_score":"?","_source":{"summary":"?","title":"ES in Action","publish_date":"?"},"highlight":{"title":["ES Action"]}}]}"#];
         [test_keep_key_wallet]            [&["company_wallet_configuration_id"]] [r#"{"email":"dev@datadoghq.com","company_wallet_configuration_id":1}"#] [r#"{"email":"?","company_wallet_configuration_id":1}"#];
     )]
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_name() {
         let (res, err) = obf(keep_keys).obfuscate(input);
@@ -825,6 +835,7 @@ mod tests {
         [test_truncated_open_value_string]  [r#"{"query":""#]                                                        [r#"{"query":"?"..."#]                            [Some(JsonScanError::UnexpectedEndOfInput { char_position: 11 })];
         [test_truncated_multi_json]         [r#"{"first json": "valid"} {"second json": "unfinished"#]               [r#"{"first json":"?"} {"second json":"?"..."#]   [Some(JsonScanError::UnexpectedEndOfInput { char_position: 53 })];
     )]
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_name() {
         let (res, err) = obf(&[]).obfuscate(input);
@@ -833,6 +844,7 @@ mod tests {
     }
 
     /// The error messages are the Agent's, because they reach users through the same channels.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_scan_error_messages_match_the_agent() {
         let (_, err) = obf(&[]).obfuscate("INVALID");
@@ -850,6 +862,7 @@ mod tests {
     /// The obfuscator copies keys in the order it reads them, because it is a scanner rather than a
     /// `serde_json::Map`, which is why this crate does not need `serde_json/preserve_order` - a
     /// feature it cannot enable without enabling it for every crate in a dependent's workspace.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_key_order_is_the_input_order() {
         let input = r#"{"z":1,"a":{"y":2,"b":3},"m":4}"#;
@@ -859,6 +872,7 @@ mod tests {
         assert_eq!(result, expected);
     }
 
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_multiple_json_objects() {
         // Multiple concatenated JSON objects (elasticsearch bulk API pattern).
@@ -881,6 +895,7 @@ mod tests {
 
     /// Whitespace between a key and its colon is skipped, so it must not end up inside the key the
     /// lookup is done with.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_whitespace_around_key_does_not_break_lookup() {
         let input = "{ \"keepme\" : 1 , \"other\" : 2 }";
@@ -889,6 +904,7 @@ mod tests {
         assert_eq!(result, r#"{"keepme":1,"other":"?"}"#);
     }
 
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_key_sql_basic() {
         let input = r#"{"query":"select * from table where id = 2","hello":"world","hi":"there"}"#;
@@ -900,6 +916,7 @@ mod tests {
         assert_eq!(val["query"], json!("select * from table where id = ?"));
     }
 
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_key_with_object_value_falls_through() {
         let input = r#"{"object":{"not a":"query"}}"#;
@@ -910,6 +927,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_key_with_array_value_falls_through() {
         let input = r#"{"object":["not","a","query"]}"#;
@@ -922,6 +940,7 @@ mod tests {
 
     /// A kept subtree is copied as sent, but a transform key inside it still rewrites its own
     /// value, and keeping resumes for the rest of the subtree.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_key_inside_a_kept_subtree_still_transforms() {
         let input =
@@ -940,6 +959,7 @@ mod tests {
 
     /// A key in both sets is kept, and a kept subtree does not adopt the keep depth of a nested
     /// keep key: the subtree ends where the outer key opened it.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_keep_wins_over_transform_for_the_same_key() {
         let obfuscator = obf_keys(&["both", "inner"], &["both"]);
@@ -952,8 +972,8 @@ mod tests {
         assert_eq!(output, r#"{"both":{"inner":{"deep":1}},"next":"?"}"#);
     }
 
-    /// A bare top-level literal is a value, not a key, so it is obfuscated. A literal that follows
-    /// a complete document is where the Agent's scanner leaves it: at the top level, read as a key.
+    /// A bare top-level literal is a value, not a key, so it is obfuscated.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_top_level_literal_is_a_value() {
         for input in ["42", r#""bare""#, "true", "null"] {
@@ -961,15 +981,36 @@ mod tests {
             assert_eq!(err, None, "input: {input}");
             assert_eq!(output, r#""?""#, "input: {input}");
         }
+    }
 
-        let (output, err) = obf(&[]).obfuscate(r#"{"a":1} 42"#);
+    // A bare literal after a complete document starts a new top-level document, so it is a value
+    // and is obfuscated. It used to be read as a key and copied as sent; the Agent still copies it
+    // after an object document. A keep key in the previous document does not carry over to it.
+    #[duplicate_item(
+        test_name                                          keep_keys  input                                    expected;
+        [test_literal_after_array_document_is_obfuscated]  [&[]]      [r#"[1,2] "secret""#]                    [r#"["?","?"] "?""#];
+        [test_literal_after_object_document_is_obfuscated] [&[]]      [r#"{"a":1} "secret""#]                  [r#"{"a":"?"} "?""#];
+        [test_number_after_object_document_is_obfuscated]  [&[]]      [r#"{"a":1} 4111111111111111"#]          [r#"{"a":"?"} "?""#];
+        [test_number_after_document_without_space]         [&[]]      [r#"{"a":1}42"#]                         [r#"{"a":"?"}"?""#];
+        [test_keywords_after_documents_are_obfuscated]     [&[]]      [r#"{"a":1} true [2] null"#]             [r#"{"a":"?"} "?" ["?"] "?""#];
+        [test_document_after_bare_literal_is_obfuscated]   [&[]]      [r#"{"a":1} "secret" {"b":2} [3]"#]      [r#"{"a":"?"} "?" {"b":"?"} ["?"]"#];
+        [test_consecutive_bare_literals_are_obfuscated]    [&[]]      [r#"{} 42 true null "secret""#]           [r#"{} "?" "?" "?" "?""#];
+        [test_bare_literals_without_a_document_before]     [&[]]      [r#"42 "secret" false"#]                  [r#""?" "?" "?""#];
+        [test_literal_after_kept_document_is_obfuscated]   [&["a"]]   [r#"{"a":{"b":1}} "secret""#]            [r#"{"a":{"b":1}} "?""#];
+        [test_literal_after_kept_array_is_obfuscated]      [&["a"]]   [r#"{"a":[1]} 7 {"a":[2]}"#]             [r#"{"a":[1]} "?" {"a":[2]}"#];
+    )]
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
+    #[test]
+    fn test_name() {
+        let (output, err) = obf(keep_keys).obfuscate(input);
         assert_eq!(err, None);
-        assert_eq!(output, r#"{"a":"?"} 42"#);
+        assert_eq!(output, expected);
     }
 
     /// Without a callback, a transform key is just another key. This is the Agent's behavior when
     /// no transformer is configured, and it is why the entry points that take no callback are safe
     /// to use with any config.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_keys_are_obfuscated_when_no_transform_is_given() {
         let input = r#"{"query":"select * from table where id = 2"}"#;
@@ -984,6 +1025,7 @@ mod tests {
 
     /// The transform is a closure, so it can capture configuration that is not - and should not
     /// be - part of the serializable JSON config.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_captures_runtime_sql_config() {
         let input = r#"{"query":"select col1 from table2"}"#;
@@ -1014,6 +1056,7 @@ mod tests {
     }
 
     /// The Agent unescapes a string value before obfuscating it.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_value_is_unescaped_before_transforming() {
         let input = r#"{"query":"select \"a\" from t"}"#;
@@ -1031,6 +1074,7 @@ mod tests {
     }
 
     /// A transform value that cannot be unquoted reaches the callback verbatim, quotes included.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_unquotable_transform_value_is_passed_through_verbatim() {
         // A number: not a quoted string, so there is nothing to unquote.
@@ -1056,6 +1100,7 @@ mod tests {
     }
 
     /// The callback can return a borrow of its argument, a `&'static str`, or an owned string.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_result_may_be_borrowed_static_or_owned() {
         let input = r#"{"a":"one","b":"two","c":"three"}"#;
@@ -1077,6 +1122,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_result_is_json_escaped() {
         let input = r#"{"query":"replace me"}"#;
@@ -1099,6 +1145,7 @@ mod tests {
         assert_eq!(output, expected);
     }
 
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_sql_transform_with_quoted_identifier_is_json_escaped() {
         let input = r#"{"query":"SELECT * FROM \"users\" WHERE id = 1"}"#;
@@ -1123,6 +1170,7 @@ mod tests {
 
     /// A transform error is reported, the value is obfuscated rather than leaked, and the rest of
     /// the document is still obfuscated.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_transform_error_is_reported_and_value_is_obfuscated() {
         let input = r#"{"query":"","other":"kept","second":"  "}"#;
@@ -1146,6 +1194,7 @@ mod tests {
     }
 
     /// A caller can replace failed SQL values and record errors without failing the JSON pass.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_caller_supplied_sql_failure_replacement() {
         let input = r#"{"query":"","tab":"\t"}"#;
@@ -1184,6 +1233,7 @@ mod tests {
 
     /// Malformed JSON still produces partial output through the transforming entry points, and the
     /// scan error is reported next to any transform error.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_malformed_json_with_transform_reports_both_channels() {
         let input = r#"{"query":"","next":"#;
@@ -1205,6 +1255,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_obfuscate_into_matches_the_allocating_path_and_reuses_scratch() {
         let obfuscator = obf_keys(&["hello"], &["query"]);
@@ -1241,6 +1292,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_scratch_capacity_is_retained_until_trimmed() {
         // A `fn` item rather than a `let`-bound closure: inference does not give a closure
@@ -1290,6 +1342,7 @@ mod tests {
     }
 
     /// Scratch reuse must survive a pass that ended in an error, including a transform error.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_scratch_reuse_after_errors() {
         let obfuscator = obf_keys(&[], &["query"]);
@@ -1318,6 +1371,7 @@ mod tests {
 
     /// The config is plain data: it round-trips through serde and compares by value, which is what
     /// a caller that fetches it from the Agent needs.
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_config_is_serializable_and_comparable() {
         let obfuscator = obf_keys(&["keepme"], &["query"]);

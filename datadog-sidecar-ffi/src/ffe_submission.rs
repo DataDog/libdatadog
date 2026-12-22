@@ -8,7 +8,7 @@ use datadog_sidecar::service::blocking::{self, SidecarTransport};
 pub use datadog_sidecar::service::ffe_submission::FfeSubmissionStatus;
 use datadog_sidecar::service::sidecar_interface::SidecarInterfaceRequest;
 use datadog_sidecar::service::{self, SidecarAction};
-use libdd_common_ffi::slice::{AsBytes, CharSlice, Slice};
+use libdd_types_ffi::slice::{AsBytes, CharSlice, Slice};
 use service::{
     ContextTruncationReason as Reason, FieldOmissions, MAX_CONTEXT_FIELDS, MAX_FIELD_LENGTH,
 };
@@ -625,6 +625,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "prohibitively slow under miri (~347s for 4x256-entry JSON roundtrips); FFI slice paths are covered by smaller tests in this module"
+    )]
     #[test]
     fn scalar_and_json_entry_points_agree_on_top_level_truncation() {
         let overlength = "x".repeat(257);

@@ -25,9 +25,6 @@ use arc_swap::ArcSwap;
 #[cfg(feature = "telemetry")]
 use arc_swap::ArcSwapOption;
 use libdd_capabilities::{HttpClientCapability, LogWriterCapability, MaybeSend, SleepCapability};
-use libdd_common::mutable_metadata::{MutableMetadata, MutableMetadataHandle};
-use libdd_common::tag;
-use libdd_common::{Endpoint, parse_uri};
 use libdd_dogstatsd_client::DogStatsDClient;
 use libdd_shared_runtime::SharedRuntime;
 #[cfg(not(target_arch = "wasm32"))]
@@ -37,6 +34,9 @@ use libdd_trace_stats::span_concentrator::CardinalityLimitConfig;
 #[cfg(feature = "stats-obfuscation")]
 use libdd_trace_stats::stats_exporter::AgentlessStatsTarget;
 use libdd_trace_utils::trace_filter::TraceFilterer;
+use libdd_types::mutable_metadata::{MutableMetadata, MutableMetadataHandle};
+use libdd_types::tag;
+use libdd_types::{Endpoint, parse_uri};
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::debug;
@@ -86,6 +86,7 @@ pub struct TraceExporterBuilder<R: SharedRuntime> {
     // Stats specific fields
     /// A Some value enables stats-computation, None if it is disabled
     stats_bucket_size: Option<Duration>,
+    peer_tags_aggregation: bool,
     peer_tags: Vec<String>,
     additional_metric_tag_keys: Vec<String>,
     stats_cardinality_limits: Option<CardinalityLimitConfig>,
@@ -165,6 +166,7 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             client_computed_stats: false,
             client_computed_top_level: false,
             stats_bucket_size: None,
+            peer_tags_aggregation: true,
             peer_tags: Vec::new(),
             additional_metric_tag_keys: Vec::new(),
             stats_cardinality_limits: None,
@@ -365,8 +367,22 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
         self
     }
 
-    /// Seed the peer tags used for peer tags aggregation in stats computation (requires stats
+    /// Enable or disable peer tags aggregation in the stats computed by this exporter (default
+    /// `true`). When disabled, those stats have no peer tags, including the ones from
+    /// `set_peer_tags` and the Agent's `/info`. Stats computed by the Agent itself are not
+    /// affected.
+    pub fn set_peer_tags_aggregation(&mut self, enabled: bool) -> &mut Self {
+        self.peer_tags_aggregation = enabled;
+        self
+    }
+
+    /// Add peer tag keys for peer tags aggregation in stats computation (requires stats
     /// computation to be enabled).
+    ///
+    /// When exporting through a Datadog Agent, this list is not used (`/info` is the sole source
+    /// of peer tags). In agentless and OTLP metrics modes, these keys are added to the default
+    /// peer tags from the trace semantics registry, so this list cannot be used to restrict peer
+    /// tags; use [`Self::set_peer_tags_aggregation`] to disable peer tags.
     pub fn set_peer_tags(&mut self, peer_tags: Vec<String>) -> &mut Self {
         self.peer_tags = peer_tags;
         self
@@ -490,6 +506,9 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
     /// [`Self::set_url`] alongside OTLP is allowed; the agent URL is still used for
     /// auxiliary endpoints (e.g. agent info / stats).
     ///
+    /// On Unix, all protocols also support `unix:///absolute/path/to/socket`.
+    /// HTTP sends to `/v1/traces` on that socket; the socket path is not a request path.
+    ///
     /// Example: `set_otlp_endpoint("http://localhost:4318/v1/traces")`
     pub fn set_otlp_endpoint(&mut self, url: &str) -> &mut Self {
         self.otlp_endpoint = Some(url.to_owned());
@@ -500,7 +519,8 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
     /// [`OtlpProtocol::HttpProtobuf`], or [`OtlpProtocol::Grpc`]. The host language resolves this
     /// from `OTEL_EXPORTER_OTLP_TRACES_PROTOCOL` / `OTEL_EXPORTER_OTLP_PROTOCOL`; all three OTel
     /// protocol strings (`http/json`, `http/protobuf`, `grpc`) parse into [`OtlpProtocol`]. gRPC
-    /// export requires a plaintext `http://` endpoint: an `https://` gRPC endpoint is rejected at
+    /// export accepts plaintext `http://` endpoints and `unix:///absolute/socket/path` on Unix.
+    /// An `https://` gRPC endpoint is rejected at
     /// [`build`](Self::build) time, and gRPC is not supported on wasm32 targets (also rejected at
     /// build time).
     pub fn set_otlp_protocol(&mut self, protocol: OtlpProtocol) -> &mut Self {
@@ -954,7 +974,10 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
                 bucket_size,
                 web_time::SystemTime::now(),
                 span_kinds,
-                self.peer_tags.clone(),
+                libdd_data_pipeline_core::merged_default_peer_tags(
+                    &self.peer_tags,
+                    self.peer_tags_aggregation,
+                ),
                 self.stats_cardinality_limits,
                 self.additional_metric_tag_keys.clone(),
                 #[cfg(feature = "stats-obfuscation")]
@@ -1017,15 +1040,15 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             let stats_uri = parse_uri(stats_url).map_err(|e: anyhow::Error| {
                 TraceExporterError::Builder(BuilderErrorKind::InvalidUri(e.to_string()))
             })?;
-            let stats_endpoint = Endpoint {
-                url: stats_uri,
-                api_key: Some(api_key.into()),
-                timeout_ms: self
-                    .agentless_timeout
-                    .unwrap_or(DEFAULT_AGENTLESS_TIMEOUT)
-                    .as_millis() as u64,
-                ..Endpoint::default()
-            };
+            let mut stats_endpoint = Endpoint::from_url(stats_uri).with_api_key(api_key);
+            stats_endpoint.set_timeout_ms(
+                u64::try_from(
+                    self.agentless_timeout
+                        .unwrap_or(DEFAULT_AGENTLESS_TIMEOUT)
+                        .as_millis(),
+                )
+                .unwrap_or(u64::MAX),
+            );
             let target = AgentlessStatsTarget {
                 endpoint: stats_endpoint,
                 version: crate::agentless::stats::agentless_stats_version(
@@ -1037,7 +1060,10 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             let concentrator = Arc::new(Mutex::new(
                 create_agentless_concentrator(
                     bucket_size,
-                    self.peer_tags.clone(),
+                    libdd_data_pipeline_core::merged_default_peer_tags(
+                        &self.peer_tags,
+                        self.peer_tags_aggregation,
+                    ),
                     self.stats_cardinality_limits,
                     self.additional_metric_tag_keys.clone(),
                 )
@@ -1110,13 +1136,12 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
         Ok(TraceExporter {
             #[cfg(feature = "external-observations")]
             observations: self.observations,
-            endpoint: Endpoint {
-                url: agent_url,
-                test_token: self.test_session_token.map(|token| token.into()),
-                timeout_ms: self
-                    .connection_timeout
-                    .unwrap_or(Endpoint::default().timeout_ms),
-                ..Default::default()
+            endpoint: {
+                let mut endpoint = Endpoint::from_url(agent_url);
+                endpoint.set_test_token(self.test_session_token.map(|token| token.into()));
+                endpoint
+                    .set_timeout_ms(self.connection_timeout.unwrap_or(Endpoint::DEFAULT_TIMEOUT));
+                endpoint
             },
             metadata,
             input_format: self.input_format,
@@ -1130,6 +1155,7 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             common_stats_tags: vec![libdatadog_version],
             client_side_stats: StatsComputationConfig {
                 status: ArcSwap::new(stats.into()),
+                peer_tags_aggregation: self.peer_tags_aggregation,
                 stats_cardinality_limits: self.stats_cardinality_limits,
                 additional_metric_tag_keys: self.additional_metric_tag_keys,
                 #[cfg(feature = "stats-obfuscation")]
@@ -1310,6 +1336,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure builder/config logic; no unsafe in path")]
     #[test]
     fn set_output_to_log_some_zero_uses_default() {
         // `Some(0)` is coerced to "use the default cap" (a 0 cap would drop every
@@ -1348,7 +1375,7 @@ mod tests {
         assert_eq!(
             exporter
                 .output_format
-                .add_path(&exporter.endpoint.url)
+                .add_path(exporter.endpoint.url())
                 .to_string(),
             "http://192.168.1.1:8127/v0.4/traces"
         );
@@ -1423,7 +1450,7 @@ mod tests {
         assert_eq!(
             exporter
                 .output_format
-                .add_path(&exporter.endpoint.url)
+                .add_path(exporter.endpoint.url())
                 .to_string(),
             "http://127.0.0.1:8126/v0.4/traces"
         );
@@ -1478,6 +1505,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure builder/config logic; no unsafe in path")]
     #[test]
     fn test_enable_v1_protocol_sets_output_format() {
         let mut builder = TraceExporterBuilder::default();
@@ -1488,6 +1516,7 @@ mod tests {
         ));
     }
 
+    #[cfg_attr(miri, ignore = "pure builder/config logic; no unsafe in path")]
     #[test]
     fn test_v1_input_v05_incompatible() {
         let mut builder = TraceExporterBuilder::default();
@@ -1787,7 +1816,7 @@ mod tests {
         assert_eq!(
             exporter
                 .effective_output_format()
-                .add_path(&exporter.endpoint.url)
+                .add_path(exporter.endpoint.url())
                 .to_string(),
             "http://127.0.0.1:8126/v0.4/traces"
         );

@@ -7,11 +7,11 @@ use super::config::OtlpTraceConfig;
 use crate::trace_exporter::error::{InternalErrorKind, RequestError, TraceExporterError};
 use http::HeaderMap;
 use libdd_capabilities::{HttpClientCapability, SleepCapability};
-use libdd_common::Endpoint;
 use libdd_trace_utils::send_with_retry::{
     CompressionStrategy, RetryBackoffType, RetryStrategy, SendWithRetryError, SendWithRetryResult,
     send_with_retry,
 };
+use libdd_types::Endpoint;
 use std::time::Duration;
 
 /// Max retries for OTLP export on transient failures.
@@ -30,6 +30,7 @@ pub(crate) const OTLP_RETRY_DELAY_MS: u64 = 100;
 pub(crate) async fn send_otlp_http<C: HttpClientCapability + SleepCapability>(
     capabilities: &C,
     endpoint_url: &str,
+    unix_path: &'static str,
     config_headers: &HeaderMap,
     timeout: Duration,
     test_token: Option<&str>,
@@ -40,6 +41,7 @@ pub(crate) async fn send_otlp_http<C: HttpClientCapability + SleepCapability>(
     send_otlp_http_with_observer(
         capabilities,
         endpoint_url,
+        unix_path,
         config_headers,
         timeout,
         test_token,
@@ -58,6 +60,7 @@ pub(crate) async fn send_otlp_http_with_observer<
 >(
     capabilities: &C,
     endpoint_url: &str,
+    unix_path: &'static str,
     config_headers: &HeaderMap,
     timeout: Duration,
     test_token: Option<&str>,
@@ -66,18 +69,24 @@ pub(crate) async fn send_otlp_http_with_observer<
     max_retries: u32,
     observer: F,
 ) -> Result<(), TraceExporterError> {
-    let url = libdd_common::parse_uri(endpoint_url).map_err(|e| {
-        TraceExporterError::Internal(InternalErrorKind::InvalidWorkerState(format!(
-            "Invalid OTLP endpoint URL: {}",
-            e
-        )))
-    })?;
+    let url = libdd_types::parse_uri(endpoint_url)
+        .and_then(|url| {
+            if url.scheme_str() != Some("unix") {
+                return Ok(url);
+            }
+            let mut parts = url.into_parts();
+            parts.path_and_query = Some(http::uri::PathAndQuery::from_static(unix_path));
+            Ok(http::Uri::from_parts(parts)?)
+        })
+        .map_err(|e| {
+            TraceExporterError::Internal(InternalErrorKind::InvalidWorkerState(format!(
+                "Invalid OTLP endpoint URL: {}",
+                e
+            )))
+        })?;
 
-    let target = Endpoint {
-        url,
-        timeout_ms: timeout.as_millis() as u64,
-        ..Endpoint::default()
-    };
+    let mut target = Endpoint::from_url(url);
+    target.set_timeout_ms(u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX));
 
     let mut headers = config_headers.clone();
     headers.insert(http::header::CONTENT_TYPE, content_type);
@@ -133,6 +142,7 @@ pub async fn send_otlp_traces_http<C: HttpClientCapability + SleepCapability>(
     send_otlp_http(
         capabilities,
         &config.endpoint_url,
+        "/v1/traces",
         &config.headers,
         config.timeout,
         test_token,

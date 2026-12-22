@@ -9,7 +9,7 @@
 //!
 //! | v1::Span field / attribute            | v0.4 field                                  |
 //! |---------------------------------------|---------------------------------------------|
-//! | `env` / `version` / `component`       | `meta["env"]` / `meta["version"]` / ...  (`env`/`version` fall back to the payload-level `env`/`app_version` when unset on the span) |
+//! | `env` / `version` / `component`       | `meta["env"]` / `meta["version"]` / ...  (`env`/`version` fall back to the chunk's `env`/`version` attribute, then to the payload-level `env`/`app_version`, when unset on the span) |
 //! | `span_kind`                           | `meta["span.kind"]` (lowercase; omitted when `Unspecified`) |
 //! | `AttributeValue::String` / `Bool`     | `meta[k]` (`"true"` / `"false"` for bool)   |
 //! | `AttributeValue::Float` / `Int`       | `metrics[k]` (Int cast to `f64`)            |
@@ -24,7 +24,7 @@
 //! | Chunk `priority`                      | `metrics["_sampling_priority_v1"]`          |
 //! | Chunk `sampling_mechanism`            | `meta["_dd.p.dm"]` (`"-{mechanism}"`)       |
 //! | Chunk `attributes`                    | Applied to every span in the chunk          |
-//! | Payload `env` / `app_version`         | Fallback for `meta["env"]` / `meta["version"]` when the span leaves them unset |
+//! | Payload `env` / `app_version`         | Fallback for `meta["env"]` / `meta["version"]` when neither the span nor a chunk attribute sets them |
 //! | Payload `hostname`                    | `meta["_dd.hostname"]` on the root span     |
 //! | Payload `attributes`                  | Applied to every span, lowest precedence (span > chunk > payload); `_dd.tags.process` / `_dd.sdk.otlp_export` only to the first span of each chunk, `_dd.git.*` only to its root span |
 //! | Chunk `dropped_trace`                 | Not mapped: agent-owned, set by the agent's samplers |
@@ -45,17 +45,17 @@ use crate::span::trace_utils::{
 };
 use crate::span::v1::{AttributeValue, Span, SpanEvent, SpanKind, SpanLink};
 use crate::span::vec_map::{DedupedVecMap, VecMap};
+use crate::stack_alloc::ScratchBump;
+use crate::v1_downgrade_attrs::{FlattenedAttrs, V1DowngradeScratch, dedup_first_wins_in};
+use allocator_api2::vec::Vec as AllocVec;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use libdd_common::ResultInfallibleExt;
 use rmp::encode::{
-    ByteBuf, RmpWrite, ValueWriteError, write_array_len, write_bin, write_bool, write_f64,
-    write_i64, write_map_len, write_sint, write_str, write_str_len, write_u8, write_u64,
+    RmpWrite, ValueWriteError, write_array_len, write_bin, write_bool, write_f64, write_i64,
+    write_map_len, write_sint, write_str, write_str_len, write_u8, write_u64,
 };
 use serde::ser::{Serialize, SerializeStruct, Serializer};
 use std::borrow::{Borrow, Cow};
-use std::collections::HashSet;
-use std::fmt::Write as _;
 
 /// Payload attributes that v0.4 carries on the first span of each trace only, as tracers wrote
 /// them before V1 (process tags, the OTLP export marker), rather than on every span.
@@ -149,32 +149,74 @@ fn write_msgpack_map<'a, W: RmpWrite, T: TraceData + 'a>(
     })
 }
 
-/// Encodes the composite `value` of `meta_struct` key `key` as msgpack. Meta subtree members
-/// (see [`META_SUBTREES`]) are split off first and flattened into the `meta` / `metrics`
-/// leaves. Returns `None` when the split leaves nothing; a map that was empty to begin with is
-/// still encoded.
-fn encode_meta_struct_value<T: TraceData>(
+/// Slab-backed `std::io::Write` sink (blanket-implementing `rmp::encode::RmpWrite`) backed by a
+/// [`ScratchBump`].
+struct ScratchByteBuf<'s>(AllocVec<u8, &'s ScratchBump>);
+
+impl std::io::Write for ScratchByteBuf<'_> {
+    #[inline]
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    #[inline]
+    fn write_all(&mut self, buf: &[u8]) -> std::io::Result<()> {
+        self.0.extend_from_slice(buf);
+        Ok(())
+    }
+
+    #[inline]
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Either a borrowed raw `Bytes` attribute or a composite attribute encoded as msgpack into the
+/// payload-scoped [`ScratchBump`].
+enum MetaStructBytes<'a, 's> {
+    Borrowed(&'a [u8]),
+    Encoded(AllocVec<u8, &'s ScratchBump>),
+}
+
+impl MetaStructBytes<'_, '_> {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(b) => b,
+            Self::Encoded(v) => v.as_slice(),
+        }
+    }
+}
+
+/// Encodes the composite `value` of `meta_struct` key `key` as msgpack into `attrs.bump`. Meta
+/// subtree members (see [`META_SUBTREES`]) are split off first and flattened into `attrs`
+/// (setting `attrs.had_nested = true`). Returns `None` when the split leaves nothing; a map that
+/// was empty to begin with is still encoded.
+fn encode_meta_struct_value<'a, 's, T: TraceData>(
     key: &str,
-    value: &AttributeValue<T>,
-    key_buf: &mut String,
-    meta_out: &mut Vec<(String, String)>,
-    metrics_out: &mut Vec<(String, f64)>,
-) -> Option<Vec<u8>> {
-    let mut buf = ByteBuf::new();
-    match value {
+    value: &'a AttributeValue<T>,
+    attrs: &mut FlattenedAttrs<'a, 's>,
+) -> Option<AllocVec<u8, &'s ScratchBump>>
+where
+    'a: 's,
+{
+    let bump = attrs.bump;
+    let mut buf = ScratchByteBuf(AllocVec::with_capacity_in(64, bump));
+    // `ScratchByteBuf` implements `std::io::Write` infallibly (all writes append to `AllocVec` and
+    // return `Ok`), matching `CountLength` in `msgpack_encoder/mod.rs`.
+    let _ = match value {
         // Only keys with a meta subtree below them (i.e. `appsec`) can have members to split.
         AttributeValue::KeyValueList(map)
             if META_SUBTREES.iter().any(|sub| is_in_or_below(sub, key)) =>
         {
             let map = map.defensive_dedup();
-            let mut rest = Vec::with_capacity(map.len());
+            let mut rest = AllocVec::with_capacity_in(map.len(), bump);
             for (member, v) in map.iter() {
                 if is_meta_subtree_member(key, member.borrow()) {
-                    key_buf.clear();
-                    key_buf.push_str(key);
-                    key_buf.push('.');
-                    key_buf.push_str(member.borrow());
-                    flatten_attr_into(key_buf, v, meta_out, metrics_out);
+                    attrs.flatten_member_attr(key, member.borrow(), v, &mut |k, bytes, meta| {
+                        meta.push((k, Cow::Owned(BASE64_STANDARD.encode(bytes))));
+                    });
                 } else {
                     rest.push((member, v));
                 }
@@ -186,18 +228,16 @@ fn encode_meta_struct_value<T: TraceData>(
             write_msgpack_map(&mut buf, rest.into_iter())
         }
         _ => write_msgpack_value(&mut buf, value),
-    }
-    .map_err(super::super::flatten_value_write_infallible)
-    .unwrap_infallible();
-    Some(buf.into_vec())
+    };
+    Some(buf.0)
 }
 
 /// Chunk-level context propagated into the spans of a chunk when downgrading to v0.4. Built once
 /// per chunk by the top-level encoder and passed by reference to `encode_span`. Also carries
-/// payload-level fields (`payload_env`, `payload_app_version`, `payload_hostname`,
-/// `payload_attributes`), which apply as a fallback when the span itself doesn't set the
-/// equivalent field. v0.4 has neither a chunk nor a payload concept, so both levels collapse
-/// onto the spans.
+/// payload-level fields (`payload_hostname`, `payload_attributes`, and `env` / `app_version` in
+/// `fallback_env` / `fallback_version`), which apply as a fallback when the span itself doesn't
+/// set the equivalent field. v0.4 has neither a chunk nor a payload concept, so both levels
+/// collapse onto the spans.
 ///
 /// Generic chunk/payload attributes (and env/version fallbacks) collapse onto every span, but the
 /// trace-level tags `trace_id` high half (`_dd.p.tid`), `origin` (`_dd.origin`),
@@ -212,8 +252,10 @@ pub(super) struct ChunkContext<'a, T: TraceData> {
     pub priority: Option<i32>,
     pub origin: &'a T::Text,
     pub sampling_mechanism: Option<u32>,
-    pub payload_env: &'a T::Text,
-    pub payload_app_version: &'a T::Text,
+    /// The chunk's `env` / `version` attribute if it's a non-empty string, else the payload's
+    /// `env` / `app_version`: the agent and the intake prefer the chunk value too.
+    pub fallback_env: &'a str,
+    pub fallback_version: &'a str,
     pub payload_hostname: &'a T::Text,
     pub chunk_attrs_dd: DedupedVecMap<'a, T::Text, AttributeValue<T>>,
     pub payload_attrs_dd: DedupedVecMap<'a, T::Text, AttributeValue<T>>,
@@ -237,13 +279,26 @@ impl<'a, T: TraceData> ChunkContext<'a, T> {
             priority,
             origin,
             sampling_mechanism,
-            payload_env,
-            payload_app_version,
+            fallback_env: chunk_or_payload_value(attributes, ENV_KEY, payload_env),
+            fallback_version: chunk_or_payload_value(attributes, VERSION_KEY, payload_app_version),
             payload_hostname,
             chunk_attrs_dd: attributes.defensive_dedup(),
             payload_attrs_dd: payload_attributes.defensive_dedup(),
         }
     }
+}
+
+/// The non-empty string `key` chunk attribute, else `payload_value`.
+pub(crate) fn chunk_or_payload_value<'a, T: TraceData>(
+    attributes: &'a VecMap<T::Text, AttributeValue<T>>,
+    key: &str,
+    payload_value: &'a T::Text,
+) -> &'a str {
+    attributes
+        .get(key)
+        .and_then(AttributeValue::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(payload_value.borrow())
 }
 
 /// Maps a `SpanKind` to its v0.4 `span.kind` meta string. Returns `None` for `Unspecified` so
@@ -281,71 +336,14 @@ struct BucketCounts {
     meta_struct: u32,
 }
 
-/// Drops entries whose key was already seen, keeping the first occurrence. Two distinct
-/// attributes can flatten to the same dotted key (e.g. a literal `"a.0"` attribute alongside a
-/// `List` attribute named `"a"`, whose first element also flattens to `"a.0"`); msgpack doesn't
-/// forbid duplicate map keys, but doesn't define decoder precedence for them either, so we
-/// enforce "each key written at most once" ourselves rather than leaving it to chance.
-fn dedup_first_wins<K: AsRef<str>, V>(mut leaves: Vec<(K, V)>) -> Vec<(K, V)> {
-    // Same two-pass technique as `VecMap::dedup`: collect a keep/drop bitmap using borrowed
-    // `&str`s (no per-key clone), then `retain` in place (no full re-collect into a new `Vec`).
-    let keep: Vec<bool> = {
-        let mut seen: HashSet<&str> = HashSet::with_capacity(leaves.len());
-        leaves
-            .iter()
-            .map(|(k, _)| seen.insert(k.as_ref()))
-            .collect()
-    };
-    let mut keep = keep.into_iter();
-    leaves.retain(|_| keep.next().unwrap_or(false));
-    leaves
-}
-
-/// Recursively flattens a `List`/`KeyValue` attribute into dotted-key leaf entries for the v0.4
-/// `meta` (string-valued) and `metrics` (numeric) maps — matching how intake/the UI expect nested
-/// V1 attributes to be exploded: list elements become `key.0`, `key.1`, ... and `KeyValue`
-/// members become `key.<member>` (recursively, for nested `KeyValue`/`List` values). Scalars
-/// (`String`/`Bool`/`Int`/`Float`) are leaves in their own right and produce a single entry under
-/// `key`. Nested `Bytes` leaves are base64-encoded into `meta`, as the intake flattens them;
-/// callers route top-level `Bytes` to `meta_struct` instead.
-fn flatten_attr_into<T: TraceData>(
-    key: &mut String,
-    v: &AttributeValue<T>,
-    meta_out: &mut Vec<(String, String)>,
-    metrics_out: &mut Vec<(String, f64)>,
-) {
-    match v {
-        AttributeValue::String(s) => meta_out.push((key.clone(), s.borrow().to_owned())),
-        AttributeValue::Bool(b) => {
-            meta_out.push((key.clone(), if *b { "true" } else { "false" }.to_owned()))
-        }
-        AttributeValue::Int(i) => metrics_out.push((key.clone(), *i as f64)),
-        AttributeValue::Float(f) => metrics_out.push((key.clone(), *f)),
-        AttributeValue::Bytes(b) => {
-            meta_out.push((key.clone(), BASE64_STANDARD.encode(b.borrow())));
-        }
-        AttributeValue::Array(items) => {
-            // Reuse `key`'s buffer across siblings instead of allocating a new `String` per
-            // recursion level: append the suffix, recurse, then truncate back before the next
-            // sibling. Only leaves actually need an owned `String` (via `.clone()` above).
-            let base_len = key.len();
-            for (i, item) in items.iter().enumerate() {
-                key.push('.');
-                let _ = write!(key, "{i}");
-                flatten_attr_into(key, item, meta_out, metrics_out);
-                key.truncate(base_len);
-            }
-        }
-        AttributeValue::KeyValueList(map) => {
-            let base_len = key.len();
-            for (k, v) in map.defensive_dedup().iter() {
-                key.push('.');
-                key.push_str(k.borrow());
-                flatten_attr_into(key, v, meta_out, metrics_out);
-                key.truncate(base_len);
-            }
-        }
-    }
+/// Role of a span within its [`TraceChunk`](crate::span::v1::TraceChunk).
+#[derive(Clone, Copy)]
+pub(super) struct SpanRole {
+    /// True for the chunk's root span, which carries trace-level tags and
+    /// `ROOT_SPAN_PAYLOAD_ATTR_KEYS`.
+    pub is_root: bool,
+    /// True for the chunk's first span (index 0), which carries `FIRST_SPAN_PAYLOAD_ATTR_KEYS`.
+    pub is_first: bool,
 }
 
 /// Encodes a [`v1::Span`](crate::span::v1::Span) into the v0.4 msgpack wire format
@@ -369,20 +367,22 @@ fn flatten_attr_into<T: TraceData>(
 ///
 /// This function will return any error emitted by the writer.
 ///
-/// `is_root` marks the chunk's root span. Trace-level context (`_dd.p.tid`, `_dd.origin`,
+/// `role.is_root` marks the chunk's root span. Trace-level context (`_dd.p.tid`, `_dd.origin`,
 /// `_dd.p.dm`, `_sampling_priority_v1`, `_dd.hostname`) is emitted only for it — in v0.4 those tags
 /// live on the root, never on child spans. Generic chunk/payload attributes still propagate
 /// to every span (v0.4 has no chunk concept, so they collapse onto each span), except
-/// `FIRST_SPAN_PAYLOAD_ATTR_KEYS`, which only `is_first` (the chunk's first span) gets, and
-/// `ROOT_SPAN_PAYLOAD_ATTR_KEYS`, which only `is_root` gets.
+/// `FIRST_SPAN_PAYLOAD_ATTR_KEYS`, which only `role.is_first` (the chunk's first span) gets, and
+/// `ROOT_SPAN_PAYLOAD_ATTR_KEYS`, which only `role.is_root` gets.
 pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
     writer: &mut W,
     span: &Span<T>,
     chunk: &ChunkContext<'_, T>,
-    is_root: bool,
-    is_first: bool,
+    role: SpanRole,
     opts: V1DowngradeOptions,
+    scratch: &mut V1DowngradeScratch,
 ) -> Result<(), ValueWriteError<W::Error>> {
+    let SpanRole { is_root, is_first } = role;
+    scratch.reset();
     let span_attrs_dd = span.attributes.defensive_dedup();
     let hostname: &str = if is_root {
         chunk.payload_hostname.borrow()
@@ -396,18 +396,18 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
     let span_events_json = (!opts.native_span_events && !span.span_events.is_empty())
         .then(|| span_events_to_legacy_json(&span.span_events));
 
-    // `env`/`version` fall back to the payload-level value when the span doesn't set its own —
-    // mirrors how a v1 tracer can set these once at the payload level instead of duplicating
-    // them on every span/chunk.
+    // `env`/`version` fall back to the chunk attribute, then to the payload-level value, when the
+    // span doesn't set its own — mirrors how a v1 tracer can set these once at the payload level
+    // instead of duplicating them on every span/chunk.
     let env: &str = if !span.env.borrow().is_empty() {
         span.env.borrow()
     } else {
-        chunk.payload_env.borrow()
+        chunk.fallback_env
     };
     let version: &str = if !span.version.borrow().is_empty() {
         span.version.borrow()
     } else {
-        chunk.payload_app_version.borrow()
+        chunk.fallback_version
     };
 
     // An attribute named like a dedicated field is dropped only when that field is set (the
@@ -452,43 +452,58 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
         }));
 
     // Flatten every attribute into `meta` (string-valued) / `metrics` (numeric) leaf entries.
-    // `List` and `KeyValue` have no v0.4 wire representation as a single value, so they are
-    // exploded into dotted keys (`key.0`, `key.a.b`) the same way intake/the UI expect nested V1
-    // attributes — see the mapping table in the module docs. `Bytes` keeps going to
-    // `meta_struct` since it has no flattened form, and so do composites under a meta_struct
-    // root (see `META_STRUCT_ROOTS`), msgpack-encoded, as the backend reads them from there.
-    let mut meta_leaves: Vec<(String, String)> = Vec::new();
-    let mut metrics_leaves: Vec<(String, f64)> = Vec::new();
-    let mut meta_struct: Vec<(&str, Cow<'_, [u8]>)> = Vec::new();
-    let mut key_buf = String::new();
+    // Top-level scalars borrow straight from the source span into the payload-scoped `ScratchBump`
+    // (zero per-span heap allocations in the common case). `List` and `KeyValue` have no v0.4 wire
+    // representation as a single value, so they are exploded into dotted keys (`key.0`, `key.a.b`)
+    // allocated inside the same `ScratchBump`. `Bytes` keeps going to `meta_struct`, and so do
+    // composites under a meta_struct root (see `META_STRUCT_ROOTS`), msgpack-encoded into `bump`.
+    let total_attrs =
+        span_attrs_dd.len() + chunk.chunk_attrs_dd.len() + chunk.payload_attrs_dd.len();
+    let mut attrs = FlattenedAttrs::new(scratch, total_attrs);
+    let mut meta_struct: AllocVec<(&str, MetaStructBytes<'_, '_>), _> =
+        AllocVec::new_in(attrs.bump);
+
     for (k, v) in merged_attrs {
         let key: &str = k.borrow();
         match v {
-            AttributeValue::Bytes(b) => meta_struct.push((key, Cow::Borrowed(b.borrow()))),
+            AttributeValue::String(s) => {
+                attrs
+                    .meta
+                    .push((Cow::Borrowed(key), Cow::Borrowed(s.borrow())));
+            }
+            AttributeValue::Bool(b) => {
+                attrs.meta.push((
+                    Cow::Borrowed(key),
+                    Cow::Borrowed(if *b { "true" } else { "false" }),
+                ));
+            }
+            AttributeValue::Int(i) => {
+                attrs.metrics.push((Cow::Borrowed(key), *i as f64));
+            }
+            AttributeValue::Float(f) => {
+                attrs.metrics.push((Cow::Borrowed(key), *f));
+            }
+            AttributeValue::Bytes(b) => {
+                meta_struct.push((key, MetaStructBytes::Borrowed(b.borrow())));
+            }
             AttributeValue::Array(_) | AttributeValue::KeyValueList(_)
                 if is_meta_struct_key(key) =>
             {
-                if let Some(encoded) = encode_meta_struct_value(
-                    key,
-                    v,
-                    &mut key_buf,
-                    &mut meta_leaves,
-                    &mut metrics_leaves,
-                ) {
-                    meta_struct.push((key, Cow::Owned(encoded)));
+                if let Some(encoded) = encode_meta_struct_value(key, v, &mut attrs) {
+                    meta_struct.push((key, MetaStructBytes::Encoded(encoded)));
                 }
             }
-            _ => {
-                key_buf.clear();
-                key_buf.push_str(key);
-                flatten_attr_into(&mut key_buf, v, &mut meta_leaves, &mut metrics_leaves);
+            AttributeValue::Array(_) | AttributeValue::KeyValueList(_) => {
+                attrs.flatten_attr(key, v, &mut |k, bytes, meta| {
+                    meta.push((k, Cow::Owned(BASE64_STANDARD.encode(bytes))));
+                });
             }
         }
     }
-    // Two distinct attributes can flatten to the same dotted key (see `dedup_first_wins`);
-    // `meta` and `metrics` are separate wire maps, so dedup independently within each bucket.
-    let meta_leaves = dedup_first_wins(meta_leaves);
-    let metrics_leaves = dedup_first_wins(metrics_leaves);
+    // Two distinct attributes can only collide on a dotted key if at least one composite was
+    // flattened (otherwise `merged_attrs` already guarantees unique keys).
+    attrs.dedup_if_needed();
+    let (meta_leaves, metrics_leaves) = attrs.into_leaves();
 
     // First pass: count bucket sizes so each msgpack map header carries the exact length.
     let mut counts = BucketCounts::default();
@@ -635,15 +650,20 @@ pub(super) fn encode_span<W: RmpWrite, T: TraceData>(
 
         for (k, b) in &meta_struct {
             write_str(writer, k)?;
-            write_bin(writer, b)?;
+            write_bin(writer, b.as_slice())?;
         }
     }
+
+    // Release borrows of `scratch.bump` so `encode_span_events` can rewind and reuse the same slab.
+    drop(meta_leaves);
+    drop(metrics_leaves);
+    drop(meta_struct);
 
     if !span.span_links.is_empty() {
         encode_span_links(writer, &span.span_links)?;
     }
     if native_events {
-        encode_span_events(writer, &span.span_events)?;
+        encode_span_events(writer, &span.span_events, scratch)?;
     }
 
     Ok(())
@@ -708,12 +728,16 @@ fn encode_span_links<W: RmpWrite, T: TraceData>(
 fn encode_span_events<W: RmpWrite, T: TraceData>(
     writer: &mut W,
     span_events: &[SpanEvent<T>],
+    scratch: &mut V1DowngradeScratch,
 ) -> Result<(), ValueWriteError<W::Error>> {
     write_const_msgpack_str!(writer, "span_events")?;
     write_array_len(writer, span_events.len() as u32)?;
 
     for event in span_events {
-        let attrs = event_attrs(event);
+        scratch.reset();
+        let V1DowngradeScratch { bump, key_buf } = scratch;
+
+        let attrs = event_attrs(event, &*bump, key_buf);
         write_map_len(writer, 2 + (!attrs.is_empty()) as u32)?;
 
         write_const_msgpack_str!(writer, "time_unix_nano")?;
@@ -738,51 +762,63 @@ fn encode_span_events<W: RmpWrite, T: TraceData>(
 /// The event's attributes as native v0.4 event attributes: scalars and arrays of scalars as they
 /// are; v0.4 has no nested values, so `KeyValueList` members and the elements of other arrays go
 /// under dotted keys (`k.a`, `k.0`), first key wins on a collision.
-fn event_attrs<T: TraceData>(event: &SpanEvent<T>) -> Vec<(Cow<'_, str>, &AttributeValue<T>)> {
-    let mut attrs = Vec::new();
-    let mut key = String::new();
+fn event_attrs<'a, 's, T: TraceData>(
+    event: &'a SpanEvent<T>,
+    bump: &'s ScratchBump,
+    key: &mut String,
+) -> AllocVec<(Cow<'s, str>, &'a AttributeValue<T>), &'s ScratchBump>
+where
+    'a: 's,
+{
+    let attrs_dd = event.attributes.defensive_dedup();
+    let mut attrs = AllocVec::with_capacity_in(attrs_dd.len(), bump);
     let mut flattened = false;
-    for (k, v) in event.attributes.defensive_dedup().iter() {
+
+    for (k, v) in attrs_dd.iter() {
         if is_native_event_attr(v) {
             attrs.push((Cow::Borrowed(k.borrow()), v));
         } else {
             key.clear();
             key.push_str(k.borrow());
-            flatten_event_attr(&mut key, v, &mut attrs);
+            flatten_event_attr(key, v, bump, &mut attrs);
             flattened = true;
         }
     }
     if flattened {
-        attrs = dedup_first_wins(attrs);
+        dedup_first_wins_in(&mut attrs, bump);
     }
     attrs
 }
 
 /// Pushes `v` under `key`, or its members / elements under dotted keys if it is nested.
-fn flatten_event_attr<'a, T: TraceData>(
+fn flatten_event_attr<'a, 's, T: TraceData>(
     key: &mut String,
     v: &'a AttributeValue<T>,
-    out: &mut Vec<(Cow<'a, str>, &'a AttributeValue<T>)>,
-) {
+    bump: &'s ScratchBump,
+    out: &mut AllocVec<(Cow<'s, str>, &'a AttributeValue<T>), &'s ScratchBump>,
+) where
+    'a: 's,
+{
     let base_len = key.len();
     match v {
         AttributeValue::KeyValueList(map) => {
             for (k, v) in map.defensive_dedup().iter() {
                 key.push('.');
                 key.push_str(k.borrow());
-                flatten_event_attr(key, v, out);
+                flatten_event_attr(key, v, bump, out);
                 key.truncate(base_len);
             }
         }
         AttributeValue::Array(items) if !is_native_event_attr(v) => {
+            let mut itoa_buf = itoa::Buffer::new();
             for (i, item) in items.iter().enumerate() {
                 key.push('.');
-                let _ = write!(key, "{i}");
-                flatten_event_attr(key, item, out);
+                key.push_str(itoa_buf.format(i));
+                flatten_event_attr(key, item, bump, out);
                 key.truncate(base_len);
             }
         }
-        _ => out.push((Cow::Owned(key.clone()), v)),
+        _ => out.push((bump.alloc_cow_str(key.as_str()), v)),
     }
 }
 
@@ -2408,6 +2444,81 @@ mod tests {
         let traces = encode_and_decode(&payload);
         let meta = map_get(&traces[0][0], "meta").expect("meta present");
         assert_eq!(map_get(meta, "env").unwrap().as_str(), Some("staging"));
+    }
+
+    #[test]
+    fn chunk_env_and_version_attributes_take_precedence_over_payload() {
+        let chunk = |env: AttributeValueBytes, spans| {
+            let mut attributes: VecMap<BytesString, AttributeValueBytes> = VecMap::new();
+            attributes.insert(bs("env"), env);
+            attributes.insert(bs("version"), AttributeValue::String(bs("2.0.0")));
+            TraceChunkBytes {
+                trace_id: [0u8; 16],
+                attributes,
+                spans,
+                ..Default::default()
+            }
+        };
+        let payload = TracerPayloadBytes {
+            env: bs("prod"),
+            app_version: bs("1.0.0"),
+            chunks: vec![
+                // A span's own env still wins over the chunk's.
+                chunk(
+                    AttributeValue::String(bs("staging")),
+                    vec![
+                        minimal_span(),
+                        SpanBytes {
+                            span_id: 2,
+                            env: bs("dev"),
+                            ..minimal_span()
+                        },
+                    ],
+                ),
+                // Empty and non-string chunk values are ignored, as the agent does.
+                chunk(AttributeValue::String(bs("")), vec![minimal_span()]),
+                chunk(AttributeValue::Int(1), vec![minimal_span()]),
+                TraceChunkBytes {
+                    trace_id: [0u8; 16],
+                    spans: vec![minimal_span()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let traces = encode_and_decode(&payload);
+        fn env_and_version(span: &Value) -> (Option<&str>, Option<&str>) {
+            let meta = map_get(span, "meta").expect("meta present");
+            let count = |key| {
+                meta.as_map()
+                    .unwrap()
+                    .iter()
+                    .filter(|(k, _)| k.as_str() == Some(key))
+                    .count()
+            };
+            assert_eq!((count("env"), count("version")), (1, 1), "{meta:?}");
+            (
+                map_get(meta, "env").unwrap().as_str(),
+                map_get(meta, "version").unwrap().as_str(),
+            )
+        }
+        assert_eq!(
+            env_and_version(&traces[0][0]),
+            (Some("staging"), Some("2.0.0"))
+        );
+        assert_eq!(env_and_version(&traces[0][1]), (Some("dev"), Some("2.0.0")));
+        assert_eq!(
+            env_and_version(&traces[1][0]),
+            (Some("prod"), Some("2.0.0"))
+        );
+        assert_eq!(
+            env_and_version(&traces[2][0]),
+            (Some("prod"), Some("2.0.0"))
+        );
+        assert_eq!(
+            env_and_version(&traces[3][0]),
+            (Some("prod"), Some("1.0.0"))
+        );
     }
 
     #[test]

@@ -4,8 +4,10 @@
 //! Universal Flag Configuration.
 mod assignment;
 mod compiled_flag_config;
+mod membership;
 mod models;
 
 pub use assignment::{Assignment, AssignmentReason, AssignmentValue};
 pub use compiled_flag_config::*;
+pub(crate) use membership::MembershipValues;
 pub use models::*;

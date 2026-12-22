@@ -23,8 +23,8 @@ regex-lite = ["libdd-regex/regex-lite"]
 build_common = { path = "../build-common" }
 
 [dependencies]
-libdd-shared-runtime = { version = "7.0.0", path = "../libdd-shared-runtime" }
-libdd-regex = { version = "0.1.0", path = "../libdd-regex" }
+libdd-shared-runtime = { version = "9.0.0", path = "../libdd-shared-runtime" }
+libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 tracing.workspace = true
 
 [dev-dependencies]

@@ -9,8 +9,9 @@ use http::Method;
 use http::header::HeaderValue;
 use http::uri::PathAndQuery;
 use libdd_capabilities::{Bytes, HttpClientCapability, SleepCapability};
-use libdd_common::Endpoint;
+use libdd_host_identity::entity_id::EntityHeadersExt;
 use libdd_networking::endpoint::EndpointExt;
+use libdd_types::Endpoint;
 use std::time::Duration;
 
 /// EVP proxy path for FFE flag evaluation intake.
@@ -84,17 +85,14 @@ fn optional_valid_header_value(value: impl AsRef<str>) -> Option<String> {
 /// Agentless submission is not wired yet, so API-key endpoints are rejected
 /// until this sender grows direct intake routing.
 pub fn flagevaluation_agent_proxy_endpoint(base: &Endpoint) -> Option<Endpoint> {
-    if base.api_key.is_some() {
+    if base.api_key().is_some() {
         return None;
     }
 
-    let mut parts = base.url.clone().into_parts();
+    let mut parts = base.url().clone().into_parts();
     parts.path_and_query = Some(PathAndQuery::from_static(EVP_FLAGEVALUATION_PATH));
     let url = http::Uri::from_parts(parts).ok()?;
-    Some(Endpoint {
-        url,
-        ..base.clone()
-    })
+    Some(base.clone().with_url(url))
 }
 
 /// POST a structured FFE flag evaluation batch through the Agent EVP proxy.
@@ -111,13 +109,13 @@ pub async fn send_flag_evaluation_batch<C: HttpClientCapability + SleepCapabilit
     let result = match encode_flag_evaluation_payloads(batch, config.payload_size_limit) {
         Ok(result) => result,
         Err(e) => {
-            log::debug!("ffe flagevaluation sender failed to encode batch payload: {e:?}");
+            tracing::debug!("ffe flagevaluation sender failed to encode batch payload: {e:?}");
             return None;
         }
     };
 
     if result.dropped_oversized_rows > 0 {
-        log::warn!(
+        tracing::warn!(
             "ffe flagevaluation sender dropped {} flag evaluation row(s) because they exceeded the {} byte EVP payload limit after degradation",
             result.dropped_oversized_rows,
             config.payload_size_limit
@@ -141,13 +139,13 @@ pub async fn send_flag_evaluation_batch_v2<C: HttpClientCapability + SleepCapabi
     let result = match encode_flag_evaluation_payloads_v2(batch, config.payload_size_limit) {
         Ok(result) => result,
         Err(e) => {
-            log::debug!("ffe flagevaluation sender failed to encode batch payload: {e:?}");
+            tracing::debug!("ffe flagevaluation sender failed to encode batch payload: {e:?}");
             return None;
         }
     };
 
     if result.dropped_oversized_rows > 0 {
-        log::warn!(
+        tracing::warn!(
             "ffe flagevaluation sender dropped {} flag evaluation row(s) because they exceeded the {} byte EVP payload limit after degradation",
             result.dropped_oversized_rows,
             config.payload_size_limit
@@ -168,9 +166,9 @@ async fn send_payload<C: HttpClientCapability + SleepCapability>(
     config: &FlagEvaluationEvpSendConfig,
 ) {
     let builder = match endpoint.to_request_builder(&config.user_agent) {
-        Ok(b) => b,
+        Ok(b) => b.with_entity_headers(),
         Err(e) => {
-            log::debug!("ffe flagevaluation sender failed to build request: {e:?}");
+            tracing::debug!("ffe flagevaluation sender failed to build request: {e:?}");
             return;
         }
     };
@@ -189,17 +187,17 @@ async fn send_payload<C: HttpClientCapability + SleepCapability>(
     let req = match builder.body(Bytes::from(payload)) {
         Ok(r) => r,
         Err(e) => {
-            log::debug!("ffe flagevaluation sender failed to construct request body: {e:?}");
+            tracing::debug!("ffe flagevaluation sender failed to construct request body: {e:?}");
             return;
         }
     };
 
-    let timeout = Duration::from_millis(endpoint.timeout_ms);
+    let timeout = Duration::from_millis(endpoint.timeout_ms());
     let response = tokio::select! {
         biased;
         result = client.request(req) => result,
         _ = client.sleep(timeout) => {
-            log::debug!("ffe flagevaluation sender request timed out after {timeout:?}");
+            tracing::debug!("ffe flagevaluation sender request timed out after {timeout:?}");
             return;
         }
     };
@@ -209,15 +207,17 @@ async fn send_payload<C: HttpClientCapability + SleepCapability>(
             let status = resp.status();
             if !status.is_success() {
                 let body_preview = truncate(resp.body().as_ref(), 256);
-                log::warn!("ffe flagevaluation sender non-2xx response {status}: {body_preview}");
+                tracing::warn!(
+                    "ffe flagevaluation sender non-2xx response {status}: {body_preview}"
+                );
             } else {
-                log::debug!(
+                tracing::debug!(
                     "ffe flagevaluation sender sent flag evaluation batch, status={status}"
                 );
             }
         }
         Err(e) => {
-            log::debug!("ffe flagevaluation sender request failed: {e:?}");
+            tracing::debug!("ffe flagevaluation sender request failed: {e:?}");
         }
     }
 }
@@ -243,7 +243,7 @@ mod tests {
         MAX_EVENTS_PER_POST, TargetingRuleKey, VariantKey,
     };
 
-    use crate::telemetry::test_logging::{captured_logs, start_log_capture};
+    use crate::test_logging::{captured_logs, start_log_capture};
 
     fn context() -> FfeTelemetryContext {
         FfeTelemetryContext {
@@ -297,10 +297,7 @@ mod tests {
     }
 
     fn endpoint_for(server: &MockServer) -> Endpoint {
-        Endpoint {
-            url: server.url("/").parse().unwrap(),
-            ..Endpoint::default()
-        }
+        Endpoint::from_url(server.url("/").parse().unwrap())
     }
 
     fn send_config_without_producer_identity() -> FlagEvaluationEvpSendConfig {
@@ -590,7 +587,7 @@ mod tests {
             assert!(
                 records
                     .iter()
-                    .any(|record| record.level == log::Level::Warn
+                    .any(|record| record.level == tracing::Level::WARN
                         && record.message.contains(pattern)),
                 "expected warn log containing {pattern:?}; got {:?}",
                 records
@@ -601,7 +598,7 @@ mod tests {
             assert!(
                 !records
                     .iter()
-                    .any(|record| record.level == log::Level::Debug
+                    .any(|record| record.level == tracing::Level::DEBUG
                         && record.message.contains(pattern)),
                 "expected no debug log containing {pattern:?}"
             );
@@ -611,11 +608,7 @@ mod tests {
     #[cfg_attr(miri, ignore)] // hanging HTTP timeout is prohibitively slow under Miri
     #[tokio::test]
     async fn timeout_returns_without_waiting_for_http_response() {
-        let ep = Endpoint {
-            url: "http://localhost:8126".parse().unwrap(),
-            timeout_ms: 1,
-            ..Endpoint::default()
-        };
+        let ep = Endpoint::from_url("http://localhost:8126".parse().unwrap()).with_timeout(1);
 
         send_flag_evaluation_batch(
             &HangingCapabilities,
@@ -626,27 +619,28 @@ mod tests {
         .await;
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL construction")]
     #[test]
     fn endpoint_preserves_authority_overrides_path() {
-        let base = Endpoint {
-            url: "http://agent.internal:8126/v0.4/traces".parse().unwrap(),
-            ..Endpoint::default()
-        };
+        let base = Endpoint::from_url("http://agent.internal:8126/v0.4/traces".parse().unwrap());
         let ep = flagevaluation_agent_proxy_endpoint(&base).unwrap();
-        assert_eq!(ep.url.scheme_str(), Some("http"));
-        assert_eq!(ep.url.authority().unwrap().as_str(), "agent.internal:8126");
-        assert_eq!(ep.url.path(), EVP_FLAGEVALUATION_PATH);
+        assert_eq!(ep.url().scheme_str(), Some("http"));
+        assert_eq!(
+            ep.url().authority().unwrap().as_str(),
+            "agent.internal:8126"
+        );
+        assert_eq!(ep.url().path(), EVP_FLAGEVALUATION_PATH);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure endpoint URL construction")]
     #[test]
     fn endpoint_rejects_agentless() {
-        let base = Endpoint {
-            url: "https://trace.agent.datadoghq.com/v0.4/traces"
+        let base = Endpoint::from_url(
+            "https://trace.agent.datadoghq.com/v0.4/traces"
                 .parse()
                 .unwrap(),
-            api_key: Some("api-key".into()),
-            ..Endpoint::default()
-        };
+        )
+        .with_api_key("api-key");
         assert!(flagevaluation_agent_proxy_endpoint(&base).is_none());
     }
 

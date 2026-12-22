@@ -4,7 +4,7 @@ on:
     inputs:
       crates:
         description: >
-          Crate(s) to release, comma-separated (e.g. "libdd-common" or "libdd-common, libdd-telemetry"). Trailing and repeated commas are ignored.
+          Crate(s) to release, comma-separated (e.g. "libdd-types" or "libdd-types, libdd-telemetry"). Trailing and repeated commas are ignored.
           Each selected crate is released along with its workspace dependencies (other libdd-* crates it depends on).
           Hotfix releases (main_start_ref matching hotfix/<crate>/<N>.x.x) accept a single crate only.
         required: true
@@ -58,18 +58,19 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # 4.2.2
 
-      - name: Get Datadog credentials via dd-sts
-        id: dd-sts
+      - name: Get Datadog credentials via datadog-wif
+        id: dd-wif
         continue-on-error: true
-        uses: DataDog/dd-sts-action@639d841c72f15e4e77747bd726ef8105ce971da2 # v1.0.5
+        uses: DataDog/datadog-workload-identity-federation-github-action/intake@c99aa70b13689969f606ae732c7f9eaaeb44cd70 # v1.1.0
         with:
-          policy: public-datadog-libdatadog
+          org_uuid: ${{ secrets.DATADOG_ORG_UUID }}
+          site: datadoghq.com
 
       - name: Exclude from Green CI
         continue-on-error: true
         env:
           DATADOG_SITE: datadoghq.com
-          DD_API_KEY: ${{ steps.dd-sts.outputs.api_key }}
+          DD_API_KEY: ${{ steps.dd-wif.outputs.api_key }}
         run: ./scripts/exclude-from-green-ci.sh
 
       - name: Normalize and validate crate list
@@ -256,7 +257,7 @@ jobs:
           sudo apt update && sudo apt install -y libssl-dev  # cargo-public-api dependency
 
       - name: Install cargo tools
-        uses: taiki-e/install-action@2c41309d51ede152b6f2ee6bf3b71e6dc9a8b7df # 2.49.27
+        uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # 2.90.17
         with:
           tool: cargo-public-api@0.52.0, cargo-release@1.1.5, git-cliff@2.14.1, cargo-semver-checks@0.51.0
       

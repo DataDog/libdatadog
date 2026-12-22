@@ -3,14 +3,12 @@
 
 use core::convert::Infallible;
 use core::fmt;
-use core::time::Duration;
 
-use thiserror::Error;
-
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "http-client"))]
 pub type HttpClient = GenericHttpClient<crate::connector::Connector>;
 
-// --- Portable types (available on all platforms including wasm) ---
+// --- Portable types (available on all platforms including wasm, without the `http-client`
+// feature) ---
 
 #[derive(Debug, Clone, Copy)]
 pub enum ErrorKind {
@@ -24,7 +22,7 @@ pub enum ErrorKind {
     Other,
 }
 
-#[derive(Debug, Error)]
+#[derive(Debug)]
 pub struct ClientError {
     source: anyhow::Error,
     kind: ErrorKind,
@@ -39,6 +37,12 @@ impl core::fmt::Display for ClientError {
 impl ClientError {
     pub fn kind(&self) -> ErrorKind {
         self.kind
+    }
+}
+
+impl core::error::Error for ClientError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(self.source.as_ref())
     }
 }
 
@@ -75,17 +79,50 @@ impl core::error::Error for Error {}
 
 // --- Native-only code (hyper, Body, client builders, etc.) ---
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "http-client"))]
 mod native {
     use super::*;
     use core::error::Error as _;
     use core::task::Poll;
+    use core::time::Duration;
 
     use crate::connector::Connector;
     use http_body_util::BodyExt;
     use hyper::body::Incoming;
     use hyper_util::rt::TokioTimer;
     use pin_project::pin_project;
+
+    /// Hyper executor that spawns tasks on the current tokio runtime and gives them a weak waker.
+    ///
+    /// The client spawns its connection tasks and pool tasks with this executor. Pool state
+    /// outlives the runtime, because it lives in the client. When a connection task waits on the
+    /// request channel, the channel keeps a clone of the task waker. With a plain tokio waker,
+    /// that clone keeps the task cell alive after the runtime drops. The task cell holds the
+    /// scheduler handle, which holds the I/O driver and its epoll fd and eventfd.
+    ///
+    /// Each task is wrapped in a [`WeakWakerFuture`](libdd_weak_waker::WeakWakerFuture). Shared
+    /// state then only sees the weak waker, and the real waker is released when the runtime
+    /// drops the task.
+    ///
+    /// Unlike [`hyper_util::rt::TokioExecutor`], this executor does not panic outside a tokio
+    /// runtime. It drops the task instead. Hyper then reports the connection as closed, or
+    /// skips pool cleanup for the idle task.
+    ///
+    /// The client builders of this module use it.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub struct WeakWakerExecutor;
+
+    impl<F> hyper::rt::Executor<F> for WeakWakerExecutor
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        fn execute(&self, fut: F) {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                handle.spawn(libdd_weak_waker::WeakWakerFuture::new(fut));
+            }
+        }
+    }
 
     impl From<hyper::Error> for ClientError {
         fn from(source: hyper::Error) -> Self {
@@ -139,20 +176,30 @@ mod native {
     ///
     /// This is in general not a problem if we use the client once every tens of seconds.
     pub fn new_client_periodic() -> GenericHttpClient<Connector> {
-        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::default())
+        new_client_periodic_with(Connector::default())
+    }
+
+    /// [`new_client_periodic`] over the given connector.
+    pub fn new_client_periodic_with(connector: Connector) -> GenericHttpClient<Connector> {
+        client_builder()
             .pool_timer(TokioTimer::new())
             .pool_idle_timeout(PERIODIC_POOL_IDLE_TIMEOUT)
             .pool_max_idle_per_host(POOL_MAX_IDLE)
-            .build(Connector::default())
+            .build(connector)
     }
 
     /// Create a new default configuration hyper client.
     ///
     /// It will keep connections open for a longer time and reuse them.
     pub fn new_default_client() -> GenericHttpClient<Connector> {
-        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::default())
+        new_default_client_with(Connector::default())
+    }
+
+    /// [`new_default_client`] over the given connector.
+    pub fn new_default_client_with(connector: Connector) -> GenericHttpClient<Connector> {
+        client_builder()
             .pool_max_idle_per_host(POOL_MAX_IDLE)
-            .build(Connector::default())
+            .build(connector)
     }
 
     pub fn into_response(response: hyper::Response<Incoming>) -> HttpResponse {
@@ -317,10 +364,11 @@ mod native {
 
     pub type GenericHttpClient<C> = hyper_util::client::legacy::Client<C, Body>;
 
+    /// Create a hyper client builder that spawns its tasks with [`WeakWakerExecutor`].
     pub fn client_builder() -> hyper_util::client::legacy::Builder {
-        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::default())
+        hyper_util::client::legacy::Client::builder(WeakWakerExecutor)
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "http-client"))]
 pub use native::*;

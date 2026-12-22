@@ -2,6 +2,42 @@
 
 
 
+## [13.0.0](https://github.com/datadog/libdatadog/compare/libdd-telemetry-v12.0.0..libdd-telemetry-v13.0.0) - 2026-12-15
+
+### Added
+
+- Extract host identity modules into libdd-host-identity ([#2862](https://github.com/datadog/libdatadog/issues/2862)) - ([3f992e6](https://github.com/datadog/libdatadog/commit/3f992e63a3156a3b16100f624e5352a0afd008e4))
+- Add function to set the install signature ([#3012](https://github.com/datadog/libdatadog/issues/3012)) - ([ef8383c](https://github.com/datadog/libdatadog/commit/ef8383c75e80dea69f5627f9556249f1bc5fa761))
+- Send endpoint type in app-endpoints payloads ([#2979](https://github.com/datadog/libdatadog/issues/2979)) - ([c2fd097](https://github.com/datadog/libdatadog/commit/c2fd0971124135cf59299d10e746aa9c87072d1b))
+- Add allocation-free metric submission with reqwless ([#2642](https://github.com/datadog/libdatadog/issues/2642)) - ([7195c2d](https://github.com/datadog/libdatadog/commit/7195c2d41dc27745e5bea9ea82e8584bf60dd2f1))
+- Spawn the telemetry worker on a shared runtime ([#3031](https://github.com/datadog/libdatadog/issues/3031)) - ([b121d33](https://github.com/datadog/libdatadog/commit/b121d337826da02580e6570196f1117dcf1a1132))
+
+### Changed
+
+- Extract libdd-networking ([#2770](https://github.com/datadog/libdatadog/issues/2770)) - ([b5a4992](https://github.com/datadog/libdatadog/commit/b5a49924a1d8abaf2837753f46f85bc1791bd23b))
+- Remove implicit configuration through environment variables ([#2989](https://github.com/datadog/libdatadog/issues/2989)) - ([3a81dbd](https://github.com/datadog/libdatadog/commit/3a81dbde6baa3534e157a7e4db433b5db0772373))
+- Rename libdd-common to libdd-types ([#2930](https://github.com/datadog/libdatadog/issues/2930)) - ([293742f](https://github.com/datadog/libdatadog/commit/293742f96c434424b2c20ddce16a1993293da7a0))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+- Decouple libdd-networking from libdd-host-identity ([#2864](https://github.com/datadog/libdatadog/issues/2864)) - ([7aec360](https://github.com/datadog/libdatadog/commit/7aec36023e0ea3e2272757da721ccb5d25aa79db))
+- Fix initial version so the crates can be published ([#2915](https://github.com/datadog/libdatadog/issues/2915)) - ([3e62b8e](https://github.com/datadog/libdatadog/commit/3e62b8e5440749c86dcbd8784506576e0e367ef7))
+- Relocate config module ([#2813](https://github.com/datadog/libdatadog/issues/2813)) - ([5751edb](https://github.com/datadog/libdatadog/commit/5751edb9241376d0961b5022882cdcc5b3fcaaaf))
+
+### Fixed
+
+- Add product information on app_started ([#3015](https://github.com/datadog/libdatadog/issues/3015)) - ([330adb6](https://github.com/datadog/libdatadog/commit/330adb605d53cad71c822e8d5d8e96c458b088c1))
+- Avoid waiting for metric buffer space ([#2626](https://github.com/datadog/libdatadog/issues/2626)) - ([396d962](https://github.com/datadog/libdatadog/commit/396d9622a7e1411bc0c2912e8bd74dae653b9952))
+- Stop app lifecycle events in a forked child's worker ([#2837](https://github.com/datadog/libdatadog/issues/2837)) - ([a5fa98e](https://github.com/datadog/libdatadog/commit/a5fa98e63b26181886d39bd013ac3223be04122d))
+
+
+
+## [12.0.0](https://github.com/datadog/libdatadog/compare/libdd-telemetry-v11.0.0..libdd-telemetry-v12.0.0) - 2026-10-28
+
+### Changed
+
+- Preparatory cleanup for restructure ([#2722](https://github.com/datadog/libdatadog/issues/2722)) - ([87970b5](https://github.com/datadog/libdatadog/commit/87970b50f5b7c6cf4379ad5c461811336513d300))
+
+
+
 ## [11.0.0](https://github.com/datadog/libdatadog/compare/libdd-telemetry-v10.0.0..libdd-telemetry-v11.0.0) - 2026-10-23
 
 ### Added

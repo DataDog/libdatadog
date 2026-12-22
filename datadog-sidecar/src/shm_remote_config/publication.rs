@@ -10,7 +10,7 @@
 //! a registration when its subscriber leaves.
 
 use super::*;
-use libdd_ffe::cdn::{ApplyError, CdnConfig, ConfigurationSink};
+use libdd_ffe::cdn::{ApplyError, CdnConfig, ConfigurationSink, FetchFailure};
 use libdd_ffe::rules_based::Configuration;
 use serde::{Deserialize, Serialize};
 use std::sync::Weak;
@@ -24,7 +24,7 @@ pub struct CdnRegistration {
     /// Validated endpoint, client identity, and polling settings.
     pub config: CdnConfig,
     /// Agent source whose non-FFE products are included in this directory.
-    pub agent_endpoint: libdd_common::Endpoint,
+    pub agent_endpoint: libdd_types::Endpoint,
     /// The same application target used by the agent RC writer and this reader.
     pub target: Arc<Target>,
 }
@@ -214,7 +214,8 @@ impl ConfigurationSink for CdnPublisher {
         publication.configuration = bytes.into_owned();
         Ok(())
     }
-    fn failed(&self) {} // Existing RC retains last good files through transport failures.
+    // Existing RC retains last good files through transport failures.
+    fn failed(&self, _failure: FetchFailure) {}
     fn confirmed(&self) {}
 }
 
@@ -275,8 +276,10 @@ mod tests {
                 version: "test".into(),
                 poll_interval: Duration::from_secs(30),
                 request_timeout: Duration::from_secs(1),
+                service: None,
+                proxy: libdd_ffe::cdn::CdnProxy::default(),
             },
-            agent_endpoint: libdd_common::Endpoint::default(),
+            agent_endpoint: libdd_types::Endpoint::default(),
             target: Arc::new(Target::new(
                 format!("cdn-{}", rand::random::<u64>()),
                 "test".into(),
@@ -338,7 +341,7 @@ mod tests {
         let mut m = manager(&r);
         p.apply(config("first")).unwrap();
         assert_add(&mut m);
-        p.failed();
+        p.failed(FetchFailure::HttpStatus(503));
         assert!(matches!(m.fetch_update(), RemoteConfigUpdate::None));
         drop(p);
         let p = store.cdn(&r).unwrap();

@@ -98,13 +98,45 @@ macro_rules! try_c {
     ($failable:expr) => {
         match $failable {
             Ok(o) => o,
-            Err(e) => return ffi::MaybeError::Some(libdd_common_ffi::Error::from(format!("{e:?}"))),
+            Err(e) => return ffi::MaybeError::Some(libdd_types_ffi::Error::from(format!("{e:?}"))),
+        }
+    };
+}
+
+/// Runs `$body` (which evaluates to a `MaybeError`) and turns a panic into an error return,
+/// so it never unwinds across the FFI boundary.
+///
+/// Differs from the `catch_panic!` in `libdd-data-pipeline-ffi`, which takes an explicit error
+/// value, only logs the panic message through `tracing`, and is a no-op without its
+/// `catch_panic` feature. This one always catches, and returns the panic message to the caller in
+/// the `MaybeError`. `wrap_with_void_ffi_result!` from `libdd-types-ffi` isn't used because it
+/// returns a `VoidResult`, while the telemetry handle API returns `MaybeError`.
+macro_rules! catch_panic {
+    ($body:block) => {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> ffi::MaybeError {
+            $body
+        })) {
+            Ok(ret) => ret,
+            Err(info) => {
+                let msg = if let Some(s) = info.downcast_ref::<String>() {
+                    s.as_str()
+                } else if let Some(s) = info.downcast_ref::<&str>() {
+                    s
+                } else {
+                    "unable to retrieve panic context"
+                };
+                ffi::MaybeError::Some(libdd_types_ffi::Error::from(format!(
+                    "{} panicked: {msg}",
+                    function_name!()
+                )))
+            }
         }
     };
 }
 
 #[allow(unused_imports)]
 pub(crate) use c_setters;
+pub(crate) use catch_panic;
 
 #[cfg(test)]
 mod tests {
@@ -112,55 +144,16 @@ mod tests {
     use ffi::MaybeError;
     use ffi::tags::{PushTagResult, ddog_Vec_Tag_new, ddog_Vec_Tag_push};
     use libdd_capabilities_impl::NativeCapabilities;
-    use libdd_common_ffi as ffi;
     use libdd_telemetry::{
-        data::{
-            LogLevel,
-            metrics::{MetricNamespace, MetricType},
-        },
+        data::metrics::{MetricNamespace, MetricType},
         worker::TelemetryWorkerBuilder,
     };
+    use libdd_types_ffi as ffi;
     use std::{mem::MaybeUninit, ptr::NonNull};
 
     /// Test-side alias: matches the FFI surface, which pins `C` to
     /// [`NativeCapabilities`].
     type TelemetryWorkerHandle = libdd_telemetry::worker::TelemetryWorkerHandle<NativeCapabilities>;
-
-    /// Spins up a worker backed by a file:// endpoint, returns (handle, temp_file).
-    /// The caller is responsible for stopping the worker and reading the file.
-    unsafe fn start_file_backed_worker() -> (Box<TelemetryWorkerHandle>, tempfile::NamedTempFile) {
-        unsafe {
-            let mut builder: MaybeUninit<Box<TelemetryWorkerBuilder>> = MaybeUninit::uninit();
-            ddog_telemetry_builder_instantiate(
-                NonNull::new(&mut builder).unwrap().cast(),
-                ffi::CharSlice::from("test-service"),
-                ffi::CharSlice::from("rust"),
-                ffi::CharSlice::from("1.0"),
-                ffi::CharSlice::from("0.0.1"),
-            )
-            .unwrap_none();
-            let mut builder = builder.assume_init();
-
-            let f = tempfile::NamedTempFile::new().unwrap();
-            let url = format!("file://{}", f.path().to_str().unwrap());
-            ddog_telemetry_builder_with_endpoint_config_endpoint(
-                &mut builder,
-                ffi::CharSlice::from(url.as_str()),
-                ffi::CharSlice::from(""),
-                0,
-                ffi::CharSlice::from(""),
-                false,
-            )
-            .unwrap_none();
-
-            let mut handle: MaybeUninit<Box<TelemetryWorkerHandle>> = MaybeUninit::uninit();
-            ddog_telemetry_builder_run(builder, NonNull::new(&mut handle).unwrap().cast())
-                .unwrap_none();
-            let handle = handle.assume_init();
-            ddog_telemetry_handle_start(&handle).unwrap_none();
-            (handle, f)
-        }
-    }
 
     #[test]
     #[cfg_attr(miri, ignore)]
@@ -422,218 +415,171 @@ mod tests {
         }
     }
 
-    /// Finds all sub-payloads with the given request_type in a file endpoint output.
-    /// Handles both top-level payloads and those nested inside message-batch.
-    fn find_sub_payloads(output: &str, request_type: &str) -> Vec<serde_json::Value> {
-        let mut results = Vec::new();
-        for line in output.lines() {
-            let Ok(parsed) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            collect_payloads_recursive(&parsed, request_type, &mut results);
-        }
-        results
-    }
+    /// Builds a worker through the telemetry FFI, spawns it through the shared-runtime FFI,
+    /// and drives it through the telemetry handle: the full C flow without a dedicated thread.
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn test_worker_run_on_shared_runtime() {
+        use libdd_shared_runtime::{BlockingRuntime, ForkSafeRuntime, SharedRuntime, WorkerHandle};
+        use libdd_shared_runtime_ffi::{
+            DynWorker, ddog_shared_runtime_shutdown, ddog_shared_runtime_spawn_worker,
+            ddog_shared_runtime_worker_stop,
+        };
 
-    fn collect_payloads_recursive(
-        value: &serde_json::Value,
-        target_type: &str,
-        results: &mut Vec<serde_json::Value>,
-    ) {
-        let request_type = value["request_type"].as_str();
-        if request_type == Some(target_type) {
-            results.push(value.clone());
-        }
-        if request_type == Some("message-batch")
-            && let Some(batch) = value["payload"].as_array()
-        {
-            for item in batch {
-                collect_payloads_recursive(item, target_type, results);
+        unsafe {
+            let mut builder: MaybeUninit<Box<TelemetryWorkerBuilder>> = MaybeUninit::uninit();
+            assert_eq!(
+                ddog_telemetry_builder_instantiate(
+                    NonNull::new(&mut builder).unwrap().cast(),
+                    ffi::CharSlice::from("service_name"),
+                    ffi::CharSlice::from("language_name"),
+                    ffi::CharSlice::from("language_version"),
+                    ffi::CharSlice::from("tracer_version"),
+                ),
+                MaybeError::None
+            );
+            let mut builder = builder.assume_init();
+
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let url = format!("file://{}", f.path().as_os_str().to_str().unwrap());
+            assert_eq!(
+                ddog_telemetry_builder_with_endpoint_config_endpoint(
+                    &mut builder,
+                    ffi::CharSlice::from(url.as_str()),
+                    ffi::CharSlice::from(""),
+                    0,
+                    ffi::CharSlice::from(""),
+                    false,
+                ),
+                MaybeError::None
+            );
+
+            let runtime = ForkSafeRuntime::new().unwrap();
+            let mut handle: MaybeUninit<Box<TelemetryWorkerHandle>> = MaybeUninit::uninit();
+            let mut worker: MaybeUninit<*mut DynWorker> = MaybeUninit::uninit();
+            ddog_telemetry_builder_build_worker(
+                builder,
+                NonNull::new(&mut handle).unwrap().cast(),
+                NonNull::new(&mut worker).unwrap().cast(),
+            )
+            .unwrap_none();
+            let handle = handle.assume_init();
+            let worker = worker.assume_init();
+
+            let mut worker_handle: MaybeUninit<*mut WorkerHandle> = MaybeUninit::uninit();
+            if let Some(err) = ddog_shared_runtime_spawn_worker(
+                Some(&runtime),
+                Some(Box::from_raw(worker)),
+                NonNull::new_unchecked(worker_handle.as_mut_ptr()),
+            ) {
+                panic!("spawn failed: {:?}", err.code);
             }
+            let worker_handle = worker_handle.assume_init();
+
+            ddog_telemetry_handle_start(&handle).unwrap_none();
+            // A stats round-trip proves the worker processes actions on the shared runtime.
+            runtime.block_on(handle.stats().unwrap()).unwrap().unwrap();
+
+            ddog_telemetry_handle_stop(&handle).unwrap_none();
+            // Stats again: the mailbox is ordered, so receiving it proves Stop was processed.
+            runtime.block_on(handle.stats().unwrap()).unwrap().unwrap();
+
+            // The handle has no runtime in this mode: waiting returns instead of blocking
+            // forever. The call also consumes the handle.
+            ddog_telemetry_handle_wait_for_shutdown(handle);
+            // Stop the worker through the shared runtime: it pauses the worker, runs the
+            // shutdown flush, and unregisters it.
+            if let Some(err) = ddog_shared_runtime_worker_stop(
+                Some(&runtime),
+                Some(Box::from_raw(worker_handle)),
+                10_000,
+            ) {
+                panic!("stop failed: {:?}", err.code);
+            }
+            let err = ddog_shared_runtime_shutdown(Some(&runtime), 10_000);
+            assert!(err.is_none(), "{:?}", err.map(|e| e.code));
         }
     }
 
+    /// Builds a worker around a shared mutable metadata handle set through its own FFI, and
+    /// proves the handle drives the worker identity: the runtime id set on the metadata shows
+    /// up in the telemetry payloads.
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn test_add_dependency_preserves_version() {
+    fn test_worker_shares_mutable_metadata() {
+        use libdd_types_ffi::mutable_metadata::{
+            ddog_mutable_metadata_free, ddog_mutable_metadata_new,
+            ddog_mutable_metadata_set_runtime_id,
+        };
+
         unsafe {
-            let (handle, f) = start_file_backed_worker();
+            // A handle created and updated through the mutable metadata FFI.
+            let mut metadata: MaybeUninit<
+                Box<libdd_types::mutable_metadata::MutableMetadataHandle>,
+            > = MaybeUninit::uninit();
+            ddog_mutable_metadata_new(NonNull::new_unchecked(metadata.as_mut_ptr().cast()));
+            let metadata = metadata.assume_init();
+            let rt_id = "meta-shared-rt-id";
+            assert!(matches!(
+                ddog_mutable_metadata_set_runtime_id(Some(&metadata), ffi::CharSlice::from(rt_id)),
+                ffi::VoidResult::Ok
+            ));
 
-            ddog_telemetry_handle_add_dependency(
-                &handle,
-                ffi::CharSlice::from("my-test-crate"),
-                ffi::CharSlice::from("1.2.3"),
-            )
-            .unwrap_none();
+            let mut builder: MaybeUninit<Box<TelemetryWorkerBuilder>> = MaybeUninit::uninit();
+            assert_eq!(
+                ddog_telemetry_builder_instantiate(
+                    NonNull::new(&mut builder).unwrap().cast(),
+                    ffi::CharSlice::from("service_name"),
+                    ffi::CharSlice::from("language_name"),
+                    ffi::CharSlice::from("language_version"),
+                    ffi::CharSlice::from("tracer_version"),
+                ),
+                MaybeError::None
+            );
+            let mut builder = builder.assume_init();
 
-            ddog_telemetry_handle_add_dependency(
-                &handle,
-                ffi::CharSlice::from("versionless-crate"),
-                ffi::CharSlice::from(""),
-            )
-            .unwrap_none();
+            // A builder-level runtime id that the metadata handle overrides.
+            assert_eq!(
+                ddog_telemetry_builder_with_str_runtime_id(
+                    &mut builder,
+                    ffi::CharSlice::from("builder-ignored-id")
+                ),
+                MaybeError::None
+            );
+            ddog_telemetry_builder_set_mutable_metadata(&mut builder, Some(&metadata))
+                .unwrap_none();
 
+            let f = tempfile::NamedTempFile::new().unwrap();
+            let url = format!("file://{}", f.path().as_os_str().to_str().unwrap());
+            assert_eq!(
+                ddog_telemetry_builder_with_endpoint_config_endpoint(
+                    &mut builder,
+                    ffi::CharSlice::from(url.as_str()),
+                    ffi::CharSlice::from(""),
+                    0,
+                    ffi::CharSlice::from(""),
+                    false,
+                ),
+                MaybeError::None
+            );
+
+            // Build and run the worker through the thread mode: the stop flush makes the
+            // output deterministic.
+            let mut handle: MaybeUninit<Box<TelemetryWorkerHandle>> = MaybeUninit::uninit();
+            ddog_telemetry_builder_run(builder, NonNull::new(&mut handle).unwrap().cast())
+                .unwrap_none();
+            let handle = handle.assume_init();
+            ddog_telemetry_handle_start(&handle).unwrap_none();
             ddog_telemetry_handle_stop(&handle).unwrap_none();
             ddog_telemetry_handle_wait_for_shutdown(handle);
 
             let output = std::fs::read_to_string(f.path()).unwrap();
-            let dep_payloads = find_sub_payloads(&output, "app-dependencies-loaded");
             assert!(
-                !dep_payloads.is_empty(),
-                "expected at least one app-dependencies-loaded payload in output:\n{output}"
+                output.contains(&format!("\"runtime_id\":\"{rt_id}\"")),
+                "payloads must carry the metadata runtime id, got: {output}"
             );
 
-            let deps: Vec<&serde_json::Value> = dep_payloads
-                .iter()
-                .filter_map(|p| p["payload"]["dependencies"].as_array())
-                .flatten()
-                .collect();
-
-            let versioned = deps
-                .iter()
-                .find(|d| d["name"] == "my-test-crate")
-                .expect("expected my-test-crate in dependencies");
-            assert_eq!(
-                versioned["version"].as_str(),
-                Some("1.2.3"),
-                "Non-empty version must be preserved through the FFI layer"
-            );
-
-            let versionless = deps
-                .iter()
-                .find(|d| d["name"] == "versionless-crate")
-                .expect("expected versionless-crate in dependencies");
-            assert!(
-                versionless["version"].is_null(),
-                "Empty version string should map to null/None, got {:?}",
-                versionless["version"]
-            );
-        }
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn test_add_integration_preserves_version() {
-        unsafe {
-            let (handle, f) = start_file_backed_worker();
-
-            ddog_telemetry_handle_add_integration(
-                &handle,
-                ffi::CharSlice::from("http-framework"),
-                ffi::CharSlice::from("2.0.0"),
-                true,
-                ffi::Option::<bool>::None,
-                ffi::Option::<bool>::None,
-            )
-            .unwrap_none();
-
-            ddog_telemetry_handle_add_integration(
-                &handle,
-                ffi::CharSlice::from("versionless-integration"),
-                ffi::CharSlice::from(""),
-                true,
-                ffi::Option::<bool>::None,
-                ffi::Option::<bool>::None,
-            )
-            .unwrap_none();
-
-            ddog_telemetry_handle_stop(&handle).unwrap_none();
-            ddog_telemetry_handle_wait_for_shutdown(handle);
-
-            let output = std::fs::read_to_string(f.path()).unwrap();
-            let int_payloads = find_sub_payloads(&output, "app-integrations-change");
-            assert!(
-                !int_payloads.is_empty(),
-                "expected at least one app-integrations-change payload in output:\n{output}"
-            );
-
-            let integrations: Vec<&serde_json::Value> = int_payloads
-                .iter()
-                .filter_map(|p| p["payload"]["integrations"].as_array())
-                .flatten()
-                .collect();
-
-            let versioned = integrations
-                .iter()
-                .find(|i| i["name"] == "http-framework")
-                .expect("expected http-framework in integrations");
-            assert_eq!(
-                versioned["version"].as_str(),
-                Some("2.0.0"),
-                "Non-empty version must be preserved through the FFI layer"
-            );
-
-            let versionless = integrations
-                .iter()
-                .find(|i| i["name"] == "versionless-integration")
-                .expect("expected versionless-integration in integrations");
-            assert!(
-                versionless["version"].is_null(),
-                "Empty version string should map to null/None, got {:?}",
-                versionless["version"]
-            );
-        }
-    }
-
-    #[test]
-    #[cfg_attr(miri, ignore)]
-    fn test_add_log_preserves_stack_trace() {
-        unsafe {
-            let (handle, f) = start_file_backed_worker();
-
-            ddog_telemetry_handle_add_log(
-                &handle,
-                ffi::CharSlice::from("log-with-trace"),
-                ffi::CharSlice::from("something went wrong"),
-                LogLevel::Error,
-                ffi::CharSlice::from("frame1\nframe2\nframe3"),
-            )
-            .unwrap_none();
-
-            ddog_telemetry_handle_add_log(
-                &handle,
-                ffi::CharSlice::from("log-without-trace"),
-                ffi::CharSlice::from("just a warning"),
-                LogLevel::Warn,
-                ffi::CharSlice::from(""),
-            )
-            .unwrap_none();
-
-            ddog_telemetry_handle_stop(&handle).unwrap_none();
-            ddog_telemetry_handle_wait_for_shutdown(handle);
-
-            let output = std::fs::read_to_string(f.path()).unwrap();
-            let log_payloads = find_sub_payloads(&output, "logs");
-            assert!(
-                !log_payloads.is_empty(),
-                "expected at least one logs payload in output:\n{output}"
-            );
-
-            let logs: Vec<&serde_json::Value> = log_payloads
-                .iter()
-                .filter_map(|p| p["payload"]["logs"].as_array())
-                .flatten()
-                .collect();
-
-            let with_trace = logs
-                .iter()
-                .find(|l| l["message"] == "something went wrong")
-                .expect("expected log with message 'something went wrong'");
-            assert_eq!(
-                with_trace["stack_trace"].as_str(),
-                Some("frame1\nframe2\nframe3"),
-                "Non-empty stack_trace must be preserved through the FFI layer"
-            );
-
-            let without_trace = logs
-                .iter()
-                .find(|l| l["message"] == "just a warning")
-                .expect("expected log with message 'just a warning'");
-            assert!(
-                without_trace["stack_trace"].is_null(),
-                "Empty stack_trace string should map to null/None, got {:?}",
-                without_trace["stack_trace"]
-            );
+            ddog_mutable_metadata_free(metadata);
         }
     }
 }

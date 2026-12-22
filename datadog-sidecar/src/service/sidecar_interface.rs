@@ -7,12 +7,12 @@ use crate::service::{
     ApplicationConfig, EvpTransportConfigWithIdentity, InstanceId, SerializedTracerHeaderTags,
     SessionConfig, SidecarAction,
 };
-use libdd_common::tag::Tag;
 use libdd_dogstatsd_client::DogStatsDActionOwned;
 use libdd_ipc::platform::ShmHandle;
 use libdd_live_debugger::sender::DebuggerType;
 use libdd_telemetry::metrics::MetricContext;
 use libdd_trace_utils::trace_utils::TracerGenericTags;
+use libdd_types::tag::Tag;
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
@@ -40,6 +40,7 @@ pub enum CdnSubscriptionError {
     InvalidRequestTimeout,
     InvalidLanguage,
     InvalidVersion,
+    InvalidProxy,
     PublicationUnavailable,
 }
 
@@ -52,6 +53,7 @@ impl From<libdd_ffe::cdn::InvalidConfig> for CdnSubscriptionError {
             InvalidConfig::RequestTimeout => Self::InvalidRequestTimeout,
             InvalidConfig::Language => Self::InvalidLanguage,
             InvalidConfig::Version => Self::InvalidVersion,
+            InvalidConfig::Proxy => Self::InvalidProxy,
         }
     }
 }
@@ -64,6 +66,7 @@ impl std::fmt::Display for CdnSubscriptionError {
             Self::InvalidRequestTimeout => "invalid CDN request timeout",
             Self::InvalidLanguage => "invalid CDN client language",
             Self::InvalidVersion => "invalid CDN client version",
+            Self::InvalidProxy => "invalid CDN proxy",
             Self::PublicationUnavailable => "CDN configuration publication unavailable",
         })
     }
@@ -264,6 +267,14 @@ pub trait SidecarInterface {
         #[SerializedHandle] completion: libdd_ipc::platform::PlatformHandle<std::io::PipeWriter>,
     );
 
+    /// Keep the writer until the client closes its reader or this sidecar exits.
+    /// This process watch outlives the connection which registered it. No bytes are written.
+    /// In-process listeners ignore registrations and release the writer immediately.
+    #[oneway]
+    async fn register_liveness(
+        #[SerializedHandle] writer: libdd_ipc::platform::PlatformHandle<std::io::PipeWriter>,
+    );
+
     /// Sets x-datadog-test-session-token on all requests of this connection.
     ///
     /// # Arguments
@@ -370,8 +381,9 @@ mod tests {
     use crate::service::{
         EvpProducerIdentity, EvpTransportConfig, EvpTransportConfigWithIdentity, EvpTransportMode,
     };
-    use libdd_common::Endpoint;
+    use libdd_types::Endpoint;
 
+    #[cfg_attr(miri, ignore = "bincode codec roundtrip; codec has no unsafe")]
     #[test]
     fn appsec_client_request_decodes_as_server_request() {
         let request = SidecarInterfaceClientRequest::SendAppsecMessage {
@@ -392,19 +404,16 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "bincode codec roundtrip; codec has no unsafe")]
     #[test]
     fn evp_transport_config_decodes_across_the_ipc_boundary() {
-        let agent_endpoint = Endpoint {
-            url: "http://localhost:8126/".parse().unwrap(),
-            ..Endpoint::default()
-        };
-        let direct_endpoint = Endpoint {
-            url: "https://event-platform-intake.datadoghq.com/"
+        let agent_endpoint = Endpoint::from_url("http://localhost:8126/".parse().unwrap());
+        let direct_endpoint = Endpoint::from_url(
+            "https://event-platform-intake.datadoghq.com/"
                 .parse()
                 .unwrap(),
-            api_key: Some("test-api-key".into()),
-            ..Endpoint::default()
-        };
+        )
+        .with_api_key("test-api-key");
 
         let agentless_config = EvpTransportConfigWithIdentity::new(
             EvpTransportConfig {

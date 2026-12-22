@@ -10,7 +10,6 @@ use crate::shm_path::keyed_shm_path;
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use libdd_capabilities_impl::{HttpClientCapability, NativeCapabilities};
-use libdd_common::{MutexExt, tag::Tag};
 use libdd_ipc::one_way_shared_memory::{OneWayShmReader, OneWayShmWriter, open_named_shm};
 use libdd_ipc::platform::{FileBackedHandle, NamedShmHandle};
 use libdd_ipc::rate_limiter::{ShmLimiter, ShmLimiterMemory};
@@ -24,6 +23,7 @@ use libdd_remote_config::{
     ParserRegistry, RemoteConfigPath, RemoteConfigProduct, RemoteConfigValue, Target,
     default_registry,
 };
+use libdd_types::{MutexExt, tag::Tag};
 use priority_queue::PriorityQueue;
 use sha2::{Digest, Sha224};
 use std::cmp::Reverse;
@@ -437,7 +437,7 @@ impl<N: NotifyTarget + 'static> Drop for ShmRemoteConfigsGuard<N> {
     fn drop(&mut self) {
         let fetcher = &self.remote_configs.0;
         fetcher.delete_runtime(&self.runtime_id, &self.session_id, &self.target);
-        if fetcher.invariants().endpoint.test_token.is_some() && fetcher.active_runtimes() == 0 {
+        if fetcher.invariants().endpoint.test_token().is_some() && fetcher.active_runtimes() == 0 {
             self.remote_configs.shutdown()
         }
 
@@ -949,12 +949,13 @@ mod tests {
         ))
     });
 
+    #[cfg_attr(miri, ignore = "shm path string derivation; no unsafe in path")]
     #[test]
     fn publication_scope_preserves_agent_paths_and_separates_cdn_directories() {
         let config = ConfigInvariants {
             language: "php".into(),
             tracer_version: "1.0".into(),
-            endpoint: libdd_common::Endpoint::from_slice("http://agent:8126"),
+            endpoint: libdd_types::Endpoint::from_slice("http://agent:8126"),
             agentless: None,
         };
         let mut invariants: RemoteConfigInvariants = config.clone().into();
@@ -974,12 +975,13 @@ mod tests {
         assert_eq!(invariants.config, config);
     }
 
+    #[cfg_attr(miri, ignore = "shm path string derivation; no unsafe in path")]
     #[test]
     fn shm_paths_distinguish_targets_and_endpoints() {
         let mut invariants: RemoteConfigInvariants = ConfigInvariants {
             language: "php".into(),
             tracer_version: "1.0".into(),
-            endpoint: libdd_common::Endpoint::from_slice("http://agent-a:8126"),
+            endpoint: libdd_types::Endpoint::from_slice("http://agent-a:8126"),
             agentless: None,
         }
         .into();
@@ -992,7 +994,7 @@ mod tests {
             vec![],
         ));
         assert_ne!(path, path_for_remote_config(&invariants, &target));
-        invariants.config.endpoint = libdd_common::Endpoint::from_slice("http://agent-b:8126");
+        invariants.config.endpoint = libdd_types::Endpoint::from_slice("http://agent-b:8126");
         assert_ne!(path, path_for_remote_config(&invariants, &DUMMY_TARGET));
     }
 
@@ -1027,7 +1029,7 @@ mod tests {
             language: "php".to_string(),
             tracer_version: "test".to_string(),
             // The file scheme disables background fetching for this registration test.
-            endpoint: libdd_common::Endpoint::from_slice(&format!(
+            endpoint: libdd_types::Endpoint::from_slice(&format!(
                 "file:///rc-generation-{}",
                 std::process::id()
             )),
@@ -1293,6 +1295,157 @@ mod tests {
         assert!(matches!(manager.fetch_update(), RemoteConfigUpdate::None));
     }
 
+    /// Versions of the config file served by the fd tests, one per test. The version is part of
+    /// the stored segment's name (`/ddrc<namespace>-<version>-<hash>`), which tells the stored
+    /// files apart from the publication directory segment (`/ddrc<namespace>-<hash>`) that lives
+    /// as long as the ShmRemoteConfigs. Each test has its own, as tests of one process (plain
+    /// `cargo test` runs them on threads) would otherwise share segment names and fd counts.
+    #[cfg(target_os = "linux")]
+    const VERSION_RUNTIME_LEAVES: u64 = 7777;
+
+    /// Paths of the stored config shm segments this process currently holds a file descriptor for.
+    /// Filtering by name makes the count robust against unrelated fds (sockets, the test server's
+    /// listener, ...).
+    #[cfg(target_os = "linux")]
+    fn open_config_shm_fds(version: u64) -> Vec<String> {
+        let prefix = format!("/dev/shm/ddrc{}-{version}-", crate::shm_namespace());
+        let mut open: Vec<String> = std::fs::read_dir("/proc/self/fd")
+            .expect("readable /proc/self/fd")
+            .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+            .map(|target| target.to_string_lossy().into_owned())
+            .filter(|target| target.starts_with(&prefix))
+            .collect();
+        open.sort();
+        open
+    }
+
+    /// Waits for the stored config file to be fetched and published for `runtime_id`, then returns
+    /// the guard keeping the runtime registered.
+    #[cfg(target_os = "linux")]
+    async fn add_runtime_and_await_first_fetch(
+        shm: &ShmRemoteConfigs<NotifyDummy>,
+        server: &RemoteConfigServer,
+        runtime_id: &str,
+    ) -> ShmRemoteConfigsGuard<NotifyDummy> {
+        let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+        let guard = shm.add_runtime(
+            InstanceId {
+                session_id: runtime_id.to_string(),
+                runtime_id: runtime_id.to_string(),
+            },
+            0,
+            NotifyDummy(Arc::new(sender)),
+            "env".to_string(),
+            "service".to_string(),
+            "1.3.5".to_string(),
+            vec![],
+            ProductCapabilities {
+                products: server.dummy_options().products,
+                capabilities: server.dummy_options().capabilities,
+            },
+            DynamicInstrumentationConfigState::Disabled,
+            vec![],
+        );
+        tokio::time::timeout(Duration::from_secs(10), receiver.recv())
+            .await
+            .expect("first fetch notification");
+        guard
+    }
+
+    #[cfg(target_os = "linux")]
+    fn server_with_one_config(version: u64) -> Arc<RemoteConfigServer> {
+        let server = RemoteConfigServer::spawn();
+        server.files.lock().unwrap().insert(
+            PATH_FIRST.clone(),
+            (
+                vec![DUMMY_TARGET.clone()],
+                version,
+                serde_json::to_string(&dummy_dynamic_config(true)).unwrap(),
+            ),
+        );
+        server
+    }
+
+    #[cfg(target_os = "linux")]
+    fn new_shm(version: u64) -> (Arc<RemoteConfigServer>, ShmRemoteConfigs<NotifyDummy>) {
+        let server = server_with_one_config(version);
+        let shm = ShmRemoteConfigs::new(
+            server.dummy_options().invariants,
+            Box::new(|| {}),
+            // A short fetch interval makes the target's loop wake often, which is what exposes the
+            // race between its sleep timer and the cancellation by shutdown().
+            Duration::from_millis(1),
+            None,
+        );
+        (server, shm)
+    }
+
+    /// Waits until the fetcher is dead and then asserts that every stored shm fd was closed. A
+    /// leaked file is never released later, so a short grace period for asynchronous teardown is
+    /// enough to tell a slow release from a leak.
+    #[cfg(target_os = "linux")]
+    async fn assert_all_config_fds_closed(
+        shm: &ShmRemoteConfigs<NotifyDummy>,
+        version: u64,
+        context: &str,
+    ) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !(shm.is_dead() && open_config_shm_fds(version).is_empty())
+            && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(
+            shm.is_dead(),
+            "{context}: fetcher still alive after shutdown"
+        );
+        assert_eq!(
+            open_config_shm_fds(version),
+            Vec::<String>::new(),
+            "{context}: stored config shm fds leaked"
+        );
+    }
+
+    /// The runtime leaves (guard dropped) and the sidecar shuts down right after. The target's
+    /// removal then races with shutdown(); before the fix the target's run future could be dropped
+    /// unpolled, leaking the stored files. Repeated to hit the race on a multi-threaded runtime.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[cfg_attr(miri, ignore)]
+    #[cfg(target_os = "linux")]
+    async fn test_shm_fds_closed_when_runtime_leaves_then_shutdown() {
+        for iteration in 0..200 {
+            let (server, shm) = new_shm(VERSION_RUNTIME_LEAVES);
+            let guard = add_runtime_and_await_first_fetch(
+                &shm,
+                &server,
+                "3b43524b-a70c-45dc-921d-34504e50c5eb",
+            )
+            .await;
+            assert_eq!(
+                open_config_shm_fds(VERSION_RUNTIME_LEAVES).len(),
+                1,
+                "iteration {iteration}: exactly the stored config must be open after first fetch: {:?}",
+                open_config_shm_fds(VERSION_RUNTIME_LEAVES)
+            );
+
+            drop(guard);
+            match iteration % 4 {
+                0 => {}
+                1 => tokio::task::yield_now().await,
+                2 => tokio::time::sleep(Duration::from_micros(200)).await,
+                _ => tokio::time::sleep(Duration::from_millis(2)).await,
+            }
+            shm.shutdown();
+
+            assert_all_config_fds_closed(
+                &shm,
+                VERSION_RUNTIME_LEAVES,
+                &format!("iteration {iteration}"),
+            )
+            .await;
+        }
+    }
+
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn test_live_debugger_config_parsed() {
@@ -1384,7 +1537,7 @@ mod tests {
         let invariants: RemoteConfigInvariants = ConfigInvariants {
             language: "php".to_string(),
             tracer_version: "1.0.0".to_string(),
-            endpoint: libdd_common::Endpoint::from_slice(&format!(
+            endpoint: libdd_types::Endpoint::from_slice(&format!(
                 "http://replaced-{}.invalid",
                 std::process::id()
             )),

@@ -2,6 +2,23 @@
 
 
 
+## [5.1.0](https://github.com/datadog/libdatadog/compare/libdd-library-config-v5.0.1..libdd-library-config-v5.1.0) - 2026-12-15
+
+### Changed
+
+- Remove if-let chain clippy lint skip for libdd-library-config ([#2754](https://github.com/datadog/libdatadog/issues/2754)) - ([7fd3d02](https://github.com/datadog/libdatadog/commit/7fd3d026cbc14d9398f41e115f3fd6ee9757a420))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+
+
+## [5.0.1](https://github.com/datadog/libdatadog/compare/libdd-library-config-v5.0.0..libdd-library-config-v5.0.1) - 2026-10-28
+
+### Changed
+
+- Bump MSRV from 1.87.0 to 1.91.1 ([#2734](https://github.com/datadog/libdatadog/issues/2734)) - ([1c6b398](https://github.com/datadog/libdatadog/commit/1c6b398b6caf0cfa2deaf1f493c08248719f2dc4))
+
+
+
 ## [5.0.0](https://github.com/datadog/libdatadog/compare/libdd-library-config-v4.2.0..libdd-library-config-v5.0.0) - 2026-10-23
 
 ### Added

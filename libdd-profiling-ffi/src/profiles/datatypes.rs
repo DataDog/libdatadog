@@ -5,11 +5,12 @@ use crate::string_storage::{ManagedStringStorage, get_inner_string_storage};
 use crate::{ArcHandle, ProfileError, ProfileStatus, ensure_non_null_out_parameter};
 use anyhow::Context;
 use function_name::named;
-use libdd_common_ffi::slice::{AsBytes, ByteSlice, CharSlice, Slice};
-use libdd_common_ffi::{Error, Handle, Timespec, ToInner, wrap_with_ffi_result};
 use libdd_profiling::api::{self, ManagedStringId};
 use libdd_profiling::profiles::datatypes::{ProfilesDictionary, StringId2};
 use libdd_profiling::{api2, internal};
+use libdd_types_ffi::slice::{AsBytes, ByteSlice, CharSlice, Slice};
+use libdd_types_ffi::utils::handle_panic_error;
+use libdd_types_ffi::{Error, Handle, Timespec, ToInner, wrap_with_ffi_result};
 use std::num::NonZeroI64;
 use std::str::Utf8Error;
 use std::time::SystemTime;
@@ -902,7 +903,7 @@ pub unsafe extern "C" fn ddog_prof_EncodedProfile_from_bytes(
     bytes: ByteSlice<'_>,
     start_time: Timespec,
     end_time: Timespec,
-) -> libdd_common_ffi::Result<Handle<internal::EncodedProfile>> {
+) -> libdd_types_ffi::Result<Handle<internal::EncodedProfile>> {
     wrap_with_ffi_result!({
         anyhow::Ok(Handle::from(internal::EncodedProfile {
             start: start_time.into(),
@@ -940,7 +941,7 @@ pub unsafe extern "C" fn ddog_prof_EncodedProfile_drop(
 #[named]
 pub unsafe extern "C" fn ddog_prof_EncodedProfile_bytes<'a>(
     mut encoded_profile: *mut Handle<internal::EncodedProfile>,
-) -> libdd_common_ffi::Result<ByteSlice<'a>> {
+) -> libdd_types_ffi::Result<ByteSlice<'a>> {
     unsafe {
         wrap_with_ffi_result!({
             let slice = encoded_profile.to_inner_mut()?.buffer.as_slice();
@@ -976,9 +977,7 @@ pub unsafe extern "C" fn ddog_prof_Profile_serialize(
 ) -> SerializeResult {
     unsafe {
         (|| {
-            let profile = profile_ptr_to_inner(profile)?;
-
-            let mut old_profile = profile.reset_and_return_previous()?;
+            let mut old_profile = profile_reset_and_return_previous(profile)?;
             if let Some(start_time) = start_time {
                 old_profile.set_start_time(start_time.into())?;
             }
@@ -993,7 +992,7 @@ pub unsafe extern "C" fn ddog_prof_Profile_serialize(
 
 #[must_use]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn ddog_Vec_U8_as_slice(vec: &libdd_common_ffi::Vec<u8>) -> Slice<'_, u8> {
+pub unsafe extern "C" fn ddog_Vec_U8_as_slice(vec: &libdd_types_ffi::Vec<u8>) -> Slice<'_, u8> {
     vec.as_slice()
 }
 
@@ -1003,12 +1002,10 @@ pub unsafe extern "C" fn ddog_Vec_U8_as_slice(vec: &libdd_common_ffi::Vec<u8>) -
 ///
 /// # Arguments
 /// * `profile` - A mutable reference to the profile to be reset.
-/// * `start_time` - The time of the profile (after reset). Pass None/null to use the current time.
 ///
 /// # Safety
 /// The `profile` must meet all the requirements of a mutable reference to the profile. Given this
 /// can be called across an FFI boundary, the compiler cannot enforce this.
-/// If `time` is not null, it must point to a valid Timespec object.
 #[unsafe(no_mangle)]
 #[must_use]
 pub unsafe extern "C" fn ddog_prof_Profile_reset(profile: *mut Profile) -> ProfileResult {
@@ -1021,6 +1018,57 @@ pub unsafe extern "C" fn ddog_prof_Profile_reset(profile: *mut Profile) -> Profi
         .context("ddog_prof_Profile_reset failed")
         .into()
     }
+}
+
+/// Resets all data in `profile` except the sample types and period, and
+/// returns the previous data as a new profile. This lets the caller swap the
+/// data out quickly, and then serialize it with `ddog_prof_Profile_serialize`
+/// at a later point, e.g. outside of a lock that guards `profile`.
+///
+/// Don't forget to clean up the ok with `ddog_prof_Profile_drop` (also after
+/// serializing it) or the error variant with `ddog_Error_drop` when you are
+/// done with them. The `profile` remains valid if an error is returned.
+///
+/// When serializing the returned profile, its start time is the start time of
+/// `profile` before the reset. Pass the time of the reset as the `end_time` of
+/// `ddog_prof_Profile_serialize` if the serialized profile should end at the
+/// reset rather than at the time of serialization.
+///
+/// # Arguments
+/// * `profile` - a reference to the profile to be reset.
+///
+/// # Safety
+/// The `profile` must point to a valid profile object.
+/// This call is _NOT_ thread-safe.
+#[must_use]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ddog_prof_Profile_reset_and_return_previous(
+    profile: *mut Profile,
+) -> ProfileNewResult {
+    // `wrap_with_ffi_result!` can't build a `ProfileNewResult` (no `From`
+    // impls), so contain panics by hand like the macro does.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let result = unsafe {
+            profile_reset_and_return_previous(profile)
+                .context("ddog_prof_Profile_reset_and_return_previous failed")
+        };
+        match result {
+            Ok(old_profile) => ProfileNewResult::Ok(Profile::new(old_profile)),
+            Err(err) => ProfileNewResult::Err(err.into()),
+        }
+    }))
+    .unwrap_or_else(|panic| {
+        ProfileNewResult::Err(handle_panic_error(
+            panic,
+            "ddog_prof_Profile_reset_and_return_previous",
+        ))
+    })
+}
+
+unsafe fn profile_reset_and_return_previous(
+    profile: *mut Profile,
+) -> anyhow::Result<internal::Profile> {
+    unsafe { profile_ptr_to_inner(profile)?.reset_and_return_previous() }
 }
 
 #[cfg(test)]
@@ -1469,6 +1517,70 @@ mod tests {
     fn distinct_locations_ffi() {
         unsafe {
             ddog_prof_Profile_drop(&mut provide_distinct_locations_ffi());
+        }
+    }
+
+    #[test]
+    fn reset_and_return_previous() -> anyhow::Result<()> {
+        unsafe {
+            let sample_type = SampleType::CpuSamples;
+            let mut profile = Result::from(ddog_prof_Profile_new(
+                Slice::from_raw_parts(&sample_type, 1),
+                None,
+            ))?;
+
+            let values = [7_i64];
+            let sample = Sample {
+                locations: Slice::empty(),
+                values: Slice::from(&values[..]),
+                labels: Slice::empty(),
+            };
+            Result::from(ddog_prof_Profile_add(&mut profile, sample, None))?;
+
+            let start_time = Timespec {
+                seconds: 1_700_000_000,
+                nanoseconds: 0,
+            };
+            profile
+                .inner
+                .as_mut()
+                .unwrap()
+                .set_start_time(start_time.into())?;
+            let mut previous =
+                Result::from(ddog_prof_Profile_reset_and_return_previous(&mut profile))?;
+
+            let num_samples = |profile: &Profile| {
+                profile
+                    .inner
+                    .as_ref()
+                    .unwrap()
+                    .only_for_testing_num_aggregated_samples()
+            };
+            assert_eq!(num_samples(&profile), 0);
+            assert_eq!(num_samples(&previous), 1);
+
+            // Serializing drains each profile; the previous one keeps `start_time`
+            // and the reset one starts at the time of the reset.
+            let serialized_start_time = |profile: &mut Profile| {
+                let SerializeResult::Ok(mut encoded) =
+                    ddog_prof_Profile_serialize(profile, None, None)
+                else {
+                    panic!("ddog_prof_Profile_serialize failed");
+                };
+                let start = encoded.to_inner_mut().unwrap().start;
+                ddog_prof_EncodedProfile_drop(&mut encoded);
+                start
+            };
+            assert!(serialized_start_time(&mut profile) > SystemTime::from(start_time));
+            assert_eq!(
+                serialized_start_time(&mut previous),
+                SystemTime::from(start_time)
+            );
+            assert_eq!(num_samples(&previous), 0);
+
+            ddog_prof_Profile_drop(&mut profile);
+            ddog_prof_Profile_drop(&mut previous);
+            Ok(())
         }
     }
 }

@@ -261,7 +261,7 @@ impl AgentClientBuilder {
         // with non-Rust code (e.g. the host runtime) mutating the env concurrently.
         // Long-term this value should be passed in explicitly via the builder API.
         headers.extend(
-            libdd_common::entity_id::get_entity_headers()
+            libdd_host_identity::entity_id::get_entity_headers()
                 .map(|(k, v)| (k.to_owned(), v.to_owned())),
         );
         headers.extend(extra_headers);
@@ -274,6 +274,7 @@ impl AgentClientBuilder {
 mod tests {
     use super::*;
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure builder validation logic")]
     #[test]
     fn build_fails_without_transport() {
         let result = AgentClientBuilder::new()
@@ -284,6 +285,7 @@ mod tests {
         assert!(matches!(result, Err(BuildError::MissingTransport)));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure builder validation logic")]
     #[test]
     fn build_fails_without_language_metadata() {
         let result = AgentClientBuilder::new().http("localhost", 8126).build();

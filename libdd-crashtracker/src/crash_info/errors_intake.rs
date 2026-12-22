@@ -3,6 +3,7 @@
 
 use alloc::borrow::Cow;
 use core::time::Duration;
+use libdd_host_identity::entity_id::EntityHeadersExt;
 use libdd_networking::endpoint::EndpointExt;
 use std::time::SystemTime;
 
@@ -17,8 +18,8 @@ use super::{
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use http::{Uri, uri::PathAndQuery};
-use libdd_common::{Endpoint, parse_uri};
 use libdd_env::{env_bool, env_from_str, env_str_not_empty};
+use libdd_types::{Endpoint, parse_uri};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -43,14 +44,14 @@ fn endpoint_with_errors_intake_path(
     mut endpoint: Endpoint,
     direct_submission_enabled: bool,
 ) -> anyhow::Result<Endpoint> {
-    let mut uri_parts = endpoint.url.into_parts();
+    let mut uri_parts = endpoint.url().clone().into_parts();
     if uri_parts
         .scheme
         .as_ref()
         .is_some_and(|scheme| scheme.as_str() != "file")
     {
         uri_parts.path_and_query = Some(PathAndQuery::from_static(
-            if endpoint.api_key.is_some() && direct_submission_enabled {
+            if endpoint.api_key().is_some() && direct_submission_enabled {
                 DIRECT_ERRORS_INTAKE_URL_PATH
             } else {
                 AGENT_ERRORS_INTAKE_URL_PATH
@@ -58,7 +59,7 @@ fn endpoint_with_errors_intake_path(
         ));
     }
 
-    endpoint.url = Uri::from_parts(uri_parts)?;
+    endpoint.set_url(Uri::from_parts(uri_parts)?);
     Ok(endpoint)
 }
 
@@ -219,11 +220,9 @@ impl ErrorsIntakeConfig {
         };
 
         if let Ok(parsed_url) = parse_uri(&url) {
-            let _res = this.set_endpoint(Endpoint {
-                url: parsed_url,
-                api_key,
-                ..Default::default()
-            });
+            let mut endpoint = Endpoint::from_url(parsed_url);
+            endpoint.set_api_key(api_key);
+            let _res = this.set_endpoint(endpoint);
         }
 
         this
@@ -235,12 +234,9 @@ impl ErrorsIntakeConfig {
     }
 
     pub fn set_host_from_url(&mut self, host_url: &str) -> anyhow::Result<()> {
-        let endpoint = self.endpoint.take().unwrap_or_default();
-
-        self.set_endpoint(Endpoint {
-            url: parse_uri(host_url)?,
-            ..endpoint
-        })
+        let mut endpoint = self.endpoint.take().unwrap_or_default();
+        endpoint.set_url(parse_uri(host_url)?);
+        self.set_endpoint(endpoint)
     }
 }
 
@@ -385,21 +381,8 @@ impl ErrorsIntakePayload {
         ddtags.push(',');
         ddtags.push_str(&crash_info.ddtags());
 
-        let error_type = if let Some(sig_info) = &crash_info.sig_info {
-            Some(format!("{:?}", sig_info.si_signo_human_readable))
-        } else {
-            Some(format!("{:?}", crash_info.error.kind))
-        };
-
-        let error_message = crash_info.error.message.clone().or_else(|| {
-            crash_info.sig_info.as_ref().map(|sig_info| {
-                format!(
-                    "Process terminated with {:?} ({:?})",
-                    sig_info.si_code_human_readable, sig_info.si_signo_human_readable
-                )
-                .to_string()
-            })
-        });
+        let error_type = Some(crash_info.error_type());
+        let error_message = crash_info.error_message();
 
         let error_stack = if !crash_info.error.stack.frames.is_empty() {
             Some(crash_info.error.stack.clone())
@@ -491,12 +474,10 @@ pub struct ErrorsIntakeUploader {
 }
 
 impl ErrorsIntakeUploader {
-    pub fn new(endpoint: &Option<Endpoint>) -> anyhow::Result<Self> {
+    pub fn new(endpoint: &Endpoint) -> anyhow::Result<Self> {
         let mut cfg = ErrorsIntakeConfig::from_env();
 
-        if let Some(endpoint) = endpoint {
-            cfg.set_endpoint(endpoint.clone())?;
-        }
+        cfg.set_endpoint(endpoint.clone())?;
         Ok(Self { cfg })
     }
 
@@ -520,8 +501,8 @@ impl ErrorsIntakeUploader {
         };
 
         // Handle file endpoint
-        if endpoint.url.scheme_str() == Some("file") {
-            let path = libdd_common::decode_uri_path_in_authority(&endpoint.url)
+        if endpoint.url().scheme_str() == Some("file") {
+            let path = libdd_types::decode_uri_path_in_authority(endpoint.url())
                 .context("errors intake file path is not valid")?;
 
             let file_path = path.with_extension("errors");
@@ -563,11 +544,12 @@ impl ErrorsIntakeUploader {
         }
 
         // Build HTTP request using the same pattern as telemetry
-        let mut req_builder =
-            endpoint.to_request_builder(concat!("crashtracker/", env!("CARGO_PKG_VERSION")))?;
+        let mut req_builder = endpoint
+            .to_request_builder(concat!("crashtracker/", env!("CARGO_PKG_VERSION")))?
+            .with_entity_headers();
 
         // Add errors intake specific headers
-        if endpoint.api_key.is_some() {
+        if endpoint.api_key().is_some() {
             // Direct intake - DD-API-KEY is added by to_request_builder
         } else {
             // Agent proxy - add EvP subdomain header
@@ -579,15 +561,17 @@ impl ErrorsIntakeUploader {
             .method(http::Method::POST)
             .header(
                 http::header::CONTENT_TYPE,
-                libdd_common::header::APPLICATION_JSON,
+                libdd_types::header::APPLICATION_JSON,
             )
             .body(serde_json::to_string(payload)?.into())?;
 
         // Create HTTP client and send request
-        let client = libdd_networking::http_common::new_client_periodic();
+        let client = libdd_networking::http_common::new_client_periodic_with(
+            crate::crash_info::http::connector(),
+        );
 
         tokio::time::timeout(
-            Duration::from_millis(endpoint.timeout_ms),
+            Duration::from_millis(endpoint.timeout_ms()),
             client.request(req),
         )
         .await??;
@@ -867,6 +851,10 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     fn test_errors_intake_config_from_env() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -882,16 +870,20 @@ mod tests {
 
         // Should use error-tracking-intake.datadoghq.com for direct submission
         assert_eq!(
-            endpoint.url.host(),
+            endpoint.url().host(),
             Some("error-tracking-intake.datadoghq.com")
         );
-        assert_eq!(endpoint.url.scheme_str(), Some("https"));
-        assert!(endpoint.api_key.is_some());
+        assert_eq!(endpoint.url().scheme_str(), Some("https"));
+        assert!(endpoint.api_key().is_some());
 
         // With direct submission enabled and API key, should use direct path
-        assert_eq!(endpoint.url.path(), DIRECT_ERRORS_INTAKE_URL_PATH);
+        assert_eq!(endpoint.url().path(), DIRECT_ERRORS_INTAKE_URL_PATH);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     fn test_errors_intake_config_custom_site() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -908,14 +900,18 @@ mod tests {
 
         // Should use error-tracking-intake with custom site
         assert_eq!(
-            endpoint.url.host(),
+            endpoint.url().host(),
             Some("error-tracking-intake.us3.datadoghq.com")
         );
-        assert_eq!(endpoint.url.scheme_str(), Some("https"));
-        assert!(endpoint.api_key.is_some());
-        assert_eq!(endpoint.url.path(), DIRECT_ERRORS_INTAKE_URL_PATH);
+        assert_eq!(endpoint.url().scheme_str(), Some("https"));
+        assert!(endpoint.api_key().is_some());
+        assert_eq!(endpoint.url().path(), DIRECT_ERRORS_INTAKE_URL_PATH);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     fn test_errors_intake_config_agent_proxy() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -927,13 +923,17 @@ mod tests {
         let cfg = ErrorsIntakeConfig::from_env();
         let endpoint = cfg.endpoint().unwrap();
 
-        assert_eq!(endpoint.url.host(), Some("localhost"));
-        assert_eq!(endpoint.url.port_u16(), Some(9126));
+        assert_eq!(endpoint.url().host(), Some("localhost"));
+        assert_eq!(endpoint.url().port_u16(), Some(9126));
 
         // Should use agent proxy path
-        assert_eq!(endpoint.url.path(), AGENT_ERRORS_INTAKE_URL_PATH);
+        assert_eq!(endpoint.url().path(), AGENT_ERRORS_INTAKE_URL_PATH);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     fn test_errors_intake_config_agent_with_api_key_but_no_direct() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -949,14 +949,18 @@ mod tests {
         let endpoint = cfg.endpoint().unwrap();
 
         // Should use agent URL, not direct submission
-        assert_eq!(endpoint.url.host(), Some("localhost"));
-        assert_eq!(endpoint.url.port_u16(), Some(9126));
+        assert_eq!(endpoint.url().host(), Some("localhost"));
+        assert_eq!(endpoint.url().port_u16(), Some(9126));
 
         // Should use agent proxy path, not direct path
-        assert_eq!(endpoint.url.path(), AGENT_ERRORS_INTAKE_URL_PATH);
-        assert!(endpoint.api_key.is_none());
+        assert_eq!(endpoint.url().path(), AGENT_ERRORS_INTAKE_URL_PATH);
+        assert!(endpoint.api_key().is_none());
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     fn test_errors_intake_disabled_flag() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -968,14 +972,18 @@ mod tests {
         assert!(cfg.is_errors_intake_enabled());
 
         // Test with uploader
-        let uploader = ErrorsIntakeUploader::new(&None).unwrap();
+        let uploader = ErrorsIntakeUploader::new(&Endpoint::default()).unwrap();
         assert!(uploader.is_enabled());
 
         unsafe { std::env::set_var("DD_CRASHTRACKING_ERRORS_INTAKE_ENABLED", "false") };
-        let uploader = ErrorsIntakeUploader::new(&None).unwrap();
+        let uploader = ErrorsIntakeUploader::new(&Endpoint::default()).unwrap();
         assert!(!uploader.is_enabled());
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     #[cfg(unix)]
     fn test_errors_intake_config_uds_socket() {
@@ -992,17 +1000,17 @@ mod tests {
         let cfg = ErrorsIntakeConfig::from_settings(&settings);
         let endpoint = cfg.endpoint().unwrap();
 
-        assert_eq!(endpoint.url.scheme_str(), Some("unix"));
+        assert_eq!(endpoint.url().scheme_str(), Some("unix"));
         // The original socket path is preserved in authority for unix:// URLs (URL encoded)
-        let decoded_path = libdd_common::decode_uri_path_in_authority(&endpoint.url).unwrap();
+        let decoded_path = libdd_types::decode_uri_path_in_authority(endpoint.url()).unwrap();
         assert_eq!(
             decoded_path.to_string_lossy(),
             "/var/run/datadog/apm.socket"
         );
 
         // Should use agent proxy path
-        assert_eq!(endpoint.url.path(), AGENT_ERRORS_INTAKE_URL_PATH);
-        assert!(endpoint.api_key.is_none());
+        assert_eq!(endpoint.url().path(), AGENT_ERRORS_INTAKE_URL_PATH);
+        assert!(endpoint.api_key().is_none());
     }
 
     #[test]
@@ -1018,16 +1026,20 @@ mod tests {
         let cfg = ErrorsIntakeConfig::from_env();
         let endpoint = cfg.endpoint().unwrap();
 
-        assert_eq!(endpoint.url.scheme_str(), Some("windows"));
+        assert_eq!(endpoint.url().scheme_str(), Some("windows"));
         // For windows: scheme, the pipe name is URL-encoded in the authority
-        let decoded_path = libdd_common::decode_uri_path_in_authority(&endpoint.url).unwrap();
+        let decoded_path = libdd_types::decode_uri_path_in_authority(endpoint.url()).unwrap();
         assert_eq!(decoded_path.to_string_lossy(), "my_custom_pipe");
 
         // Should use agent proxy path
-        assert_eq!(endpoint.url.path(), AGENT_ERRORS_INTAKE_URL_PATH);
-        assert!(endpoint.api_key.is_none());
+        assert_eq!(endpoint.url().path(), AGENT_ERRORS_INTAKE_URL_PATH);
+        assert!(endpoint.api_key().is_none());
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     fn test_errors_intake_config_unix_url() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1040,15 +1052,19 @@ mod tests {
         let cfg = ErrorsIntakeConfig::from_env();
         let endpoint = cfg.endpoint().unwrap();
 
-        assert_eq!(endpoint.url.scheme_str(), Some("unix"));
-        let decoded_path = libdd_common::decode_uri_path_in_authority(&endpoint.url).unwrap();
+        assert_eq!(endpoint.url().scheme_str(), Some("unix"));
+        let decoded_path = libdd_types::decode_uri_path_in_authority(endpoint.url()).unwrap();
         assert_eq!(decoded_path.to_string_lossy(), "/tmp/custom.socket");
 
         // Should use agent proxy path
-        assert_eq!(endpoint.url.path(), AGENT_ERRORS_INTAKE_URL_PATH);
-        assert!(endpoint.api_key.is_none());
+        assert_eq!(endpoint.url().path(), AGENT_ERRORS_INTAKE_URL_PATH);
+        assert!(endpoint.api_key().is_none());
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     fn test_errors_intake_endpoint_priority_order() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1063,8 +1079,8 @@ mod tests {
         let cfg = ErrorsIntakeConfig::from_env();
         let endpoint = cfg.endpoint().unwrap();
 
-        assert_eq!(endpoint.url.host(), Some("priority-url"));
-        assert_eq!(endpoint.url.port_u16(), Some(9999));
+        assert_eq!(endpoint.url().host(), Some("priority-url"));
+        assert_eq!(endpoint.url().port_u16(), Some(9999));
 
         clear_errors_intake_env();
 
@@ -1075,8 +1091,8 @@ mod tests {
         let cfg = ErrorsIntakeConfig::from_env();
         let endpoint = cfg.endpoint().unwrap();
 
-        assert_eq!(endpoint.url.host(), Some("custom-host"));
-        assert_eq!(endpoint.url.port_u16(), Some(7777));
+        assert_eq!(endpoint.url().host(), Some("custom-host"));
+        assert_eq!(endpoint.url().port_u16(), Some(7777));
 
         // Test 3: Default fallback when nothing is set and no UDS socket
         let settings = ErrorsIntakeSettings {
@@ -1086,10 +1102,14 @@ mod tests {
         let cfg = ErrorsIntakeConfig::from_settings(&settings);
         let endpoint = cfg.endpoint().unwrap();
 
-        assert_eq!(endpoint.url.host(), Some(DEFAULT_AGENT_HOST));
-        assert_eq!(endpoint.url.port_u16(), Some(DEFAULT_AGENT_PORT));
+        assert_eq!(endpoint.url().host(), Some(DEFAULT_AGENT_HOST));
+        assert_eq!(endpoint.url().port_u16(), Some(DEFAULT_AGENT_PORT));
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     fn test_errors_intake_direct_submission_vs_agent_priority() {
         let _lock = ENV_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1106,12 +1126,12 @@ mod tests {
 
         // Should use direct submission URL, not agent URL
         assert_eq!(
-            endpoint.url.host(),
+            endpoint.url().host(),
             Some("error-tracking-intake.datadoghq.com")
         );
-        assert_eq!(endpoint.url.scheme_str(), Some("https"));
-        assert!(endpoint.api_key.is_some());
-        assert_eq!(endpoint.url.path(), DIRECT_ERRORS_INTAKE_URL_PATH);
+        assert_eq!(endpoint.url().scheme_str(), Some("https"));
+        assert!(endpoint.api_key().is_some());
+        assert_eq!(endpoint.url().path(), DIRECT_ERRORS_INTAKE_URL_PATH);
 
         clear_errors_intake_env();
 
@@ -1124,12 +1144,16 @@ mod tests {
         let endpoint = cfg.endpoint().unwrap();
 
         // Should use agent URL
-        assert_eq!(endpoint.url.host(), Some("agent-host"));
-        assert_eq!(endpoint.url.port_u16(), Some(8888));
-        assert!(endpoint.api_key.is_none());
-        assert_eq!(endpoint.url.path(), AGENT_ERRORS_INTAKE_URL_PATH);
+        assert_eq!(endpoint.url().host(), Some("agent-host"));
+        assert_eq!(endpoint.url().port_u16(), Some(8888));
+        assert!(endpoint.api_key().is_none());
+        assert_eq!(endpoint.url().path(), AGENT_ERRORS_INTAKE_URL_PATH);
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "env selection via test-only set_var; tested path is safe"
+    )]
     #[test]
     #[cfg(unix)]
     fn test_errors_intake_host_port_priority_over_uds() {
@@ -1149,8 +1173,8 @@ mod tests {
         let endpoint = cfg.endpoint().unwrap();
 
         // Should use host/port, not UDS socket
-        assert_eq!(endpoint.url.host(), Some("custom-host"));
-        assert_eq!(endpoint.url.port_u16(), Some(9999));
-        assert_eq!(endpoint.url.path(), AGENT_ERRORS_INTAKE_URL_PATH);
+        assert_eq!(endpoint.url().host(), Some("custom-host"));
+        assert_eq!(endpoint.url().port_u16(), Some(9999));
+        assert_eq!(endpoint.url().path(), AGENT_ERRORS_INTAKE_URL_PATH);
     }
 }

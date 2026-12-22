@@ -24,7 +24,30 @@ impl super::Backend for ReqwestBackend {
         transport: TransportConfig,
     ) -> Result<Self, HttpClientError> {
         let mut builder = reqwest::Client::builder().timeout(client_config.timeout());
+        if !client_config.follow_redirects() {
+            builder = builder.redirect(reqwest::redirect::Policy::none());
+        }
         let base_url_is_https = is_https_url(client_config.base_url());
+
+        // Without `no_proxy()`, reqwest reads the proxy environment variables
+        // and system proxy settings.
+        let proxy_config = client_config.proxy();
+        if proxy_config.is_empty() {
+            builder = builder.no_proxy();
+        } else {
+            // One proxy per scheme: reqwest takes `Proxy-Authorization` from the
+            // first configured proxy with credentials matching the destination,
+            // not from the one it connects through, so overlapping proxies would
+            // send one proxy's credentials to another.
+            let no_proxy = reqwest::NoProxy::from_string(&proxy_config.no_proxy_joined());
+            let all = proxy_config.all_proxy();
+            if let Some(url) = proxy_config.http_proxy().or(all) {
+                builder = add_proxy(builder, url, |url| reqwest::Proxy::http(url), &no_proxy)?;
+            }
+            if let Some(url) = proxy_config.https_proxy().or(all) {
+                builder = add_proxy(builder, url, |url| reqwest::Proxy::https(url), &no_proxy)?;
+            }
+        }
 
         // Route reqwest HTTPS through the shared TLS configuration so the
         // compromised-key distrust check and the selected crypto provider apply
@@ -35,10 +58,15 @@ impl super::Backend for ReqwestBackend {
         // configuration eagerly loads the system CA roots, which must not happen
         // for plain-HTTP clients in minimal environments that have no CA
         // certificates installed.
+        //
+        // reqwest builds its default rustls configuration, and panics without a crypto provider,
+        // even for plain-HTTP base URLs, so the provider is installed in every case.
+        #[cfg(any(feature = "https", feature = "fips"))]
+        crate::tls::ensure_crypto_provider_initialized();
         #[cfg(any(feature = "https", feature = "fips"))]
         if base_url_is_https {
             builder = builder.tls_backend_preconfigured(crate::tls::build_tls_config()?);
-        } else {
+        } else if client_config.follow_redirects() {
             // Plain-HTTP clients have no preconfigured TLS backend (see above),
             // so a redirect to an `https` URL would negotiate TLS on reqwest's
             // default verifier, bypassing the compromised-key distrust check.
@@ -75,10 +103,26 @@ impl super::Backend for ReqwestBackend {
         // Limit the number of idle connections kept in the pool, as a safety resource bound.
         builder = builder.pool_max_idle_per_host(crate::config::POOL_MAX_IDLE);
 
+        // Miri's `setsockopt` shim accepts only SO_REUSEADDR/IP_TTL/TCP_NODELAY, while
+        // reqwest enables TCP keepalive (SO_KEEPALIVE, TCP_KEEPIDLE/INTVL/RETRIES) and
+        // TCP_USER_TIMEOUT by default — any of them aborts every real connect under miri.
+        // All four fold into one gate: any value left set makes hyper-util call the option.
+        #[cfg(miri)]
+        {
+            builder = builder
+                .tcp_keepalive(None)
+                .tcp_keepalive_interval(None)
+                .tcp_keepalive_retries(None);
+        }
+        #[cfg(all(
+            miri,
+            any(target_os = "android", target_os = "fuchsia", target_os = "linux")
+        ))]
+        {
+            builder = builder.tcp_user_timeout(None);
+        }
+
         if client_config.periodic() {
-            // Pool connections with a small idle timeout instead of disabling pooling entirely,
-            // so consecutive requests within a flush interval can still reuse a connection
-            // while avoiding reusing connections the receiver may have closed.
             builder = builder.pool_idle_timeout(crate::config::PERIODIC_POOL_IDLE_TIMEOUT);
         }
 
@@ -97,11 +141,7 @@ impl super::Backend for ReqwestBackend {
         config: &HttpClientConfig,
     ) -> Result<HttpResponse, HttpClientError> {
         if is_https_url(&request.url) != self.base_url_is_https {
-            return Err(HttpClientError::InvalidConfig(format!(
-                "request URL '{}' does not use the same scheme as the client's base URL: \
-                 requests are only accepted over the scheme the client was configured with",
-                request.url
-            )));
+            return Err(super::scheme_mismatch(&request.url));
         }
 
         let method = match request.method {
@@ -171,6 +211,39 @@ impl super::Backend for ReqwestBackend {
     }
 }
 
+/// Adds the proxy at `url` to `builder`, honoring the `no_proxy` bypass entries.
+/// The error never echoes the URL, which may carry credentials.
+fn add_proxy(
+    builder: reqwest::ClientBuilder,
+    url: &str,
+    proxy: impl FnOnce(&str) -> reqwest::Result<reqwest::Proxy>,
+    no_proxy: &Option<reqwest::NoProxy>,
+) -> Result<reqwest::ClientBuilder, HttpClientError> {
+    if !proxy_url_routable(url) {
+        return Err(HttpClientError::InvalidConfig(
+            "invalid proxy URL: the transport cannot route through it".to_owned(),
+        ));
+    }
+    let proxy = proxy(url)
+        .map_err(|e| HttpClientError::InvalidConfig(error_chain(&e)))?
+        .no_proxy(no_proxy.clone());
+    Ok(builder.proxy(proxy))
+}
+
+/// Whether reqwest actually routes through the proxy at `url`. reqwest hands
+/// the normalized URL (`user:@` becomes `user@`) to hyper-util's matcher,
+/// which re-parses it as an `http::Uri` and drops userinfo without a `:`; a
+/// URL it cannot parse (e.g. `{` in the host, which `url` accepts) or a
+/// username without a password silently connects directly.
+fn proxy_url_routable(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.host_str().is_some()
+            && (url.username().is_empty() || url.password().is_some())
+            && url.as_str().parse::<http::Uri>().is_ok()
+    })
+}
+
 /// Convert our `MultipartPart` list into a `reqwest::multipart::Form`.
 fn build_multipart_form(
     parts: Vec<crate::request::MultipartPart>,
@@ -210,6 +283,8 @@ fn map_reqwest_error(e: reqwest::Error) -> HttpClientError {
         HttpClientError::TimedOut
     } else if e.is_connect() {
         HttpClientError::ConnectionFailed(error_chain(&e))
+    } else if e.is_builder() {
+        HttpClientError::InvalidConfig(error_chain(&e))
     } else {
         HttpClientError::IoError(error_chain(&e))
     }
@@ -257,6 +332,38 @@ mod tests {
         );
     }
 
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn proxy_urls_reqwest_cannot_route_through_are_rejected() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let build = |url: &str| {
+            crate::HttpClient::builder()
+                .base_url("http://localhost:8126".to_owned())
+                .timeout(Duration::from_secs(5))
+                .proxy(crate::ProxyConfig::all(url))
+                .build()
+        };
+        for url in [
+            "http://user@127.0.0.1:1",
+            "http://user:@127.0.0.1:1",
+            "http://pro{xy:3128",
+            "socks5://127.0.0.1:1080",
+            "not a url",
+        ] {
+            assert!(
+                matches!(build(url), Err(HttpClientError::InvalidConfig(ref message)) if !message.contains(url)),
+                "expected non-disclosing InvalidConfig for {url}"
+            );
+        }
+        for url in [
+            "http://user:pass@127.0.0.1:1",
+            "http://:pass@127.0.0.1:1",
+            "http://127.0.0.1:1",
+        ] {
+            assert!(build(url).is_ok(), "rejected {url}");
+        }
+    }
+
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
     async fn rejects_request_urls_that_mismatch_the_base_scheme() {
@@ -279,5 +386,26 @@ mod tests {
         if let Err(HttpClientError::InvalidConfig(message)) = backend.send(request, &config).await {
             panic!("request with a matching scheme must pass URL validation: {message}");
         }
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn a_malformed_header_is_a_non_retryable_invalid_config() {
+        let (backend, config) = backend("http://localhost:8126");
+        let mut request = HttpRequest::new(HttpMethod::Get, "http://127.0.0.1:1/".to_owned());
+        request
+            .headers_mut()
+            .push(("bad header".to_owned(), "v".to_owned()));
+
+        let error = backend
+            .send(request, &config)
+            .await
+            .expect_err("malformed header");
+
+        assert!(
+            matches!(error, HttpClientError::InvalidConfig(_)),
+            "unexpected error: {error}"
+        );
+        assert!(!crate::retry::is_retryable(&error));
     }
 }

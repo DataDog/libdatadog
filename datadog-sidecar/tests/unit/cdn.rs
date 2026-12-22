@@ -5,7 +5,7 @@ use super::*;
 use crate::service::DynamicInstrumentationConfigState;
 use crate::service::blocking::{SidecarTransport, ping, set_cdn_configuration};
 use crate::shm_remote_config::{CdnRegistration, RemoteConfigManager, RemoteConfigUpdate};
-use libdd_ffe::cdn::{CdnConfig, CdnEndpoint};
+use libdd_ffe::cdn::{CdnConfig, CdnEndpoint, CdnProxy};
 use libdd_ffe::rules_based::UniversalFlagConfig;
 use libdd_remote_config::{Target, default_registry};
 use std::sync::Arc;
@@ -19,8 +19,10 @@ fn registration(url: &str) -> CdnRegistration {
             version: "test".into(),
             poll_interval: Duration::from_millis(50),
             request_timeout: Duration::from_secs(1),
+            service: None,
+            proxy: CdnProxy::default(),
         },
-        agent_endpoint: libdd_common::Endpoint::default(),
+        agent_endpoint: libdd_types::Endpoint::default(),
         target: Arc::new(Target::new(
             format!("test-{}", rand::random::<u64>()),
             "test".into(),
@@ -80,12 +82,13 @@ async fn cdn_thread_mode_rejects_subscriptions_without_http() {
 async fn cdn_http_ipc_delivers_through_ordinary_rc_and_deduplicates() {
     let http = httpmock::MockServer::start_async().await;
     let mock = http.mock_async(|when, then| {
-        when.method("GET").path("/config");
+        when.method("GET").path("/config").header("DD-Service", "checkout");
         then.status(200).json_body(serde_json::json!({"data":{"type":"universal-flag-configuration","attributes":{
             "format":"SERVER","createdAt":"2026-11-06T00:00:00Z","environment":{"name":"test"},"flags":{}
         }}}));
     }).await;
-    let registration = registration(&http.url("/config"));
+    let mut registration = registration(&http.url("/config"));
+    registration.config.service = Some("checkout".into());
     let (connection, client) = SeqpacketConn::socketpair().unwrap();
     let server = SidecarServer::default().with_cdn_fetching(true);
     let task = tokio::spawn(server.accept_connection(connection));
@@ -242,7 +245,7 @@ fn cdn_notifications_share_the_published_view_and_require_an_active_opted_in_app
         assert_eq!(SIGNALS.load(Ordering::SeqCst), 0);
         let mut reader = RemoteConfigReader::new(&r.invariants().unwrap(), &r.target);
         assert_eq!(VIEWS.lock().unwrap().last().unwrap(), reader.read().1);
-        handler.set_connection_config(InstanceId::new("notify", "runtime"), SessionConfig { remote_config_enabled: true, endpoint: libdd_common::Endpoint { url: "http://127.0.0.1:1".parse().unwrap(), ..Default::default() }, ..SessionConfig::for_test() }).await;
+        handler.set_connection_config(InstanceId::new("notify", "runtime"), SessionConfig { remote_config_enabled: true, endpoint: libdd_types::Endpoint::from_url("http://127.0.0.1:1".parse().unwrap()), ..SessionConfig::for_test() }).await;
         assert_eq!(SIGNALS.load(Ordering::SeqCst), 0, "session replacement must await application registration");
         let application = ApplicationConfig { service_name: "notify".into(), env_name: "test".into(), app_version: "".into(), global_tags: vec![], dynamic_instrumentation_state: DynamicInstrumentationConfigState::NotSet };
         handler.set_application(Some(application.clone()), 0).await;
@@ -267,7 +270,7 @@ fn cdn_notifications_share_the_published_view_and_require_an_active_opted_in_app
         publisher.apply(config("four")).unwrap();
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(SIGNALS.load(Ordering::SeqCst), 2, "RC-disabled active app received a signal");
-        handler.set_connection_config(InstanceId::new("notify", "runtime"), SessionConfig { remote_config_enabled: true, endpoint: libdd_common::Endpoint { url: "http://127.0.0.1:1".parse().unwrap(), ..Default::default() }, ..SessionConfig::for_test() }).await;
+        handler.set_connection_config(InstanceId::new("notify", "runtime"), SessionConfig { remote_config_enabled: true, endpoint: libdd_types::Endpoint::from_url("http://127.0.0.1:1".parse().unwrap()), ..SessionConfig::for_test() }).await;
         handler.set_application(Some(application), 0).await;
         tokio::time::sleep(Duration::from_millis(20)).await;
         assert_eq!(SIGNALS.load(Ordering::SeqCst), 3, "RC-enabled active app missed signal");

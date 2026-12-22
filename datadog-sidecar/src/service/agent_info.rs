@@ -8,20 +8,20 @@
 //! It writes the raw agent response to shared memory at a fixed per-endpoint location, to be
 //! consumed be tracers.
 
-use super::agent_version::agent_supports_v1_traces;
+use super::agent_version::{agent_supports_v1_chunk_env_version, agent_supports_v1_traces};
 use crate::shm_path::keyed_shm_path;
 use arc_swap::ArcSwap;
 use futures::FutureExt;
 use futures::future::Shared;
 use http::uri::PathAndQuery;
 use libdd_capabilities_impl::NativeCapabilities;
-use libdd_common::Endpoint;
-use libdd_common::MutexExt;
 use libdd_data_pipeline::agent_info::schema::AgentInfoStruct;
 use libdd_data_pipeline::agent_info::{FetchInfoStatus, fetch_info_with_state};
 use libdd_ipc::one_way_shared_memory::{OneWayShmReader, OneWayShmWriter, open_named_shm};
 use libdd_ipc::platform::NamedShmHandle;
 use libdd_live_debugger::sender::agent_info_supports_debugger_v2_endpoint;
+use libdd_types::Endpoint;
+use libdd_types::MutexExt;
 use manual_future::{ManualFuture, ManualFutureCompleter};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -93,6 +93,13 @@ impl AgentInfoGuard {
         self.fetcher.v1_active.load(Ordering::Relaxed)
     }
 
+    /// Whether the last fetched info comes from an agent that reads V1 chunk `env` / `version`
+    /// attributes (`agent_supports_v1_chunk_env_version`). False until the first info has been
+    /// fetched, and for an unparseable version.
+    pub fn v1_chunk_env_version(&self) -> bool {
+        self.fetcher.v1_chunk_env_version.load(Ordering::Relaxed)
+    }
+
     /// Turns V1 off after a 404 from `/v1.0/traces` until the info changes, and re-fetches it now:
     /// the agent doesn't change its state on a 404. Returns whether V1 was still on.
     pub fn reject_v1(&self) -> bool {
@@ -129,6 +136,8 @@ pub struct AgentInfoFetcher {
     lacks_debugger_v2: AtomicBool,
     /// Set from each new info's endpoints and version, cleared by [`AgentInfoGuard::reject_v1`].
     v1_active: AtomicBool,
+    /// Set from each new info's version.
+    v1_chunk_env_version: AtomicBool,
     /// Wakes the fetch loop before its next poll.
     refresh: Notify,
 }
@@ -175,6 +184,14 @@ impl AgentInfoFetcher {
             agent_info_advertises_v1(&info) && v1_version,
             Ordering::Relaxed,
         );
+        // An unparseable version fails closed: the cost is a missed merge, not a mislabeled chunk.
+        self.v1_chunk_env_version.store(
+            info.version
+                .as_deref()
+                .and_then(agent_supports_v1_chunk_env_version)
+                .unwrap_or(false),
+            Ordering::Relaxed,
+        );
         publish(&json);
         if let Some(completer) = completer.take() {
             completer.complete(info).await;
@@ -193,6 +210,7 @@ impl AgentInfoFetcher {
             infos: ArcSwap::from_pointee(future.shared()),
             lacks_debugger_v2: AtomicBool::new(false),
             v1_active: AtomicBool::new(false),
+            v1_chunk_env_version: AtomicBool::new(false),
             refresh: Notify::new(),
         });
         let this = fetcher.clone();
@@ -202,9 +220,9 @@ impl AgentInfoFetcher {
             let mut writer = None;
             let mut completer = Some(completer);
             let mut fetch_endpoint = endpoint.clone();
-            let mut parts = fetch_endpoint.url.into_parts();
+            let mut parts = fetch_endpoint.url().clone().into_parts();
             parts.path_and_query = Some(PathAndQuery::from_static("/info"));
-            fetch_endpoint.url = http::Uri::from_parts(parts).unwrap();
+            fetch_endpoint.set_url(http::Uri::from_parts(parts).unwrap());
             loop {
                 let fetched =
                     fetch_info_with_state::<NativeCapabilities>(&fetch_endpoint, state.as_deref())
@@ -256,7 +274,8 @@ impl AgentInfoFetcher {
                         // unreachable.
                         warn!(
                             "The agent info for {} could not be fetched: {}",
-                            fetch_endpoint.url, e
+                            fetch_endpoint.url(),
+                            e
                         );
                     }
                 }
@@ -390,6 +409,7 @@ mod tests {
         assert_eq!(config.read(), (true, b"returned".as_slice()));
     }
 
+    #[cfg_attr(miri, ignore = "shm path string derivation; no unsafe in path")]
     #[test]
     fn shm_paths_distinguish_endpoints() {
         assert_ne!(
@@ -409,6 +429,7 @@ mod tests {
             infos: ArcSwap::from_pointee(future.shared()),
             lacks_debugger_v2: AtomicBool::new(false),
             v1_active: AtomicBool::new(false),
+            v1_chunk_env_version: AtomicBool::new(false),
             refresh: Notify::new(),
         });
         let guard = AgentInfoGuard {
@@ -464,6 +485,7 @@ mod tests {
             infos: ArcSwap::from_pointee(future.shared()),
             lacks_debugger_v2: AtomicBool::new(false),
             v1_active: AtomicBool::new(false),
+            v1_chunk_env_version: AtomicBool::new(false),
             refresh: Notify::new(),
         });
         let guard = AgentInfoGuard {
@@ -492,6 +514,47 @@ mod tests {
 
     #[cfg_attr(miri, ignore)]
     #[tokio::test]
+    async fn v1_chunk_env_version_follows_the_agent_version() {
+        let (future, completer) = ManualFuture::new();
+        let fetcher = Arc::new(AgentInfoFetcher {
+            rc: AtomicU32::new(1),
+            created_at: Instant::now(),
+            last_update_ms: AtomicU64::new(0),
+            infos: ArcSwap::from_pointee(future.shared()),
+            lacks_debugger_v2: AtomicBool::new(false),
+            v1_active: AtomicBool::new(false),
+            v1_chunk_env_version: AtomicBool::new(false),
+            refresh: Notify::new(),
+        });
+        let guard = AgentInfoGuard {
+            fetcher: fetcher.clone(),
+        };
+        let mut completer = Some(completer);
+        assert!(!guard.v1_chunk_env_version());
+
+        for (version, supported) in [
+            (Some("7.87.0"), true),
+            (Some("7.86.9"), false),
+            (Some("7.87.0-rc.1"), true),
+            (Some("7.87.0-devel"), false),
+            // Unparseable or missing: fail closed.
+            (Some("7.87.0"), true),
+            (Some("v7.87.0"), false),
+            (Some("7.87.0"), true),
+            (None, false),
+        ] {
+            let info = AgentInfoStruct {
+                version: version.map(str::to_string),
+                endpoints: Some(vec!["/v1.0/traces".to_string()]),
+                ..Default::default()
+            };
+            fetcher.update(info, &mut completer, |_| {}).await;
+            assert_eq!(guard.v1_chunk_env_version(), supported, "{version:?}");
+        }
+    }
+
+    #[cfg_attr(miri, ignore)]
+    #[tokio::test]
     async fn the_debugger_flag_is_set_before_the_info_is_published() {
         let endpoint = Endpoint::from_slice("http://derived-state.invalid:8126");
         let writer = OneWayShmWriter::<NamedShmHandle>::new(info_path(&endpoint)).unwrap();
@@ -504,6 +567,7 @@ mod tests {
             infos: ArcSwap::from_pointee(future.shared()),
             lacks_debugger_v2: AtomicBool::new(false),
             v1_active: AtomicBool::new(false),
+            v1_chunk_env_version: AtomicBool::new(false),
             refresh: Notify::new(),
         };
         let endpoints = |list: &[&str]| list.iter().map(|e| e.to_string()).collect::<Vec<_>>();

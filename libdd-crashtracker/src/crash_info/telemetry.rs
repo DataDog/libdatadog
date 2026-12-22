@@ -9,13 +9,12 @@ use super::{CrashInfo, Metadata, TARGET_TRIPLE};
 use anyhow::Context;
 use chrono::{DateTime, Utc};
 use libdd_capabilities::HttpClientCapability;
-use libdd_capabilities_impl::NativeCapabilities;
-use libdd_common::Endpoint;
 use libdd_telemetry::{
     build_host,
     data::{self, Application, LogLevel},
     worker::http_client::request_builder,
 };
+use libdd_types::Endpoint;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -131,7 +130,7 @@ impl CrashPing {
         self.kind.clone()
     }
 
-    pub fn upload_to_endpoint(&self, endpoint: &Option<Endpoint>) -> anyhow::Result<()> {
+    pub fn upload_to_endpoint(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -142,10 +141,7 @@ impl CrashPing {
     /// Sends this crash ping telemetry event to indicate that crash processing has started.
     /// We no-op on file endpoints because unlike production environments, we know if
     /// a crash report failed to send when file debugging.
-    pub async fn upload_to_endpoint_async(
-        &self,
-        endpoint: &Option<Endpoint>,
-    ) -> anyhow::Result<()> {
+    pub async fn upload_to_endpoint_async(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         let telemetry_uploader = crate::TelemetryCrashUploader::new(self.metadata(), endpoint)?;
         let errors_intake_uploader = crate::ErrorsIntakeUploader::new(endpoint)?;
         let telemetry_future = telemetry_uploader.upload_crash_ping(self);
@@ -171,38 +167,36 @@ pub struct TelemetryCrashUploader {
 }
 
 impl TelemetryCrashUploader {
-    pub fn new(
-        crashtracker_metadata: &Metadata,
-        endpoint: &Option<Endpoint>,
-    ) -> anyhow::Result<Self> {
-        let mut cfg = libdd_telemetry::config::Config::from_env();
-        if let Some(endpoint) = endpoint {
-            // TODO: This changes the path part of the query to target the agent.
-            // What about if the crashtracker is sending directly to the intake?
-            // We probably need to remap the host from intake.profile.{site} to
-            // instrumentation-telemetry-intake.{site}?
-            // But do we want to support direct submission to the intake?
+    pub fn new(crashtracker_metadata: &Metadata, endpoint: &Endpoint) -> anyhow::Result<Self> {
+        let mut cfg = libdd_telemetry::config::Config::default();
+        // TODO: This changes the path part of the query to target the agent.
+        // What about if the crashtracker is sending directly to the intake?
+        // We probably need to remap the host from intake.profile.{site} to
+        // instrumentation-telemetry-intake.{site}?
+        // But do we want to support direct submission to the intake?
 
-            // ignore result because what are we going to do?
-            if endpoint.url.scheme_str() == Some("file") {
-                // Write telemetry alongside the crash file. Rebuild from the
-                // decoded path so the file path is re-encoded exactly once.
-                let path = libdd_common::decode_uri_path_in_authority(&endpoint.url)
-                    .context("file path is not valid")?;
-                let _ = cfg.set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
-                    url: Some(format!("file://{}.telemetry", path.display())),
-                    ..Default::default()
-                });
-            } else {
-                let _ = cfg.set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
-                    api_key: endpoint.api_key.as_deref().map(str::to_owned),
-                    test_token: endpoint.test_token.as_deref().map(str::to_owned),
-                    timeout_ms: endpoint.timeout_ms,
-                    use_system_resolver: endpoint.use_system_resolver,
-                    ..Default::default()
-                });
-                let _ = cfg.set_endpoint_uri(endpoint.url.clone());
-            }
+        // ignore result because what are we going to do?
+        if endpoint.url().scheme_str() == Some("file") {
+            // Write telemetry alongside the crash file. Rebuild from the
+            // decoded path so the file path is re-encoded exactly once.
+            let path = libdd_types::decode_uri_path_in_authority(endpoint.url())
+                .context("file path is not valid")?;
+            let _ = cfg.set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+                url: Some(format!("file://{}.telemetry", path.display())),
+                ..Default::default()
+            });
+        } else {
+            let _ = cfg.set_endpoint(libdd_telemetry::config::TelemetryEndpoint {
+                api_key: endpoint.api_key().map(str::to_owned),
+                test_token: endpoint.test_token().map(str::to_owned),
+                timeout_ms: endpoint.timeout_ms(),
+                use_system_resolver: endpoint.use_system_resolver(),
+                ..Default::default()
+            });
+            let _ = cfg.set_endpoint_uri(endpoint.url().clone());
+            // An API key means we submit directly to the intake, which uses a different
+            // path than the agent proxy.
+            cfg.set_direct_submission_enabled(endpoint.api_key().is_some())?;
         }
 
         parse_tags!(
@@ -343,12 +337,12 @@ impl TelemetryCrashUploader {
 
     /// Helper to perform actual HTTP submission via the native HTTP capability.
     async fn send_telemetry_payload(&self, payload: &data::Telemetry<'_>) -> anyhow::Result<()> {
-        let client = NativeCapabilities::new_client();
+        let client = crate::crash_info::http::capabilities();
         let req = request_builder(&self.cfg)?
             .method(http::Method::POST)
             .header(
                 http::header::CONTENT_TYPE,
-                libdd_common::header::APPLICATION_JSON,
+                libdd_types::header::APPLICATION_JSON,
             )
             .header(
                 libdd_telemetry::worker::http_client::header::API_VERSION,
@@ -364,7 +358,7 @@ impl TelemetryCrashUploader {
 
         let timeout = core::time::Duration::from_millis({
             if let Some(endp) = self.cfg.endpoint() {
-                endp.timeout_ms
+                endp.timeout_ms()
             } else {
                 Endpoint::DEFAULT_TIMEOUT
             }
@@ -421,15 +415,15 @@ mod tests {
         ErrorKind,
         crash_info::{CrashInfo, CrashInfoBuilder, Metadata, test_utils::TestInstance},
     };
-    use libdd_common::Endpoint;
     use libdd_telemetry::data::LogLevel;
+    use libdd_types::Endpoint;
     use std::{collections::HashSet, fs};
     use uuid::Uuid;
 
     fn new_test_uploader(seed: u64) -> TelemetryCrashUploader {
         TelemetryCrashUploader::new(
             &Metadata::test_instance(seed),
-            &Some(Endpoint::from_slice("http://localhost:8126")),
+            &Endpoint::from_slice("http://localhost:8126"),
         )
         .unwrap()
     }
@@ -440,11 +434,8 @@ mod tests {
     ) -> TelemetryCrashUploader {
         let mut metadata = Metadata::test_instance(seed);
         metadata.tags.push(format!("process_tags:{process_tags}"));
-        TelemetryCrashUploader::new(
-            &metadata,
-            &Some(Endpoint::from_slice("http://localhost:8126")),
-        )
-        .unwrap()
+        TelemetryCrashUploader::new(&metadata, &Endpoint::from_slice("http://localhost:8126"))
+            .unwrap()
     }
 
     #[test]
@@ -460,7 +451,7 @@ mod tests {
         assert_eq!(metadata.runtime_id, "xyz");
         let cfg = t.cfg;
         assert_eq!(
-            cfg.endpoint().unwrap().url.to_string(),
+            cfg.endpoint().unwrap().url().to_string(),
             "http://localhost:8126/telemetry/proxy/api/v2/apmtelemetry"
         );
     }
@@ -727,10 +718,8 @@ mod tests {
         crash_info_builder.with_kind(ErrorKind::UnixSignal).unwrap();
         let crash_ping = crash_info_builder.build_crash_ping()?;
 
-        let endpoint = Some(Endpoint::from_slice(&format!(
-            "file://{}",
-            output_filename.to_str().unwrap()
-        )));
+        let endpoint =
+            Endpoint::from_slice(&format!("file://{}", output_filename.to_str().unwrap()));
 
         assert!(!crash_ping.crash_uuid().is_empty());
         assert!(Uuid::parse_str(crash_ping.crash_uuid()).is_ok());

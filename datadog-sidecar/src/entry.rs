@@ -18,6 +18,7 @@ use std::{
 };
 use tokio::sync::{mpsc, oneshot};
 use tokio::time::Instant as TokioInstant;
+use tokio_util::sync::CancellationToken;
 
 use crate::auth::{ConnectionAuthorizer, Decision};
 use crate::service::SidecarServer;
@@ -30,6 +31,56 @@ use crate::self_telemetry::self_telemetry;
 use crate::service::{init_telemetry_sender, telemetry_action_receiver_task};
 use crate::watchdog::Watchdog;
 use crate::{ddog_daemon_entry_point, setup_daemon_process};
+
+#[cfg(test)]
+tokio::task_local! {
+    static SIMULATED_STARTUP_DELAY: Duration;
+}
+
+/// How long a sidecar may take to shut down once it must exit: draining waits for every client,
+/// including ones not stopped along with the sidecar, like CLI workers.
+pub(crate) const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(10);
+
+/// Flush budget once the listener failed: short, as the usual cause of a full descriptor table,
+/// a stalled agent, would otherwise keep the dying sidecar around.
+pub(crate) const FAILED_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long an accept loop waits after a failed accept: at a full descriptor table accept fails
+/// even with nothing queued, so retrying at once would spin. A freed slot is used within that.
+#[cfg(unix)]
+pub(crate) const ACCEPT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// A failing accept loop reports at most this often: each report scans the descriptor table.
+#[cfg(unix)]
+pub(crate) const ACCEPT_FAILURE_REPORT_INTERVAL: Duration = Duration::from_secs(10);
+
+/// Exits the process after [`SHUTDOWN_DEADLINE`] unless it ends by itself first. A plain thread,
+/// so that it fires even if the runtime is stuck.
+pub(crate) fn exit_after_deadline(cause: &'static str) {
+    let spawned = std::thread::Builder::new()
+        .name("ddog-shutdown-deadline".to_owned())
+        .spawn(move || {
+            std::thread::sleep(SHUTDOWN_DEADLINE);
+            // Logged by a thread of its own, given a moment: logging blocks if its destination
+            // stalls, like a pipe nobody reads.
+            let _ = std::thread::Builder::new().spawn(move || {
+                tracing::warn!(
+                    "Shutdown still incomplete {SHUTDOWN_DEADLINE:?} after {cause}, exiting"
+                );
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            // _exit: atexit handlers would race the threads still running.
+            #[cfg(unix)]
+            unsafe {
+                libc::_exit(1)
+            }
+            #[cfg(not(unix))]
+            std::process::exit(1)
+        });
+    if let Err(e) = spawned {
+        tracing::error!("Could not arm the shutdown deadline: {e}");
+    }
+}
 
 /// Configuration for main_loop behavior
 pub struct MainLoopConfig {
@@ -50,6 +101,14 @@ pub struct MainLoopConfig {
     /// In-process listeners set this to false so applications open no CDN connections;
     /// their registration messages are ignored without starting a fetcher.
     pub enable_cdn_fetching: bool,
+    /// Whether connections may register liveness pipes that outlive the connection.
+    /// In-process listeners must disable this: worker-supplied descriptors would otherwise
+    /// accumulate in the potentially privileged host's shared file descriptor table.
+    pub allow_liveness_watch: bool,
+    /// Whether a listener failure, e.g. out of descriptors, ends the process: it then arms the
+    /// shutdown deadline. Either way the clients are closed rather than drained. In-process
+    /// listeners must keep their host process alive.
+    pub exit_on_failure: bool,
 }
 
 impl Default for MainLoopConfig {
@@ -61,6 +120,8 @@ impl Default for MainLoopConfig {
             authorizer: ConnectionAuthorizer::for_spawned_sidecar(),
             drain_only_own_process: false,
             enable_cdn_fetching: true,
+            allow_liveness_watch: true,
+            exit_on_failure: true,
         }
     }
 }
@@ -75,25 +136,7 @@ where
     Fut: Future<Output = io::Result<()>>,
     C: Fn() + Sync + Send + 'static,
 {
-    let connections = Arc::new(ConnectionActivity::default());
     let config = Config::get();
-    let max_idle_linger_time = config.idle_linger_time;
-
-    let idle_shutdown = tokio::spawn({
-        let cancel = cancel.clone();
-        let connections = connections.clone();
-        async move {
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-
-                if connections.is_idle_for(max_idle_linger_time) {
-                    cancel();
-                    tracing::info!("No active connections - shutting down");
-                    break;
-                }
-            }
-        }
-    });
 
     if let Some(shutdown_rx) = loop_config.external_shutdown_rx {
         let cancel = cancel.clone();
@@ -115,7 +158,15 @@ where
         });
     }
 
-    let server = SidecarServer::default().with_cdn_fetching(loop_config.enable_cdn_fetching);
+    let (watchdog_shutdown_tx, watchdog_shutdown_rx) = mpsc::channel::<()>(1);
+    let mut watchdog = Watchdog::from_receiver(watchdog_shutdown_rx);
+    if config.max_memory != 0 {
+        watchdog.max_memory_usage_bytes = config.max_memory;
+    }
+
+    let server = SidecarServer::new(watchdog.max_memory_usage_bytes)
+        .with_cdn_fetching(loop_config.enable_cdn_fetching)
+        .with_liveness_watch(loop_config.allow_liveness_watch);
     if loop_config.init_shm_eagerly {
         server.shm_limiters();
     }
@@ -137,22 +188,45 @@ where
     tokio::spawn(telemetry_action_receiver_task(server.clone(), telemetry_rx));
 
     let (shutdown_complete_tx, mut shutdown_complete_rx) = mpsc::channel::<()>(1);
-    let (watchdog_shutdown_tx, watchdog_shutdown_rx) = mpsc::channel::<()>(1);
 
-    let mut watchdog = Watchdog::from_receiver(watchdog_shutdown_rx);
-    if config.max_memory != 0 {
-        watchdog.max_memory_usage_bytes = config.max_memory;
-    }
     let watchdog_handle = watchdog.spawn_watchdog(server.clone());
-    let telemetry_handle = self_telemetry(server.clone(), watchdog_handle);
+    let telemetry_handle = self_telemetry(server.clone(), watchdog_handle.clone());
+
+    #[cfg(test)]
+    if let Ok(delay) = SIMULATED_STARTUP_DELAY.try_with(|delay| *delay) {
+        tokio::time::sleep(delay).await;
+    }
+
+    // Start the idle clock only once the listener can accept: an idle shutdown during setup
+    // drops the connection the spawning process has already queued.
+    let connections = Arc::new(ConnectionActivity::default());
+    let max_idle_linger_time = config.idle_linger_time;
+    let idle_shutdown = tokio::spawn({
+        let cancel = cancel.clone();
+        let connections = connections.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+
+                if connections.is_idle_for(max_idle_linger_time) {
+                    cancel();
+                    tracing::info!("No active connections - shutting down");
+                    break;
+                }
+            }
+        }
+    });
 
     let authorizer = loop_config.authorizer;
     let drain_only_own_process = loop_config.drain_only_own_process;
     #[cfg(unix)]
     let defer_shm_init = !loop_config.init_shm_eagerly;
+    // Closed on failure rather than drained, so that they reconnect to a fresh listener.
+    let close_clients = CancellationToken::new();
     let listener_result = listener(Box::new({
         let shutdown_complete_tx = shutdown_complete_tx.clone();
         let server = server.clone();
+        let close_clients = close_clients.clone();
         move |socket| {
             let peer = match socket.peer_credentials() {
                 Ok(peer) => peer,
@@ -182,8 +256,12 @@ where
             // ones are done.
             let shutdown_complete_tx = (!drain_only_own_process || peer.pid == std::process::id())
                 .then(|| shutdown_complete_tx.clone());
+            let close_clients = close_clients.clone();
             tokio::spawn(async move {
-                server.accept_connection(socket).await;
+                tokio::select! {
+                    _ = server.accept_connection(socket) => {}
+                    _ = close_clients.cancelled() => {}
+                }
                 drop(connection);
                 tracing::info!("connection closed");
 
@@ -193,24 +271,51 @@ where
         }
     }))
     .await;
-    // The listener can also exit on a signal or an error. Its cancellation callback
-    // must not run later against a closed (and potentially reused) listener handle.
+    // The listener can also end on a signal or an error: an idle check left running would only
+    // log a stray "No active connections" later.
     idle_shutdown.abort();
-    listener_result?;
+    let failed = listener_result.is_err();
+    if let Err(e) = &listener_result {
+        if loop_config.exit_on_failure {
+            exit_after_deadline("the listener failed");
+        }
+        close_clients.cancel();
+        // After the handover: scanning the descriptors takes a while with a raised limit.
+        let outcome = if loop_config.exit_on_failure {
+            "this sidecar shuts down, its clients reconnect to a fresh one"
+        } else {
+            "the listener closes, its clients reconnect"
+        };
+        crate::fd_limits::report_exhaustion(format_args!("{e}; {outcome}"));
+    }
 
     // Wait for the drained connections independently of the watchdog. Outgoing work can
     // still hold substantial memory after the listener and the last client have closed.
     drop(shutdown_complete_tx);
     shutdown_complete_rx.recv().await;
 
-    server.shutdown();
-    _ = server.trace_flusher.join().await;
-    #[cfg(unix)]
-    server.shutdown_appsec().await;
-    drop(watchdog_shutdown_tx);
-    _ = telemetry_handle.await;
+    let flush = async {
+        server.shutdown();
+        // First: a stalled agent may cut the flush short.
+        #[cfg(unix)]
+        server.shutdown_appsec().await;
+        _ = server.trace_flusher.join().await;
+        drop(watchdog_shutdown_tx);
+        _ = telemetry_handle.await;
+    };
+    if !failed {
+        flush.await;
+    } else if tokio::time::timeout(FAILED_FLUSH_TIMEOUT, flush)
+        .await
+        .is_err()
+    {
+        tracing::warn!("Flush incomplete {FAILED_FLUSH_TIMEOUT:?} after the listener failed");
+    }
+    // A flush cut short dropped the sender before the watchdog could see it, which needs this
+    // runtime: its thread outlives an in-process listener's, and would abort the host.
+    watchdog_handle.wait_for_shutdown().await;
 
-    Ok(())
+    listener_result
 }
 
 struct ConnectionActivity {
@@ -436,6 +541,7 @@ pub fn start_or_connect_to_sidecar_with_entrypoint(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicBool;
 
     fn monitor(connections: &Arc<ConnectionActivity>) -> tokio::task::JoinHandle<()> {
         let connections = connections.clone();
@@ -454,6 +560,7 @@ mod tests {
         tokio::task::yield_now().await;
     }
 
+    #[cfg_attr(miri, ignore = "tokio paused-time idle-timer logic; no unsafe in path")]
     #[tokio::test(start_paused = true)]
     async fn idle_without_connections_expires() {
         let connections = Arc::new(ConnectionActivity::default());
@@ -464,6 +571,7 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[cfg_attr(miri, ignore = "tokio paused-time idle-timer logic; no unsafe in path")]
     #[tokio::test(start_paused = true)]
     async fn short_connections_reset_idle_deadline() {
         let connections = Arc::new(ConnectionActivity::default());
@@ -481,6 +589,7 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[cfg_attr(miri, ignore = "tokio paused-time idle-timer logic; no unsafe in path")]
     #[tokio::test(start_paused = true)]
     async fn linger_starts_after_last_connection_closes() {
         let connections = Arc::new(ConnectionActivity::default());
@@ -499,6 +608,7 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[cfg_attr(miri, ignore = "tokio paused-time idle-timer logic; no unsafe in path")]
     #[tokio::test(start_paused = true)]
     async fn accept_invalidates_an_armed_idle_timer() {
         let connections = Arc::new(ConnectionActivity::default());
@@ -514,6 +624,7 @@ mod tests {
         task.await.unwrap();
     }
 
+    #[cfg_attr(miri, ignore = "tokio paused-time idle-timer logic; no unsafe in path")]
     #[tokio::test(start_paused = true)]
     async fn noop_idle_cancel_allows_later_thread_mode_connections() {
         let connections = Arc::new(ConnectionActivity::default());
@@ -526,5 +637,56 @@ mod tests {
         assert_eq!(connections.active.load(Ordering::Acquire), 1);
         drop(connection);
         assert_eq!(connections.active.load(Ordering::Acquire), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[cfg_attr(miri, ignore = "the watchdog thread aborts on miri's slow wall clock")]
+    async fn idle_linger_starts_when_listener_starts() {
+        let linger = Config::get().idle_linger_time;
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let cancel = {
+            let cancelled = cancelled.clone();
+            move || cancelled.store(true, Ordering::SeqCst)
+        };
+        let cancelled_before_listening = Arc::new(AtomicBool::new(true));
+        let idle_wait = Arc::new(AtomicCell::new(Duration::ZERO));
+        let listener = {
+            let cancelled = cancelled.clone();
+            let cancelled_before_listening = cancelled_before_listening.clone();
+            let idle_wait = idle_wait.clone();
+            move |_handler: Box<dyn Fn(IpcClient)>| async move {
+                cancelled_before_listening
+                    .store(cancelled.load(Ordering::SeqCst), Ordering::SeqCst);
+                let listening = TokioInstant::now();
+                while !cancelled.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                idle_wait.store(listening.elapsed());
+                Ok(())
+            }
+        };
+        let loop_config = MainLoopConfig {
+            enable_ctrl_c_handler: false,
+            init_shm_eagerly: false,
+            ..Default::default()
+        };
+
+        SIMULATED_STARTUP_DELAY
+            .scope(
+                linger + Duration::from_secs(1),
+                main_loop(listener, Arc::new(cancel), loop_config),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            !cancelled_before_listening.load(Ordering::SeqCst),
+            "idle shutdown fired before the listener started"
+        );
+        assert!(
+            idle_wait.load() >= linger,
+            "idle shutdown fired {:?} after listening, before the {linger:?} linger",
+            idle_wait.load()
+        );
     }
 }

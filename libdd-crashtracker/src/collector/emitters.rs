@@ -39,6 +39,9 @@ pub enum EmitterError {
     AtomicSetError(#[from] crate::collector::atomic_set::AtomicSetError),
     #[error("Serialization error: {0}")]
     SerializationError(#[from] serde_json::Error),
+    #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+    #[error(transparent)]
+    Ptrace(#[from] crate::ptrace_collector::PtraceError),
 }
 
 /// Crash-kind-specific data passed to `emit_crashreport`.
@@ -76,6 +79,7 @@ pub(crate) fn emit_crashreport(
     ppid: i32,
     crashing_tid: libc::pid_t,
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] threads_deadline: Instant,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))] collector_threads: bool,
 ) -> Result<(), EmitterError> {
     // Crash-ping
     // The receiver dispatches the crash ping as soon as it sees the metadata
@@ -137,7 +141,7 @@ pub(crate) fn emit_crashreport(
 
     // Send the basic report first so a failed unwind cannot lose it.
     #[cfg(target_os = "linux")]
-    if config.collect_all_threads() {
+    if collector_threads {
         let _ = emit_threads(
             pipe,
             config,
@@ -149,15 +153,30 @@ pub(crate) fn emit_crashreport(
         );
     }
 
-    #[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+    // Always emit the OTel TLS resolution data when available, so the receiver
+    // can resolve OTel contexts from thread pointers captured during the single
+    // ptrace pass (no second ptrace needed).
+    #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
     if config.collect_otel_thread_contexts() {
-        let _ = emit_otel_thread_contexts(
+        let _ = emit_otel_tls_resolution(pipe);
+    }
+
+    // The collector only does its own otel ptrace pass when it is already doing
+    // thread collection (single-pass: TP is captured alongside the stack).
+    // When collector_threads is false, the receiver will handle otel collection.
+    #[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+    if collector_threads
+        && (config.collect_otel_thread_contexts() || config.collect_otel_process_context())
+    {
+        emit_otel_thread_contexts(
             pipe,
             ppid,
             crashing_tid,
             config.max_threads(),
             threads_deadline,
-        );
+            config.collect_otel_thread_contexts(),
+            config.collect_otel_process_context(),
+        )?;
     }
 
     writeln!(pipe, "{DD_CRASHTRACK_DONE}")?;
@@ -468,8 +487,7 @@ fn emit_threads<W: Write + Send>(
         crash_site_registers, parse_hex_address, stream_thread_contexts, thread_data_from_capture,
     };
 
-    let budget = deadline.saturating_duration_since(Instant::now());
-    if budget.is_zero() {
+    if Instant::now() >= deadline {
         return Ok(());
     }
 
@@ -534,10 +552,12 @@ fn emit_threads<W: Write + Send>(
                     ppid,
                     crashing_tid,
                     config.max_threads(),
-                    budget,
+                    deadline,
                     crashing_context
                         .as_ref()
                         .filter(|_| config.unwind_from_ucontext()),
+                    true, // skip_crashing_ptrace: the crashing thread is in the signal handler
+                    &mut |_| {},
                     |tid, captured| {
                         if write_result.is_ok() {
                             write_result = emit(tid, captured);
@@ -876,8 +896,8 @@ fn emit_ucontext(w: &mut impl Write, ucontext: *const ucontext_t) -> Result<(), 
             write!(w, ", \"sp\": \"0x{:016x}\"", ss.__sp)?;
             write!(w, ", \"fp\": \"0x{:016x}\"", ss.__fp)?;
             write!(w, ", \"lr\": \"0x{:016x}\"", ss.__lr)?;
-            for i in 0..29 {
-                write!(w, ", \"x{}\": \"0x{:016x}\"", i, ss.__x[i])?;
+            for (i, x) in ss.__x.iter().enumerate() {
+                write!(w, ", \"x{}\": \"0x{:016x}\"", i, x)?;
             }
             write!(w, "}}, \"raw\": \"{:?}, {:?}\"", uc, mc)?;
             writeln!(w, "}}")?;
@@ -981,6 +1001,60 @@ fn emit_text_file(w: &mut impl Write, path: &str) -> Result<(), EmitterError> {
     Ok(())
 }
 
+/// Emit the OTel process context payload from the parent process, using an
+/// already-open `ProcMemReader` (which requires ptrace to be active).
+///
+/// The OTEL_CTX mapping is marked `MADV_DONTFORK`, so the forked collector must
+/// read it from the parent's address space. Discovery goes through
+/// `/proc/<ppid>/maps` (readable without ptrace); the payload read goes through
+/// the `ProcMemReader` whose fd was opened under an active ptrace relationship.
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+fn emit_otel_process_context(
+    w: &mut impl Write,
+    mem: &mut crate::otel_tls_reader::ProcMemReader,
+    ppid: i32,
+) -> Result<(), EmitterError> {
+    let mapping_addr = match crate::otel_process_ctx_reader::find_otel_mapping(ppid) {
+        Ok(addr) => addr,
+        Err(_) => return Ok(()), // No process context published.
+    };
+
+    writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_PROCESS_CTX}")?;
+    let payload_ok =
+        crate::otel_process_ctx_reader::stream_process_context_hex(mem, mapping_addr, w).is_ok();
+    if payload_ok {
+        writeln!(w)?;
+    }
+    // Always close the section so the receiver exits OtelProcessCtx state.
+    // On failure the receiver sees an empty or partial hex line which
+    // decode_hex_process_context will reject harmlessly.
+    writeln!(w, "{DD_CRASHTRACK_END_OTEL_PROCESS_CTX}")?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Emit the OTel TLS resolution data (DTV walk parameters and/or TP-relative offset)
+/// so the receiver can resolve OTel TLS addresses from saved thread pointers without
+/// a second ptrace pass.
+/// Emit the pre-cached OTel TLS resolution data so the receiver can resolve
+/// TLS addresses from saved thread pointers.  The resolution is computed at
+/// `crashtracker::init()` time (outside signal context) to avoid calling
+/// `dl_iterate_phdr` after fork, which would deadlock if another thread held
+/// the loader lock at crash time.
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+fn emit_otel_tls_resolution(w: &mut impl Write) -> Result<(), EmitterError> {
+    let Some(resolution) = crate::otel_tls_reader::cached_otel_tls_resolution() else {
+        return Ok(());
+    };
+
+    writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_TLS_RESOLUTION}")?;
+    serde_json::to_writer(&mut *w, resolution)?;
+    writeln!(w)?;
+    writeln!(w, "{DD_CRASHTRACK_END_OTEL_TLS_RESOLUTION}")?;
+    w.flush()?;
+    Ok(())
+}
+
 /// Stream per-thread OTel context records to the receiver one at a time.
 ///
 /// For each thread: ptrace-attach to read the TP register, resolve the TLS
@@ -995,161 +1069,195 @@ fn emit_text_file(w: &mut impl Write, path: &str) -> Result<(), EmitterError> {
 ///   context. If another implementation defines the `otel_thread_ctx_v1` TLS symbol in a different
 ///   shared object, this function will resolve libdatadog's unwritten copy and silently produce no
 ///   results.
-#[cfg(all(target_os = "linux", feature = "otel-thread-ctx"))]
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
 fn emit_otel_thread_contexts(
     w: &mut impl Write,
     ppid: i32,
     crashing_tid: libc::pid_t,
     max_threads: usize,
     deadline: Instant,
+    collect_thread_ctx: bool,
+    collect_process_ctx: bool,
 ) -> Result<(), EmitterError> {
-    use crate::otel_tls_reader::{ProcMemReader, tls_module_info, validated_dtv_offset};
+    use crate::otel_tls_reader::ProcMemReader;
     use crate::ptrace_collector::{
         attach_thread, detach_thread, enumerate_threads, read_thread_pointer,
     };
 
-    let slot_addr = libdd_otel_thread_ctx::linux::tls_slot_address();
-    if slot_addr == 0 {
-        return Ok(()); // Symbol not linked.
+    if Instant::now() >= deadline {
+        return Ok(());
     }
 
-    let stop_timeout = core::time::Duration::from_millis(100);
-
-    // Read the collector's own TP for computing offsets.
-    #[cfg(target_arch = "x86_64")]
-    let own_tp: u64 = unsafe {
-        let tp: u64;
-        // SAFETY: reading fs:0 is a single register read with no side effects.
-        core::arch::asm!("movq %fs:0, {}", out(reg) tp, options(att_syntax, nomem, nostack));
-        tp
-    };
-    #[cfg(target_arch = "aarch64")]
-    let own_tp: u64 = unsafe {
-        let tp: u64;
-        // SAFETY: reading tpidr_el0 is a single register read with no side effects.
-        core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack));
-        tp
-    };
-
-    // Resolution strategy:
-    //
-    // 1. DTV walk (preferred): look up the DTV pointer at a known (arch, libc)-specific offset from
-    //    TP, validate it against dl_iterate_phdr metadata, then walk each remote thread's DTV.
-    //    Correct for both static and dynamic TLS.
-    //
-    // 2. TP-relative offset (fallback): compute `slot_addr - TP` once and apply it to every thread.
-    //    Only correct for static TLS (constant TP-relative offset). Used when the DTV layout is
-    //    unknown or dl_iterate_phdr returns NULL tls_data (e.g. older glibc like CentOS 7).
-    let dtv_resolution = tls_module_info().and_then(|info| {
-        let dtv_off = validated_dtv_offset(own_tp, info.modid, info.tls_block_base)?;
-        Some((info.modid, info.offset, dtv_off))
-    });
-
-    // Fallback: single TP-relative offset from the crashing thread.
-    let tp_offset = if dtv_resolution.is_none() {
-        let stop_deadline = (Instant::now() + stop_timeout).min(deadline);
-        let Ok(()) = attach_thread(crashing_tid, stop_deadline) else {
-            return Ok(());
-        };
-        let crashing_tp = read_thread_pointer(crashing_tid);
-        let _ = detach_thread(crashing_tid);
-        let Ok(crashing_tp) = crashing_tp else {
-            return Ok(());
-        };
-        Some(slot_addr as i64 - crashing_tp as i64)
-    } else {
-        None
-    };
-
-    let Ok(tids) = enumerate_threads(ppid) else {
-        return Ok(());
-    };
-
     let pid = ppid as u32;
-    // Stack workspace reused across threads; only the first `record_len` bytes
-    // are valid after each read.
-    let mut record_buf = [0u8; 640];
+
     // Opened lazily after the first ptrace attach, since some kernels require an
     // active ptrace relationship before allowing /proc/<pid>/mem access.
     let mut mem: Option<ProcMemReader> = None;
-    let mut processed = 0;
 
-    // attach, resolve TLS, read record, detach, emit.
-    let mut try_emit_otel = |tid: libc::pid_t| -> Result<bool, EmitterError> {
-        let stop_deadline = (Instant::now() + stop_timeout).min(deadline);
-        if attach_thread(tid, stop_deadline).is_err() {
-            return Ok(false);
-        }
+    // --- Thread context collection ---
+    if collect_thread_ctx {
+        let slot_addr = libdd_otel_thread_ctx::linux::tls_slot_address();
+        if slot_addr != 0 {
+            let stop_timeout = core::time::Duration::from_millis(100);
 
-        // Keep the thread stopped while reading TP, resolving TLS, and reading
-        // the record so it cannot resume and invalidate the addresses.
-        let emitted = (|| -> Result<bool, EmitterError> {
-            let mem = match mem.as_mut() {
-                Some(m) => m,
-                None => match ProcMemReader::open(pid) {
-                    Ok(m) => mem.insert(m),
-                    Err(_) => return Ok(false),
-                },
-            };
+            let cached = crate::otel_tls_reader::cached_otel_tls_resolution();
+            let dtv_resolution =
+                cached.and_then(|r| r.dtv.as_ref().map(|d| (d.modid, d.offset, d.dtv_offset)));
 
-            let tp = match read_thread_pointer(tid) {
-                Ok(tp) => tp,
-                Err(_) => return Ok(false),
-            };
-
-            // Try DTV walk; fall back to TP-relative offset.
-            let slot_addr = if let Some((modid, offset, dtv_off)) = dtv_resolution {
-                match mem.resolve_tls_addr(tp, dtv_off, modid, offset) {
-                    Ok(addr) => addr,
-                    Err(_) => return Ok(false),
+            let tp_offset = if dtv_resolution.is_none() {
+                if let Some(off) = cached.and_then(|r| r.tp_offset) {
+                    Some(off)
+                } else {
+                    #[cfg(target_arch = "x86_64")]
+                    let own_tp: u64 = unsafe {
+                        let tp: u64;
+                        core::arch::asm!("movq %fs:0, {}", out(reg) tp, options(att_syntax, nomem, nostack));
+                        tp
+                    };
+                    #[cfg(target_arch = "aarch64")]
+                    let own_tp: u64 = unsafe {
+                        let tp: u64;
+                        core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack));
+                        tp
+                    };
+                    Some(slot_addr as i64 - own_tp as i64)
                 }
-            } else if let Some(off) = tp_offset {
-                (tp as i64).wrapping_add(off) as u64
             } else {
-                return Ok(false);
+                None
             };
 
-            let record_ptr = match mem.read_tls_slot(slot_addr) {
-                Ok(ptr) if ptr != 0 => ptr,
-                _ => return Ok(false),
-            };
-            let record_len = match mem.read_record(record_ptr, &mut record_buf) {
-                Ok(Some(n)) => n,
-                _ => return Ok(false),
+            let Ok(tids) = enumerate_threads(ppid) else {
+                // Can't enumerate threads — fall through to process ctx.
+                if collect_process_ctx && let Ok(mut m) = ProcMemReader::open(pid) {
+                    let _ = emit_otel_process_context(w, &mut m, ppid);
+                }
+                return Ok(());
             };
 
-            writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {tid}")?;
-            for byte in &record_buf[..record_len] {
-                write!(w, "{byte:02x}")?;
+            // Read the crashing thread's OTel record directly from the collector's own
+            // TLS instead of ptracing it.
+            if crashing_tid != 0 && tids.contains(&crashing_tid) {
+                let record_ptr = unsafe { *(slot_addr as *const u64) };
+                if record_ptr != 0 {
+                    let mut local_buf = [0u8; 640];
+                    if let Some(len) = read_local_record(record_ptr as *const u8, &mut local_buf) {
+                        writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {crashing_tid}")?;
+                        for byte in &local_buf[..len] {
+                            write!(w, "{byte:02x}")?;
+                        }
+                        writeln!(w)?;
+                        writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
+                        w.flush()?;
+                    }
+                }
             }
-            writeln!(w)?;
-            writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
-            w.flush()?;
-            Ok(true)
-        })();
 
-        let _ = detach_thread(tid);
-        emitted
-    };
+            let mut record_buf = [0u8; 640];
+            let mut processed = 0;
 
-    // Process the crashing thread first so it is never dropped by the cap.
-    if crashing_tid != 0 && tids.contains(&crashing_tid) {
-        let _ = try_emit_otel(crashing_tid);
+            let mut try_emit_otel = |tid: libc::pid_t| -> Result<bool, EmitterError> {
+                let stop_deadline = (Instant::now() + stop_timeout).min(deadline);
+                match attach_thread(tid, stop_deadline) {
+                    Ok(()) => {}
+                    Err(crate::ptrace_collector::PtraceError::Attach(..)) => return Ok(false),
+                    Err(e) => return Err(e.into()),
+                }
+
+                let record_len = (|| -> Option<usize> {
+                    let mem = match mem.as_mut() {
+                        Some(m) => m,
+                        None => mem.insert(ProcMemReader::open(pid).ok()?),
+                    };
+                    let tp = read_thread_pointer(tid).ok()?;
+                    let slot_addr = if let Some((modid, offset, dtv_off)) = dtv_resolution {
+                        mem.resolve_tls_addr(tp, dtv_off, modid, offset).ok()?
+                    } else {
+                        let off = tp_offset?;
+                        (tp as i64).wrapping_add(off) as u64
+                    };
+                    let record_ptr = match mem.read_tls_slot(slot_addr) {
+                        Ok(ptr) if ptr != 0 => ptr,
+                        _ => return None,
+                    };
+                    mem.read_record(record_ptr, &mut record_buf).ok()?
+                })();
+
+                detach_thread(tid)?;
+
+                match record_len {
+                    Some(len) => {
+                        writeln!(w, "{DD_CRASHTRACK_BEGIN_OTEL_THREAD_CTX} {tid}")?;
+                        for byte in &record_buf[..len] {
+                            write!(w, "{byte:02x}")?;
+                        }
+                        writeln!(w)?;
+                        writeln!(w, "{DD_CRASHTRACK_END_OTEL_THREAD_CTX}")?;
+                        w.flush()?;
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            };
+
+            for tid in tids {
+                if tid == crashing_tid {
+                    continue;
+                }
+                if Instant::now() >= deadline || processed >= max_threads {
+                    break;
+                }
+                if matches!(try_emit_otel(tid), Ok(true)) {
+                    processed += 1;
+                }
+            }
+        }
     }
 
-    for tid in tids {
-        if tid == crashing_tid {
-            continue;
-        }
-        if Instant::now() >= deadline || processed >= max_threads {
-            break;
-        }
-        if matches!(try_emit_otel(tid), Ok(true)) {
-            processed += 1;
+    // --- Process context collection ---
+    if collect_process_ctx {
+        if let Some(mem) = mem.as_mut() {
+            let _ = emit_otel_process_context(w, mem, ppid);
+        } else if let Ok(mut m) = ProcMemReader::open(pid) {
+            let _ = emit_otel_process_context(w, &mut m, ppid);
         }
     }
 
     Ok(())
+}
+
+/// Read an OTel record from the collector's own address space (no ptrace).
+/// Returns the number of valid bytes, or `None` if the record is invalid.
+///
+/// # Safety
+///
+/// `ptr` must point to a readable OTel record header (at least
+/// `RECORD_HEADER_SIZE` bytes).  In the collector child this is guaranteed
+/// because the pointer was read from the fork'd TLS, which is a copy-on-write
+/// view of the crashing process's memory.
+#[cfg(all(target_os = "linux", feature = "otel-ctx"))]
+fn read_local_record(ptr: *const u8, buf: &mut [u8; 640]) -> Option<usize> {
+    use crate::otel_tls_reader::RECORD_HEADER_SIZE;
+
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the pointer came from fork'd TLS — the memory is mapped and readable.
+    let header = unsafe { core::slice::from_raw_parts(ptr, RECORD_HEADER_SIZE) };
+    buf[..RECORD_HEADER_SIZE].copy_from_slice(header);
+
+    if buf[24] != 1 {
+        return None; // valid flag must be 1
+    }
+
+    let attrs_size = u16::from_le_bytes([buf[26], buf[27]]) as usize;
+    let total = RECORD_HEADER_SIZE + attrs_size.min(buf.len() - RECORD_HEADER_SIZE);
+    if total > RECORD_HEADER_SIZE {
+        let attrs = unsafe {
+            core::slice::from_raw_parts(ptr.add(RECORD_HEADER_SIZE), total - RECORD_HEADER_SIZE)
+        };
+        buf[RECORD_HEADER_SIZE..total].copy_from_slice(attrs);
+    }
+    Some(total)
 }
 
 #[cfg(test)]
@@ -1159,6 +1267,7 @@ mod tests {
     use super::*;
     use alloc::str;
 
+    #[cfg_attr(miri, ignore = "safe serde stacktrace serialization; no unsafe")]
     #[test]
     fn test_emit_complete_stacktrace() {
         // new_incomplete() starts with incomplete: true, which push_frame requires
@@ -1190,6 +1299,7 @@ mod tests {
         assert!(out.contains("\"file\":\"test_file2\""));
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_none() {
         let mut buf = Vec::new();
@@ -1197,6 +1307,7 @@ mod tests {
         assert!(buf.is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message() {
         let message = "test message";
@@ -1208,6 +1319,7 @@ mod tests {
         assert!(out.contains(message));
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_empty_string() {
         let mut buf = Vec::new();
@@ -1218,6 +1330,7 @@ mod tests {
         assert!(buf.is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_whitespace_only() {
         // Whitespace-only messages should not be emitted
@@ -1229,6 +1342,7 @@ mod tests {
         assert!(buf.is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_with_leading_trailing_whitespace() {
         // Messages with content and whitespace should be emitted (with the whitespace)
@@ -1244,6 +1358,7 @@ mod tests {
         assert!(out.contains(message_with_whitespace));
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_with_newlines() {
         let mut buf = Vec::new();
@@ -1262,6 +1377,7 @@ mod tests {
         assert!(lines[1].contains("line1\\nline2\\nline3"));
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_unicode() {
         let unicode_message = "Hello 世界 🦀 Rust!";
@@ -1290,6 +1406,7 @@ mod tests {
         assert!(proc_info_block.contains(&format!("\"tid\": {tid}")));
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_sentinel_injection_via_newline() {
         // An attacker-controlled error_type/message containing newlines and sentinel
@@ -1328,6 +1445,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_content_starting_with_sentinel_prefix() {
         let sentinel_message = format!("{} extra data", DD_CRASHTRACK_END_MESSAGE);
@@ -1346,6 +1464,7 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "safe byte scanning; no unsafe in path")]
     #[test]
     fn test_write_sanitized_message_line_basic() {
         let mut buf = Vec::new();
@@ -1361,6 +1480,7 @@ mod tests {
         assert_eq!(buf, b"a\\r\\nb\n");
     }
 
+    #[cfg_attr(miri, ignore = "safe byte scanning; no unsafe in path")]
     #[test]
     fn test_write_sanitized_message_line_sentinel_prefix() {
         let input = format!("{} injected", DD_CRASHTRACK_END_MESSAGE);
@@ -1371,6 +1491,7 @@ mod tests {
         assert!(out.starts_with(' '));
     }
 
+    #[cfg_attr(miri, ignore = "safe message serialization; no unsafe in path")]
     #[test]
     fn test_emit_message_very_long() {
         let long_message = "x".repeat(100000); // 100KB

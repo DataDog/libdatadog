@@ -59,9 +59,20 @@ mod collector_windows;
 #[cfg(unix)]
 mod common;
 mod crash_info;
+#[cfg(all(
+    target_os = "linux",
+    feature = "otel-ctx",
+    any(feature = "collector", feature = "receiver")
+))]
+mod otel_process_ctx_reader;
 /// Read OTel thread-level context from a remote (crashing) process via ptrace
-/// and `/proc/<pid>/mem`.
-#[cfg(all(target_os = "linux", feature = "receiver", feature = "otel-thread-ctx"))]
+/// and `/proc/<pid>/mem`.  Used by both the collector (sidecar path, cached
+/// resolution) and the receiver (fork-exec path, single-pass collection).
+#[cfg(all(
+    target_os = "linux",
+    feature = "otel-ctx",
+    any(feature = "collector", feature = "receiver")
+))]
 mod otel_tls_reader;
 /// Ptrace-based thread collection. Used by the collector, which unwinds the crashing process
 /// with that process's own privileges, and by the receiver for trusted reports only.

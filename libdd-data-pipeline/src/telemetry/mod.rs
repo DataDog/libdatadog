@@ -7,8 +7,6 @@ pub mod metrics;
 use crate::telemetry::error::TelemetryError;
 use crate::telemetry::metrics::Metrics;
 use libdd_capabilities::{HttpClientCapability, MaybeSend, SleepCapability};
-use libdd_common::mutable_metadata::MutableMetadataHandle;
-use libdd_common::tag::Tag;
 use libdd_telemetry::worker::{
     LifecycleAction, TelemetryActions, TelemetryWorker, TelemetryWorkerBuilder,
     TelemetryWorkerFlavor, TelemetryWorkerHandle,
@@ -17,6 +15,8 @@ use libdd_trace_utils::{
     send_with_retry::{SendWithRetryError, SendWithRetryResult},
     trace_utils::SendDataResult,
 };
+use libdd_types::mutable_metadata::MutableMetadataHandle;
+use libdd_types::tag::Tag;
 use std::{collections::HashMap, time::Duration};
 
 /// Structure to build a Telemetry client.
@@ -155,9 +155,6 @@ impl TelemetryClientBuilder {
 
         // No cancellation runtime handle: telemetry workers driven by SharedRuntime
         // handle shutdown via WorkerHandle::stop, not the per-handle deadline path.
-        #[cfg(not(target_arch = "wasm32"))]
-        let (worker_handle, worker) = builder.build_worker::<C>(None);
-        #[cfg(target_arch = "wasm32")]
         let (worker_handle, worker) = builder.build_worker::<C>();
 
         Ok((
@@ -304,11 +301,8 @@ impl SendPayloadTelemetry {
 }
 
 impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> TelemetryClient<C> {
-    /// Sends metrics to the agent using a telemetry worker handle.
-    ///
-    /// # Arguments:
-    ///
-    /// * `telemetry_handle`: telemetry worker handle used to enqueue metrics.
+    /// Enqueue metrics for the telemetry worker. If the buffer is full, individual points are
+    /// dropped without failing the batch.
     pub fn send(&self, data: &SendPayloadTelemetry) -> Result<(), TelemetryError> {
         if data.requests_count > 0 {
             let key = self.metrics.get(metrics::MetricKind::ApiRequest);
@@ -382,7 +376,8 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> Tel
         Ok(())
     }
 
-    /// Send dropped P0 trace counts to telemetry.
+    /// Enqueue counts of traces dropped by priority sampling or filtering. A full metric buffer
+    /// drops the point without an error.
     pub fn send_client_side_stats_drops(
         &self,
         dropped_p0_traces: usize,
@@ -430,9 +425,9 @@ mod tests {
     use libdd_capabilities::HttpError;
     use libdd_capabilities_impl::NativeCapabilities;
 
-    use libdd_common::mutable_metadata::MutableMetadata;
     use libdd_shared_runtime::{BlockingRuntime, ForkSafeRuntime, SharedRuntime, WorkerHandle};
     use libdd_trace_utils::test_utils::poll_for_mock_hits;
+    use libdd_types::mutable_metadata::MutableMetadata;
     // Use `regex::Regex` directly here because `httpmock`'s `body_matches`
     // requires `Into<HttpMockRegex>`, which is only implemented for
     // `regex::Regex`, not `regex_lite::Regex`.
@@ -463,6 +458,7 @@ mod tests {
             .expect("Failed to spawn worker");
         (client, handle)
     }
+    #[cfg_attr(miri, ignore = "pure error-to-metric mapping; no unsafe in path")]
     #[test]
     fn builder_test() {
         let builder = TelemetryClientBuilder::default()
@@ -484,7 +480,7 @@ mod tests {
         assert_eq!(&builder.tracer_version.unwrap(), "test_tracer_version");
         assert!(builder.config.debug_enabled);
         assert_eq!(
-            <String as AsRef<str>>::as_ref(&builder.config.endpoint().unwrap().url.to_string()),
+            <String as AsRef<str>>::as_ref(&builder.config.endpoint().unwrap().url().to_string()),
             "http://localhost/telemetry/proxy/api/v2/apmtelemetry"
         );
         assert_eq!(
@@ -802,6 +798,7 @@ mod tests {
             .expect("Failed to get runtime");
     }
 
+    #[cfg_attr(miri, ignore = "pure error-to-metric mapping; no unsafe in path")]
     #[test]
     fn telemetry_from_ok_response_test() {
         let result = Ok((
@@ -824,6 +821,7 @@ mod tests {
         )
     }
 
+    #[cfg_attr(miri, ignore = "pure error-to-metric mapping; no unsafe in path")]
     #[test]
     fn telemetry_from_request_error_test() {
         let error_response = http::Response::builder()
@@ -846,6 +844,7 @@ mod tests {
         )
     }
 
+    #[cfg_attr(miri, ignore = "pure error-to-metric mapping; no unsafe in path")]
     #[test]
     fn telemetry_from_network_error_test() {
         let result = Err(SendWithRetryError::Network(
@@ -864,6 +863,7 @@ mod tests {
         )
     }
 
+    #[cfg_attr(miri, ignore = "pure error-to-metric mapping; no unsafe in path")]
     #[test]
     fn telemetry_from_timeout_error_test() {
         let result = Err(SendWithRetryError::Timeout(5));
@@ -894,6 +894,7 @@ mod tests {
         )
     }
 
+    #[cfg_attr(miri, ignore = "pure error-to-metric mapping; no unsafe in path")]
     #[test]
     fn telemetry_from_send_data_result_test() {
         let result = SendDataResult {
@@ -1044,6 +1045,7 @@ mod tests {
             .expect("Failed to get runtime");
     }
 
+    #[cfg_attr(miri, ignore = "pure error-to-metric mapping; no unsafe in path")]
     #[test]
     fn failures_preserve_attempts_and_distinguish_drop_reasons() {
         for (error, expected) in [

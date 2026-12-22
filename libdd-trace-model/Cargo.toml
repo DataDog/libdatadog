@@ -3,7 +3,7 @@
 
 [package]
 name = "libdd-trace-model"
-version = "1.0.0"
+version = "1.1.0"
 description = "Shared data model (attribute values and traits) for Datadog trace data"
 homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-model"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-model"
@@ -11,6 +11,9 @@ authors.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+
+[dev-dependencies]
+proptest = { workspace = true, default-features = true }
 
 [lints]
 workspace = true

@@ -2,6 +2,41 @@
 
 
 
+## [13.0.0](https://github.com/datadog/libdatadog/compare/libdd-trace-obfuscation-v12.0.0..libdd-trace-obfuscation-v13.0.0) - 2026-12-15
+
+### Added
+
+- Obfuscate spans through the trace model traits ([#2775](https://github.com/datadog/libdatadog/issues/2775)) - ([513a7f3](https://github.com/datadog/libdatadog/commit/513a7f3ffb191abf566236a3df3f706070ed33f9))
+- Add libdd-regex crate with the regex engine facade ([#2783](https://github.com/datadog/libdatadog/issues/2783)) - ([863dd1d](https://github.com/datadog/libdatadog/commit/863dd1deba35a6415026c185a6e2d0fb9f008858))
+
+### Changed
+
+- Remove if-let chain clippy lint skip for core owned crates ([#2759](https://github.com/datadog/libdatadog/issues/2759)) - ([b6ec984](https://github.com/datadog/libdatadog/commit/b6ec984212da57d8ec957e80865a9b386e3bcc2a))
+- Extract libdd-networking ([#2770](https://github.com/datadog/libdatadog/issues/2770)) - ([b5a4992](https://github.com/datadog/libdatadog/commit/b5a49924a1d8abaf2837753f46f85bc1791bd23b))
+- Remove hot-path allocations and add span-obfuscation benchmark ([#2865](https://github.com/datadog/libdatadog/issues/2865)) - ([4213b63](https://github.com/datadog/libdatadog/commit/4213b63daa8feeefe8b32d4a3ef1a80d28218a37))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+- Relocate config module ([#2813](https://github.com/datadog/libdatadog/issues/2813)) - ([5751edb](https://github.com/datadog/libdatadog/commit/5751edb9241376d0961b5022882cdcc5b3fcaaaf))
+
+### Fixed
+
+- Match the Agent's dollar-quote handling in every SQL mode ([#2928](https://github.com/datadog/libdatadog/issues/2928)) - ([e217a6b](https://github.com/datadog/libdatadog/commit/e217a6b2117ddeeb458831c2915191ea5230d750))
+- Apply tag replacement rules to span event attributes 🪩 #2975 ([#3011](https://github.com/datadog/libdatadog/issues/3011)) - ([24494fd](https://github.com/datadog/libdatadog/commit/24494fdd17ee65c754bbe386e165a4e8d3ea9bd6))
+- Skip cloud account ID keys in credit card obfuscation ([#2961](https://github.com/datadog/libdatadog/issues/2961)) - ([5c89ac9](https://github.com/datadog/libdatadog/commit/5c89ac921c73a1580661e19f74469e18f3f421ef))
+- Obfuscate values in Redis 8.4-8.12 commands ([#3095](https://github.com/datadog/libdatadog/issues/3095)) - ([c4a8faf](https://github.com/datadog/libdatadog/commit/c4a8fafe00a346520485cd9d343a696acfa9c387))
+- Obfuscate the Redis commands the Agent obfuscates ([#3029](https://github.com/datadog/libdatadog/issues/3029)) - ([2f4c3eb](https://github.com/datadog/libdatadog/commit/2f4c3ebb705ad3ce045f6ddf31665d79a630268e))
+- Quantize IPv6 addresses with zones and bracketed IPv4 ([#3019](https://github.com/datadog/libdatadog/issues/3019)) - ([7bf51f6](https://github.com/datadog/libdatadog/commit/7bf51f697f2aca1fcc1362ed63dfb942de83881d))
+- Obfuscate db.statement and db.query.text and stop adding sql.query ([#3007](https://github.com/datadog/libdatadog/issues/3007)) - ([90ce928](https://github.com/datadog/libdatadog/commit/90ce9280ccc8d49483b72adffe8e89a0adc46407))
+
+
+
+## [12.0.0](https://github.com/datadog/libdatadog/compare/libdd-trace-obfuscation-v11.0.0..libdd-trace-obfuscation-v12.0.0) - 2026-10-28
+
+### Fixed
+
+- Admit URLs the rewrite replaces with "?" ([#2528](https://github.com/datadog/libdatadog/issues/2528)) - ([0cd24c2](https://github.com/datadog/libdatadog/commit/0cd24c22d593fa39b3b107592bca186ad2256304))
+
+
+
 ## [11.0.0](https://github.com/datadog/libdatadog/compare/libdd-trace-obfuscation-v10.0.0..libdd-trace-obfuscation-v11.0.0) - 2026-10-23
 
 ### Added

@@ -56,7 +56,7 @@ impl ProcMemReader {
     }
 
     /// Read exactly `buf.len()` bytes at `addr`. Errors on short reads.
-    fn read_exact(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), OtelTlsError> {
+    pub(crate) fn read_exact_at(&mut self, addr: u64, buf: &mut [u8]) -> Result<(), OtelTlsError> {
         self.file.seek(SeekFrom::Start(addr))?;
         self.file.read_exact(buf)?;
         Ok(())
@@ -82,7 +82,7 @@ impl ProcMemReader {
     /// Read a native-endian `u64` at `addr`.
     fn read_u64(&mut self, addr: u64) -> Result<u64, OtelTlsError> {
         let mut buf = [0u8; 8];
-        self.read_exact(addr, &mut buf)?;
+        self.read_exact_at(addr, &mut buf)?;
         Ok(u64::from_ne_bytes(buf))
     }
 
@@ -150,7 +150,7 @@ impl ProcMemReader {
     ) -> Result<Option<usize>, OtelTlsError> {
         debug_assert!(buf.len() >= RECORD_HEADER_SIZE);
 
-        self.read_exact(record_addr, &mut buf[..RECORD_HEADER_SIZE])?;
+        self.read_exact_at(record_addr, &mut buf[..RECORD_HEADER_SIZE])?;
 
         if buf[24] != 1 {
             return Ok(None);
@@ -172,6 +172,77 @@ impl ProcMemReader {
 
         Ok(Some(RECORD_HEADER_SIZE + attrs_read))
     }
+}
+
+/// Serializable resolution data for the receiver to resolve OTel TLS addresses
+/// from thread pointers without needing a second ptrace pass.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct OtelTlsResolution {
+    pub dtv: Option<DtvResolution>,
+    pub tp_offset: Option<i64>,
+}
+
+/// DTV-based resolution parameters.
+#[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct DtvResolution {
+    pub modid: usize,
+    pub offset: usize,
+    pub dtv_offset: isize,
+}
+
+// ── Pre-cached TLS resolution (populated at init, read at crash time) ────────
+
+static CACHED_RESOLUTION: std::sync::OnceLock<Option<OtelTlsResolution>> =
+    std::sync::OnceLock::new();
+
+/// Compute and cache the OTel TLS resolution data.
+///
+/// Must be called outside signal/crash context
+/// `tls_module_info` calls `dl_iterate_phdr` which takes the loader lock — safe
+/// here but would deadlock in a post-fork collector if another thread held the lock.
+pub fn cache_otel_tls_resolution() {
+    CACHED_RESOLUTION.get_or_init(|| {
+        let slot_addr = libdd_otel_thread_ctx::linux::tls_slot_address();
+        if slot_addr == 0 {
+            return None;
+        }
+
+        #[cfg(target_arch = "x86_64")]
+        let own_tp: u64 = unsafe {
+            let tp: u64;
+            core::arch::asm!("movq %fs:0, {}", out(reg) tp, options(att_syntax, nomem, nostack));
+            tp
+        };
+        #[cfg(target_arch = "aarch64")]
+        let own_tp: u64 = unsafe {
+            let tp: u64;
+            core::arch::asm!("mrs {}, tpidr_el0", out(reg) tp, options(nomem, nostack));
+            tp
+        };
+
+        let dtv = tls_module_info().and_then(|info| {
+            let dtv_off = validated_dtv_offset(own_tp, info.modid, info.tls_block_base)?;
+            Some(DtvResolution {
+                modid: info.modid,
+                offset: info.offset,
+                dtv_offset: dtv_off,
+            })
+        });
+
+        let tp_offset = if dtv.is_none() {
+            Some(slot_addr as i64 - own_tp as i64)
+        } else {
+            None
+        };
+
+        Some(OtelTlsResolution { dtv, tp_offset })
+    });
+}
+
+/// Read the cached OTel TLS resolution. Returns `None` if not cached or the
+/// symbol wasn't found at init time.
+pub fn cached_otel_tls_resolution() -> Option<&'static OtelTlsResolution> {
+    CACHED_RESOLUTION.get().and_then(|opt| opt.as_ref())
 }
 
 /// TLS module metadata discovered via `dl_iterate_phdr`.
@@ -376,7 +447,12 @@ fn decode_attributes(data: &[u8]) -> Vec<OtelAttribute> {
         }
 
         let value = String::from_utf8_lossy(&data[offset..offset + val_len]).into_owned();
-        attrs.push(OtelAttribute { key_index, value });
+        // Store the index as the key for now; the builder resolves it to the
+        // actual name from the process context key map before finalizing.
+        attrs.push(OtelAttribute {
+            key: key_index.to_string(),
+            value,
+        });
         offset += val_len;
     }
 
@@ -421,6 +497,7 @@ mod tests {
         buf
     }
 
+    #[cfg_attr(miri, ignore = "pure byte decoding; unsafe tls scanning not exercised")]
     #[test]
     fn decode_valid_record() {
         let trace_id: [u8; 16] = core::array::from_fn(|i| (i + 1) as u8);
@@ -438,10 +515,11 @@ mod tests {
         assert_eq!(ctx.span_id, "1112131415161718");
         assert_eq!(ctx.trace_flags, 0x01);
         assert_eq!(ctx.attributes.len(), 1);
-        assert_eq!(ctx.attributes[0].key_index, 0);
+        assert_eq!(ctx.attributes[0].key, "0");
         assert_eq!(ctx.attributes[0].value, "abcdef0123456789");
     }
 
+    #[cfg_attr(miri, ignore = "pure byte decoding; unsafe tls scanning not exercised")]
     #[test]
     fn decode_header_only_record() {
         let data = make_record(&[0xAA; 16], &[0xBB; 8], 0x00, &[]);
@@ -450,6 +528,7 @@ mod tests {
         assert!(ctx.attributes.is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "pure byte decoding; unsafe tls scanning not exercised")]
     #[test]
     fn decode_invalid_record_returns_none() {
         let mut data = make_record(&[0; 16], &[0; 8], 0, &[]);
@@ -457,16 +536,19 @@ mod tests {
         assert!(decode_record(1, &data).is_none());
     }
 
+    #[cfg_attr(miri, ignore = "pure byte decoding; unsafe tls scanning not exercised")]
     #[test]
     fn decode_too_short_returns_none() {
         assert!(decode_record(1, &[0u8; 10]).is_none());
     }
 
+    #[cfg_attr(miri, ignore = "pure byte decoding; unsafe tls scanning not exercised")]
     #[test]
     fn decode_attributes_empty() {
         assert!(decode_attributes(&[]).is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "pure byte decoding; unsafe tls scanning not exercised")]
     #[test]
     fn decode_attributes_multiple() {
         let data = [
@@ -475,18 +557,20 @@ mod tests {
         ];
         let attrs = decode_attributes(&data);
         assert_eq!(attrs.len(), 2);
-        assert_eq!(attrs[0].key_index, 0);
+        assert_eq!(attrs[0].key, "0");
         assert_eq!(attrs[0].value, "GET");
-        assert_eq!(attrs[1].key_index, 1);
+        assert_eq!(attrs[1].key, "1");
         assert_eq!(attrs[1].value, "test");
     }
 
+    #[cfg_attr(miri, ignore = "pure byte decoding; unsafe tls scanning not exercised")]
     #[test]
     fn decode_attributes_truncated() {
         let data = [0, 10, b'a', b'b', b'c'];
         assert!(decode_attributes(&data).is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "pure byte-to-hex formatting; no unsafe in path")]
     #[test]
     fn bytes_to_hex_works() {
         assert_eq!(bytes_to_hex(&[0x00, 0xff, 0xab, 0xcd]), "00ffabcd");

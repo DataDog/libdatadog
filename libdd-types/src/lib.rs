@@ -1,0 +1,86 @@
+// Copyright 2021-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+#![cfg_attr(not(feature = "std"), no_std)]
+#![cfg_attr(not(test), deny(clippy::panic))]
+#![cfg_attr(not(test), deny(clippy::unwrap_used))]
+#![cfg_attr(not(test), deny(clippy::expect_used))]
+#![cfg_attr(not(test), deny(clippy::todo))]
+#![cfg_attr(not(test), deny(clippy::unimplemented))]
+
+#[cfg(feature = "alloc")]
+extern crate alloc;
+
+#[cfg(feature = "std")]
+mod endpoint;
+#[cfg(feature = "std")]
+pub mod error;
+#[cfg(feature = "std")]
+mod lock_ext;
+#[cfg(feature = "std")]
+pub mod multipart;
+#[cfg(feature = "std")]
+pub mod mutable_metadata;
+pub mod tag;
+
+/// Extension trait that extracts the value from a `Result` whose error type is uninhabited.
+///
+/// The signature constrains callers at compile time: the method is only available when the
+/// error type is [`core::convert::Infallible`]. No panics — the compiler proves the `Err`
+/// arm unreachable from the type.
+///
+/// # Examples
+///
+/// ```
+/// use libdd_types::ResultInfallibleExt;
+/// use std::convert::Infallible;
+///
+/// let result: Result<i32, Infallible> = Ok(42);
+/// assert_eq!(result.unwrap_infallible(), 42);
+/// ```
+pub trait ResultInfallibleExt<T>: sealed::Sealed {
+    fn unwrap_infallible(self) -> T;
+}
+
+impl<T> ResultInfallibleExt<T> for Result<T, core::convert::Infallible> {
+    #[inline(always)]
+    fn unwrap_infallible(self) -> T {
+        match self {
+            Ok(value) => value,
+            Err(never) => match never {},
+        }
+    }
+}
+
+mod sealed {
+    pub trait Sealed {}
+    impl<T> Sealed for Result<T, core::convert::Infallible> {}
+}
+
+#[cfg(feature = "std")]
+pub mod header {
+    #![allow(clippy::declare_interior_mutable_const)]
+    use http::{HeaderValue, header::HeaderName};
+
+    pub const APPLICATION_MSGPACK_STR: &str = "application/msgpack";
+
+    pub const DATADOG_TRACE_COUNT: HeaderName = HeaderName::from_static("x-datadog-trace-count");
+    /// Signal to the agent to send 429 responses when a payload is dropped
+    /// If this is not set then the agent will always return a 200 regardless if the payload is
+    /// dropped.
+    pub const DATADOG_SEND_REAL_HTTP_STATUS: HeaderName =
+        HeaderName::from_static("datadog-send-real-http-status");
+    pub const APPLICATION_JSON: HeaderValue = HeaderValue::from_static("application/json");
+    pub const APPLICATION_MSGPACK: HeaderValue = HeaderValue::from_static(APPLICATION_MSGPACK_STR);
+    pub const APPLICATION_PROTOBUF: HeaderValue =
+        HeaderValue::from_static("application/x-protobuf");
+}
+
+#[cfg(feature = "std")]
+pub use {
+    endpoint::{Endpoint, decode_uri_path_in_authority, parse_uri},
+    lock_ext::{MutexExt, RwLockExt},
+};
+
+// Used by tag! macro
+#[cfg(feature = "alloc")]
+pub use const_format;

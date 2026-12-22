@@ -125,15 +125,24 @@ impl SamplingRule {
             }
         }
 
+        Self::tags_match(&self.tag_matchers, span)
+    }
+
+    /// Checks if the span's attributes match all the tag matchers, also used by the span sampling
+    /// rules
+    pub(crate) fn tags_match(
+        tag_matchers: &HashMap<String, GlobMatcher>,
+        span: &impl SpanProperties,
+    ) -> bool {
         // Check all tags using glob matchers
-        for (key, matcher) in &self.tag_matchers {
+        for (key, matcher) in tag_matchers {
             let rule_tag_key_str = key.as_str();
 
             // Special handling for rules defined with "http.status_code" or
             // "http.response.status_code"
             if rule_tag_key_str == HTTP_STATUS_CODE || rule_tag_key_str == HTTP_RESPONSE_STATUS_CODE
             {
-                match self.match_http_status_code_rule(matcher, span) {
+                match Self::match_http_status_code_rule(matcher, span) {
                     Some(true) => continue,             // Status code matched
                     Some(false) | None => return false, // Status code didn't match or wasn't found
                 }
@@ -143,7 +152,7 @@ impl SamplingRule {
                 let direct_match = span
                     .attributes()
                     .find(|attr| attr.key() == rule_tag_key_str)
-                    .and_then(|attr| self.match_attribute_value(attr.value(), matcher));
+                    .and_then(|attr| Self::match_attribute_value(attr.value(), matcher));
 
                 if direct_match.unwrap_or(false) {
                     continue;
@@ -158,8 +167,7 @@ impl SamplingRule {
                         if let Some(alternate_key) = span.get_alternate_key(attr.key())
                             && alternate_key == rule_tag_key_str
                         {
-                            return self
-                                .match_attribute_value(attr.value(), matcher)
+                            return Self::match_attribute_value(attr.value(), matcher)
                                 .unwrap_or(false);
                         }
                         false
@@ -184,18 +192,17 @@ impl SamplingRule {
     /// attributes. Returns Some(true) if status code found and matches, Some(false) if found
     /// but not matched, None if not found.
     fn match_http_status_code_rule(
-        &self,
         matcher: &GlobMatcher,
         span: &impl SpanProperties,
     ) -> Option<bool> {
         span.status_code().and_then(|status_code| {
             let status_value = ValueI64(i64::from(status_code));
-            self.match_attribute_value(&status_value, matcher)
+            Self::match_attribute_value(&status_value, matcher)
         })
     }
 
     // Helper method to match attribute values considering different value types
-    fn match_attribute_value(&self, value: &impl ValueLike, matcher: &GlobMatcher) -> Option<bool> {
+    fn match_attribute_value(value: &impl ValueLike, matcher: &GlobMatcher) -> Option<bool> {
         // Floating point values are handled with special rules
         if let Some(float_val) = value.as_float() {
             // A float is treated as an integer iff it has no fractional part *and* it is
@@ -283,6 +290,7 @@ mod tests {
     use crate::sampling_rule_config::SamplingRuleConfig;
     use std::borrow::Cow;
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn integer_to_stack_str_formats_and_falls_back() {
         let mut buf = [0u8; 24];
@@ -383,12 +391,14 @@ mod tests {
 
     // --- from_configs ---
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_from_configs_empty() {
         let rules = SamplingRule::from_configs(vec![]);
         assert!(rules.is_empty());
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_from_configs_single() {
         let config = SamplingRuleConfig {
@@ -405,6 +415,7 @@ mod tests {
         assert_eq!(rules[0].provenance, "customer");
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_from_configs_preserves_provenance() {
         let configs = vec![
@@ -432,6 +443,7 @@ mod tests {
 
     // --- HTTP status code matching ---
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_matches_http_status_code_rule_matching() {
         let rule = SamplingRule::new(
@@ -447,6 +459,7 @@ mod tests {
         assert!(rule.matches(&span));
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_matches_http_status_code_rule_not_matching() {
         let rule = SamplingRule::new(
@@ -462,6 +475,7 @@ mod tests {
         assert!(!rule.matches(&span));
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_matches_http_status_code_absent_returns_false() {
         let rule = SamplingRule::new(
@@ -476,6 +490,7 @@ mod tests {
         assert!(!rule.matches(&span));
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_matches_http_response_status_code_key() {
         let rule = SamplingRule::new(
@@ -494,6 +509,7 @@ mod tests {
         assert!(rule.matches(&span));
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_matches_http_status_code_wildcard() {
         let rule = SamplingRule::new(
@@ -511,6 +527,7 @@ mod tests {
 
     // --- Alternate key (OTel → DD) matching ---
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_matches_alternate_key_found() {
         // Rule uses DD key "http.method"; span stores OTel key "http.request.method"
@@ -535,6 +552,7 @@ mod tests {
         assert!(rule.matches(&span));
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_matches_alternate_key_value_mismatch() {
         let rule = SamplingRule::new(
@@ -557,6 +575,7 @@ mod tests {
         assert!(!rule.matches(&span));
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_matches_non_http_tag_no_alternate_fallback() {
         // Non-http. keys do NOT fall through to alternate-key scan
@@ -582,6 +601,7 @@ mod tests {
 
     // --- Float attribute matching ---
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_match_attribute_value_non_integer_float_wildcard_matches() {
         let rule = SamplingRule::new(
@@ -603,6 +623,7 @@ mod tests {
         assert!(rule.matches(&span));
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_match_attribute_value_non_integer_float_non_wildcard_no_match() {
         let rule = SamplingRule::new(
@@ -624,6 +645,7 @@ mod tests {
         assert!(!rule.matches(&span));
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_resource_mismatch_returns_false() {
         let rule = SamplingRule::new(
@@ -640,6 +662,7 @@ mod tests {
 
     // --- RuleProvenance ---
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_rule_provenance_from_str() {
         assert_eq!(RuleProvenance::from("customer"), RuleProvenance::Customer);
@@ -649,6 +672,7 @@ mod tests {
         assert_eq!(RuleProvenance::from(""), RuleProvenance::Default);
     }
 
+    #[cfg_attr(miri, ignore = "pure rule matching logic; no unsafe in crate")]
     #[test]
     fn test_rule_provenance_ordering() {
         assert!(RuleProvenance::Customer < RuleProvenance::Dynamic);

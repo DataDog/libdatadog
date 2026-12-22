@@ -6,8 +6,8 @@ use std::{
     time::{Duration, Instant},
 };
 
-use libdd_common::tag;
 use libdd_telemetry::{data, worker};
+use libdd_types::tag;
 
 macro_rules! timeit {
     ($op_name:literal, $op:block) => {{
@@ -35,8 +35,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         "1.56".into(),
         "none".into(),
     );
+    builder.config = libdd_telemetry::config::Config::default();
     builder.config.telemetry_debug_logging_enabled = true;
-    builder.config = libdd_telemetry::config::Config::from_env();
     builder
         .config
         .set_endpoint(libdd_telemetry::config::TelemetryEndpoint {

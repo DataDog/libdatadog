@@ -6,7 +6,6 @@
 use super::{MAX_CONTEXT_DEPTH, MAX_CONTEXT_FIELDS, MAX_FIELD_LENGTH};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 /// Finite context-loss reasons shared with the other FFE SDKs.
@@ -219,12 +218,7 @@ impl<'a> Snapshot<'a> {
     }
 }
 
-pub(super) fn protected_targeting_key(value: &str) -> String {
-    if value.is_empty() {
-        return String::new();
-    }
-    format!("sha256_{:x}", Sha256::digest(value.as_bytes()))
-}
+pub(super) use crate::privacy::protected_targeting_key;
 
 /// OpenFeature error codes only: evaluator text can contain customer data even
 /// when the customer consented to collecting evaluation context.
@@ -248,6 +242,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure privacy normalization logic")]
     #[test]
     fn error_codes_accept_only_canonical_openfeature_values() {
         for code in [
@@ -272,6 +267,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure privacy normalization logic")]
     #[test]
     fn invalid_json_omits_only_context_and_has_a_finite_reason() {
         for raw in ["{private-canary", "null", "[]", "1"] {
@@ -282,6 +278,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure privacy normalization logic")]
     #[test]
     fn root_and_nested_object_widths_report_distinct_reasons() {
         let attrs: Map<String, Value> = (0..257)
@@ -311,6 +308,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure privacy normalization logic")]
     #[test]
     fn container_caps_and_depth_bound_retained_values() {
         let raw = json!({"a": (0..257).collect::<Vec<_>>()}).to_string();
@@ -328,6 +326,7 @@ mod tests {
         assert!(omissions.contains_context(ContextTruncationReason::MaxSnapshotDepth));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure privacy normalization logic")]
     #[test]
     fn sibling_arrays_share_the_leaf_budget_after_repeated_normalization() {
         let raw = json!({
@@ -349,6 +348,7 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure privacy normalization logic")]
     #[test]
     fn rejected_fields_consume_width_and_global_visit_budgets() {
         let mut attrs = Map::new();
@@ -367,6 +367,7 @@ mod tests {
         assert!(omissions.contains_context(ContextTruncationReason::MaxValueLength));
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure privacy normalization logic")]
     #[test]
     fn null_false_and_empty_values_survive_snapshot() {
         let raw = r#"{"a":null,"b":false,"c":"","d":{},"e":[]}"#;

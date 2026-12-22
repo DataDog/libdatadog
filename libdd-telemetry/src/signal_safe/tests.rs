@@ -12,12 +12,13 @@ use crate::data::{
 };
 use crate::data::{Application, Host};
 
+#[cfg_attr(miri, ignore = "pure serde encoding; no unsafe in path")]
 #[cfg(feature = "std")]
 #[test]
 fn encoding_matches_the_owned_serde_model() {
     let tags = ["component:signal-safe", "standalone", "escaped:\"yes\"\n"];
     let (mut owned_tags, tag_error) =
-        libdd_common::tag::parse_tags("component:signal-safe standalone");
+        libdd_types::tag::parse_tags("component:signal-safe standalone");
     assert!(tag_error.is_none());
     owned_tags.push(Tag::new("escaped", "\"yes\"\n").unwrap());
     let points = [(1_234, 1.5), (1_235, 2.0)];
@@ -90,6 +91,7 @@ fn encoding_matches_the_owned_serde_model() {
     assert_eq!(actual, serde_json::to_value(expected).unwrap());
 }
 
+#[cfg_attr(miri, ignore = "pure serde encoding; no unsafe in path")]
 #[test]
 fn reports_a_small_buffer() {
     let application = Application::default();
@@ -111,6 +113,7 @@ fn reports_a_small_buffer() {
     ));
 }
 
+#[cfg_attr(miri, ignore = "pure serde encoding; no unsafe in path")]
 #[test]
 fn rejects_non_finite_values() {
     let application = Application::default();

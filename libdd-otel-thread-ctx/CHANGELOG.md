@@ -2,6 +2,27 @@
 
 
 
+## [2.1.0](https://github.com/datadog/libdatadog/compare/libdd-otel-thread-ctx-v2.0.1..libdd-otel-thread-ctx-v2.1.0) - 2026-12-15
+
+### Added
+
+- Read OTel thread context of crashed process ([#2761](https://github.com/datadog/libdatadog/issues/2761)) - ([083b793](https://github.com/datadog/libdatadog/commit/083b79374c75ebef7ee7aacc91d12195714edcd1))
+
+### Changed
+
+- Bump ci stable to 1.100.0 and nightly to nightly-2026-08-21 ([#2870](https://github.com/datadog/libdatadog/issues/2870)) - ([f1f5cae](https://github.com/datadog/libdatadog/commit/f1f5caee5e94e6d666acc5450550b0a969709327))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+
+
+## [2.0.1](https://github.com/datadog/libdatadog/compare/libdd-otel-thread-ctx-v2.0.0..libdd-otel-thread-ctx-v2.0.1) - 2026-10-28
+
+### Changed
+
+- Fix last doc lints ([#2694](https://github.com/datadog/libdatadog/issues/2694)) - ([3e4a453](https://github.com/datadog/libdatadog/commit/3e4a4532fb7f79eebfb6daef022a2d0c6772a560))
+
+
+
 ## [2.0.0](https://github.com/datadog/libdatadog/compare/libdd-otel-thread-ctx-v1.1.0..libdd-otel-thread-ctx-v2.0.0) - 2026-10-01
 
 ### Added
