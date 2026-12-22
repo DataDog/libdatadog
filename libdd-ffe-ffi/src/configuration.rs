@@ -74,6 +74,8 @@ pub unsafe extern "C" fn ddog_ffe_configuration_get_observe_full_evaluation_data
 ///
 /// `config` must be a valid `Configuration` handle created by `ddog_ffe_configuration_new`.
 #[unsafe(no_mangle)]
+// allow(ffi-panic-boundary): borrows an existing string without allocating. Requires a live
+// handle; `Handle::as_ref` can panic on a null handle.
 pub unsafe extern "C" fn ddog_ffe_configuration_get_environment_id(
     config: Handle<Configuration>,
 ) -> BorrowedStr {
@@ -93,6 +95,8 @@ pub unsafe extern "C" fn ddog_ffe_configuration_get_environment_id(
 ///
 /// `config` must be a valid `Configuration` handle created by `ddog_ffe_configuration_new`.
 #[unsafe(no_mangle)]
+// allow(ffi-panic-boundary): borrows an existing string without allocating. Requires a live
+// handle; `Handle::as_ref` can panic on a null handle.
 pub unsafe extern "C" fn ddog_ffe_configuration_get_environment_name(
     config: Handle<Configuration>,
 ) -> BorrowedStr {
