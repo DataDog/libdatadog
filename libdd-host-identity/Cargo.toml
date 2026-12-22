@@ -7,7 +7,6 @@ version = "1.0.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-host-identity"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-host-identity"
 description = "Host identity detection: container/entity IDs, machine ID, and Azure App Services context"
 

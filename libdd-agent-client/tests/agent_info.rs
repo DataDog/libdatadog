@@ -28,7 +28,7 @@ async fn parses_info_response() {
         .expect("expected Some");
 
     assert_eq!(info.version.as_deref(), Some("7.50.0"));
-    assert!(info.endpoints.contains(&"/v0.5/traces".to_string()));
+    assert!(info.endpoints.iter().any(|e| e == "/v0.5/traces"));
     assert!(info.client_drop_p0s);
 }
 

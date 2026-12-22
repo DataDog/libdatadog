@@ -1,6 +1,7 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use core::str::FromStr;
 use libdd_trace_protobuf::deserializers::deserialize_null_into_default;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -232,10 +233,10 @@ pub enum DbmsKind {
 /// See `DbmsKind` for the list of supported DBMS.
 pub struct UnknownDBMSError;
 
-impl TryFrom<&str> for DbmsKind {
-    type Error = UnknownDBMSError;
+impl FromStr for DbmsKind {
+    type Err = UnknownDBMSError;
 
-    fn try_from(value: &str) -> Result<Self, Self::Error> {
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let res = match value.to_lowercase().as_str() {
             "" => Self::Generic,
             "mssql" => Self::Mssql,
@@ -248,13 +249,24 @@ impl TryFrom<&str> for DbmsKind {
     }
 }
 
+impl TryFrom<&str> for DbmsKind {
+    type Error = UnknownDBMSError;
+
+    fn try_from(value: &str) -> Result<Self, Self::Error> {
+        value.parse()
+    }
+}
+
 #[allow(deprecated)]
 #[derive(Debug, Default, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum SqlObfuscationMode {
     #[default]
-    #[deprecated = "kept for compatibility with agent's obfuscator but has unintuitive behavior"]
+    #[deprecated(
+        since = "3.0.0",
+        note = "kept for compatibility with agent's obfuscator but has unintuitive behavior"
+    )]
     #[serde(alias = "")]
     Unspecified,
     NormalizeOnly,

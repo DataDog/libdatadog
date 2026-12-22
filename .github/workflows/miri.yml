@@ -79,7 +79,7 @@ jobs:
           rustup toolchain install ${{ steps.nightly-version.outputs.version }} --component miri
       - uses: taiki-e/install-action@9f78f439ff4ba5688fff80825994fe9316579347 # 2.90.17
         with:
-          tool: nextest@0.9.96
+          tool: nextest@0.9.152
       - name: Cache [rust]
         id: rust-cache
         uses: Swatinem/rust-cache@f13886b937689c021905a6b90929199931d60db1 # 2.8.1

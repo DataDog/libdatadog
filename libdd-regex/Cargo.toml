@@ -7,7 +7,6 @@ version = "1.0.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-regex"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-regex"
 description = "Workspace-wide regex engine facade, switching between the full `regex` crate and `regex-lite`"
 
