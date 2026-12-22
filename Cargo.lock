@@ -1417,7 +1417,6 @@ dependencies = [
  "libdd-remote-config",
  "libdd-telemetry",
  "libdd-tinybytes",
- "libdd-trace-model",
  "libdd-trace-normalization",
  "libdd-trace-stats",
  "libdd-trace-utils",
