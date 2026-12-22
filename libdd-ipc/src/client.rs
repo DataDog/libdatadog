@@ -71,8 +71,8 @@ impl IpcClientConn {
         self.closed
     }
 
-    /// Record an out-of-band peer death notification before its socket necessarily closes.
-    #[cfg(target_os = "linux")]
+    /// Give up on the connection although its socket is not closed (yet), e.g. after an out-of-band
+    /// notification that the peer died.
     pub fn mark_closed(&mut self) {
         self.closed = true;
     }
@@ -80,6 +80,11 @@ impl IpcClientConn {
     /// Number of sent-but-not-yet-acked messages on client side.
     pub fn outstanding(&self) -> u64 {
         self.send_count - self.ack_count
+    }
+
+    /// Number of server replies received so far, to tell whether the peer makes any progress.
+    pub fn acked(&self) -> u64 {
+        self.ack_count
     }
 
     /// Non-blocking drain of pending acks up to the number of outstanding messages.
