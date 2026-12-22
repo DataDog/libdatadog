@@ -608,14 +608,18 @@ pub fn report_unhandled_exception(
         .unwrap_or("<unknown>")
         .replace('\n', "\\n")
         .replace('\r', "\\r");
-    let error_message_str = exception_message
-        .unwrap_or("<no message>")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    let message = format!(
-        "Process was terminated due to an unhandled exception of type '{error_type_str}'. \
-         Message: {error_message_str}"
-    );
+    let message = match exception_message {
+        Some(msg) if !msg.is_empty() => {
+            let error_message_str = msg.replace('\n', "\\n").replace('\r', "\\r");
+            format!(
+                "Process was terminated due to an unhandled exception of type '{error_type_str}'. \
+                 Message: {error_message_str}"
+            )
+        }
+        _ => format!(
+            "Process was terminated due to an unhandled exception of type '{error_type_str}'."
+        ),
+    };
 
     collect_and_finish(
         receiver,
