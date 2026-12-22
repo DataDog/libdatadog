@@ -99,10 +99,13 @@ scripts/check_crypto_providers.sh    @DataDog/apm-common-components-core
 scripts/commits-since-release.sh     @DataDog/apm-common-components-core
 scripts/create-release.sh            @DataDog/apm-common-components-core
 scripts/crates-to-package.sh         @DataDog/apm-common-components-core
+scripts/create_pr_to_merge_release_branch.sh  @DataDog/apm-common-components-core
 scripts/exclude-from-green-ci.sh     @DataDog/apm-common-components-core
 scripts/major-bumps-level.sh         @DataDog/apm-common-components-core
 scripts/mirror-community-pull-request.sh @DataDog/apm-common-components-core
+scripts/publish-crates.sh            @DataDog/apm-common-components-core
 scripts/publication-order.sh         @DataDog/apm-common-components-core
+scripts/register-trusted-publishers.sh @DataDog/apm-common-components-core
 scripts/reformat_copyright.sh        @DataDog/apm-common-components-core
 scripts/release-excluded-crates-hints.sh  @DataDog/apm-common-components-core
 scripts/release-generate-changelogs.sh  @DataDog/apm-common-components-core
@@ -145,6 +148,8 @@ libdd-trace-semantics/mappings.json                     @DataDog/semantic-core @
 datadog-sidecar/src/service/ffe_exposures_flusher.rs    @DataDog/libdatadog-php @DataDog/feature-flagging-and-experimentation-sdk @DataDog/apm-common-components-core-reviewers
 datadog-sidecar/src/service/ffe_metrics_flusher.rs      @DataDog/libdatadog-php @DataDog/feature-flagging-and-experimentation-sdk @DataDog/apm-common-components-core-reviewers
 .github/workflows/nix.yml                               @DataDog/nix-guild @DataDog/apm-common-components-core
+.github/workflows/publish-crates.yml                    @DataDog/apm-common-components-core
+.github/chainguard/self.publish-crates.sts.yaml         @DataDog/apm-common-components-core
 
 # Release co-ownership
 # @DataDog/libdatadog-release is added as an additional co-owner of every

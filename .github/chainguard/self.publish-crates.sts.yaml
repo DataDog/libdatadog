@@ -1,0 +1,12 @@
+issuer: https://token.actions.githubusercontent.com
+
+subject: repo:DataDog/libdatadog:environment:crates-io-publish
+
+claim_pattern:
+  event_name: '^(push|workflow_dispatch)$'
+  ref: '^refs/heads/(release|hotfix)/[^/]+/[^/]+$'
+  job_workflow_ref: '^DataDog/libdatadog/\.github/workflows/publish-crates\.yml@refs/heads/(release|hotfix)/[^/]+/[^/]+$'
+
+permissions:
+  contents: write
+  pull_requests: write
