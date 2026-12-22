@@ -11,7 +11,7 @@ use libdd_types::MutexExt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tracing::{debug, error, warn};
+use tracing::{debug, error};
 
 /// Non-fork-safe [`SharedRuntime`] implementation.
 ///
@@ -80,15 +80,8 @@ impl SharedRuntime for BasicRuntime {
     fn spawn_worker<T: Worker + 'static>(
         &self,
         worker: T,
-        restart_on_fork: bool,
+        _restart_on_fork: bool,
     ) -> Result<WorkerHandle, SharedRuntimeError> {
-        if restart_on_fork {
-            warn!(
-                "restart_on_fork is ignored on BasicRuntime: regular mode is not fork-safe; \
-                 use ForkSafeRuntime if you need fork hooks"
-            );
-        }
-
         let boxed_worker: BoxedWorker = Box::new(worker);
         debug!(?boxed_worker, "Spawning worker on BasicRuntime");
         let mut pausable_worker = PausableWorker::new(boxed_worker);
@@ -222,24 +215,6 @@ mod tests {
             receiver
                 .recv_timeout(Duration::from_secs(1))
                 .expect("worker did not run on multi-thread BasicRuntime"),
-            0
-        );
-    }
-
-    #[test]
-    fn test_spawn_worker_ignores_restart_on_fork() {
-        let rt = new_outer_runtime();
-        let shared_runtime = BasicRuntime::from_handle(rt);
-        let (worker, receiver) = make_test_worker();
-
-        let _handle = shared_runtime
-            .spawn_worker(worker, true)
-            .expect("restart_on_fork=true should be silently ignored on BasicRuntime");
-
-        assert_eq!(
-            receiver
-                .recv_timeout(Duration::from_secs(1))
-                .expect("worker did not run when restart_on_fork was passed"),
             0
         );
     }

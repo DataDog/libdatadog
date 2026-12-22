@@ -29,3 +29,12 @@ pub const RL_EFFECTIVE_RATE: &str = "_dd.limit_psr";
 
 /// Knuth Sampling Rate propagated tag key.
 pub const SAMPLING_KNUTH_RATE_TAG_KEY: &str = "_dd.p.ksr";
+
+/// Span sampling mechanism metric key, set on a span kept by a span sampling rule.
+pub const SPAN_SAMPLING_MECHANISM_TAG_KEY: &str = "_dd.span_sampling.mechanism";
+
+/// Span sampling rule rate metric key.
+pub const SPAN_SAMPLING_RULE_RATE_TAG_KEY: &str = "_dd.span_sampling.rule_rate";
+
+/// Span sampling rule limit metric key, set when the rule has a `max_per_second`.
+pub const SPAN_SAMPLING_MAX_PER_SECOND_TAG_KEY: &str = "_dd.span_sampling.max_per_second";

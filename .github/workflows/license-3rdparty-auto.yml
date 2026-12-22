@@ -6,7 +6,8 @@ name: LICENSE-3rdparty Auto
 # Same two-job split as rustfmt-auto.yml, so pull-request-controlled code never runs with
 # elevated permissions:
 # 1. `generate` checks out the pull request, runs dd-rust-license-tool and uploads a patch.
-# 2. `commit` only applies the patch and pushes it, using nothing but git from the image.
+# 2. `commit` only applies the patch and pushes it, using nothing but git from the image and
+#    DataDog's pinned commit-headless action, which creates the commit signed via the GitHub API.
 on:
   pull_request_target:
     types: [opened, reopened, synchronize]
@@ -113,19 +114,20 @@ jobs:
         with:
           scope: DataDog/libdatadog
           policy: self.write.license-3rdparty
-      - name: Commit and push
+      - name: Commit and push (signed)
+        id: push
+        uses: DataDog/commit-headless@05d7b7ee023e2c7d01c47832d420c2503cd416f3 # action/v2.0.3
+        with:
+          token: ${{ steps.octo-sts.outputs.token }}
+          branch: ${{ github.event.pull_request.head.ref }}
+          # Fails if the branch has moved past the revision the license file was generated from.
+          head-sha: ${{ github.event.pull_request.head.sha }}
+          command: commit
+          files: LICENSE-3rdparty.csv
+          message: 'chore(deps): update LICENSE-3rdparty.csv'
+      - name: Explain push failure
+        if: failure() && steps.push.outcome == 'failure'
         env:
-          GH_TOKEN: ${{ steps.octo-sts.outputs.token }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: |
-          set -euo pipefail
-          git -c user.name='github-actions[bot]' \
-              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
-              commit --all --message 'chore(deps): update LICENSE-3rdparty.csv'
-          if ! git push "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
-                 "HEAD:refs/heads/${HEAD_REF}" \
-                 --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_SHA}"; then
-            echo "::error::could not push the license commit; ${HEAD_REF} has moved past ${HEAD_SHA}. Push to the pull request again to retry."
-            exit 1
-          fi
+        run: echo "::error::could not push the license commit; ${HEAD_REF} may have moved past ${HEAD_SHA}. Push to the pull request again to retry."

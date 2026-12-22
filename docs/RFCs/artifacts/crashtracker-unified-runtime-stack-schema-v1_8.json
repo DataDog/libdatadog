@@ -185,6 +185,16 @@
             "type": "string"
           }
         },
+        "otel_process_context": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/OtelProcessContext"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
         "otel_thread_contexts": {
           "type": "array",
           "items": {
@@ -261,22 +271,85 @@
       }
     },
     "OtelAttribute": {
-      "description": "A single key-value attribute from the OTel thread context record.",
+      "description": "A single key-value attribute from the OTel thread context record.\n\nThe key is resolved from the process context's `threadlocal.attribute_key_map` during `CrashInfoBuilder::build()`. If the process context is unavailable, the key is the numeric index as a string (e.g. `\"0\"`, `\"1\"`).",
       "type": "object",
       "required": [
-        "key_index",
+        "key",
         "value"
       ],
       "properties": {
-        "key_index": {
-          "description": "Key index into the string table (0 = `local_root_span_id`).",
-          "type": "integer",
-          "format": "uint8",
-          "minimum": 0.0
+        "key": {
+          "type": "string"
         },
         "value": {
-          "description": "The attribute value as a UTF-8 string.",
           "type": "string"
+        }
+      }
+    },
+    "OtelProcessAttribute": {
+      "description": "A single key-value attribute from the OTel process context.",
+      "type": "object",
+      "required": [
+        "key",
+        "value"
+      ],
+      "properties": {
+        "key": {
+          "description": "Attribute key (e.g. \"service.name\").",
+          "type": "string"
+        },
+        "value": {
+          "description": "Attribute value.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/OtelProcessAttributeValue"
+            }
+          ]
+        }
+      }
+    },
+    "OtelProcessAttributeValue": {
+      "description": "Value of a process context attribute.\n\nCovers the subset of OTel `AnyValue` types that appear in practice.",
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "integer",
+          "format": "int64"
+        },
+        {
+          "type": "number",
+          "format": "double"
+        },
+        {
+          "type": "boolean"
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      ]
+    },
+    "OtelProcessContext": {
+      "description": "Decoded OTel process context from the crashing process.",
+      "type": "object",
+      "properties": {
+        "extra_attributes": {
+          "description": "Extra attributes (e.g. threadlocal.attribute_key_map)",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OtelProcessAttribute"
+          }
+        },
+        "resource_attributes": {
+          "description": "Resource attributes (service.name, telemetry.sdk.language, etc.)",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/OtelProcessAttribute"
+          }
         }
       }
     },

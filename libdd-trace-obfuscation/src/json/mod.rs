@@ -195,8 +195,9 @@ impl JsonObfuscationScratch {
 /// callback given to [`Self::obfuscate_with`] or [`Self::obfuscate_into`]. Entry points that take
 /// no callback obfuscate those values like any other.
 ///
-/// Multiple concatenated JSON objects in the input are each obfuscated independently. On a syntax
-/// error the output so far is returned with `...` appended.
+/// Multiple concatenated JSON objects in the input are each obfuscated independently. A bare value
+/// after a complete document is obfuscated like any other value. On a syntax error the output so
+/// far is returned with `...` appended.
 #[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct JsonObfuscator {
@@ -514,6 +515,11 @@ where
                     // input instead of being copied into a buffer character by character.
                     let end = i + c.len_utf8();
                     if op == Op::BeginLiteral {
+                        // A literal at the top level is a document of its own. Nothing else marks
+                        // where it starts when the document before it was a bare literal too.
+                        if self.closures.is_empty() {
+                            self.phase = ParserPhase::AwaitingValue;
+                        }
                         self.begin_literal(i..end);
                     } else if let Some(literal) = self.phase.literal_mut() {
                         literal.end = end;
@@ -546,15 +552,18 @@ where
 
     /// Starts the next key or value, inside `keep` if a kept subtree is still open.
     ///
-    /// A key follows at the top level and inside an object, but not inside an array.
+    /// A key follows inside an object, but not inside an array or at the top level.
     fn begin_next_token(&mut self, keep: Option<KeptSubtree>) {
-        let expects_key = matches!(self.closures.last(), None | Some(ClosureKind::Object));
-        self.phase = if expects_key {
-            ParserPhase::AwaitingKey { keep }
-        } else if let Some(scope) = keep {
-            ParserPhase::KeepingValue(scope)
-        } else {
-            ParserPhase::AwaitingValue
+        self.phase = match self.closures.last() {
+            Some(ClosureKind::Object) => ParserPhase::AwaitingKey { keep },
+            Some(ClosureKind::Array) => match keep {
+                Some(scope) => ParserPhase::KeepingValue(scope),
+                None => ParserPhase::AwaitingValue,
+            },
+            // A document just ended. Whatever follows starts a new document, so it is a value,
+            // never a key: a bare literal there is obfuscated instead of being copied as a key.
+            // No kept subtree outlives the document that opened it.
+            None => ParserPhase::AwaitingValue,
         };
     }
 
@@ -963,8 +972,7 @@ mod tests {
         assert_eq!(output, r#"{"both":{"inner":{"deep":1}},"next":"?"}"#);
     }
 
-    /// A bare top-level literal is a value, not a key, so it is obfuscated. A literal that follows
-    /// a complete document is where the Agent's scanner leaves it: at the top level, read as a key.
+    /// A bare top-level literal is a value, not a key, so it is obfuscated.
     #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_top_level_literal_is_a_value() {
@@ -973,10 +981,30 @@ mod tests {
             assert_eq!(err, None, "input: {input}");
             assert_eq!(output, r#""?""#, "input: {input}");
         }
+    }
 
-        let (output, err) = obf(&[]).obfuscate(r#"{"a":1} 42"#);
+    // A bare literal after a complete document starts a new top-level document, so it is a value
+    // and is obfuscated. It used to be read as a key and copied as sent; the Agent still copies it
+    // after an object document. A keep key in the previous document does not carry over to it.
+    #[duplicate_item(
+        test_name                                          keep_keys  input                                    expected;
+        [test_literal_after_array_document_is_obfuscated]  [&[]]      [r#"[1,2] "secret""#]                    [r#"["?","?"] "?""#];
+        [test_literal_after_object_document_is_obfuscated] [&[]]      [r#"{"a":1} "secret""#]                  [r#"{"a":"?"} "?""#];
+        [test_number_after_object_document_is_obfuscated]  [&[]]      [r#"{"a":1} 4111111111111111"#]          [r#"{"a":"?"} "?""#];
+        [test_number_after_document_without_space]         [&[]]      [r#"{"a":1}42"#]                         [r#"{"a":"?"}"?""#];
+        [test_keywords_after_documents_are_obfuscated]     [&[]]      [r#"{"a":1} true [2] null"#]             [r#"{"a":"?"} "?" ["?"] "?""#];
+        [test_document_after_bare_literal_is_obfuscated]   [&[]]      [r#"{"a":1} "secret" {"b":2} [3]"#]      [r#"{"a":"?"} "?" {"b":"?"} ["?"]"#];
+        [test_consecutive_bare_literals_are_obfuscated]    [&[]]      [r#"{} 42 true null "secret""#]           [r#"{} "?" "?" "?" "?""#];
+        [test_bare_literals_without_a_document_before]     [&[]]      [r#"42 "secret" false"#]                  [r#""?" "?" "?""#];
+        [test_literal_after_kept_document_is_obfuscated]   [&["a"]]   [r#"{"a":{"b":1}} "secret""#]            [r#"{"a":{"b":1}} "?""#];
+        [test_literal_after_kept_array_is_obfuscated]      [&["a"]]   [r#"{"a":[1]} 7 {"a":[2]}"#]             [r#"{"a":[1]} "?" {"a":[2]}"#];
+    )]
+    #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
+    #[test]
+    fn test_name() {
+        let (output, err) = obf(keep_keys).obfuscate(input);
         assert_eq!(err, None);
-        assert_eq!(output, r#"{"a":"?"} 42"#);
+        assert_eq!(output, expected);
     }
 
     /// Without a callback, a transform key is just another key. This is the Agent's behavior when

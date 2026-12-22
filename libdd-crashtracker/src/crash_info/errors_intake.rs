@@ -474,12 +474,10 @@ pub struct ErrorsIntakeUploader {
 }
 
 impl ErrorsIntakeUploader {
-    pub fn new(endpoint: &Option<Endpoint>) -> anyhow::Result<Self> {
+    pub fn new(endpoint: &Endpoint) -> anyhow::Result<Self> {
         let mut cfg = ErrorsIntakeConfig::from_env();
 
-        if let Some(endpoint) = endpoint {
-            cfg.set_endpoint(endpoint.clone())?;
-        }
+        cfg.set_endpoint(endpoint.clone())?;
         Ok(Self { cfg })
     }
 
@@ -568,7 +566,9 @@ impl ErrorsIntakeUploader {
             .body(serde_json::to_string(payload)?.into())?;
 
         // Create HTTP client and send request
-        let client = libdd_networking::http_common::new_client_periodic();
+        let client = libdd_networking::http_common::new_client_periodic_with(
+            crate::crash_info::http::connector(),
+        );
 
         tokio::time::timeout(
             Duration::from_millis(endpoint.timeout_ms()),
@@ -972,11 +972,11 @@ mod tests {
         assert!(cfg.is_errors_intake_enabled());
 
         // Test with uploader
-        let uploader = ErrorsIntakeUploader::new(&None).unwrap();
+        let uploader = ErrorsIntakeUploader::new(&Endpoint::default()).unwrap();
         assert!(uploader.is_enabled());
 
         unsafe { std::env::set_var("DD_CRASHTRACKING_ERRORS_INTAKE_ENABLED", "false") };
-        let uploader = ErrorsIntakeUploader::new(&None).unwrap();
+        let uploader = ErrorsIntakeUploader::new(&Endpoint::default()).unwrap();
         assert!(!uploader.is_enabled());
     }
 

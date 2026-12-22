@@ -7,8 +7,10 @@ pub mod cxx;
 mod error_data;
 mod errors_intake;
 mod experimental;
+pub(crate) mod http;
 mod metadata;
 mod os_info;
+mod otel_process_ctx;
 mod otel_thread_ctx;
 mod proc_info;
 mod sig_info;
@@ -30,6 +32,7 @@ pub use experimental::*;
 use libdd_types::Endpoint;
 pub use metadata::Metadata;
 pub use os_info::*;
+pub use otel_process_ctx::*;
 pub use otel_thread_ctx::*;
 pub use proc_info::*;
 pub use sig_info::*;
@@ -39,6 +42,19 @@ pub use stacktrace::*;
 pub use telemetry::*;
 pub use ucontext::*;
 pub use unknown_value::*;
+
+/// Endpoint used when the crashtracker configuration does not provide one.
+///
+/// Environment variables are deliberately not consulted: callers should set the endpoint in the
+/// configuration. This picks the agent's default APM Unix socket if it exists, and otherwise
+/// `http://localhost:8126`.
+pub(crate) fn default_agent_endpoint() -> Endpoint {
+    if libdd_telemetry::config::Settings::detect_agent_uds_socket() {
+        Endpoint::from_slice("unix:///var/run/datadog/apm.socket")
+    } else {
+        Endpoint::from_slice("http://localhost:8126")
+    }
+}
 
 use anyhow::Context;
 use schemars::JsonSchema;
@@ -214,7 +230,7 @@ impl CrashInfo {
         Ok(())
     }
 
-    pub fn upload_to_endpoint(&self, endpoint: &Option<Endpoint>) -> anyhow::Result<()> {
+    pub fn upload_to_endpoint(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -222,14 +238,9 @@ impl CrashInfo {
         rt.block_on(async { self.async_upload_to_endpoint(endpoint).await })
     }
 
-    pub async fn async_upload_to_endpoint(
-        &self,
-        endpoint: &Option<Endpoint>,
-    ) -> anyhow::Result<()> {
+    pub async fn async_upload_to_endpoint(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         // If we're debugging to a file, dump the actual crashinfo into a json
-        if let Some(endpoint) = endpoint
-            && Some("file") == endpoint.url().scheme_str()
-        {
+        if Some("file") == endpoint.url().scheme_str() {
             let path = libdd_types::decode_uri_path_in_authority(endpoint.url())
                 .context("crash output file path was not correctly formatted")?;
             self.to_file(&path)?;
@@ -242,13 +253,13 @@ impl CrashInfo {
         Ok(())
     }
 
-    async fn upload_to_telemetry(&self, endpoint: &Option<Endpoint>) -> anyhow::Result<()> {
+    async fn upload_to_telemetry(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         let uploader = TelemetryCrashUploader::new(&self.metadata, endpoint)?;
         uploader.upload_crash_info(self).await?;
         Ok(())
     }
 
-    async fn upload_to_errors_intake(&self, endpoint: &Option<Endpoint>) -> anyhow::Result<()> {
+    async fn upload_to_errors_intake(&self, endpoint: &Endpoint) -> anyhow::Result<()> {
         let uploader = ErrorsIntakeUploader::new(endpoint)?;
         if uploader.is_enabled() {
             uploader.upload_crash_info(self).await?;

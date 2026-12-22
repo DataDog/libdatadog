@@ -3,7 +3,7 @@
 
 [package]
 name = "libdd-telemetry"
-version= "12.0.0"
+version= "13.0.0"
 description = "Telemetry client allowing to send data as described in https://docs.datadoghq.com/tracing/configure_data_security/?tab=net#telemetry-collection"
 homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-telemetry"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-telemetry"
@@ -57,7 +57,6 @@ std = [
     "dep:libc",
     "dep:libdd-capabilities",
     "dep:libdd-ddsketch",
-    "dep:libdd-env",
     "dep:libdd-networking",
     "dep:libdd-shared-runtime",
     "dep:sys-info",
@@ -97,16 +96,15 @@ uuid = { workspace = true, features = ["v4", "std"], optional = true }
 hashbrown = { workspace = true, default-features = true, optional = true }
 bytes = { workspace = true, features = ["std"], optional = true }
 libdd-capabilities = { version = "4.0.1", path = "../libdd-capabilities", optional = true }
-libdd-types = { version = "0.1.0", path = "../libdd-types", default-features = false }
-libdd-env = { version = "0.1.0", path = "../libdd-env", optional = true }
-libdd-host-identity = { version = "0.1.0", path = "../libdd-host-identity", optional = true }
+libdd-types = { version = "1.0.0", path = "../libdd-types", default-features = false }
+libdd-host-identity = { version = "1.0.0", path = "../libdd-host-identity", optional = true }
 embedded-io = { workspace = true, optional = true }
 embedded-io-async = { workspace = true, optional = true }
 reqwless = { workspace = true, optional = true }
-libdd-shared-runtime = { version = "8.0.0", path = "../libdd-shared-runtime", default-features = false, optional = true }
-libdd-ddsketch = { version = "1.2.0", path = "../libdd-ddsketch", optional = true }
+libdd-shared-runtime = { version = "9.0.0", path = "../libdd-shared-runtime", default-features = false, optional = true }
+libdd-ddsketch = { version = "1.2.1", path = "../libdd-ddsketch", optional = true }
 web-time = { workspace = true, optional = true }
-libdd-networking = { path = "../libdd-networking", version = "0.1.0", default-features = false, optional = true }
+libdd-networking = { path = "../libdd-networking", version = "1.0.0", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 sys-info = { workspace = true, optional = true }
@@ -126,6 +124,5 @@ assert_no_alloc.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt"] }
 tokio = { workspace = true, features = ["sync", "io-util", "rt-multi-thread"] }
 libdd-capabilities-impl = { path = "../libdd-capabilities-impl" }
-tools = { path = "../tools", default-features = false, features = ["test-utils"] }
 httpmock.workspace = true
 serde_json = { workspace = true, features = ["std"] }
