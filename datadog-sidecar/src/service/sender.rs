@@ -261,7 +261,16 @@ impl SidecarSender {
     /// ack, like a blocking call which waits that long for its reply. While the connection is full,
     /// pending state holds back all non-blocking messages. So if the missing acks are lost, no new
     /// ones arrive either, and without this check the client would drop those messages for good.
+    ///
+    /// Unread messages mean that the sidecar is slow or stopped. Its acks are not lost then, and a
+    /// new connection would not be served any sooner. Only Linux can tell; elsewhere the timeout
+    /// decides.
     fn close_if_stalled(&mut self) {
+        // Connecting to a named pipe waits without a limit for the sidecar to accept, so a client
+        // of a sidecar which hangs is better off dropping its messages.
+        if cfg!(windows) {
+            return;
+        }
         let connection = &mut self.channel.0;
         if connection.outstanding() < self.max_outstanding {
             self.full_since = None;
@@ -270,7 +279,10 @@ impl SidecarSender {
         let acked = connection.acked();
         match self.full_since {
             Some((since, acked_before)) if acked_before == acked => {
-                if since.elapsed() >= CLIENT_READ_TIMEOUT && !connection.is_closed() {
+                if since.elapsed() >= CLIENT_READ_TIMEOUT
+                    && !connection.is_closed()
+                    && !connection.has_unread_messages()
+                {
                     warn!(
                         "No ack from the sidecar for {:?} with {} messages outstanding, marking the connection closed",
                         since.elapsed(),
@@ -522,7 +534,7 @@ impl SidecarSender {
 mod tests {
     use super::*;
     use crate::service::DynamicInstrumentationConfigState;
-    use crate::service::blocking::{SidecarTransport, enqueue_actions};
+    use crate::service::blocking::{SidecarTransport, enqueue_actions, send_dogstatsd_actions};
     use libdd_ipc::SeqpacketConn;
 
     fn sender() -> (SidecarSender, SeqpacketConn) {
@@ -615,11 +627,44 @@ mod tests {
         );
         assert!(!sender.channel.0.is_closed());
 
+        // Most of the timeout is not enough.
+        let (since, _) = sender.full_since.as_mut().unwrap();
+        *since = since
+            .checked_sub(CLIENT_READ_TIMEOUT - Duration::from_secs(2))
+            .unwrap();
+        assert!(!sender.send(&request()));
+        assert!(!sender.channel.0.is_closed());
+
         expire_full_since(&mut sender);
         assert_eq!(
             sender.send_actions(&request()).unwrap_err().kind(),
             io::ErrorKind::NotConnected
         );
+        assert!(sender.channel.0.is_closed());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    #[cfg_attr(miri, ignore)]
+    fn full_connection_with_unread_messages_is_kept() {
+        let (mut sender, peer) = sender();
+        sender.max_outstanding = 21;
+        for _ in 0..21 {
+            sender.channel.try_send_request(&request()).unwrap();
+        }
+        sender.set_application(Some(application("svc")), 0);
+        assert!(!sender.send(&request()));
+        // The sidecar has read all messages but the last one.
+        let mut buf = vec![0; libdd_ipc::max_message_size()];
+        for _ in 0..20 {
+            peer.try_recv_raw(&mut buf).unwrap();
+        }
+        expire_full_since(&mut sender);
+        assert!(!sender.send(&request()));
+        assert!(!sender.channel.0.is_closed());
+
+        peer.try_recv_raw(&mut buf).unwrap();
+        assert!(!sender.send(&request()));
         assert!(sender.channel.0.is_closed());
     }
 
@@ -651,6 +696,9 @@ mod tests {
         peer.try_send_raw(vec![0], &[]).unwrap();
         assert!(!sender.send(&request()));
         assert_eq!(sender.channel.0.outstanding(), 21);
+        assert!(!sender.channel.0.is_closed());
+        // No further ack, but the timeout started over.
+        assert!(!sender.send(&request()));
         assert!(!sender.channel.0.is_closed());
 
         // Acks which arrived while the client was idle count as well.
@@ -691,6 +739,40 @@ mod tests {
             ] => assert_eq!(replayed, &application("svc")),
             other => panic!("expected the state and the action: {other:?}"),
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn message_which_finds_the_stall_is_delivered_once_over_both_connections() {
+        let (conn, peer) = SeqpacketConn::socketpair().unwrap();
+        let mut transport = SidecarTransport::from(conn);
+        transport.inner.max_outstanding = 21;
+        for _ in 0..21 {
+            transport
+                .inner
+                .channel
+                .try_send_request(&request())
+                .unwrap();
+        }
+        assert!(transport.inner.send(&request()));
+        assert_eq!(received(&peer).len(), 22);
+        expire_full_since(&mut transport.inner);
+
+        let (replacement, new_peer) = SeqpacketConn::socketpair().unwrap();
+        let replacement = std::cell::Cell::new(Some(replacement));
+        transport.reconnect_fn = Some(Box::new(move || {
+            replacement
+                .take()
+                .map(|conn| Box::new(SidecarTransport::from(conn)))
+        }));
+        send_dogstatsd_actions(&mut transport, vec![]).unwrap();
+
+        // The old connection ended without another message.
+        assert_eq!(
+            peer.try_recv_raw(&mut [0; 1024]).unwrap_err().kind(),
+            io::ErrorKind::BrokenPipe
+        );
+        assert_eq!(received(&new_peer).len(), 1);
     }
 
     #[test]
