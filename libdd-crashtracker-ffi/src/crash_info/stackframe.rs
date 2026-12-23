@@ -37,7 +37,7 @@ pub unsafe extern "C" fn ddog_crasht_StackFrame_drop(frame: *mut Handle<StackFra
         // Technically, this function has been designed so if it's double-dropped
         // then it's okay, but it's not something that should be relied on.
         if !frame.is_null() {
-            drop((*frame).take())
+            drop((*frame).try_take())
         }
     }
 }

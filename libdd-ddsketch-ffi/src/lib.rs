@@ -32,7 +32,7 @@ pub extern "C" fn ddog_ddsketch_new() -> Handle<DDSketch> {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ddog_ddsketch_drop(mut sketch: *mut Handle<DDSketch>) {
     unsafe {
-        drop(sketch.take());
+        drop(sketch.try_take());
     }
 }
 

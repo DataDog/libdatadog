@@ -27,6 +27,11 @@ pub trait ToInner<T> {
     /// # Safety
     /// The Handle must hold a valid `inner` [return OK(inner)], or null [returns Error].
     unsafe fn take(&mut self) -> anyhow::Result<Box<T>>;
+    /// Takes the inner value if present without constructing an `anyhow::Error` when null.
+    ///
+    /// # Safety
+    /// The Handle must hold a valid `inner` which has been allocated and not freed, or null.
+    unsafe fn try_take(&mut self) -> Option<Box<T>>;
 }
 
 impl<T> ToInner<T> for *mut Handle<T> {
@@ -36,6 +41,10 @@ impl<T> ToInner<T> for *mut Handle<T> {
 
     unsafe fn take(&mut self) -> anyhow::Result<Box<T>> {
         unsafe { self.as_mut().context("Null pointer")?.take() }
+    }
+
+    unsafe fn try_take(&mut self) -> Option<Box<T>> {
+        unsafe { self.as_mut()?.try_take() }
     }
 }
 
@@ -50,14 +59,21 @@ impl<T> ToInner<T> for Handle<T> {
 
     unsafe fn take(&mut self) -> anyhow::Result<Box<T>> {
         unsafe {
+            self.try_take()
+                .context("inner pointer was null, indicates use after free")
+        }
+    }
+
+    unsafe fn try_take(&mut self) -> Option<Box<T>> {
+        unsafe {
             // Leaving a null will help with double-free issues that can arise in C.
             // Of course, it's best to never get there in the first place!
             let raw = core::mem::replace(&mut self.inner, core::ptr::null_mut());
-            anyhow::ensure!(
-                !raw.is_null(),
-                "inner pointer was null, indicates use after free"
-            );
-            Ok(Box::from_raw(raw))
+            if raw.is_null() {
+                None
+            } else {
+                Some(Box::from_raw(raw))
+            }
         }
     }
 }
@@ -72,6 +88,37 @@ impl<T> From<T> for Handle<T> {
 
 impl<T> Drop for Handle<T> {
     fn drop(&mut self) {
-        drop(unsafe { self.take() })
+        drop(unsafe { self.try_take() })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_take_returns_value_once_then_none() {
+        let mut handle = Handle::from(42u32);
+        unsafe {
+            assert_eq!(handle.try_take().map(|b| *b), Some(42));
+            assert!(handle.try_take().is_none());
+        }
+    }
+
+    #[test]
+    fn try_take_on_null_handle_pointer_returns_none() {
+        let mut ptr: *mut Handle<u32> = null_mut();
+        unsafe {
+            assert!(ptr.try_take().is_none());
+        }
+    }
+
+    #[test]
+    fn take_after_try_take_returns_error() {
+        let mut handle = Handle::from(7u32);
+        unsafe {
+            assert_eq!(handle.try_take().map(|b| *b), Some(7));
+            assert!(handle.take().is_err());
+        }
     }
 }
