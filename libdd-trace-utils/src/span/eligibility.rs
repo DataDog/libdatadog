@@ -3,33 +3,26 @@
 
 //! Span eligibility marker lookups backed by [`libdd_trace_semantics`].
 //!
-//! Eligibility markers (`_dd.top_level` / `_top_level`, `_dd.measured`, `_dd.partial_version`)
-//! belong to the span itself, never to its enclosing trace chunk. Callers with a
-//! [`libdd_trace_model::ChunkSpanView`] must pass the inner span (`view.span`) rather than the
-//! view, because the view's [`Attributes`] implementation falls back to chunk attributes.
+//! These helpers read directly from the given [`Attributes`]. Callers with a
+//! [`libdd_trace_model::ChunkSpanView`] can pass the inner span (`view.span`) to skip the chunk
+//! attribute fallback.
 
 use libdd_trace_model::Attributes;
 use libdd_trace_semantics::{Concept, lookup_f64, lookup_i64};
 
 /// Returns true if the span's attributes mark it as top-level (`_dd.top_level` / `_top_level`).
-///
-/// Pass the span itself, never a [`libdd_trace_model::ChunkSpanView`].
 #[must_use]
 pub fn is_top_level(attrs: &(impl Attributes + ?Sized)) -> bool {
     lookup_i64(attrs, Concept::DD_TOP_LEVEL) == Some(1)
 }
 
 /// Returns true if the span's attributes mark it as measured (`_dd.measured`).
-///
-/// Pass the span itself, never a [`libdd_trace_model::ChunkSpanView`].
 #[must_use]
 pub fn is_measured(attrs: &(impl Attributes + ?Sized)) -> bool {
     lookup_i64(attrs, Concept::DD_MEASURED) == Some(1)
 }
 
 /// Returns true if the span's attributes mark it as a partial snapshot (`_dd.partial_version`).
-///
-/// Pass the span itself, never a [`libdd_trace_model::ChunkSpanView`].
 #[must_use]
 pub fn is_partial_snapshot(attrs: &(impl Attributes + ?Sized)) -> bool {
     lookup_f64(attrs, Concept::DD_PARTIAL_VERSION).is_some_and(|v| v >= 0.0)
