@@ -7,7 +7,6 @@ version = "1.0.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-ai-usage"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-ai-usage"
 description = "Usage and cost metric points for LLM provider calls and gateway requests, following the OpenTelemetry GenAI conventions"
 
@@ -31,3 +30,5 @@ prost = { workspace = true, features = ["derive", "std"] }
 default = ["otlp"]
 # Encode a MetricBatch as an OTLP ExportMetricsServiceRequest.
 otlp = ["dep:prost"]
+
+[lints]

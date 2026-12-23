@@ -5,7 +5,6 @@
 name = "libdd-capabilities"
 version = "4.0.1"
 description = "Portable capability traits for cross-platform libdatadog"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-capabilities"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-capabilities"
 edition.workspace = true
 rust-version.workspace = true
@@ -22,3 +21,5 @@ anyhow = { workspace = true, default-features = true }
 thiserror = { workspace = true, default-features = true }
 futures-channel = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["alloc"] }
+
+[lints]

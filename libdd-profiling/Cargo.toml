@@ -5,7 +5,6 @@
 name = "libdd-profiling"
 version = "1.0.0"
 description = "Continuous profiling library supporting pprof format collection and export to Datadog"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-profiling"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-profiling"
 edition.workspace = true
 rust-version.workspace = true
@@ -90,3 +89,5 @@ tempfile.workspace = true
 
 [build-dependencies]
 cxx-build = { workspace = true, optional = true }
+
+[lints]

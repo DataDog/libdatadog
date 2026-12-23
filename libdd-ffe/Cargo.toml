@@ -8,7 +8,6 @@ rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
 autobenches = false
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-ffe"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-ffe"
 description = "Feature Flagging and Experimentation"
 
@@ -85,3 +84,5 @@ pyo3 = ["dep:pyo3"]
 protobuf = ["dep:prost", "dep:prost-types", "serde_json/float_roundtrip"]
 generate-protobuf = ["protobuf", "dep:prost-build", "dep:protoc-bin-vendored"]
 remote-config = ["dep:libdd-remote-config"]
+
+[lints]

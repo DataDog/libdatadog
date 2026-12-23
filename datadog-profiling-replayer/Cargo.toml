@@ -19,3 +19,5 @@ sysinfo.workspace = true
 [[bin]]
 name = "datadog-profiling-replayer"
 bench = false
+
+[lints]

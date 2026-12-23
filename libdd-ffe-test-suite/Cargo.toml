@@ -32,3 +32,5 @@ serde_json = { workspace = true, features = ["std", "raw_value"] }
 name = "ffe-eval"
 harness = false
 path = "benches/eval.rs"
+
+[lints]

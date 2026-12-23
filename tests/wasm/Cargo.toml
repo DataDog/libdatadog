@@ -18,3 +18,5 @@ compression = []
 http = { workspace = true, default-features = true }
 wasm-bindgen-test = { workspace = true, default-features = true }
 zrip = { workspace = true, features = ["frame"] }
+
+[lints]

@@ -5,7 +5,6 @@
 name = "libdd-ipc"
 version = "2.0.0"
 description = "IPC implementation for libdatadog"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-ipc"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-ipc"
 edition.workspace = true
 license.workspace = true
@@ -73,3 +72,5 @@ tiny-bytes = ["libdd-tinybytes"]
 # Wake `OneWayShmReader::wait_for_change` via a futex on the generation word
 # (Linux only). Without this, the wait falls back to a timed poll.
 one_way_shm_futex = []
+
+[lints]

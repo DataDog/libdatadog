@@ -15,3 +15,5 @@ object = { workspace = true, default-features = true }
 [[bin]]
 name = "sidecar_mockgen"
 bench = false
+
+[lints]
