@@ -215,6 +215,9 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
     ///
     /// - **Windows Named Pipe:** `windows:\\.\pipe\<name>`
     ///   - Example: `set_url(r"windows:\\.\pipe\datadog-apm")`
+    ///
+    /// The scheme is required: [`Self::build`] fails with [`BuilderErrorKind::InvalidUri`] for a
+    /// URL such as `localhost:8126`.
     pub fn set_url(&mut self, url: &str) -> &mut Self {
         self.url = Some(url.to_owned());
         self
@@ -760,6 +763,13 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
         let agent_url: http::Uri = parse_uri(base_url).map_err(|e: anyhow::Error| {
             TraceExporterError::Builder(BuilderErrorKind::InvalidUri(e.to_string()))
         })?;
+        // A scheme-less URL (`localhost:8126`, `*`) parses as a bare authority or path that
+        // cannot be turned into an endpoint; reject it here rather than at send time.
+        if agent_url.scheme().is_none() {
+            return Err(TraceExporterError::Builder(BuilderErrorKind::InvalidUri(
+                format!("{base_url}: missing scheme"),
+            )));
+        }
 
         let libdatadog_version = tag!("libdatadog_version", env!("CARGO_PKG_VERSION"));
 
@@ -778,7 +788,7 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
         // Agentless mode has no Datadog Agent to poll, so we skip
         // starting the `/info` fetcher
         let agentless_enabled = self.agentless_endpoint.is_some();
-        let info_endpoint = Endpoint::from_url(add_path(&agent_url, INFO_ENDPOINT));
+        let info_endpoint = Endpoint::from_url(add_path(&agent_url, INFO_ENDPOINT)?);
         let (info_fetcher, info_response_observer) =
             AgentInfoFetcher::<C>::new(info_endpoint, Duration::from_secs(5 * 60));
         // TODO(APMSP-3609): consolidate per-mode worker gating (info-fetcher, telemetry,
@@ -1503,6 +1513,54 @@ mod tests {
             err.unwrap(),
             BuilderErrorKind::InvalidUri("empty string".to_string())
         );
+    }
+
+    fn build_with_url(url: &str) -> Result<(), TraceExporterError> {
+        let mut builder = TraceExporterBuilder::default();
+        builder
+            .set_url(url)
+            .set_service("foo")
+            .set_language("nodejs")
+            .set_language_version("1.0");
+        builder.build::<NativeCapabilities>().map(|_| ())
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn build_rejects_agent_url_that_cannot_carry_a_path() {
+        for url in [
+            "localhost:8126",
+            "127.0.0.1:8126",
+            "[::1]:8126",
+            "localhost",
+            "example.com",
+            ":8126",
+            "localhost:abc",
+            "*",
+        ] {
+            let result = std::panic::catch_unwind(|| build_with_url(url));
+            assert!(
+                matches!(
+                    result,
+                    Ok(Err(TraceExporterError::Builder(
+                        BuilderErrorKind::InvalidUri(_)
+                    )))
+                ),
+                "url {url:?}: expected Err(InvalidUri), got {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn build_accepts_agent_url_with_scheme() {
+        for url in [
+            "http://localhost:8126",
+            "unix:///tmp/apm.socket",
+            r"windows:\\.\pipe\datadog-apm",
+        ] {
+            assert!(build_with_url(url).is_ok(), "url {url:?} should build");
+        }
     }
 
     #[cfg_attr(miri, ignore = "pure builder/config logic; no unsafe in path")]

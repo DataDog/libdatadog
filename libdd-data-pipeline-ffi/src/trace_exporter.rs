@@ -1632,6 +1632,33 @@ mod tests {
         }
     }
 
+    #[cfg_attr(miri, ignore)]
+    #[test]
+    fn exporter_new_rejects_url_without_scheme_as_invalid_url() {
+        unsafe {
+            let mut config: MaybeUninit<Box<TraceExporterConfig>> = MaybeUninit::uninit();
+            ddog_trace_exporter_config_new(NonNull::new_unchecked(&mut config).cast());
+
+            let mut cfg = config.assume_init();
+            let error = ddog_trace_exporter_config_set_url(
+                Some(cfg.as_mut()),
+                CharSlice::from("localhost:8126"),
+            );
+            assert_eq!(error, None);
+
+            let mut ptr: MaybeUninit<Box<TraceExporter>> = MaybeUninit::uninit();
+            let ret = ddog_trace_exporter_new(
+                NonNull::new_unchecked(&mut ptr).cast(),
+                Some(cfg.borrow()),
+            );
+
+            assert_eq!(ret.as_ref().map(|e| e.code), Some(ErrorCode::InvalidUrl));
+
+            ddog_trace_exporter_error_free(ret);
+            ddog_trace_exporter_config_free(cfg);
+        }
+    }
+
     #[test]
     fn exporter_set_telemetry_handle_test() {
         unsafe {

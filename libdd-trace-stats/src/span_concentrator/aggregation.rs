@@ -491,26 +491,31 @@ pub(super) struct GroupedStats {
 
 impl GroupedStats {
     /// Update the stats of a GroupedStats by inserting a span.
-    fn insert(&mut self, duration: i64, is_error: bool, is_top_level: bool) {
+    fn insert(&mut self, duration: u64, is_error: bool, is_top_level: bool) {
         self.hits += 1;
-        self.duration += duration as u64;
-        let d = duration as u64;
+        self.duration = self.duration.saturating_add(duration);
+        // Sketches are approximate; precision loss above 2^53 ns (~104 days) is fine.
+        let sketch_value = duration as f64;
         if is_error {
             self.errors += 1;
-            let _ = self.error_summary.add(duration as f64);
-            self.error_duration += d;
+            let _ = self.error_summary.add(sketch_value);
+            self.error_duration = self.error_duration.saturating_add(duration);
             self.error_min = if self.errors == 1 {
-                d
+                duration
             } else {
-                self.error_min.min(d)
+                self.error_min.min(duration)
             };
-            self.error_max = self.error_max.max(d);
+            self.error_max = self.error_max.max(duration);
         } else {
-            let _ = self.ok_summary.add(duration as f64);
-            self.ok_duration += d;
+            let _ = self.ok_summary.add(sketch_value);
+            self.ok_duration = self.ok_duration.saturating_add(duration);
             let ok_count = self.hits - self.errors;
-            self.ok_min = if ok_count == 1 { d } else { self.ok_min.min(d) };
-            self.ok_max = self.ok_max.max(d);
+            self.ok_min = if ok_count == 1 {
+                duration
+            } else {
+                self.ok_min.min(duration)
+            };
+            self.ok_max = self.ok_max.max(duration);
         }
         if is_top_level {
             self.top_level_hits += 1;
@@ -619,7 +624,7 @@ impl StatsBucket {
     pub(super) fn insert(
         &mut self,
         mut key: BorrowedAggregationKey<'_>,
-        duration: i64,
+        duration: u64,
         is_error: bool,
         is_top_level: bool,
     ) {
