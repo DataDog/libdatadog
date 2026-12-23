@@ -767,10 +767,14 @@ mod tests {
         }));
         send_dogstatsd_actions(&mut transport, vec![]).unwrap();
 
-        // The old connection ended without another message.
-        assert_eq!(
-            peer.try_recv_raw(&mut [0; 1024]).unwrap_err().kind(),
-            io::ErrorKind::BrokenPipe
+        // The old connection ended without another message. macOS reports the end as a reset.
+        let end = peer.try_recv_raw(&mut [0; 1024]).unwrap_err().kind();
+        assert!(
+            matches!(
+                end,
+                io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset
+            ),
+            "{end:?}"
         );
         assert_eq!(received(&new_peer).len(), 1);
     }
