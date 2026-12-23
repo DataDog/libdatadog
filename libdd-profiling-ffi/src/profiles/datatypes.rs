@@ -926,7 +926,7 @@ pub unsafe extern "C" fn ddog_prof_EncodedProfile_drop(
         // Technically, this function has been designed so if it's double-dropped
         // then it's okay, but it's not something that should be relied on.
         if !profile.is_null() {
-            drop((*profile).take())
+            drop((*profile).try_take())
         }
     }
 }
