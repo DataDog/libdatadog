@@ -118,7 +118,7 @@ pub fn obfuscate_pb_span(span: &mut pb::Span, config: &ObfuscationConfig) {
                 if config.memcached.keep_command {
                     *cmd = obfuscate_memcached_string(cmd);
                 } else {
-                    *cmd = String::new();
+                    cmd.clear();
                 }
             }
         }

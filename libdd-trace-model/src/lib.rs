@@ -481,7 +481,7 @@ impl<T: ValueTypes, S: BuildHasher> ValueMapMut<T> for HashMap<T::Text, Attribut
 
 impl<T: ValueTypes> ValueArray<T> for Vec<AttributeValue<T>> {
     fn get(&self, index: usize) -> Option<&AttributeValue<T>> {
-        self.as_slice().get(index)
+        <[_]>::get(self, index)
     }
 
     fn len(&self) -> usize {
@@ -492,13 +492,13 @@ impl<T: ValueTypes> ValueArray<T> for Vec<AttributeValue<T>> {
     where
         T: 'a,
     {
-        self.as_slice().iter()
+        <[_]>::iter(self)
     }
 }
 
 impl<T: ValueTypes> ValueArrayMut<T> for Vec<AttributeValue<T>> {
     fn get_mut(&mut self, index: usize) -> Option<&mut AttributeValue<T>> {
-        self.as_mut_slice().get_mut(index)
+        <[_]>::get_mut(self, index)
     }
 
     fn push(&mut self, value: AttributeValue<T>) {
@@ -513,7 +513,7 @@ impl<T: ValueTypes> ValueArrayMut<T> for Vec<AttributeValue<T>> {
     where
         T: 'a,
     {
-        self.as_mut_slice().iter_mut()
+        <[_]>::iter_mut(self)
     }
 }
 

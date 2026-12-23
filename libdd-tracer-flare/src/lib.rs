@@ -11,6 +11,7 @@ pub mod zip;
 
 use std::{
     fmt::Display,
+    str::FromStr,
     sync::{
         Mutex,
         atomic::{AtomicBool, Ordering},
@@ -34,7 +35,6 @@ use {
     },
     libdd_types::Endpoint,
     std::ops::Deref,
-    std::str::FromStr,
 };
 
 /// Manager for tracer flare functionality with optional remote configuration support.
@@ -341,10 +341,10 @@ impl Display for LogLevel {
     }
 }
 
-impl TryFrom<&str> for LogLevel {
-    type Error = FlareError;
+impl FromStr for LogLevel {
+    type Err = FlareError;
 
-    fn try_from(level: &str) -> Result<Self, FlareError> {
+    fn from_str(level: &str) -> Result<Self, FlareError> {
         match level.to_lowercase().as_str() {
             "trace" => Ok(LogLevel::Trace),
             "debug" => Ok(LogLevel::Debug),
@@ -355,6 +355,14 @@ impl TryFrom<&str> for LogLevel {
             "off" => Ok(LogLevel::Off),
             _ => Err(FlareError::ParsingError("Unknown level of log".to_string())),
         }
+    }
+}
+
+impl TryFrom<&str> for LogLevel {
+    type Error = FlareError;
+
+    fn try_from(level: &str) -> Result<Self, FlareError> {
+        level.parse()
     }
 }
 

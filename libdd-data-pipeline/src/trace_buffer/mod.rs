@@ -119,15 +119,15 @@ pub trait BufferChunk {
 
 impl<T: BufferSpan> BufferChunk for Vec<T> {
     fn byte_size(&self) -> usize {
-        self.as_slice().iter().map(|s| s.byte_size()).sum()
+        self.iter().map(|s| s.byte_size()).sum()
     }
 
     fn span_count(&self) -> usize {
-        self.as_slice().len()
+        self.len()
     }
 
     fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
+        Self::is_empty(self)
     }
 }
 
