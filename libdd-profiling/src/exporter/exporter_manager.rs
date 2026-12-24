@@ -582,7 +582,6 @@ mod tests {
     fn test_postfork_parent_requeues_inflight() {
         // postfork_parent should create a new manager and re-queue inflight messages
         let mut fixture = TestFixture::new("test_postfork_parent");
-        let file_path = fixture.file_path.clone();
 
         // Queue up to the bounded channel capacity. Queueing more than this depends on the
         // worker thread draining the channel quickly enough, which is scheduling-dependent.
@@ -602,13 +601,10 @@ mod tests {
             .postfork_parent()
             .expect("Failed to create parent manager");
 
-        // Give time for re-queued messages to process
-        std::thread::sleep(Duration::from_millis(300));
-
         // If we captured any inflight, they should be processed
         if inflight_count > 0 {
             assert!(
-                file_path.exists() && std::fs::read(&file_path).unwrap().starts_with(b"POST"),
+                fixture.wait_for_request(Duration::from_secs(5)),
                 "Re-queued messages should be processed"
             );
         }
