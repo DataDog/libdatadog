@@ -198,11 +198,11 @@ static int str_is(ddog_prof_Str s, const char *want) {
   return s.len == strlen(want) && memcmp(s.ptr, want, s.len) == 0;
 }
 
-/* A profile becomes a complete Datadog intake request: the library sends nothing itself. */
+/* A profile becomes a complete request, for the Datadog intake or OTLP: the library sends nothing itself. */
 static int request_tests(ddog_prof_Profile *profile) {
   ddog_prof_Str e = str_of("");
   ddog_prof_Tag tags[1] = {{ str_of("team"), str_of("profiling") }};
-  ddog_prof_Resource resource = { str_of("svc"), str_of("prod"), e, e, e, str_of("c"), e, e, e, e, 77, tags, 1 };
+  ddog_prof_Resource resource = { str_of("svc"), str_of("prod"), e, e, e, str_of("c"), e, e, e, e, e, 0, 77, tags, 1 };
   ddog_prof_Attachment attachment = { str_of("code-provenance.json"), { (const uint8_t *)"{}", 2 } };
   ddog_prof_Period period = { str_of("wall-time"), str_of("nanoseconds"), 10000000 };
   ddog_prof_DatadogOptions options = { str_of("lib"), str_of("1.0"), str_of("c"), e, e, e, &attachment, 1, &period };
@@ -230,14 +230,26 @@ static int request_tests(ddog_prof_Profile *profile) {
   ddog_prof_Request_drop(request);
   ddog_prof_Request_drop(NULL);
 
+  /* OTLP: wall-time is in nanoseconds, so the caller may send it as cpu-time. */
+  ddog_prof_Scope scope = { str_of("profiler"), str_of("1.0"), NULL, 0 };
+  ddog_prof_OtlpProfile profiles[1] = {{ 0, DDOG_PROF_OTLP_CPU_TIME, &period }};
+  ddog_prof_EncodeOptions gzip = { 0, DDOG_PROF_COMPRESSION_GZIP };
+  CHECK(ddog_prof_Profile_otlp_request(profile, 3000, &resource, &scope, profiles, 1, &gzip, &request));
+  CHECK(ddog_prof_Request_body(request, &body));
+  assert(body.len > 2 && body.ptr[0] == 0x1f && body.ptr[1] == 0x8b); /* gzip */
+  ddog_prof_Request_drop(request);
+
   /* Bad arguments fail and leave *out null. */
   ddog_prof_EncodeOptions unknown = { 0, 99 }, tiny = { 8, DDOG_PROF_COMPRESSION_NONE };
   request = (void *)1;
-  EXPECT(ddog_prof_Profile_datadog_request(profile, 3000, &resource, &options, &unknown, &request),
+  EXPECT(ddog_prof_Profile_otlp_request(profile, 3000, &resource, &scope, profiles, 1, &unknown, &request),
          DDOG_PROF_STATUS_INVALID_INPUT);
   assert(request == NULL);
   EXPECT(ddog_prof_Profile_encode_pprof(profile, 3000, NULL, &tiny, &request), DDOG_PROF_STATUS_FULL);
   assert(request == NULL);
+  ddog_prof_OtlpProfile bad_type[1] = {{ 0, 77, NULL }};
+  EXPECT(ddog_prof_Profile_otlp_request(profile, 3000, &resource, &scope, bad_type, 1, NULL, &request),
+         DDOG_PROF_STATUS_INVALID_INPUT);
   EXPECT(ddog_prof_Profile_datadog_request(NULL, 3000, &resource, &options, NULL, &request),
          DDOG_PROF_STATUS_INVALID_INPUT);
   return 0;
