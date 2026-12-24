@@ -1,0 +1,55 @@
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+language = "C"
+cpp_compat = true
+tab_width = 2
+header = """// Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+"""
+include_guard = "DDOG_REMOTE_CONFIG_H"
+style = "both"
+pragma_once = true
+no_includes = true
+sys_includes = ["stdbool.h", "stddef.h", "stdint.h"]
+includes = ["common.h"]
+# The cancellation token, declared exactly as in profiling.h: libdd-profiling-ffi exports the functions
+# creating and cancelling tokens, and the header deduplication only merges identical definitions.
+after_includes = """
+
+typedef struct ddog_OpaqueCancellationToken ddog_OpaqueCancellationToken;
+
+typedef struct ddog_OpaqueCancellationToken ddog_prof_TokioCancellationToken;
+"""
+
+[parse]
+parse_deps = true
+include = ["libdd-types", "libdd-types-ffi"]
+
+[export]
+prefix = "ddog_"
+renaming_overrides_prefixing = true
+exclude = ["TokioCancellationToken"]
+
+[export.rename]
+"ByteSlice" = "ddog_ByteSlice"
+"CharSlice" = "ddog_CharSlice"
+"Endpoint" = "ddog_Endpoint"
+"Error" = "ddog_Error"
+"Slice_CChar" = "ddog_Slice_CChar"
+"Slice_U8" = "ddog_Slice_U8"
+"VoidResult" = "ddog_VoidResult"
+"DDOG_RC_CHANGE_UPSERT" = "DDOG_RC_CHANGE_UPSERT"
+"DDOG_RC_CHANGE_REMOVE" = "DDOG_RC_CHANGE_REMOVE"
+"TokioCancellationToken" = "ddog_prof_TokioCancellationToken"
+"Handle_TokioCancellationToken" = "ddog_CancellationToken"
+
+[export.mangle]
+rename_types = "PascalCase"
+
+[fn]
+must_use = "DDOG_CHECK_RETURN"
+
+[enum]
+prefix_with_name = true
+rename_variants = "ScreamingSnakeCase"

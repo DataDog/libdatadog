@@ -32,6 +32,7 @@ members = [
   "libdd-profiling-protobuf",
   "datadog-profiling-replayer",
   "libdd-remote-config",
+  "libdd-remote-config-ffi",
   "datadog-sidecar",
   "datadog-sidecar-ffi",
   "datadog-sidecar-macros",
