@@ -66,13 +66,14 @@ impl IpcClientConn {
         self.conn.set_write_timeout(d)
     }
 
-    /// Returns `true` if a fatal I/O error has occurred on this connection.
+    /// Returns `true` if a fatal I/O error has occurred on this connection, or if the caller gave
+    /// up on it with [`Self::mark_closed`].
     pub fn is_closed(&self) -> bool {
         self.closed
     }
 
-    /// Record an out-of-band peer death notification before its socket necessarily closes.
-    #[cfg(target_os = "linux")]
+    /// Give up on the connection although its socket is not closed (yet), e.g. after an out-of-band
+    /// notification that the peer died.
     pub fn mark_closed(&mut self) {
         self.closed = true;
     }
@@ -80,6 +81,25 @@ impl IpcClientConn {
     /// Number of sent-but-not-yet-acked messages on client side.
     pub fn outstanding(&self) -> u64 {
         self.send_count - self.ack_count
+    }
+
+    /// Number of server replies received so far, to tell whether the peer makes any progress.
+    pub fn acked(&self) -> u64 {
+        self.ack_count
+    }
+
+    /// Whether the peer has not read all sent messages yet, where the platform can tell. If so, the
+    /// peer is behind (or stopped) rather than its acks lost.
+    pub fn has_unread_messages(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            let mut bytes: libc::c_int = 0;
+            // SAFETY: a live socket, and SIOCOUTQ (= TIOCOUTQ) writes one int.
+            let result = unsafe { libc::ioctl(self.conn.as_raw_fd(), libc::TIOCOUTQ, &mut bytes) };
+            result == 0 && bytes > 0
+        }
+        #[cfg(not(target_os = "linux"))]
+        false
     }
 
     /// Non-blocking drain of pending acks up to the number of outstanding messages.
