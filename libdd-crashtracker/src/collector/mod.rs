@@ -23,7 +23,7 @@ pub use additional_tags::{
 pub use api::*;
 pub use counters::{OpTypes, begin_op, end_op, reset_counters};
 pub use crash_handler::{
-    disable, enable, get_expected_receiver_pid, report_unhandled_exception,
+    disable, enable, get_expected_receiver_pid, report_signal_crash, report_unhandled_exception,
     set_expected_receiver_pid, update_config, update_metadata,
 };
 pub use spans::{clear_spans, clear_traces, insert_span, insert_trace, remove_span, remove_trace};
