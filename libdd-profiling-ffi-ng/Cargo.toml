@@ -11,12 +11,21 @@ rust-version.workspace = true
 license.workspace = true
 # Not ready for release.
 publish = false
-# Dependents find the C header through DEP_DATADOG_PROFILING_FFI_NG_INCLUDE.
+# Dependents find the C header through DEP_DATADOG_PROFILING_FFI_NG_INCLUDE, and
+# which features are built in through DEP_DATADOG_PROFILING_FFI_NG_<FEATURE>.
 links = "datadog_profiling_ffi_ng"
 build = "build.rs"
 
 [lib]
 bench = false
+
+[features]
+default = []
+# The pprof encoder and the request that carries it, and compressors: see
+# libdd-profiling-ng's features of the same names.
+pprof = ["libdd-profiling-ng/pprof"]
+gzip = ["libdd-profiling-ng/gzip"]
+zstd = ["libdd-profiling-ng/zstd"]
 
 [dependencies]
 libdd-profiling-ng = { path = "../libdd-profiling-ng", features = ["alloc"] }

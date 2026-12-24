@@ -18,10 +18,14 @@ extern crate std;
 pub mod collections;
 #[cfg(any(test, feature = "alloc"))]
 pub mod compress;
+#[cfg(all(not(target_os = "android"), feature = "pprof"))]
+pub mod encode;
 pub mod error;
 pub mod link;
 #[cfg(all(not(target_os = "android"), any(test, feature = "alloc")))]
 pub mod profile;
+#[cfg(all(not(target_os = "android"), feature = "pprof"))]
+pub mod request;
 #[cfg(not(target_os = "android"))]
 pub mod tables;
 
