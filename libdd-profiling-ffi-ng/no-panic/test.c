@@ -1,7 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-// The C API, used from C: every kind of table, fork and threads.
+// The C API, used from C: every kind of table, fork, threads and the profile.
 // c-test.sh runs it under AddressSanitizer and UndefinedBehaviorSanitizer.
 
 #include <assert.h>
@@ -48,6 +48,15 @@ static void *intern_thread(void *p) {
     snprintf(buf, sizeof buf, "shared-%d", i);
     j->indices[i] = intern(j->t, buf);
   }
+  return NULL;
+}
+
+struct move_job { ddog_prof_Profile *p; ddog_prof_StackIndex stack; ddog_prof_Status st; };
+static void *add_thread(void *p) {
+  struct move_job *j = p;
+  ddog_prof_SampleValue v = {0, 7};
+  ddog_prof_Sample s = { j->stack, &v, 1, NULL, 0, ddog_prof_Link_from_parts(0, 0, 0), 0, 5000 };
+  j->st = ddog_prof_Profile_add_sample(j->p, &s);
   return NULL;
 }
 
@@ -183,8 +192,8 @@ static ddog_prof_StackIndex intern_stack(const ddog_prof_StackTable *stacks,
   return index;
 }
 
-/* Functions, mappings, locations and stacks, checked against the tables they point into. */
-static int stack_tests(int kind) {
+/* A profile owns five tables, and a sample carries only a stack index. */
+static int profile_tests(int kind) {
   ddog_prof_StringTable *strings = NULL;
   ddog_prof_FunctionTable *functions = NULL;
   ddog_prof_MappingTable *mappings = NULL;
@@ -195,7 +204,8 @@ static int stack_tests(int kind) {
   CHECK(make_mappings(kind, &mappings));
   CHECK(make_locations(kind, &locations));
   CHECK(make_stacks(kind, &stacks));
-  ddog_prof_StringIndex a = intern(strings, "wall-time");
+  ddog_prof_StringIndex a = intern(strings, "wall-time"), b = intern(strings, "nanoseconds");
+  ddog_prof_StringIndex thread_key = intern(strings, "thread name");
   ddog_prof_StringIndex fname = intern(strings, "handle_request");
 
   ddog_prof_Function fn = { fname, 0, 0 };
@@ -239,11 +249,90 @@ static int stack_tests(int kind) {
   EXPECT(ddog_prof_LocationTable_intern(locations, functions, mappings, &bad_map, &bad), DDOG_PROF_STATUS_NOT_FOUND);
   assert(bad == 0);
 
-  ddog_prof_StringTable_drop(strings);
-  ddog_prof_FunctionTable_drop(functions);
-  ddog_prof_MappingTable_drop(mappings);
-  ddog_prof_LocationTable_drop(locations);
-  ddog_prof_StackTable_drop(stacks);
+  /* Bad arguments are rejected without consuming the handles. */
+  ddog_prof_SampleType types[1] = {{ a, b }};
+  ddog_prof_Profile *profile = (void *)1;
+  EXPECT(ddog_prof_Profile_new(&strings, &functions, &mappings, &locations, &stacks, types, 0, 1000, &profile),
+         DDOG_PROF_STATUS_INVALID_INPUT);
+  assert(profile == NULL && strings && functions && mappings && locations && stacks);
+
+  /* A shared table is cloned first, so the host keeps its handle; a local one cannot be. */
+  ddog_prof_StackTable *kept_stacks = NULL, *given_stacks = stacks;
+  ddog_prof_StringTable *kept_strings = NULL, *given_strings = strings;
+  if (kind != LOCAL) {
+    CHECK(ddog_prof_StackTable_clone(stacks, &given_stacks));
+    kept_stacks = stacks;
+    CHECK(ddog_prof_StringTable_clone(strings, &given_strings));
+    kept_strings = strings;
+  }
+  CHECK(ddog_prof_Profile_new(&given_strings, &functions, &mappings, &locations, &given_stacks, types, 1, 1000, &profile));
+  assert(!given_strings && !functions && !mappings && !locations && !given_stacks); /* consumed */
+
+  /* The profile reaches the same stack table, local or not. */
+  ddog_prof_StackIndex same = 0xFFFFFFFF;
+  CHECK(ddog_prof_Profile_intern_stack(profile, two, 2, &same));
+  assert(same == stack);
+  EXPECT(ddog_prof_Profile_intern_stack(profile, unknown, 2, &rejected), DDOG_PROF_STATUS_NOT_FOUND);
+  if (kept_stacks) {
+    const ddog_prof_LocationIndex *got = NULL;
+    size_t got_len = 0;
+    CHECK(ddog_prof_StackTable_resolve(kept_stacks, stack, &got, &got_len));
+    assert(got_len == 2 && got[0] == i1 && got[1] == i2);
+  }
+  /* Locations and function-line stacks through the profile reach the same tables. */
+  ddog_prof_LocationIndex via_profile = 0xFFFFFFFF;
+  CHECK(ddog_prof_Profile_intern_location(profile, &in_app, &via_profile));
+  assert(via_profile == i3);
+  ddog_prof_StackIndex pairs_via_profile = 0xFFFFFFFF;
+  CHECK(ddog_prof_Profile_intern_function_lines(profile, pairs, 2, &pairs_via_profile));
+  assert(pairs_via_profile == stack);
+  ddog_prof_StringIndex again = 0xFFFFFFFF;
+  CHECK(ddog_prof_Profile_intern_string(profile, S("wall-time"), &again));
+  assert(again == a);
+
+  /* Fields: key, kind, string, string_len, num, unit. A string value is copied by the profile. */
+  ddog_prof_Label labels[2] = {
+    { thread_key, DDOG_PROF_LABEL_STR, (const uint8_t *)"main", 4, 0, 0 },
+    { thread_key, DDOG_PROF_LABEL_NUM, NULL, 0, 99, 0 },
+  };
+  ddog_prof_SampleValue values[1] = {{ 0, 3 }};
+  ddog_prof_Sample sample = { stack, values, 1, labels, 2, ddog_prof_Link_from_parts(1, 2, 3), 42, 0 };
+  size_t count = 99;
+  CHECK(ddog_prof_Profile_add_sample(profile, &sample));
+  CHECK(ddog_prof_Profile_add_sample(profile, &sample)); /* equal samples are not merged */
+  CHECK(ddog_prof_Profile_sample_count(profile, &count));
+  assert(count == 2);
+  ddog_prof_Sample empty = sample; empty.stack = 0;      /* the empty stack is a stack */
+  CHECK(ddog_prof_Profile_add_sample(profile, &empty));
+  ddog_prof_Sample unknown_stack = sample; unknown_stack.stack = 99;
+  EXPECT(ddog_prof_Profile_add_sample(profile, &unknown_stack), DDOG_PROF_STATUS_NOT_FOUND);
+  ddog_prof_SampleValue wrong[1] = {{ 5, 1 }};
+  ddog_prof_Sample bad_sample = sample; bad_sample.values = wrong;
+  EXPECT(ddog_prof_Profile_add_sample(profile, &bad_sample), DDOG_PROF_STATUS_INVALID_INPUT);
+  ddog_prof_Label not_utf8[1] = {{ thread_key, DDOG_PROF_LABEL_STR, (const uint8_t *)"\xff\xfe", 2, 0, 0 }};
+  ddog_prof_Sample bad_label = sample; bad_label.labels = not_utf8; bad_label.labels_len = 1;
+  EXPECT(ddog_prof_Profile_add_sample(profile, &bad_label), DDOG_PROF_STATUS_INVALID_INPUT);
+  EXPECT(ddog_prof_Profile_add_sample(NULL, &sample), DDOG_PROF_STATUS_INVALID_INPUT);
+  CHECK(ddog_prof_Profile_sample_count(profile, &count));
+  assert(count == 3);
+
+  /* The profile moves to another thread, and its tables with it (a local table has no Sync). */
+  struct move_job job = { profile, stack, OK };
+  pthread_t tm;
+  pthread_create(&tm, NULL, add_thread, &job);
+  pthread_join(tm, NULL);
+  assert(job.st == OK);
+  CHECK(ddog_prof_Profile_sample_count(profile, &count));
+  assert(count == 4); /* the timestamped sample is a row too */
+
+  /* Dropping the host's handles leaves the profile working; reset keeps the tables. */
+  ddog_prof_StackTable_drop(kept_stacks);
+  ddog_prof_StringTable_drop(kept_strings);
+  CHECK(ddog_prof_Profile_reset(profile, 2000));
+  CHECK(ddog_prof_Profile_add_sample(profile, &sample));
+  CHECK(ddog_prof_Profile_prepare_fork(profile));
+  CHECK(ddog_prof_Profile_after_fork_parent(profile));
+  ddog_prof_Profile_drop(profile);
   return 0;
 }
 
@@ -251,7 +340,7 @@ int main(void) {
   for (int kind = 0; kind < KINDS; kind++) {
     if (table_tests(kind)) return 1;
     if (kind != LOCAL && fork_test(kind)) return 1;
-    if (stack_tests(kind)) return 1;
+    if (profile_tests(kind)) return 1;
     printf("ok %s\n", kind_name[kind]);
   }
   /* Constructor checks. */
