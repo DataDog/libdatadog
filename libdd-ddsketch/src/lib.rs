@@ -35,6 +35,25 @@ pub mod pb;
 /// The default sketch has a 1% relative accuracy, and only accepts positive points
 ///
 /// See <https://github.com/DataDog/sketches-go> for the reference implementation
+///
+/// # Valid mappings
+///
+/// A sketch's logarithmic mapping puts a value `x` in the bin with index
+/// `floor(ln(x) / ln(gamma) + index_offset)`. Its `gamma` and `index_offset` describe a valid
+/// mapping when:
+///
+/// - `gamma` is greater than 1, and both are finite;
+/// - every bin index fits in an `i32`: the bin of `f64::MAX` is at most `i32::MAX`, and some
+///   positive values have a bin of at least `i32::MIN`;
+/// - those indices span fewer than `i32::MAX`.
+///
+/// The lowest value the mapping indexes is the larger of `f64::MIN_POSITIVE * gamma` and a
+/// value a little above the lowest one whose bin is `i32::MIN`. The sketch counts positive
+/// values below it as zero.
+///
+/// In practice, a mapping is invalid when its relative accuracy, `(gamma - 1) / (gamma + 1)`,
+/// is finer than about 3.3e-7, or when `index_offset` moves its indices close to `i32::MAX` or
+/// `i32::MIN`. The default mapping, and those the DSM and AI-usage producers use, are valid.
 #[derive(Debug, Default, Clone)]
 pub struct DDSketch {
     store: LowCollapsingDenseStore, // Store the weight of each bin
@@ -101,10 +120,7 @@ impl DDSketch {
     /// A sketch whose logarithmic mapping has the given `gamma` and `index_offset` rather than
     /// the default ones.
     ///
-    /// `None` if they do not describe a mapping whose bin indices fit in an `i32`: `gamma` must
-    /// be greater than 1, and `index_offset` small enough that the bin of `f64::MAX` has an
-    /// index of at most `i32::MAX`, yet large enough that some positive values have a bin whose
-    /// index is at least `i32::MIN`.
+    /// `None` if they do not describe a [valid mapping](DDSketch#valid-mappings).
     ///
     /// Bins only line up between sketches whose mappings agree on both, so a producer whose
     /// consumer expects a particular mapping has to build its sketches with that mapping.
@@ -170,8 +186,9 @@ impl DDSketch {
 
     /// Reconstruct a sketch from its protobuf.
     ///
-    /// `None` if the mapping is missing or invalid, or interpolates its logarithm (only the exact
-    /// one, `Interpolation::None`, is supported), if a count is negative or not finite (the
+    /// `None` if the mapping is missing, is not a [valid mapping](DDSketch#valid-mappings), or
+    /// interpolates its logarithm (only the exact one, `Interpolation::None`, is supported), if a
+    /// count is negative or not finite (the
     /// counts [`Self::add_with_count`] rejects), if a positive bin lies outside the indices the
     /// mapping produces (those [`Self::bin_index`] can return), or if a negative bin has a
     /// non-zero count, as the sketch only holds positive or zero values.
