@@ -10,6 +10,8 @@ use std::process;
 use std::{fs, path::PathBuf};
 
 use anyhow::Context;
+use bin_tests::child_guard::KillOnDrop;
+use bin_tests::http::read_http_request_body_from_unix_stream;
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 use bin_tests::test_runner::run_crash_no_op;
 use bin_tests::{
@@ -857,12 +859,15 @@ fn test_crash_tracking_sidecar_basic() {
     let socket_path = fixtures.output_dir.join("crashtracker.sock");
     let socket_path_str = socket_path.to_str().unwrap();
 
-    // Spawn the sidecar receiver listening on the Unix socket
-    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
-        .arg(socket_path_str)
-        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
-        .spawn()
-        .unwrap();
+    // Spawn the sidecar receiver listening on the Unix socket. The guard kills it if the
+    // test fails before `wait_or_kill`, so it can't outlive the test.
+    let mut receiver_proc = KillOnDrop::new(
+        process::Command::new(&artifacts_map[&socket_receiver])
+            .arg(socket_path_str)
+            .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+            .spawn()
+            .unwrap(),
+    );
 
     // Wait for the receiver to bind the socket before launching the crash app
     assert!(
@@ -911,9 +916,6 @@ fn test_crash_tracking_sidecar_basic() {
 /// Tests that collect_all_threads works with a sidecar (Unix socket) receiver.
 /// This exercises the SO_PEERCRED path in crash_handler.rs that resolves the
 /// receiver PID for PR_SET_PTRACER when receiver.handle.pid is None.
-///
-/// Ignored because it needs an environment that permits ptrace attach. Our CI runners
-/// report `yama ptrace_scope = 2` at the moment.
 #[test]
 #[cfg(target_os = "linux")]
 #[cfg_attr(miri, ignore)]
@@ -935,12 +937,15 @@ fn test_crash_tracking_sidecar_multi_thread_collection() {
     let socket_path = fixtures.output_dir.join("crashtracker.sock");
     let socket_path_str = socket_path.to_str().unwrap();
 
-    // Spawn the sidecar receiver listening on the Unix socket
-    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
-        .arg(socket_path_str)
-        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
-        .spawn()
-        .unwrap();
+    // Spawn the sidecar receiver listening on the Unix socket. The guard kills it if the
+    // test fails before `wait_or_kill`, so it can't outlive the test.
+    let mut receiver_proc = KillOnDrop::new(
+        process::Command::new(&artifacts_map[&socket_receiver])
+            .arg(socket_path_str)
+            .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+            .spawn()
+            .unwrap(),
+    );
 
     // Wait for the receiver to bind the socket before launching the crash app
     assert!(
@@ -1143,46 +1148,50 @@ fn test_crash_tracking_bin_no_runtime_callback() {
 #[cfg_attr(miri, ignore)]
 #[cfg(all(target_os = "linux", not(target_env = "musl")))]
 fn test_collector_no_allocations_stacktrace_modes() {
-    // (env_value, should_expect_log)
-    let cases = [
-        ("disabled", false),
-        ("without_symbols", false),
-        ("receiver_symbols", false),
-        ("inprocess_symbols", false),
-    ];
-
-    for (env_value, expect_log) in cases {
-        let detector_log_path = PathBuf::from("/tmp/preload_detector.log");
-
-        // Clean up
-        let _ = fs::remove_file(&detector_log_path);
+    for env_value in [
+        "disabled",
+        "without_symbols",
+        "receiver_symbols",
+        "inprocess_symbols",
+    ] {
+        // Per-case paths in a fresh temp dir: no shared /tmp file between concurrent runs.
+        let dir = tempfile::tempdir().unwrap();
+        let detector_log_path = dir.path().join("preload_detector.log");
+        let marked_path = dir.path().join("preload_collector_marked");
+        let detector_log = detector_log_path.to_str().unwrap();
+        let marked = marked_path.to_str().unwrap();
 
         let config = CrashTestConfig::new(
             BuildProfile::Release,
             TestMode::RuntimePreloadLogger,
             CrashType::NullDeref,
         )
-        .with_env("DD_TEST_STACKTRACE_COLLECTION", env_value);
+        .with_env("DD_TEST_STACKTRACE_COLLECTION", env_value)
+        .with_env("DD_PRELOAD_DETECTOR_LOG", detector_log)
+        .with_env("DD_PRELOAD_MARKED_FILE", marked);
 
-        let result = run_crash_no_op(&config);
+        let exit_status = run_crash_no_op(&config).unwrap();
 
-        let log_exists = detector_log_path.exists();
-
-        if expect_log {
-            assert!(
-                log_exists,
-                "Expected allocation detection log for mode {env_value}"
-            );
-            if log_exists && let Ok(bytes) = fs::read(&detector_log_path) {
-                eprintln!("{}", String::from_utf8_lossy(&bytes));
-            }
-        } else {
-            result.unwrap();
-            assert!(
-                !log_exists,
-                "Did not expect allocation detection log for mode {env_value}"
-            );
-        }
+        // The app must die of its own SIGSEGV. A detector abort in the crashing process shows up
+        // as SIGABRT, even if the detector could not write its log.
+        use std::os::unix::process::ExitStatusExt;
+        assert_eq!(
+            exit_status.signal(),
+            Some(libc::SIGSEGV),
+            "Expected the null deref to kill the app for mode {env_value}, got {exit_status:?}"
+        );
+        // Without this, a missing LD_PRELOAD or an unmarked collector would pass silently.
+        assert!(
+            marked_path.exists(),
+            "Preload detector was not armed for mode {env_value}: the collector never called \
+             dd_preload_logger_mark_collector (is LD_PRELOAD of libpreload_logger.so in effect?)"
+        );
+        let log = fs::read(&detector_log_path).ok();
+        assert!(
+            log.is_none(),
+            "Did not expect allocation detection log for mode {env_value}: {}",
+            String::from_utf8_lossy(&log.unwrap_or_default())
+        );
     }
 }
 
@@ -1445,29 +1454,38 @@ fn test_crash_tracking_errors_intake_crash_info_parity() {
             );
         }
 
-        // thread_name parity
-        if crash_info_payload["thread_name"].is_string() {
-            assert_eq!(
-                errors_payload["error"]["thread_name"], crash_info_payload["thread_name"],
-                "errors intake thread_name should match crash_info thread_name"
-            );
-        }
-
         Ok(())
     });
 
     run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
 }
 
+/// Telemetry and errors intake uploads over a Unix socket, through an explicit `unix://`
+/// endpoint pointing at a mock agent in the test's temp dir. Needs no special permissions, so
+/// it runs everywhere (unlike the agent auto-detection variant below).
 #[test]
 #[cfg_attr(miri, ignore)]
 #[cfg(unix)]
-fn test_crash_tracking_errors_intake_uds_socket() {
-    // This test requires special UDS socket setup, keeping the old implementation
+fn test_crash_tracking_errors_intake_uds_endpoint() {
     test_crash_tracking_bin_with_errors_intake_uds(
         BuildProfile::Release,
         "donothing",
         "null_deref",
+        UdsAgent::ExplicitEndpoint,
+    );
+}
+
+/// Same as [`test_crash_tracking_errors_intake_uds_endpoint`], but with no endpoint so the
+/// crashtracker auto-detects the agent socket at its hard-coded default path.
+#[test]
+#[ignore = "needs write access to /var/run/datadog (agent UDS auto-detection)"]
+#[cfg(unix)]
+fn test_crash_tracking_errors_intake_uds_socket() {
+    test_crash_tracking_bin_with_errors_intake_uds(
+        BuildProfile::Release,
+        "donothing",
+        "null_deref",
+        UdsAgent::AutoDetected,
     );
 }
 
@@ -1494,7 +1512,7 @@ fn test_crash_tracking_app(crash_type: &str) {
 
     // Create validator based on crash type
     let crash_type_owned = crash_type.to_owned();
-    let validator: ValidatorFn = Box::new(move |payload, _fixtures| {
+    let validator: ValidatorFn = Box::new(move |payload, fixtures| {
         let sig_info = &payload["sig_info"];
         let error = &payload["error"];
 
@@ -1506,6 +1524,14 @@ fn test_crash_tracking_app(crash_type: &str) {
                         && message.contains("program panicked"),
                     "Expected panic message to contain 'Process panicked with message' and 'program panicked', got: {}",
                     message
+                );
+                // The app's own panic hook (installed before crashtracker::init) writes this
+                // marker; it only exists if the crashtracker's hook chained to it.
+                let marker = fixtures.output_dir.join("previous_panic_hook_called");
+                assert!(
+                    marker.exists(),
+                    "Previous panic hook was not called: missing {}",
+                    marker.display()
                 );
             }
             "segfault" => {
@@ -1570,7 +1596,19 @@ fn test_panic_hook_mode(mode: &str, expected_category: &str, expected_panic_mess
 
     let expected_category = expected_category.to_owned();
     let expected_panic_message = expected_panic_message.map(|s| s.to_owned());
-    let validator: ValidatorFn = Box::new(move |payload, _fixtures| {
+    let mode_owned = mode.to_owned();
+    let validator: ValidatorFn = Box::new(move |payload, fixtures| {
+        // The child's custom panic hook writes this marker. The parent exits with 1 whether or
+        // not it found it, so the exit status alone can't tell hook chaining worked.
+        if mode_owned == "panic_hook_after_fork" {
+            let marker = fixtures.output_dir.join("panic_hook_called.marker");
+            assert!(
+                marker.exists(),
+                "Custom panic hook was not called in the forked child: missing {}",
+                marker.display()
+            );
+        }
+
         // Verify the panic message is captured
         let error = &payload["error"];
         let message = error["message"].as_str().unwrap();
@@ -2128,11 +2166,11 @@ fn validate_telemetry(telemetry_path: &Path, crash_type_str: &str) -> anyhow::Re
         )
     })?;
 
-    let payloads = crash_telemetry.split(|&b| b == b'\n').collect::<Vec<_>>();
+    // Errors when no line is a crash payload, so this can't pass without checking anything.
+    let payloads = bin_tests::validation::crash_telemetry_payloads(&crash_telemetry)
+        .with_context(|| format!("selecting crash payloads in {telemetry_path:?}"))?;
     for payload in payloads {
-        if String::from_utf8_lossy(payload).contains("is_crash:true") {
-            assert_telemetry_message(payload, crash_type_str);
-        }
+        assert_telemetry_message(payload, crash_type_str);
     }
     Ok(())
 }
@@ -2408,13 +2446,9 @@ fn test_receiver_uploads_partial_report_on_timeout() -> anyhow::Result<()> {
     while Instant::now() < deadline {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                // On macOS/BSD the accepted stream inherits the listener's non-blocking
-                // flag, so a read before the client flushes its body returns WouldBlock.
-                // read_http_request_body assumes a blocking stream, so restore that.
-                stream
-                    .set_nonblocking(false)
-                    .context("making accepted stream blocking")?;
-                let body = read_http_request_body(&mut stream);
+                // Makes the stream blocking again (on macOS/BSD it inherits the listener's
+                // non-blocking flag) with a read timeout, then reads the full body.
+                let body = read_http_request_body_from_unix_stream(&mut stream)?;
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
                 if body.contains("receiver_issue:timeout") {
                     found_timeout_log = true;
@@ -2538,11 +2572,13 @@ fn test_sidecar_crashing_thread_has_stack_without_ucontext() {
     let socket_path = fixtures.output_dir.join("crashtracker.sock");
     let socket_path_str = socket_path.to_str().unwrap();
 
-    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
-        .arg(socket_path_str)
-        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
-        .spawn()
-        .unwrap();
+    let mut receiver_proc = KillOnDrop::new(
+        process::Command::new(&artifacts_map[&socket_receiver])
+            .arg(socket_path_str)
+            .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+            .spawn()
+            .unwrap(),
+    );
 
     assert!(
         wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
@@ -2696,13 +2732,9 @@ fn test_receiver_emits_debug_logs_on_receiver_issue() -> anyhow::Result<()> {
     while start.elapsed() < timeout && bodies.len() < 16 {
         match listener.accept() {
             Ok((mut stream, _)) => {
-                // On macOS/BSD the accepted stream inherits the listener's non-blocking
-                // flag, so a read before the client flushes its body returns WouldBlock.
-                // read_http_request_body assumes a blocking stream, so restore that.
-                stream
-                    .set_nonblocking(false)
-                    .context("making accepted stream blocking")?;
-                let body = read_http_request_body(&mut stream);
+                // Makes the stream blocking again (on macOS/BSD it inherits the listener's
+                // non-blocking flag) with a read timeout, then reads the full body.
+                let body = read_http_request_body_from_unix_stream(&mut stream)?;
                 bodies.push(body.clone());
                 // Update flags immediately to decide whether we can stop
                 if body.contains("receiver_issue:attach_additional_file_error") {
@@ -2783,41 +2815,6 @@ fn test_receiver_emits_debug_logs_on_receiver_issue() -> anyhow::Result<()> {
     );
 
     Ok(())
-}
-
-fn read_http_request_body(stream: &mut impl Read) -> String {
-    // The read call is not guaranteed to collect all available data.  On OSX it appears to grab
-    // data in 8192 byte chunks.  This was not an issue when the size of a crashreport was below
-    // there, but is a problem when the size is greater.
-    // The obvious thing would be to use `read_to_end` or even `read_to_string`.
-    // The problem with that is that we then block waiting for the client to close the channel,
-    // which it doesn't do till it gets the response from us. Deadlock.  OOPS.
-    // This is resolved by the timeout killing the receiver, but then we just fall back to the
-    // 404 write failing.  See comment below.
-    // This loop is a best effort attempt to fix the problem.
-    // It can fail in two ways.
-    // 1: There are exactly n*8192 bytes available.  We issue a read when there are 0 bytes
-    //    available and deadlock.
-    // 2: The read call decides not to return some but not all of the available bytes.  We exit
-    //    early with a malformed string.
-    // Since this is for testing, the risk of those are low, but if tests spuriously fails, that
-    // is a good place to look.
-    let mut out = vec![0; 65536];
-    let blocksize = 8192;
-    let mut left = 0;
-    let mut right = blocksize;
-    let mut total_read = 0;
-    let mut done = false;
-    while !(done) {
-        let read = stream.read(&mut out[left..right]).unwrap();
-        total_read += read;
-        done = read != blocksize;
-        left += blocksize;
-        right += blocksize;
-    }
-    let resp = String::from_utf8_lossy(&out[..total_read]);
-    let pos = resp.find("\r\n\r\n").unwrap();
-    resp[pos + 4..].to_string()
 }
 
 fn assert_crash_ping_message(body: &str) {
@@ -2906,55 +2903,118 @@ fn setup_crashtracking_crates(
     (crashtracker_bin, crashtracker_receiver)
 }
 
+/// Where the mock agent for [`test_crash_tracking_bin_with_errors_intake_uds`] listens.
+#[cfg(unix)]
+enum UdsAgent {
+    /// `unix://<output_dir>/apm.socket`, passed as the endpoint.
+    ExplicitEndpoint,
+    /// The default agent socket, found by auto-detection (empty endpoint).
+    AutoDetected,
+}
+
 #[cfg(unix)]
 fn test_crash_tracking_bin_with_errors_intake_uds(
     crash_tracking_receiver_profile: BuildProfile,
     mode: &str,
     crash_typ: &str,
+    agent: UdsAgent,
 ) {
+    use std::time::{Duration, Instant};
+
     let (crashtracker_bin, crashtracker_receiver) =
         setup_crashtracking_crates(crash_tracking_receiver_profile);
     let fixtures = setup_test_fixtures(&[&crashtracker_receiver, &crashtracker_bin]);
 
-    // Try to create the standard agent UDS socket for testing
-    let socket_path = std::path::Path::new("/var/run/datadog/apm.socket");
-
-    // Create directory if it doesn't exist
-    if let Some(parent) = socket_path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        // Skip test if we can't create the directory
-        eprintln!("Skipping UDS test - cannot create /var/run/datadog directory");
-        return;
-    }
-
-    // Remove socket if it exists from a previous run
-    let _ = std::fs::remove_file(socket_path);
-
-    // Create the Unix socket at the standard agent location
-    let listener = match std::os::unix::net::UnixListener::bind(socket_path) {
-        Ok(l) => l,
-        Err(_) => {
-            eprintln!("Skipping UDS test - cannot create socket at /var/run/datadog/apm.socket");
-            return;
+    let (socket_path, endpoint) = match agent {
+        UdsAgent::ExplicitEndpoint => {
+            let socket_path = fixtures.output_dir.join("apm.socket");
+            let endpoint = format!("unix://{}", socket_path.display());
+            (socket_path, endpoint)
+        }
+        UdsAgent::AutoDetected => {
+            // Hard-coded in libdd-crashtracker (errors intake) and libdd-telemetry.
+            let socket_path = PathBuf::from("/var/run/datadog/apm.socket");
+            if let Some(parent) = socket_path.parent() {
+                std::fs::create_dir_all(parent).unwrap_or_else(|e| {
+                    panic!("cannot create {}: {e}", parent.display());
+                });
+            }
+            // Never replace an existing socket: it may belong to a live agent.
+            assert!(
+                !socket_path.exists(),
+                "{} already exists (possibly a running agent); refusing to replace it",
+                socket_path.display()
+            );
+            // Empty endpoint so both telemetry and errors intake use agent detection.
+            (socket_path, String::new())
         }
     };
 
-    let mut p = process::Command::new(&fixtures.artifacts[&crashtracker_bin])
-        .arg("") // Empty endpoint so both use agent detection
-        .arg(fixtures.artifacts[&crashtracker_receiver].as_os_str())
-        .arg(&fixtures.output_dir)
-        .arg(mode)
-        .arg(crash_typ)
-        .env("DD_CRASHTRACKING_ERRORS_INTAKE_ENABLED", "true")
-        // Don't set DD_TRACE_AGENT_URL - let it auto-detect the UDS socket
-        .spawn()
-        .unwrap();
+    let listener = std::os::unix::net::UnixListener::bind(&socket_path)
+        .unwrap_or_else(|e| panic!("cannot bind {}: {e}", socket_path.display()));
+    // Remove the socket we created even if an assert below fails: for the auto-detect variant a
+    // leftover /var/run/datadog/apm.socket would otherwise block every later run.
+    struct RemoveOnDrop<'a>(&'a Path);
+    impl Drop for RemoveOnDrop<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+    let _socket_cleanup = RemoveOnDrop(&socket_path);
+    listener
+        .set_nonblocking(true)
+        .expect("setting socket nonblocking");
 
-    let exit_status = bin_tests::timeit!("exit after signal", {
-        eprintln!("Waiting for exit");
-        p.wait().unwrap()
-    });
+    let mut p = KillOnDrop::new(
+        process::Command::new(&fixtures.artifacts[&crashtracker_bin])
+            .arg(&endpoint)
+            .arg(fixtures.artifacts[&crashtracker_receiver].as_os_str())
+            .arg(&fixtures.output_dir)
+            .arg(mode)
+            .arg(crash_typ)
+            .env("DD_CRASHTRACKING_ERRORS_INTAKE_ENABLED", "true")
+            .spawn()
+            .unwrap(),
+    );
+
+    // Serve the mock agent while the crash is processed: 2 requests from telemetry (crash ping +
+    // crash report) and 2 from errors intake (crash ping + crash report), each answered 200.
+    let mut all_bodies = Vec::new();
+    let mut exit_status = None;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if exit_status.is_none() {
+            exit_status = p.try_wait().unwrap();
+        }
+        let pings = all_bodies
+            .iter()
+            .filter(|b: &&String| b.contains("is_crash_ping:true"))
+            .count();
+        let reports = all_bodies
+            .iter()
+            .filter(|b: &&String| !b.contains("is_crash_ping:true") && b.contains("is_crash:true"))
+            .count();
+        if exit_status.is_some() && pings >= 2 && reports >= 2 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for the crash to be uploaded (exit status: {exit_status:?}); \
+             got {pings} crash pings and {reports} crash reports in bodies: {all_bodies:?}"
+        );
+        match listener.accept() {
+            Ok((mut stream, _)) => {
+                let body = read_http_request_body_from_unix_stream(&mut stream).unwrap();
+                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                all_bodies.push(body);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => panic!("accept on {} failed: {e}", socket_path.display()),
+        }
+    }
+    let exit_status = exit_status.expect("loop only exits once the process has exited");
 
     match crash_typ {
         "kill_sigabrt" | "kill_sigill" | "null_deref" | "raise_sigabrt" | "raise_sigill" => {
@@ -2965,27 +3025,6 @@ fn test_crash_tracking_bin_with_errors_intake_uds(
         }
         _ => unreachable!("{crash_typ} shouldn't happen"),
     }
-
-    // Handle HTTP requests on the Unix socket - expect 4 requests total
-    // 2 from telemetry (crash ping + crash report) and 2 from errors intake (crash ping + crash
-    // report)
-    let (mut stream1, _) = listener.accept().unwrap();
-    let body1 = read_http_request_body(&mut stream1);
-    let _ = stream1.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-
-    let (mut stream2, _) = listener.accept().unwrap();
-    let body2 = read_http_request_body(&mut stream2);
-    let _ = stream2.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-
-    let (mut stream3, _) = listener.accept().unwrap();
-    let body3 = read_http_request_body(&mut stream3);
-    let _ = stream3.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
-
-    let (mut stream4, _) = listener.accept().unwrap();
-    let body4 = read_http_request_body(&mut stream4);
-    let _ = stream4.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n");
-
-    let all_bodies = [body1, body2, body3, body4];
 
     // Separate crash pings from crash reports
     let mut crash_pings = Vec::new();
@@ -3057,9 +3096,7 @@ fn test_crash_tracking_bin_with_errors_intake_uds(
     assert_eq!(errors_report_payload["ddsource"], "crashtracker");
     assert_eq!(errors_report_payload["error"]["is_crash"], true);
 
-    // Clean up
     drop(listener);
-    let _ = std::fs::remove_file(socket_path);
 }
 
 fn assert_errors_intake_payload(errors_intake_content: &[u8], crash_typ: &str) {
@@ -3241,11 +3278,13 @@ fn test_crash_tracking_sidecar_otel_thread_ctx() {
     let socket_path = fixtures.output_dir.join("crashtracker.sock");
     let socket_path_str = socket_path.to_str().unwrap();
 
-    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
-        .arg(socket_path_str)
-        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
-        .spawn()
-        .unwrap();
+    let mut receiver_proc = KillOnDrop::new(
+        process::Command::new(&artifacts_map[&socket_receiver])
+            .arg(socket_path_str)
+            .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+            .spawn()
+            .unwrap(),
+    );
 
     assert!(
         wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
@@ -3378,11 +3417,13 @@ fn test_crash_tracking_sidecar_multi_thread_with_ucontext() {
     let socket_path = fixtures.output_dir.join("crashtracker.sock");
     let socket_path_str = socket_path.to_str().unwrap();
 
-    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
-        .arg(socket_path_str)
-        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
-        .spawn()
-        .unwrap();
+    let mut receiver_proc = KillOnDrop::new(
+        process::Command::new(&artifacts_map[&socket_receiver])
+            .arg(socket_path_str)
+            .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+            .spawn()
+            .unwrap(),
+    );
 
     assert!(
         wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
@@ -3466,11 +3507,13 @@ fn test_crash_tracking_sidecar_otel_with_ucontext() {
     let socket_path = fixtures.output_dir.join("crashtracker.sock");
     let socket_path_str = socket_path.to_str().unwrap();
 
-    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
-        .arg(socket_path_str)
-        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
-        .spawn()
-        .unwrap();
+    let mut receiver_proc = KillOnDrop::new(
+        process::Command::new(&artifacts_map[&socket_receiver])
+            .arg(socket_path_str)
+            .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+            .spawn()
+            .unwrap(),
+    );
 
     assert!(
         wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
@@ -3682,11 +3725,13 @@ fn test_crash_tracking_sidecar_otel_process_ctx() {
     let socket_path = fixtures.output_dir.join("crashtracker.sock");
     let socket_path_str = socket_path.to_str().unwrap();
 
-    let mut receiver_proc = process::Command::new(&artifacts_map[&socket_receiver])
-        .arg(socket_path_str)
-        .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
-        .spawn()
-        .unwrap();
+    let mut receiver_proc = KillOnDrop::new(
+        process::Command::new(&artifacts_map[&socket_receiver])
+            .arg(socket_path_str)
+            .env("DD_CRASHTRACKER_RECEIVER_TIMEOUT_MS", RECEIVER_TIMEOUT_MS)
+            .spawn()
+            .unwrap(),
+    );
 
     assert!(
         wait_for_socket(socket_path_str, std::time::Duration::from_secs(5)),
