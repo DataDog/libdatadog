@@ -15,6 +15,13 @@ pub mod http_common;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod connector;
 
+/// Initializes now the process-wide values this crate otherwise builds lazily, so a child forked
+/// concurrently cannot inherit one mid-initialization. See the README's "Fork safety" section.
+pub fn prepare_for_fork() {
+    #[cfg(not(target_arch = "wasm32"))]
+    connector::force_lazy_statics();
+}
+
 #[cfg(all(not(target_arch = "wasm32"), feature = "http-client"))]
 pub trait Connect:
     hyper_util::client::legacy::connect::Connect + Clone + Send + Sync + 'static

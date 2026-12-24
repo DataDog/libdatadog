@@ -3336,6 +3336,7 @@ dependencies = [
  "hyper",
  "hyper-rustls",
  "hyper-util",
+ "libc",
  "libdd-process-utils",
  "libdd-types",
  "libdd-weak-waker",

@@ -23,6 +23,21 @@ depend on this crate.
 - `http_common`: Hyper version migration helpers
 - `dump_server`: Local server that dumps received requests (requires `reqwest`)
 
+## Fork safety
+
+Some process-wide values (the default connector and its root certificates, the distrusted
+certificate keys) are built lazily on first use, each guarded by a `Once`. A process that forks
+while other threads may be using this crate should call `prepare_for_fork()` right before
+`fork()`, which waits for any initializer already in progress and runs the remaining ones, so
+the child never inherits one half-initialized. An initialized value stays initialized, so later
+threads cannot reopen the window.
+
+With `tls-core` and without `https`/`fips`, install the rustls crypto provider before
+calling `prepare_for_fork()`. Until then, it leaves the default `Connector` uninitialized, as it
+would otherwise cache a plain-HTTP connector or panic. Under `https` or `fips` the connector
+builds from rustls's crate features, so it is always forceable. On Linux, initialization can
+include synchronous certificate I/O; neither it nor waiting for another thread has a timeout.
+
 ## Feature Flags
 
 - `https` (default): Enable HTTPS support with rustls and ring as the crypto provider; implies `http-client`
