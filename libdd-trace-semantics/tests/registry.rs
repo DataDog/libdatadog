@@ -247,9 +247,8 @@ impl libdd_trace_model::Attributes for MarkerSpan<'_> {
     }
 }
 
-#[allow(clippy::unnecessary_literal_bound)]
 impl libdd_trace_model::SpanEvent for MarkerSpan<'_> {
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         ""
     }
     fn time_unix_nano(&self) -> u64 {
@@ -257,7 +256,6 @@ impl libdd_trace_model::SpanEvent for MarkerSpan<'_> {
     }
 }
 
-#[allow(clippy::unnecessary_literal_bound)]
 impl libdd_trace_model::SpanLink for MarkerSpan<'_> {
     fn trace_id(&self) -> u128 {
         0
@@ -265,7 +263,7 @@ impl libdd_trace_model::SpanLink for MarkerSpan<'_> {
     fn span_id(&self) -> u64 {
         0
     }
-    fn tracestate(&self) -> &str {
+    fn tracestate(&self) -> &'static str {
         ""
     }
     fn flags(&self) -> u32 {
@@ -273,21 +271,20 @@ impl libdd_trace_model::SpanLink for MarkerSpan<'_> {
     }
 }
 
-#[allow(clippy::unnecessary_literal_bound)]
 impl libdd_trace_model::Span for MarkerSpan<'_> {
     type SpanEvent = Self;
     type SpanLink = Self;
 
-    fn service(&self) -> &str {
+    fn service(&self) -> &'static str {
         ""
     }
-    fn resource(&self) -> &str {
+    fn resource(&self) -> &'static str {
         ""
     }
-    fn name(&self) -> &str {
+    fn name(&self) -> &'static str {
         ""
     }
-    fn typ(&self) -> &str {
+    fn typ(&self) -> &'static str {
         ""
     }
     fn span_id(&self) -> u64 {
