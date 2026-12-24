@@ -69,6 +69,11 @@ pub use libdd_otel_thread_ctx_ffi::*;
 #[allow(unused_imports)]
 pub use libdd_http_client_ffi::*;
 
+// re-export remote-config ffi
+#[cfg(feature = "remote-config-ffi")]
+#[allow(unused_imports)]
+pub use libdd_remote_config_ffi::*;
+
 // re-export trace-semantics ffi
 #[cfg(feature = "trace-semantics-ffi")]
 pub use libdd_trace_semantics_ffi::*;

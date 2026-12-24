@@ -25,6 +25,7 @@ FEATURES=(
     "ffe"
     "http-client"
     "otel-thread-ctx"
+    "remote-config"
     "trace-semantics"
 )
 

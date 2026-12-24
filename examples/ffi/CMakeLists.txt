@@ -121,6 +121,10 @@ add_executable(http_client http_client.c)
 target_link_libraries(http_client PRIVATE Datadog::Profiling)
 set_vcruntime_link_type(http_client ${VCRUNTIME_LINK_TYPE})
 
+add_executable(remote_config remote_config.c)
+target_link_libraries(remote_config PRIVATE Datadog::Profiling)
+set_vcruntime_link_type(remote_config ${VCRUNTIME_LINK_TYPE})
+
 add_executable(trace_semantics trace_semantics.c)
 target_link_libraries(trace_semantics PRIVATE Datadog::Profiling)
 set_vcruntime_link_type(trace_semantics ${VCRUNTIME_LINK_TYPE})
