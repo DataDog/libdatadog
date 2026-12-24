@@ -1,11 +1,14 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! Request body compression: none or zstd.
+//! Request body compression: none, gzip or zstd.
 //!
-//! zstd is the C library from `zstd-sys`, which cannot panic and allocates
-//! only through the hooks here, from the caller's allocator. Allocation
-//! failure is [`Error::OutOfMemory`], not an abort.
+//! gzip is compcol's `embed` deflate, in safe Rust: it allocates nothing
+//! itself, so its hash table and output buffer come from the caller's
+//! allocator, and it has no panic paths once optimized (the no-panic check
+//! holds it to that). zstd is the C library from `zstd-sys`, which cannot panic
+//! and allocates only through the hooks here, from the same allocator. Either
+//! way, allocation failure is [`Error::OutOfMemory`], not an abort.
 
 use crate::collections::alloc::Allocator;
 #[cfg(test)]
@@ -22,8 +25,8 @@ use core::ptr::{self, NonNull};
 /// How a request body is compressed.
 ///
 /// [`Compression::Auto`] leaves the choice to the format: for pprof (which the
-/// Datadog Agent forwards to the intake as-is), zstd when built in, else none;
-/// and none for OTLP (a collector decompresses,
+/// Datadog Agent forwards to the intake as-is), zstd when built in, else gzip
+/// when built in, else none; and none for OTLP (a collector decompresses,
 /// processes and enriches the profile, then each exporter picks its own
 /// compression).
 #[repr(C)]
@@ -34,16 +37,20 @@ pub enum Compression {
     Auto,
     /// No compression.
     None,
+    /// Available with the `gzip` feature.
+    Gzip,
     /// Available with the `zstd` feature.
     Zstd,
 }
 
 impl Compression {
-    /// [`Self::Auto`] resolved for pprof: zstd if built in, else none.
+    /// [`Self::Auto`] resolved for pprof: zstd if built in, else gzip if built
+    /// in, else none.
     #[must_use]
     pub const fn for_pprof(self) -> Self {
         match self {
             Self::Auto if cfg!(feature = "zstd") => Self::Zstd,
+            Self::Auto if cfg!(feature = "gzip") => Self::Gzip,
             Self::Auto => Self::None,
             other => other,
         }
@@ -63,6 +70,7 @@ impl Compression {
     pub const fn is_available(self) -> bool {
         match self {
             Self::Auto | Self::None => true,
+            Self::Gzip => cfg!(feature = "gzip"),
             Self::Zstd => cfg!(feature = "zstd"),
         }
     }
@@ -72,11 +80,16 @@ impl Compression {
     pub const fn content_encoding(self) -> Option<&'static str> {
         match self {
             Self::Auto | Self::None => None,
+            Self::Gzip => Some("gzip"),
             Self::Zstd => Some("zstd"),
         }
     }
 }
 
+/// Entries in gzip's match-finding hash table (16 KiB). On OTLP profiles,
+/// 8192 gets within about 1% of the largest table, 65536.
+#[cfg(feature = "gzip")]
+const GZIP_TABLE: usize = 8192;
 /// zstd's fastest regular level: uploads happen on the profiler's own time,
 /// so CPU matters more than the last few bytes.
 #[cfg(feature = "zstd")]
@@ -100,10 +113,12 @@ pub fn compress<A: Allocator + Clone>(
 ) -> Result<TryVec<u8, A>, Error> {
     match compression {
         Compression::Auto | Compression::None => Ok(body),
+        #[cfg(feature = "gzip")]
+        Compression::Gzip => gzip(body.allocator().clone(), &body),
         #[cfg(feature = "zstd")]
         Compression::Zstd => zstd(body.allocator().clone(), &body),
-        #[cfg(not(feature = "zstd"))]
-        Compression::Zstd => Err(Error::Unsupported),
+        #[cfg(not(all(feature = "gzip", feature = "zstd")))]
+        _ => Err(Error::Unsupported),
     }
 }
 
@@ -258,6 +273,29 @@ fn zstd<A: Allocator + Clone>(alloc: A, input: &[u8]) -> Result<TryVec<u8, A>, E
     Ok(out)
 }
 
+// ---- gzip ---------------------------------------------------------------
+
+/// gzip in one call, so matches are found across the whole body.
+///
+/// compcol takes initialized `&mut` slices for its table and output, which it
+/// only writes before reading. Both come from [`TryVec::try_zeroed_in`], so an
+/// allocator that hands out fresh zero pages leaves the output's unwritten tail
+/// (the bound's slack, which is most of it once the body compresses) untouched.
+#[cfg(feature = "gzip")]
+fn gzip<A: Allocator + Clone>(alloc: A, input: &[u8]) -> Result<TryVec<u8, A>, Error> {
+    // compcol bounds the stream at an eighth more than the input, "plus a few
+    // bytes": the gzip header and trailer (18) and the block's framing. A
+    // slice is at most `isize::MAX` bytes, so this cannot overflow.
+    let bound = input.len() + input.len() / 8 + 64;
+    let mut table = TryVec::<u16, _>::try_zeroed_in(GZIP_TABLE, alloc.clone())
+        .map_err(|_| Error::OutOfMemory)?;
+    let mut out = TryVec::try_zeroed_in(bound, alloc).map_err(|_| Error::OutOfMemory)?;
+    let written =
+        compcol::gzip::compress(input, &mut table, &mut out).map_err(|_| Error::InvalidData)?;
+    out.truncate(written);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +313,46 @@ mod tests {
         let input = body(b"profile ");
         let out = compress(input.try_clone().unwrap(), Compression::None).unwrap();
         assert_eq!(out, input);
+    }
+
+    #[cfg(feature = "gzip")]
+    #[test]
+    fn gzip_has_the_gzip_header_and_shrinks() {
+        let input = body(b"profile ");
+        let out = compress(input.try_clone().unwrap(), Compression::Gzip).unwrap();
+        assert_eq!(&out[..3], &[0x1f, 0x8b, 8], "gzip magic and deflate");
+        assert!(out.len() < input.len() / 10);
+    }
+
+    #[cfg(feature = "gzip")]
+    #[cfg_attr(
+        miri,
+        ignore = "compcol's deflate is safe Rust; gzip_has_the_gzip_header_and_shrinks covers this crate's buffers"
+    )]
+    #[test]
+    fn gzip_round_trips() {
+        use rust_alloc::vec::Vec;
+        use std::io::Read as _;
+        // Incompressible and repetitive parts, longer than deflate's window.
+        let mut input = TryVec::new_in(Global);
+        let mut state = 0x2545_f491_u32;
+        for i in 0..200_000_u32 {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let byte = if i % 3 == 0 {
+                state.to_le_bytes()[0]
+            } else {
+                b"profile"[usize::try_from(i % 7).unwrap()]
+            };
+            input.try_push(byte).unwrap();
+        }
+        let out = compress(input.try_clone().unwrap(), Compression::Gzip).unwrap();
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(&out[..])
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(&decoded[..], &input[..]);
     }
 
     #[cfg(feature = "zstd")]
@@ -311,11 +389,19 @@ mod tests {
 
     #[test]
     fn empty_bodies_compress() {
-        let compressed = compress(TryVec::new_in(Global), Compression::Zstd);
-        if Compression::Zstd.is_available() {
-            assert!(!compressed.unwrap().is_empty());
-        } else {
-            assert_eq!(compressed.unwrap_err(), Error::Unsupported);
+        for compression in [Compression::Gzip, Compression::Zstd] {
+            if compression.is_available() {
+                assert!(
+                    !compress(TryVec::new_in(Global), compression)
+                        .unwrap()
+                        .is_empty()
+                );
+            } else {
+                assert_eq!(
+                    compress(TryVec::new_in(Global), compression).unwrap_err(),
+                    Error::Unsupported
+                );
+            }
         }
     }
 
@@ -325,11 +411,13 @@ mod tests {
         assert_eq!(Compression::Auto.for_otlp(), Compression::None);
         let pprof = if cfg!(feature = "zstd") {
             Compression::Zstd
+        } else if cfg!(feature = "gzip") {
+            Compression::Gzip
         } else {
             Compression::None
         };
         assert_eq!(Compression::Auto.for_pprof(), pprof);
-        assert_eq!(Compression::Zstd.for_pprof(), Compression::Zstd);
+        assert_eq!(Compression::Gzip.for_pprof(), Compression::Gzip);
         assert_eq!(Compression::None.for_otlp(), Compression::None);
     }
 }
