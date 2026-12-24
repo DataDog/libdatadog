@@ -962,8 +962,8 @@ pub unsafe extern "C" fn ddog_prof_EncodedProfile_bytes<'a>(
 /// * `profile` - a reference to the profile being serialized.
 /// * `start_time` - optional start time for the serialized profile. If None/null is passed, the
 ///   time of profile creation will be used.
-/// * `end_time` - optional end time of the profile. If None/null is passed, the current time will
-///   be used.
+/// * `end_time` - optional end time of the profile. If None/null is passed, the profile ends at the
+///   time it is rotated for serialization.
 ///
 /// # Safety
 /// The `profile` must point to a valid profile object.
