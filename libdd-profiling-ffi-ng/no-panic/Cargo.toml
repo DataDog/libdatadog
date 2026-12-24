@@ -1,0 +1,44 @@
+# Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
+# SPDX-License-Identifier: Apache-2.0
+
+# Builds libdd-profiling-ffi-ng as a C library: a panic handler and a global
+# allocator (which a no_std library cannot supply), and nothing else. Used by
+# check.sh, which proves no panic path survives optimization, and by
+# c-test.sh, which runs the C test against it.
+#
+# Its own workspace: it needs `panic = "abort"`, fat LTO and its own features,
+# which the main workspace's profiles must not get.
+
+[package]
+name = "libdd-profiling-ffi-ng-no-panic"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "cdylib"]
+bench = false
+test = false
+
+[features]
+# The panic handler calls an undefined symbol, so the cdylib links only if no
+# panic path survives optimization.
+no-panic-check = []
+# Adds a deliberate panic path; the check must then fail to link.
+canary = ["no-panic-check"]
+
+[dependencies]
+libdd-profiling-ffi-ng = { path = ".." }
+libdd-profiling-ng = { path = "../../libdd-profiling-ng", features = ["alloc"] }
+libc = { version = "0.2", default-features = false }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = "fat"
+codegen-units = 1
+
+[workspace]
