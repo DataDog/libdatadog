@@ -44,20 +44,20 @@ struct Distribution {
 /// homogeneous operations (cache hits, in-memory work). All values land in a narrow band of
 /// bins, so the store barely grows and never collapses.
 fn clustered_near_zero(rng: &mut ChaCha8Rng) -> f64 {
-    rng.gen_range(1_000.0..1_000_000.0)
+    rng.random_range(1_000.0..1_000_000.0)
 }
 
 /// Large latencies forcing high bin indices (~1ms..~10s). Representative of slow endpoints
 /// / batch jobs. Wider than the clustered case but still within `max_size` bins (no
 /// collapse).
 fn large_values(rng: &mut ChaCha8Rng) -> f64 {
-    rng.gen_range(1_000_000.0..1e10)
+    rng.random_range(1_000_000.0..1e10)
 }
 
 /// Mixed latencies spread log-uniformly across 1us..1s, the typical shape of a real
 /// service's latency stream. Spans many bins but stays under `max_size`.
 fn mixed(rng: &mut ChaCha8Rng) -> f64 {
-    let exp = rng.gen_range(3.0..9.0); // 1e3 .. 1e9 ns
+    let exp = rng.random_range(3.0..9.0); // 1e3 .. 1e9 ns
     10f64.powf(exp)
 }
 
@@ -65,7 +65,7 @@ fn mixed(rng: &mut ChaCha8Rng) -> f64 {
 /// repeatedly triggering low-bin collapse. Pathological but exercises the collapse path
 /// that is otherwise never hit; useful to track its cost in isolation.
 fn collapsing(rng: &mut ChaCha8Rng) -> f64 {
-    let exp = rng.gen_range(0.0..16.0); // 1 .. 1e16
+    let exp = rng.random_range(0.0..16.0); // 1 .. 1e16
     10f64.powf(exp)
 }
 
