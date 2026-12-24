@@ -78,25 +78,18 @@ impl DDSketch {
         point: f64,
         count: f64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // Fast path: a positive, finite count of a point the mapping indexes, as in `add`.
-        if count > 0.0
-            && count < f64::INFINITY
-            && point >= self.mapping.min_indexable_value
-            && point.is_finite()
-        {
-            let index = self.mapping.index(point);
-            *self.store.bin_mut(index) += count;
-            return Ok(());
-        }
         // Rejects NaN, infinite and negative counts; `-0.0` counts as zero.
         if !is_valid_count(count) {
             return Err("count is invalid".into());
         }
         if point < 0.0 || point.is_nan() || point.is_infinite() {
             return Err("point is invalid".into());
-        } else if count == 0.0 {
+        }
+        if count == 0.0 {
             // Binning no point must not stretch or collapse the store.
-        } else if point < self.mapping.min_indexable_value {
+            return Ok(());
+        }
+        if point < self.mapping.min_indexable_value {
             self.zero_count += count;
         } else {
             let index = self.mapping.index(point);
