@@ -26,6 +26,8 @@ pub struct FlagsConfiguration {
     pub observe_full_evaluation_data: bool,
     #[prost(message, optional, tag = "11")]
     pub evaluator_params: ::core::option::Option<EvaluatorParams>,
+    #[prost(string, tag = "12")]
+    pub environment_id: ::prost::alloc::string::String,
 }
 #[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct EvaluatorParams {

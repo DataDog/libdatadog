@@ -32,6 +32,28 @@ fn context(country: &str) -> EvaluationContext {
 }
 
 #[test]
+fn environment_id_is_preserved_and_empty_means_absent() {
+    for (id, expected) in [
+        (
+            "11111111-1111-4111-8111-111111111111",
+            Some("11111111-1111-4111-8111-111111111111"),
+        ),
+        ("", None),
+    ] {
+        let mut wire = fixture();
+        wire.environment_id = id.into();
+        let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();
+        let roundtrip = Configuration::from_server_response(
+            UniversalFlagConfig::from_json(flags.to_json().to_vec()).unwrap(),
+        );
+        for config in [Configuration::from_server_response(flags), roundtrip] {
+            assert_eq!(config.environment_id(), expected);
+            assert_eq!(config.environment(), "prod");
+        }
+    }
+}
+
+#[test]
 fn portable_fixture_uses_existing_evaluator_and_preserves_metadata() {
     let wire = fixture();
     let flags = UniversalFlagConfig::from_protobuf(&wire.encode_to_vec()).unwrap();

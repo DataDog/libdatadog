@@ -4,7 +4,7 @@
 use crate::log::{MULTI_LOG_FILTER, MULTI_LOG_WRITER, TemporarilyRetainedMapStats};
 use crate::service::{
     ApplicationConfig, ConnectionSessionHandle, ContextDD, EvpTransportConfigWithIdentity,
-    FfeFlagEvaluationBatch, FfeTelemetryContext, FlagEvalEventContext, InstanceId,
+    FfeFlagEvaluationBatchV2, FfeTelemetryContext, FlagEvalEventContext, InstanceId,
     MAX_FIELD_LENGTH, SerializedTracerHeaderTags, SessionConfig, SidecarAction,
     SidecarFlushOptions, SidecarInterface,
     application::ActiveApplication,
@@ -280,7 +280,7 @@ impl ConnectionSidecarHandler {
 
     /// Snapshot the current application's identity before the batch enters the shared coalescer.
     /// Any explicit batch context opts out; an absent application leaves the batch unattributed.
-    fn attach_flagevaluation_application(&self, batch: &mut FfeFlagEvaluationBatch) {
+    fn attach_flagevaluation_application(&self, batch: &mut FfeFlagEvaluationBatchV2) {
         if batch.context != FfeTelemetryContext::default() {
             return;
         }
@@ -309,6 +309,7 @@ impl ConnectionSidecarHandler {
             return;
         }
         for event in &mut batch.flag_evaluations {
+            let event = &mut event.event;
             // Degraded events must remain context-free, even with application attribution.
             if event.is_degraded {
                 continue;
@@ -1779,8 +1780,9 @@ mod tests {
     use crate::service::{
         DynamicInstrumentationConfigState, EvpProducerIdentity, EvpTransportConfig,
         EvpTransportMode, FfeEvaluationMetric, FfeExposure, FfeExposureBatch,
-        FfeFlagEvaluationBatch, FfeFlagEvaluationEvent, FfeTelemetryContext, FlagKey,
-        RuntimeMetadata, sender::SidecarSender, sidecar_interface::SidecarInterfaceChannel,
+        FfeFlagEvaluationBatch, FfeFlagEvaluationBatchV2, FfeFlagEvaluationEvent,
+        FfeTelemetryContext, FlagEvaluationEnvironment, FlagKey, RuntimeMetadata,
+        sender::SidecarSender, sidecar_interface::SidecarInterfaceChannel,
     };
     use httpmock::{Method::POST, MockServer};
     use libdd_ffe::telemetry::flagevaluation::EVP_FLAGEVALUATION_PATH;
@@ -2303,7 +2305,7 @@ mod tests {
         }
     }
 
-    fn ffe_flag_evaluation_batch() -> FfeFlagEvaluationBatch {
+    fn ffe_flag_evaluation_batch() -> FfeFlagEvaluationBatchV2 {
         FfeFlagEvaluationBatch {
             context: ffe_context(),
             flag_evaluations: vec![FfeFlagEvaluationEvent {
@@ -2327,6 +2329,7 @@ mod tests {
                 field_omissions: Default::default(),
             }],
         }
+        .into()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2508,6 +2511,7 @@ mod tests {
                     batch.context = FfeTelemetryContext::default();
                     handler.attach_flagevaluation_application(&mut batch);
                     let event_service = batch.flag_evaluations[0]
+                        .event
                         .context
                         .as_ref()
                         .and_then(|context| context.dd.as_ref())
@@ -2531,7 +2535,7 @@ mod tests {
                             "{case}: batch context"
                         );
                         assert!(
-                            batch.flag_evaluations[0].context.is_none(),
+                            batch.flag_evaluations[0].event.context.is_none(),
                             "{case}: event context"
                         );
                     }
@@ -2592,8 +2596,8 @@ mod tests {
         let mut batch = ffe_flag_evaluation_batch();
         batch.context = FfeTelemetryContext::default();
         let mut degraded = batch.flag_evaluations[0].clone();
-        degraded.is_degraded = true;
-        batch.flag_evaluations[0].context = Some(FlagEvalEventContext {
+        degraded.event.is_degraded = true;
+        batch.flag_evaluations[0].event.context = Some(FlagEvalEventContext {
             evaluation: None,
             dd: Some(ContextDD {
                 service: String::new(),
@@ -2602,9 +2606,10 @@ mod tests {
         batch.flag_evaluations.push(degraded);
         handler.attach_flagevaluation_application(&mut batch);
         // Check before normalization, which also clears degraded context.
-        assert!(batch.flag_evaluations[1].context.is_none());
+        assert!(batch.flag_evaluations[1].event.context.is_none());
         assert_eq!(
             batch.flag_evaluations[0]
+                .event
                 .context
                 .as_ref()
                 .unwrap()
@@ -2654,6 +2659,47 @@ mod tests {
         ] {
             let mut batch = ffe_flag_evaluation_batch();
             batch.context = context;
+            handler
+                .enqueue_actions(vec![SidecarAction::FfeFlagEvaluationBatch(batch)])
+                .await;
+        }
+        handler
+            .flush(SidecarFlushOptions {
+                flag_evaluations: true,
+                ..Default::default()
+            })
+            .await;
+        output.assert_calls_async(1).await;
+    }
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn flagevaluation_keeps_evaluation_time_environment_across_configuration_switch() {
+        let http = MockServer::start_async().await;
+        let output = http
+            .mock_async(|when, then| {
+                when.method(POST)
+                    .path(EVP_FLAGEVALUATION_PATH)
+                    .body_includes(r#""environment":{"id":"env-a","name":"A"}"#)
+                    .body_includes(r#""environment":{"id":"env-b","name":"B"}"#);
+                then.status(202);
+            })
+            .await;
+        let mut handler = test_handler(SidecarServer::default());
+        configure_session(&handler, InstanceId::new("session", "runtime"), |session| {
+            set_trace_endpoint(session, http.url("/"));
+        });
+        // Application attribution rewrites the batch context; it must leave identity alone.
+        handler
+            .set_application(Some(test_application("checkout")), 0)
+            .await;
+        for (id, name) in [("env-a", "A"), ("env-b", "B")] {
+            let mut batch = ffe_flag_evaluation_batch();
+            batch.context = FfeTelemetryContext::default();
+            batch.flag_evaluations[0].environment = Some(FlagEvaluationEnvironment {
+                id: id.to_owned(),
+                name: name.to_owned(),
+            });
             handler
                 .enqueue_actions(vec![SidecarAction::FfeFlagEvaluationBatch(batch)])
                 .await;

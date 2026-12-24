@@ -14,13 +14,18 @@ use crate::Handle;
 
 /// Opaque type representing a result of evaluation.
 pub struct ResolutionDetails {
-    // Pin the inner result to ensure the memory address remains stable,
-    // allowing us to safely store borrowed pointers to its contents.
-    inner: Pin<Box<Result<Assignment, EvaluationError>>>,
+    // Pin the result to keep borrowed feature pointers stable.
+    inner: Pin<Box<ResolutionInner>>,
     // memoizing some fields, so we can hand off references to them:
     error_message: Option<String>,
+    // Stable backing values for `flag_metadata`. This fixed-capacity vector must not be modified
+    // while the corresponding borrowed pointers are exposed through the FFI.
+    #[allow(dead_code)]
+    flag_metadata_backing: Vec<(&'static str, Str)>,
     flag_metadata: Vec<KeyValue<BorrowedStr, BorrowedStr>>,
     dependencies: Vec<ffe::EvaluationRecord>,
+    // Environment identity of the evaluated configuration, copied onto dependency results.
+    environment: Option<(Option<Str>, Str)>,
     // Views of the selected split's features, borrowing from the pinned assignment. Empty (and
     // unallocated) when the split has no features.
     features: Vec<Feature>,
@@ -31,32 +36,56 @@ pub struct ResolutionDetails {
     #[allow(dead_code)]
     feature_destinations: Vec<BorrowedStr>,
 }
+
+struct ResolutionInner {
+    result: Result<Assignment, EvaluationError>,
+}
+
 impl ResolutionDetails {
     fn new(value: Result<Assignment, EvaluationError>) -> ResolutionDetails {
-        // Pin the value to the heap to ensure its memory address remains stable
-        let inner = Box::pin(value);
+        Self::new_with_environment(value, None)
+    }
 
-        let error_message = (*inner).as_ref().err().map(|err| err.to_string());
+    fn new_with_environment(
+        value: Result<Assignment, EvaluationError>,
+        environment: Option<(Option<Str>, Str)>,
+    ) -> ResolutionDetails {
+        // `Str` is optimized for cheap cloning, so the snapshot shares the UFC strings without
+        // copying their contents.
+        let inner = Box::pin(ResolutionInner { result: value });
 
-        let mut flag_metadata = Vec::new();
-        if let Ok(value) = (*inner).as_ref() {
-            flag_metadata.push(KeyValue {
-                key: BorrowedStr::borrow_static("__dd_allocation_key"),
-                // SAFETY: The returned BorrowedStr does not outlive the source string v. The
-                // source string v lives in the pinned Assignment inside `inner`, which is owned
-                // by ResolutionDetails and will not move (guaranteed by Pin) or be modified (we
-                // only hold shared references).
-                value: unsafe { BorrowedStr::borrow_from_str(&value.allocation_key) },
-            });
+        let error_message = inner.result.as_ref().err().map(|err| err.to_string());
+
+        let mut flag_metadata_backing = Vec::with_capacity(3);
+        if let Ok(value) = inner.result.as_ref() {
+            flag_metadata_backing.push(("__dd_allocation_key", value.allocation_key.clone()));
         }
+        if let Some((id, name)) = environment.clone() {
+            flag_metadata_backing.push((
+                "__dd_environment_id",
+                id.unwrap_or_else(|| Str::from_static_str("")),
+            ));
+            flag_metadata_backing.push(("__dd_environment_name", name));
+        }
+        let flag_metadata = flag_metadata_backing
+            .iter()
+            .map(|(key, value)| KeyValue {
+                key: BorrowedStr::borrow_static(key),
+                // SAFETY: the backing strings are owned by ResolutionDetails and are never
+                // modified while their borrowed pointers are exposed through the FFI.
+                value: unsafe { BorrowedStr::borrow_from_str(value.as_str()) },
+            })
+            .collect();
 
-        let (features, feature_destinations) = Self::borrow_features((*inner).as_ref());
+        let (features, feature_destinations) = Self::borrow_features(inner.result.as_ref());
 
         ResolutionDetails {
             inner,
             error_message,
+            flag_metadata_backing,
             flag_metadata,
             dependencies: Vec::new(),
+            environment,
             features,
             feature_destinations,
         }
@@ -144,7 +173,7 @@ impl From<Result<Assignment, EvaluationError>> for ResolutionDetails {
 }
 impl AsRef<Result<Assignment, EvaluationError>> for ResolutionDetails {
     fn as_ref(&self) -> &Result<Assignment, EvaluationError> {
-        &self.inner
+        &self.inner.result
     }
 }
 
@@ -350,28 +379,30 @@ unsafe fn get_assignment_with_mode(
     context: Handle<EvaluationContext>,
     mode: ExperimentationOptOutMode,
 ) -> Handle<ResolutionDetails> {
+    // SAFETY: the caller must ensure that configuration handle is valid.
+    let config = unsafe { config.as_ref() };
+    let environment = config.environment_identity();
+    let with_environment = |result| {
+        Handle::new(ResolutionDetails::new_with_environment(
+            result,
+            Some(environment.clone()),
+        ))
+    };
+
     if flag_key.is_null() {
-        return Handle::new(
-            EvaluationError::Internal(Str::from_static_str(
-                "ddog_ffe_get_assignment: flag_key must not be NULL",
-            ))
-            .into(),
-        );
+        return with_environment(Err(EvaluationError::Internal(Str::from_static_str(
+            "ddog_ffe_get_assignment: flag_key must not be NULL",
+        ))));
     }
 
-    // SAFETY: the caller must ensure that configuration handle is valid
-    let config = unsafe { config.as_ref() };
     // SAFETY: the caller must ensure that context handle is valid
     let context = unsafe { context.as_ref() };
 
     // SAFETY: we checked that flag_key is not NULL.
     let Ok(flag_key) = unsafe { CStr::from_ptr(flag_key) }.to_str() else {
-        return Handle::new(
-            EvaluationError::Internal(Str::from_static_str(
-                "ddog_ffe_get_assignment: flag_key is not a valid UTF-8 string",
-            ))
-            .into(),
-        );
+        return with_environment(Err(EvaluationError::Internal(Str::from_static_str(
+            "ddog_ffe_get_assignment: flag_key is not a valid UTF-8 string",
+        ))));
     };
 
     let evaluation = config.eval_flag_with_trace(
@@ -384,7 +415,7 @@ unsafe fn get_assignment_with_mode(
         },
     );
 
-    let mut details = ResolutionDetails::new(evaluation.result);
+    let mut details = ResolutionDetails::new_with_environment(evaluation.result, Some(environment));
     details.dependencies = evaluation.evaluations;
     Handle::new(details)
 }
@@ -453,7 +484,8 @@ pub unsafe extern "C" fn ddog_ffe_assignment_get_dependency_result(
 ) -> Handle<ResolutionDetails> {
     catch_assignment_panic(|| {
         // SAFETY: caller guarantees a live handle.
-        let result = unsafe { assignment.as_ref() }
+        let root = unsafe { assignment.as_ref() };
+        let result = root
             .dependencies
             .get(index)
             .map(|record| record.result.clone())
@@ -462,7 +494,10 @@ pub unsafe extern "C" fn ddog_ffe_assignment_get_dependency_result(
                     "invalid prerequisite index",
                 )))
             });
-        Handle::new(result.into())
+        Handle::new(ResolutionDetails::new_with_environment(
+            result,
+            root.environment.clone(),
+        ))
     })
 }
 
@@ -563,7 +598,7 @@ impl BorrowedStr {
     /// - The returned value must non outlive `s`.
     /// - `s` must not be modified while `BorrowedStr` is alive.
     #[inline]
-    unsafe fn borrow_from_str(s: &str) -> BorrowedStr {
+    pub(crate) unsafe fn borrow_from_str(s: &str) -> BorrowedStr {
         BorrowedStr {
             ptr: s.as_ptr(),
             len: s.len(),
@@ -578,7 +613,7 @@ impl BorrowedStr {
     }
 
     #[inline]
-    const fn empty() -> BorrowedStr {
+    pub(crate) const fn empty() -> BorrowedStr {
         BorrowedStr {
             ptr: std::ptr::null(),
             len: 0,
@@ -988,7 +1023,7 @@ mod tests {
     #[test]
     fn entry_point_exposes_ordered_prerequisites_and_selected_path_eligibility() {
         // root's first allocation reads `a` and is rejected; the second reads `b`, which reads `c`.
-        let json = br#"{"createdAt":"2026-01-01T00:00:00Z","environment":{"name":"test"},"flags":{
+        let json = br#"{"createdAt":"2026-01-01T00:00:00Z","environment":{"id":"env-1","name":"test"},"flags":{
           "root":{"key":"root","enabled":true,"variationType":"BOOLEAN",
             "variations":{"on":{"key":"on","value":true},"off":{"key":"off","value":false}},
             "allocations":[
@@ -1027,6 +1062,19 @@ mod tests {
             unsafe { ddog_ffe_assignment_get_error_code(r()) },
             ErrorCode::Ok
         );
+        let environment = [
+            ("__dd_environment_id", "env-1"),
+            ("__dd_environment_name", "test"),
+        ];
+        let has_environment = |details: &ResolutionDetails| {
+            let metadata = metadata(details);
+            environment
+                .iter()
+                .all(|(key, value)| metadata.get(key) == Some(value))
+        };
+        let root_copy = r();
+        // SAFETY: root is live.
+        assert!(has_environment(unsafe { root_copy.as_ref() }));
         // SAFETY: root is live.
         assert_eq!(unsafe { ddog_ffe_assignment_get_dependency_count(r()) }, 3);
         for (index, (key, eligible)) in [("a", false), ("c", true), ("b", true)]
@@ -1060,6 +1108,8 @@ mod tests {
                 unsafe { allocation.as_bytes() },
                 format!("{key}-allocation").as_bytes()
             );
+            // SAFETY: child is live.
+            assert!(has_environment(unsafe { child.as_ref() }));
             // SAFETY: child is freed once.
             unsafe { ddog_ffe_assignment_drop(&mut child) };
         }
@@ -1079,6 +1129,7 @@ mod tests {
             details.error_message.as_deref(),
             Some("internal error: invalid prerequisite index")
         );
+        assert!(has_environment(details));
         // SAFETY: invalid is freed exactly once.
         unsafe { ddog_ffe_assignment_drop(&mut invalid) };
         // SAFETY: all root borrows ended; root is freed exactly once.
@@ -1102,6 +1153,58 @@ mod tests {
         assert!(details.flag_metadata.is_empty());
         // SAFETY: all borrows ended; free the owned result once.
         unsafe { ddog_ffe_assignment_drop(&mut result) };
+    }
+
+    fn metadata(details: &ResolutionDetails) -> HashMap<&str, &str> {
+        details
+            .flag_metadata
+            .iter()
+            .map(|entry| (borrowed(&entry.key), borrowed(&entry.value)))
+            .collect()
+    }
+
+    #[test]
+    fn evaluation_metadata_snapshots_environment_on_success_and_error() {
+        let identity = Some((
+            Some(Str::from("11111111-1111-4111-8111-111111111111")),
+            Str::from("Production"),
+        ));
+        let assignment = Assignment {
+            value: AssignmentValue::String(Str::from("on")),
+            variation_key: Str::from("on"),
+            allocation_key: Str::from("allocation"),
+            reason: AssignmentReason::Static,
+            serial_id: None,
+            do_log: true,
+            features: None,
+        };
+        let success = ResolutionDetails::new_with_environment(Ok(assignment), identity.clone());
+        assert_eq!(
+            metadata(&success),
+            HashMap::from([
+                ("__dd_allocation_key", "allocation"),
+                (
+                    "__dd_environment_id",
+                    "11111111-1111-4111-8111-111111111111",
+                ),
+                ("__dd_environment_name", "Production"),
+            ])
+        );
+
+        let error = ResolutionDetails::new_with_environment(
+            Err(EvaluationError::ConfigurationMissing),
+            identity,
+        );
+        assert_eq!(
+            metadata(&error),
+            HashMap::from([
+                (
+                    "__dd_environment_id",
+                    "11111111-1111-4111-8111-111111111111",
+                ),
+                ("__dd_environment_name", "Production"),
+            ])
+        );
     }
 
     #[test]

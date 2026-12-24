@@ -332,6 +332,6 @@ SDKs should keep the original protobuf in the portable ConfigurationWire envelop
 
 The schema is copied from `packages/core/proto/ufc.proto` in
 [openfeature-js-client](https://github.com/DataDog/openfeature-js-client) at commit
-`d8377f3757dd99e35fe8fdf963b901c8481b8099`.
+`f8d717c2e82ff07dde62f787525ee6c96728f904`.
 Regenerate the checked-in Prost types with
 `cargo check -p libdd-ffe --no-default-features --features generate-protobuf`.

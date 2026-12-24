@@ -117,6 +117,7 @@ impl UniversalFlagConfig {
         let mut budget = ResponseBudget::new();
         budget
             .text(&config.environment_name)
+            .and_then(|_| budget.text(&config.environment_id))
             .map_err(|_| ProtobufConfigurationError::ResourceLimit)?;
         let mut flags = serde_json::Map::new();
         for (key, flag) in &config.flags {
@@ -140,6 +141,10 @@ impl UniversalFlagConfig {
             "observeFullEvaluationData": config.observe_full_evaluation_data,
             "flags": flags,
         });
+        // Configurations produced before identity was included leave the ID empty.
+        if !config.environment_id.is_empty() {
+            value["environment"]["id"] = json!(config.environment_id);
+        }
         if let Some(depth) = config
             .evaluator_params
             .and_then(|params| params.max_dependency_depth)
