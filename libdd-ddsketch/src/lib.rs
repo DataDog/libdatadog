@@ -133,21 +133,11 @@ impl DDSketch {
             return Err("count must be positive and finite".into());
         }
         // An index the mapping could never produce could make the store span past `i32`.
-        if !self
-            .index_bounds()
-            .is_some_and(|bounds| bounds.contains(&index))
-        {
+        if !self.mapping.index_bounds().contains(&index) {
             return Err("index is outside the sketch's mapping".into());
         }
         *self.store.bin_mut(index) += count;
         Ok(())
-    }
-
-    /// The indices [`Self::bin_index`] can return, or `None` if it returns none.
-    fn index_bounds(&self) -> Option<RangeInclusive<i32>> {
-        let lowest = self.bin_index(self.mapping.min_indexable_value)?;
-        let highest = self.bin_index(f64::MAX)?;
-        Some(lowest..=highest)
     }
 
     /// Return a protobuf of the sketch
@@ -217,11 +207,12 @@ impl DDSketch {
             {
                 return None;
             }
+            // The indices `bin_index` can return.
+            let bounds = decoded.mapping.index_bounds();
             if let Some(last) = s.contiguous_bin_counts.len().checked_sub(1) {
-                let bounds = decoded.index_bounds()?;
-                let first = i64::from(s.contiguous_bin_index_offset);
-                let last = first.checked_add(i64::try_from(last).ok()?)?;
-                if first < i64::from(*bounds.start()) || i64::from(*bounds.end()) < last {
+                let first = s.contiguous_bin_index_offset;
+                let last = first.checked_add(i32::try_from(last).ok()?)?;
+                if !bounds.contains(&first) || !bounds.contains(&last) {
                     return None;
                 }
             }
@@ -230,7 +221,6 @@ impl DDSketch {
                 s.contiguous_bin_index_offset,
             )?;
             if !s.bin_counts.is_empty() {
-                let bounds = decoded.index_bounds()?;
                 for (index, count) in s.bin_counts {
                     if !bounds.contains(&index) || !is_valid_count(count) {
                         return None;
@@ -298,8 +288,7 @@ impl LowCollapsingDenseStore {
     /// index, `offset + bins.len() - 1`, would not fit in an `i32`.
     fn from_contiguous(bins: Vec<f64>, offset: i32) -> Option<Self> {
         if let Some(last) = bins.len().checked_sub(1) {
-            let last = i64::from(offset).checked_add(i64::try_from(last).ok()?)?;
-            i32::try_from(last).ok()?;
+            offset.checked_add(i32::try_from(last).ok()?)?;
         }
         let mut store = Self {
             bins: bins.into(),
@@ -312,7 +301,7 @@ impl LowCollapsingDenseStore {
         if excess > 0 {
             // Collapsing moves the offset up by `excess` to the lowest kept bin, which is at most
             // the last bin's index, so it fits in an `i32`.
-            store.collapse_low_bins(i64::try_from(excess).ok()?);
+            store.collapse_low_bins(i32::try_from(excess).ok()?);
         }
         Some(store)
     }
@@ -356,9 +345,10 @@ impl LowCollapsingDenseStore {
 
     /// Return the `store_index` of the bin at index `bin_index`
     ///
-    /// Keeps the store's last bin index, `offset + bins.len() - 1`, within `i32`: it only ever
-    /// becomes `bin_index` or stays where it was. The range arithmetic is done in `i64`, as a
-    /// mapping's indices can be more than `i32::MAX` apart.
+    /// `bin_index`, and every bin the store holds, is an index of `LogMapping::index_bounds`,
+    /// which spans fewer than `i32::MAX` indices, so their differences fit in an `i32`. The
+    /// store's last bin index, `offset + bins.len() - 1`, only ever becomes `bin_index` or stays
+    /// where it was.
     fn bin_idx_to_store_idx(&mut self, bin_index: i32) -> usize {
         if self.bins.is_empty() {
             // If the bins are empty, start them at the index
@@ -367,18 +357,15 @@ impl LowCollapsingDenseStore {
             return 0;
         }
 
-        let index = i64::from(bin_index);
-        let offset = i64::from(self.offset);
-        // `len()` is at most `isize::MAX`, as for any allocation, so it fits in an `i64`.
-        let len = self.bins.len() as i64;
-        let max_size = i64::from(self.max_size);
+        // `bins.len()` is at most `max_size`, an `i32`, so the cast is lossless.
+        let len = self.bins.len() as i32;
 
         // General case
         // Bucket lower than the stored range
-        if index < offset {
+        if bin_index < self.offset {
             // Extend down as far as `max_size` allows; the rest is counted in the lowest bin.
-            let additional_low_bins = (offset - index).min(max_size - len).max(0);
-            // `0 <= additional_low_bins <= max_size <= i32::MAX`, which fits in a `usize`.
+            let additional_low_bins = (self.offset - bin_index).min(self.max_size - len);
+            // `additional_low_bins` is non-negative, so the cast to `usize` is lossless.
             let additional_low_bins_usize = additional_low_bins as usize;
 
             self.bins.reserve(additional_low_bins_usize);
@@ -386,22 +373,22 @@ impl LowCollapsingDenseStore {
                 self.bins.push_front(0.0);
             }
 
-            // The new offset lies in `[bin_index, offset]`, so it fits in an `i32`.
-            self.offset = (offset - additional_low_bins) as i32;
+            self.offset -= additional_low_bins;
             0
         }
-        // Bucket higher than the stored range
-        else if offset + len <= index {
-            let bin_range_size = index - offset + 1; // Number of bucket to store
+        // Bucket higher than the stored range. Compared as a difference, which fits in an `i32`
+        // even when the store's last bin is `i32::MAX`.
+        else if bin_index - self.offset >= len {
+            let bin_range_size = bin_index - self.offset + 1; // Number of bucket to store
 
-            if bin_range_size > max_size {
-                self.collapse_low_bins(bin_range_size - max_size);
+            if bin_range_size > self.max_size {
+                self.collapse_low_bins(bin_range_size - self.max_size);
             }
-            debug_assert!(self.bins.len() as i64 <= max_size);
+            debug_assert!(self.bins.len() <= self.max_size as usize);
 
             // The offset now lies in `(bin_index - max_size, bin_index]`, so `store_index` is in
-            // `[0, max_size)`, which fits in a `usize`.
-            let store_index = (index - i64::from(self.offset)) as usize;
+            // `[0, max_size)`, and the cast to `usize` is lossless.
+            let store_index = (bin_index - self.offset) as usize;
             let new_len = store_index + 1;
             if new_len > self.bins.len() {
                 self.bins.resize(new_len, 0.0);
@@ -410,15 +397,15 @@ impl LowCollapsingDenseStore {
         }
         // Bucket within the stored range
         else {
-            // `0 <= index - offset < len`, which fits in a `usize`.
-            (index - offset) as usize
+            // `0 <= bin_index - offset < len`, so the cast to `usize` is lossless.
+            (bin_index - self.offset) as usize
         }
     }
 
     /// Collapse the `bin_number` lowest bins, which may be more bins than the store holds.
     ///
-    /// `offset + bin_number` must fit in an `i32`.
-    fn collapse_low_bins(&mut self, bin_number: i64) {
+    /// `offset + bin_number` must be an index of the store's mapping.
+    fn collapse_low_bins(&mut self, bin_number: i32) {
         // Only the bins the store holds have a count; popping past them changes nothing, so
         // the loop is bounded by `bins.len()` rather than by `bin_number`.
         let popped = usize::try_from(bin_number)
@@ -430,9 +417,7 @@ impl LowCollapsingDenseStore {
         } else {
             self.bins.push_front(count);
         }
-        // Callers guarantee the new offset fits; saturate rather than wrap if one did not.
-        self.offset =
-            i32::try_from(i64::from(self.offset).saturating_add(bin_number)).unwrap_or(i32::MAX);
+        self.offset = self.offset.saturating_add(bin_number);
     }
 }
 
@@ -475,12 +460,26 @@ impl LogMapping {
         if !min_indexable_value.is_finite() {
             return None;
         }
-        Some(Self {
+        let mapping = Self {
             gamma,
             multiplier,
             min_indexable_value,
             index_offset: offset,
-        })
+        };
+        // So that differences between indices, and the store's range sizes, fit in an `i32`.
+        let bounds = mapping.index_bounds();
+        if bounds.end().checked_sub(*bounds.start())? == i32::MAX {
+            return None;
+        }
+        Some(mapping)
+    }
+
+    /// The indices of the values the mapping indexes, from `min_indexable_value` to `f64::MAX`.
+    ///
+    /// `new` checks that every index fits in an `i32`, and that they span fewer than `i32::MAX`
+    /// indices.
+    fn index_bounds(&self) -> RangeInclusive<i32> {
+        self.index(self.min_indexable_value)..=self.index(f64::MAX)
     }
 
     /// Returns the multiplier used to convert ln to base-gamma logarithm
@@ -782,21 +781,49 @@ mod test {
         assert_eq!(sketch.count(), 2.0);
     }
 
-    /// A fine enough mapping produces indices more than `i32::MAX` apart, which the store has to
-    /// collapse without overflowing, whichever end it sees first.
+    /// The store computes bin ranges in `i32`, so a mapping's indices have to span fewer than
+    /// `i32::MAX`. Finer mappings are rejected; the store holds the extreme values of the widest
+    /// accepted ones, and of one whose top bin is `i32::MAX`, whichever end it sees first.
     #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
-    fn fine_mappings_span_more_than_i32_bins() {
-        for points in [[1e-300, 1e300], [1e300, 1e-300]] {
-            let mut sketch = DDSketch::with_log_mapping(1.0000005, 0.0).unwrap();
-            let indices = points.map(|p| i64::from(sketch.bin_index(p).unwrap()));
-            assert!((indices[0] - indices[1]).abs() > i64::from(i32::MAX));
-            for point in points {
-                assert!(sketch.add(point).is_ok());
+    fn mappings_span_fewer_than_i32_max_indices() {
+        // About 1.06 times `i32::MAX` indices from `f64::MIN_POSITIVE` to `f64::MAX`.
+        assert!(DDSketch::with_log_mapping(1.0000005, 0.0).is_none());
+
+        let gamma: f64 = 1.015625;
+        let to_top = f64::from(i32::MAX) - f64::MAX.ln() / gamma.ln() + 0.5;
+        for (gamma, offset) in [(1.0000007, 0.0), (gamma, to_top)] {
+            let sketch = DDSketch::with_log_mapping(gamma, offset).unwrap();
+            // The lowest value these mappings index.
+            let lowest = f64::MIN_POSITIVE * gamma;
+            let span = i64::from(sketch.bin_index(f64::MAX).unwrap())
+                - i64::from(sketch.bin_index(lowest).unwrap());
+            assert!(span < i64::from(i32::MAX));
+            if offset == to_top {
+                assert_eq!(sketch.bin_index(f64::MAX), Some(i32::MAX));
+            } else {
+                assert!(span > i64::from(i32::MAX) / 10 * 9, "{span}");
             }
-            assert_eq!(sketch.count(), 2.0);
-            let store = sketch.into_pb().positive_values.unwrap();
-            assert!(store.contiguous_bin_counts.len() <= 2048);
+
+            for points in [[lowest, 1.0, f64::MAX], [f64::MAX, 1.0, lowest]] {
+                let mut sketch = sketch.clone();
+                for point in points {
+                    assert!(sketch.add(point).is_ok());
+                }
+                assert_eq!(sketch.count(), 3.0);
+                let store = sketch.into_pb().positive_values.unwrap();
+                assert_eq!(store.contiguous_bin_counts.len(), 2048);
+                // The top bin is kept.
+                assert_eq!(
+                    i64::from(store.contiguous_bin_index_offset) + 2047,
+                    i64::from(
+                        DDSketch::with_log_mapping(gamma, offset)
+                            .unwrap()
+                            .bin_index(f64::MAX)
+                            .unwrap()
+                    )
+                );
+            }
         }
     }
 
