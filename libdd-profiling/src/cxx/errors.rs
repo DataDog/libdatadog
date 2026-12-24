@@ -22,6 +22,7 @@ impl Operation {
             }
             Self::AddUpscalingRuleProportional => "Profile::add_upscaling_rule_proportional",
             Self::SerializeProfile => "Profile::serialize",
+            Self::ResetAndReturnPreviousProfile => "Profile::reset_and_return_previous",
             Self::CreateProfileDictionary => "ProfileDictionary::create",
             Self::InternDictionaryString => "ProfileDictionary::intern_string",
             Self::InternDictionaryFunction => "ProfileDictionary::intern_function",
