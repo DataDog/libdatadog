@@ -1,6 +1,7 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+mod eligibility;
 mod root_span_chunk;
 pub mod span_pool;
 pub mod trace_utils;
@@ -14,6 +15,7 @@ use crate::msgpack_decoder::decode::buffer::read_string_ref_nomut;
 use crate::msgpack_decoder::decode::error::DecodeError;
 use crate::span::v04::VecMap;
 use crate::span::v05::dict::SharedDict;
+pub use eligibility::{is_measured, is_partial_snapshot, is_top_level};
 use libdd_tinybytes::{Bytes, BytesString};
 use libdd_trace_model::{AttributeValue, ValueTypes};
 pub use root_span_chunk::{RootSpanChunk, SpanWithTraceId};

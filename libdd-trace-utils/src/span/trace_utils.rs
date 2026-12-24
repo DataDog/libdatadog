@@ -14,9 +14,10 @@ use std::collections::HashMap;
 /// Span metric the mini agent must set for the backend to recognize top level span
 const TOP_LEVEL_KEY: &str = "_top_level";
 /// Span metric the tracer sets to denote a top level span
+#[cfg(test)]
 const TRACER_TOP_LEVEL_KEY: &str = "_dd.top_level";
+#[cfg(test)]
 const MEASURED_KEY: &str = "_dd.measured";
-const PARTIAL_VERSION_KEY: &str = "_dd.partial_version";
 
 /// Key declaring whether a Datadog SDK exported a trace over OTLP (`"true"`) or natively
 /// (`"false"`). An absent key means the producer predates the marker.
@@ -134,17 +135,17 @@ pub fn get_root_span_index<S: libdd_trace_model::Span>(trace: &[S]) -> anyhow::R
     })
 }
 
-/// Return true if the span has a top level key set
+/// Return true if the span has a top level key set.
+///
+/// Uses the trace semantics registry (`_dd.top_level` before `_top_level`, first readable integer
+/// wins).
 pub fn has_top_level<T: TraceData>(span: &Span<T>) -> bool {
-    span.metrics
-        .get(TRACER_TOP_LEVEL_KEY)
-        .is_some_and(|v| *v == 1.0)
-        || span.metrics.get(TOP_LEVEL_KEY).is_some_and(|v| *v == 1.0)
+    crate::span::is_top_level(span)
 }
 
 /// Returns true if a span should be measured (i.e., it should get trace metrics calculated).
 pub fn is_measured<T: TraceData>(span: &Span<T>) -> bool {
-    span.metrics.get(MEASURED_KEY).is_some_and(|v| *v == 1.0)
+    crate::span::is_measured(span)
 }
 
 /// Returns true if the span is a partial snapshot.
@@ -153,9 +154,7 @@ pub fn is_measured<T: TraceData>(span: &Span<T>) -> bool {
 /// integer. The metric usually increases each time a new version of the same span is sent by
 /// the tracer
 pub fn is_partial_snapshot<T: TraceData>(span: &Span<T>) -> bool {
-    span.metrics
-        .get(PARTIAL_VERSION_KEY)
-        .is_some_and(|v| *v >= 0.0)
+    crate::span::is_partial_snapshot(span)
 }
 
 pub struct DroppedP0Stats {
@@ -337,6 +336,14 @@ mod tests {
         let not_top_level_span = create_test_span(123, 1234, 12, 1, false);
         assert!(has_top_level(&top_level_span));
         assert!(!has_top_level(&not_top_level_span));
+
+        let mut conflicting = create_test_span(123, 1234, 12, 1, true);
+        conflicting.metrics.insert(TRACER_TOP_LEVEL_KEY.into(), 0.0);
+        assert!(!has_top_level(&conflicting));
+
+        let mut fractional = create_test_span(123, 1234, 12, 1, true);
+        fractional.metrics.insert(TRACER_TOP_LEVEL_KEY.into(), 1.5);
+        assert!(has_top_level(&fractional));
     }
 
     #[test]

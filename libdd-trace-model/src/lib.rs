@@ -268,18 +268,26 @@ pub trait Span: Attributes {
         self.parent_id() == 0
     }
 
-    /// Returns true if the span is marked as top-level, by either the tracer or trace-utils
+    /// Returns true if the span is marked as top-level, by either the tracer or trace-utils.
+    ///
+    /// Prefer `libdd_trace_utils::span::is_top_level` when registry-backed precedence is needed
+    /// (first readable integer wins instead of OR'ing `_dd.top_level` and `_top_level`).
     fn has_top_level(&self) -> bool {
         self.attribute_f64(TRACER_TOP_LEVEL_KEY) == Some(1.0)
             || self.attribute_f64(TOP_LEVEL_KEY) == Some(1.0)
     }
 
-    /// Returns true if the span should be measured (i.e., it should get trace metrics computed)
+    /// Returns true if the span should be measured (i.e., it should get trace metrics computed).
+    ///
+    /// Prefer `libdd_trace_utils::span::is_measured` when registry-backed lookups are needed.
     fn is_measured(&self) -> bool {
         self.attribute_f64(MEASURED_KEY) == Some(1.0)
     }
 
-    /// Returns true if the span is a partial snapshot of a long-running span
+    /// Returns true if the span is a partial snapshot of a long-running span.
+    ///
+    /// Prefer `libdd_trace_utils::span::is_partial_snapshot` when registry-backed lookups are
+    /// needed.
     fn is_partial_snapshot(&self) -> bool {
         self.attribute_f64(PARTIAL_VERSION_KEY)
             .is_some_and(|v| v >= 0.0)

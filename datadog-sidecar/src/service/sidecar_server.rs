@@ -803,7 +803,7 @@ impl SidecarServer {
                     && tracer_payload
                         .chunks
                         .iter()
-                        .any(|c| !c.spans.iter().any(libdd_trace_model::Span::has_top_level))
+                        .any(|c| !c.spans.iter().any(libdd_trace_utils::span::is_top_level))
                 {
                     warn!("V1 trace chunk without a top-level span; the tracer must mark them");
                 }

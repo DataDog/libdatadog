@@ -12,8 +12,7 @@ use web_time::{SystemTime, UNIX_EPOCH};
 
 use libdd_trace_model::{Attributes, Span, TraceChunk};
 use libdd_trace_protobuf::pb;
-use libdd_trace_semantics::{Concept, lookup_f64, lookup_i64};
-use libdd_trace_utils::span::v1::SpanKind;
+use libdd_trace_utils::span::{is_measured, is_partial_snapshot, is_top_level, v1::SpanKind};
 
 use aggregation::StatsBucket;
 
@@ -114,18 +113,6 @@ fn system_time_to_unix_duration(t: SystemTime) -> Duration {
 #[inline]
 fn align_timestamp(t: u64, bucket_size: u64) -> u64 {
     t - (t % bucket_size)
-}
-
-fn is_top_level(attrs: &impl Attributes) -> bool {
-    lookup_i64(attrs, Concept::DD_TOP_LEVEL) == Some(1)
-}
-
-fn is_measured(attrs: &impl Attributes) -> bool {
-    lookup_i64(attrs, Concept::DD_MEASURED) == Some(1)
-}
-
-fn is_partial_snapshot(attrs: &impl Attributes) -> bool {
-    lookup_f64(attrs, Concept::DD_PARTIAL_VERSION).is_some_and(|v| v >= 0.0)
 }
 
 /// Result of [`check_span_eligibility`].
