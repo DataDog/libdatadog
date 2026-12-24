@@ -314,7 +314,8 @@ mod tests {
     fn manifest(path: &Path) -> Value {
         fs::read_to_string(path)
             .unwrap_or_else(|e| panic!("reading {}: {e}", path.display()))
-            .parse()
+            .parse::<toml::Table>()
+            .map(Value::Table)
             .unwrap_or_else(|e| panic!("parsing {}: {e}", path.display()))
     }
 
