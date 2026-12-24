@@ -127,6 +127,7 @@ change-buffer = []
 # Opt-in switch for crate-internal microbenchmarks (e.g. `vec_map_bench`).
 bench-internals = []
 compression = ["zstd"]
+host-compression = []
 # Preserve the existing public feature while selecting the implementation by
 # target: zstd on native platforms and zrip on WASM.
 zstd = ["dep:zstd", "dep:zrip"]

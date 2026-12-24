@@ -5,9 +5,8 @@ pub mod send_data_result;
 mod v1_proto;
 
 use crate::msgpack_encoder;
-use crate::send_with_retry::compression::{add_headers, compress};
 use crate::send_with_retry::{
-    CompressionStrategy, RetryStrategy, SendWithRetryResult, send_with_retry,
+    CompressionStrategy, RetryStrategy, SendWithRetryResult, send_with_retry_and_size,
 };
 use crate::trace_utils::TracerHeaderTags;
 use crate::tracer_payload::TracerPayloadCollection;
@@ -232,29 +231,22 @@ impl SendData {
         capabilities: &C,
         chunks: u64,
         payload: Vec<u8>,
-        mut headers: HeaderMap,
+        headers: HeaderMap,
         endpoint: Option<&Endpoint>,
         compression_strategy: CompressionStrategy,
     ) -> (SendWithRetryResult, u64, u64) {
-        // Compress here (rather than inside `send_with_retry`) so that the reported
-        // `bytes_sent` metric reflects the number of bytes actually put on the wire.
-        let (payload, compression_strategy) = compress(payload, compression_strategy);
-        add_headers(&mut headers, compression_strategy);
-        #[allow(clippy::unwrap_used)]
-        let payload_len = u64::try_from(payload.len()).unwrap();
-        (
-            send_with_retry(
-                capabilities,
-                endpoint.unwrap_or(&self.target),
-                payload,
-                &headers,
-                &self.retry_strategy,
-                CompressionStrategy::None,
-            )
-            .await,
-            payload_len,
-            chunks,
+        let (result, payload_len) = send_with_retry_and_size(
+            capabilities,
+            endpoint.unwrap_or(&self.target),
+            payload,
+            &headers,
+            &self.retry_strategy,
+            compression_strategy,
         )
+        .await;
+        #[allow(clippy::unwrap_used)]
+        let payload_len = u64::try_from(payload_len).unwrap();
+        (result, payload_len, chunks)
     }
 
     fn use_protobuf(&self) -> bool {
