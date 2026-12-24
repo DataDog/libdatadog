@@ -10,6 +10,14 @@ pub(crate) fn is_aligned_to<T: ?Sized>(p: *const T, align: usize) -> bool {
     (p as *const u8 as usize).is_multiple_of(align)
 }
 
+/// Kani: any layout `Layout` accepts (any size, any power-of-two alignment), or `None`.
+#[cfg(kani)]
+pub(crate) fn any_layout() -> Option<core::alloc::Layout> {
+    let size: usize = kani::any();
+    let shift: u32 = kani::any_where(|shift| *shift < usize::BITS);
+    core::alloc::Layout::from_size_align(size, 1 << shift).ok()
+}
+
 #[cfg(test)]
 pub(crate) fn fuzzer_inner_loop<A: crate::Allocator>(
     allocator: &A,
