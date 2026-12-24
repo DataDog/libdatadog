@@ -133,7 +133,7 @@ pub struct LogIdentifier {
 struct TelemetryWorkerData {
     started: bool,
     dependencies: store::Store<data::Dependency, data::DependencyKey>,
-    configurations: store::Store<data::Configuration>,
+    configurations: store::Store<data::Configuration, String>,
     integrations: store::Store<data::Integration>,
     endpoints: store::Store<data::Endpoint>,
     endpoints_is_first: bool,
@@ -1417,7 +1417,8 @@ pub struct TelemetryWorkerBuilder {
     pub mutable_metadata: Option<MutableMetadataHandle>,
     pub dependencies: store::Store<data::Dependency, data::DependencyKey>,
     pub integrations: store::Store<data::Integration>,
-    pub configurations: store::Store<data::Configuration>,
+    /// Latest configuration per name. Pending updates replace earlier values before each flush.
+    pub configurations: store::Store<data::Configuration, String>,
     pub endpoints: store::Store<data::Endpoint>,
     pub native_deps: bool,
     pub rust_shared_lib_deps: bool,
@@ -1609,7 +1610,7 @@ impl TelemetryWorkerBuilder {
 #[cfg(test)]
 mod tests {
     use crate::config::TelemetryEndpoint;
-    use crate::data::Payload;
+    use crate::data::{self, Payload};
     use crate::worker::http_client::header::{
         DD_PARENT_SESSION_ID, DD_ROOT_SESSION_ID, DD_SESSION_ID,
     };
@@ -1861,6 +1862,113 @@ mod tests {
         b.runtime_id = Some("rid".into());
         b.flavor = flavor;
         b.build_worker::<NativeCapabilities>().1
+    }
+
+    fn sample_rate_config(value: &str, seq_id: Option<u64>) -> data::Configuration {
+        data::Configuration {
+            name: "DD_TRACE_SAMPLE_RATE".into(),
+            value: Some(value.into()),
+            origin: data::ConfigurationOrigin::Code,
+            config_id: None,
+            seq_id,
+        }
+    }
+
+    /// Reverting a config to a previously flushed value still emits a change. An exact re-report
+    /// emits none.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn configuration_reversions_are_reported_after_flush() {
+        for sequenced in [false, true] {
+            let mut worker = build_test_worker_with_flavor(TelemetryWorkerFlavor::Full);
+            for (value, seq_id) in [("0.5", 1), ("0.7", 2), ("0.5", 3)] {
+                let config = sample_rate_config(value, sequenced.then_some(seq_id));
+                let _ = worker
+                    .dispatch_action(TelemetryActions::AddConfig(config.clone()))
+                    .await;
+                let payloads = worker.build_app_events_batch();
+                let change = payloads
+                    .iter()
+                    .find_map(|payload| match payload {
+                        Payload::AppClientConfigurationChange(change) => Some(change),
+                        _ => None,
+                    })
+                    .expect("configuration change missing");
+                assert_eq!(change.configuration, vec![config.clone()]);
+                for payload in &payloads {
+                    worker.payload_sent_success(payload);
+                }
+                let _ = worker
+                    .dispatch_action(TelemetryActions::AddConfig(config))
+                    .await;
+                assert!(!worker.build_app_events_batch().iter().any(|payload| {
+                    matches!(payload, Payload::AppClientConfigurationChange(_))
+                }));
+            }
+        }
+    }
+
+    /// AppStarted carries only the latest value per config name.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn configuration_updates_coalesce_before_start() {
+        let mut worker = build_test_worker_with_flavor(TelemetryWorkerFlavor::Full);
+        let other = data::Configuration {
+            name: "DD_TRACE_ENABLED".into(),
+            value: Some("true".into()),
+            ..sample_rate_config("0.5", Some(1))
+        };
+        for config in [
+            sample_rate_config("0.5", Some(1)),
+            other.clone(),
+            sample_rate_config("0.7", Some(2)),
+            sample_rate_config("0.5", Some(3)),
+        ] {
+            let _ = worker
+                .dispatch_action(TelemetryActions::AddConfig(config))
+                .await;
+        }
+        assert_eq!(
+            worker.build_app_started().configuration,
+            vec![sample_rate_config("0.5", Some(3)), other]
+        );
+    }
+
+    /// Metadata-only config updates replace the heartbeat entry with the last state received.
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn configuration_metadata_updates_replace_heartbeat_state() {
+        let mut worker = build_test_worker_with_flavor(TelemetryWorkerFlavor::Full);
+        let initial = sample_rate_config("0.5", None);
+        worker.data.configurations.insert(initial.clone());
+        let started = worker.build_app_started();
+        worker.app_started_sent_success(&started);
+
+        let mut remote = initial.clone();
+        remote.origin = data::ConfigurationOrigin::RemoteConfig;
+        remote.config_id = Some("remote-config".into());
+        for config in [remote, initial.clone()] {
+            let _ = worker
+                .dispatch_action(TelemetryActions::AddConfig(config.clone()))
+                .await;
+            let payloads = worker.build_app_events_batch();
+            let change = payloads
+                .iter()
+                .find_map(|payload| match payload {
+                    Payload::AppClientConfigurationChange(change) => Some(change),
+                    _ => None,
+                })
+                .expect("configuration metadata change missing");
+            assert_eq!(change.configuration, vec![config]);
+            for payload in &payloads {
+                worker.payload_sent_success(payload);
+            }
+        }
+        worker.data.configurations.unflush_stored();
+        assert_eq!(
+            worker.build_extended_heartbeat().configuration,
+            vec![initial]
+        );
     }
 
     /// `endpoints_message_limit` caps one payload, it does not discard the rest: the overflow has

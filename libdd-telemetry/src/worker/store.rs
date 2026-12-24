@@ -3,7 +3,7 @@
 
 use std::{collections::VecDeque, hash::Hash};
 
-use crate::data::{Dependency, DependencyKey};
+use crate::data::{Configuration, Dependency, DependencyKey};
 
 mod queuehashmap {
     use hashbrown::{DefaultHashBuilder, hash_table::HashTable};
@@ -161,6 +161,12 @@ pub trait Keyed<K> {
 impl<T: Clone> Keyed<T> for T {
     fn key(&self) -> T {
         self.clone()
+    }
+}
+
+impl Keyed<String> for Configuration {
+    fn key(&self) -> String {
+        self.name.clone()
     }
 }
 
