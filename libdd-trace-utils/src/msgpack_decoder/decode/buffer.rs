@@ -153,6 +153,13 @@ impl<T: DeserializableTraceData> Buffer<T> {
     pub fn capped_capacity(&self, count: usize) -> usize {
         count.min(self.len())
     }
+
+    /// [Self::capped_capacity] for a `u32` msgpack length prefix.
+    #[inline]
+    pub(crate) fn capped_capacity_u32(&self, count: u32) -> usize {
+        // A count that doesn't fit in `usize` exceeds the remaining bytes anyway.
+        usize::try_from(count).map_or(self.len(), |count| self.capped_capacity(count))
+    }
 }
 
 impl<T: DeserializableTraceData> Deref for Buffer<T> {

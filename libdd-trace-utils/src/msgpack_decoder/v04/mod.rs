@@ -678,4 +678,32 @@ mod tests {
                 },
             );
     }
+
+    #[test]
+    fn remove_drops_repeated_wire_keys() {
+        // `[[{"meta": {"k": "a", "k": "b"}, "metrics": {"m": 1.0, "m": 2.0}}]]`: a msgpack map on
+        // the wire may repeat a key.
+        let mut encoded = vec![0x91, 0x91, 0x82];
+        rmp::encode::write_str(&mut encoded, "meta").unwrap();
+        rmp::encode::write_map_len(&mut encoded, 2).unwrap();
+        for value in ["a", "b"] {
+            rmp::encode::write_str(&mut encoded, "k").unwrap();
+            rmp::encode::write_str(&mut encoded, value).unwrap();
+        }
+        rmp::encode::write_str(&mut encoded, "metrics").unwrap();
+        rmp::encode::write_map_len(&mut encoded, 2).unwrap();
+        for value in [1.0, 2.0] {
+            rmp::encode::write_str(&mut encoded, "m").unwrap();
+            rmp::encode::write_f64(&mut encoded, value).unwrap();
+        }
+
+        let (mut traces, _) = from_slice(&encoded).unwrap();
+        let span = &mut traces[0][0];
+        assert_eq!(span.meta.get("k").map(|v| v.as_ref()), Some("b"));
+        assert_eq!(span.meta.remove("k").as_deref(), Some("b"));
+        assert_eq!(span.meta.get("k"), None);
+        assert_eq!(span.metrics.get("m"), Some(&2.0));
+        assert_eq!(span.metrics.remove("m"), Some(2.0));
+        assert_eq!(span.metrics.get("m"), None);
+    }
 }

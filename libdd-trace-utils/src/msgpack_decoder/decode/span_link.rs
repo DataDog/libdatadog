@@ -37,7 +37,7 @@ pub(crate) fn read_span_links<T: DeserializableTraceData>(
         DecodeError::InvalidType("Unable to get array len for span links".to_owned())
     })?;
 
-    let mut vec: Vec<SpanLink<T>> = Vec::with_capacity(len as usize);
+    let mut vec: Vec<SpanLink<T>> = Vec::with_capacity(buf.capped_capacity_u32(len));
     for _ in 0..len {
         vec.push(decode_span_link(buf)?);
     }

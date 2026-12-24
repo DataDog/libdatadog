@@ -22,7 +22,9 @@ const SPAN_ELEM_COUNT: u32 = 12;
 ///
 /// # Returns
 ///
-/// * `Ok(Vec<TracerPayloadV05>)` - A vector of decoded `TracerPayloadV05` objects if successful.
+/// * `Ok((Vec<Vec<SpanBytes>>, usize))` - The decoded traces if successful, and the number of bytes
+///   used by the decoder after the outer array header (dictionary included), as for
+///   [`super::v04::from_bytes`].
 /// * `Err(DecodeError)` - An error if the decoding process fails.
 ///
 /// # Errors
@@ -82,7 +84,9 @@ pub fn from_bytes(
 ///
 /// # Returns
 ///
-/// * `Ok(Vec<Vec<SpanSlice>>)` - A vector of decoded `Vec<SpanSlice>` objects if successful.
+/// * `Ok((Vec<Vec<SpanSlice>>, usize))` - The decoded traces if successful, and the number of bytes
+///   used by the decoder after the outer array header (dictionary included), as for
+///   [`super::v04::from_slice`].
 /// * `Err(DecodeError)` - An error if the decoding process fails.
 ///
 /// # Errors
@@ -146,18 +150,21 @@ where
         ));
     }
 
+    // Like v0.4, the decoded size counts everything after the outer array header, dictionary
+    // included.
+    let start_len = data.len();
+
     let dict = deserialize_dict(data)?;
 
     let trace_count = rmp::decode::read_array_len(data.as_mut_slice())
         .map_err(|_| DecodeError::InvalidFormat("Unable to read trace len".to_string()))?;
 
-    let mut traces: Vec<Vec<Span<T>>> = Vec::with_capacity(trace_count as usize);
-    let start_len = data.len();
+    let mut traces: Vec<Vec<Span<T>>> = Vec::with_capacity(data.capped_capacity_u32(trace_count));
 
     for _ in 0..trace_count {
         let span_count = rmp::decode::read_array_len(data.as_mut_slice())
             .map_err(|_| DecodeError::InvalidFormat("Unable to read span len".to_string()))?;
-        let mut trace: Vec<Span<T>> = Vec::with_capacity(span_count as usize);
+        let mut trace: Vec<Span<T>> = Vec::with_capacity(data.capped_capacity_u32(span_count));
 
         for _ in 0..span_count {
             let span = deserialize_span(data, &dict)?;
@@ -174,7 +181,7 @@ fn deserialize_dict<T: DeserializableTraceData>(
     let dict_len = rmp::decode::read_array_len(data.as_mut_slice())
         .map_err(|_| DecodeError::InvalidFormat("Unable to read dictionary len".to_string()))?;
 
-    let mut dict: Vec<T::Text> = Vec::with_capacity(dict_len as usize);
+    let mut dict: Vec<T::Text> = Vec::with_capacity(data.capped_capacity_u32(dict_len));
     for _ in 0..dict_len {
         let str = data.read_string()?;
         dict.push(str);
@@ -212,8 +219,11 @@ where
     span.metrics = read_metrics(data, dict)?;
     span.r#type = get_from_dict(data, dict)?;
 
-    // Decoded from msgpack maps (unique keys) or empty defaults: no duplicates, so mark deduped to
-    // skip the defensive dedup (and its warning) at encoding time. A later mutation re-dirties it.
+    // Decoded from msgpack maps or empty defaults. Keys are expected to be unique, so mark
+    // deduped to skip the defensive dedup (and its warning) at encoding time; a later mutation
+    // re-dirties it. A wire map may still repeat a key (e.g. two dictionary indexes for
+    // equal strings): `get` and `remove` stay correct, while the deduped views, `retain_mut`
+    // and the encoders see the repeat as received (see `VecMap::mark_deduped`).
     span.meta.mark_deduped();
     span.metrics.mark_deduped();
     span.meta_struct.mark_deduped();
@@ -247,7 +257,7 @@ where
     let len = rmp::decode::read_map_len(buf.as_mut_slice())
         .map_err(|_| DecodeError::InvalidFormat("Unable to get map len for str map".to_owned()))?;
 
-    let mut map = VecMap::with_capacity(len.try_into().unwrap_or_default());
+    let mut map = VecMap::with_capacity(buf.capped_capacity_u32(len));
     for _ in 0..len {
         let key = get_from_dict(buf, dict)?;
         let value = get_from_dict(buf, dict)?;
@@ -269,7 +279,7 @@ where
 
     let len = read_map_len(buf)?;
 
-    let mut map = VecMap::with_capacity(len);
+    let mut map = VecMap::with_capacity(buf.capped_capacity(len));
     for _ in 0..len {
         let k = get_from_dict(buf, dict)?;
         let v = read_number(buf)?;
@@ -345,6 +355,40 @@ mod tests {
 
         assert!(result.is_err());
         matches!(result.err().unwrap(), DecodeError::InvalidFormat(_));
+    }
+
+    #[test]
+    fn decoded_size_includes_dictionary() {
+        // Like v0.4, the size covers everything after the outer array header.
+        let empty: [u8; 3] = [0x92, 0x90, 0x90];
+        let (traces, size) = from_slice(&empty).unwrap();
+        assert!(traces.is_empty());
+        assert_eq!(size, 2);
+
+        let data: V05Payload = (
+            vec!["".to_owned(), "a-much-longer-dictionary-entry".to_owned()],
+            vec![vec![(
+                1,
+                0,
+                1,
+                1,
+                2,
+                3,
+                4,
+                5,
+                0,
+                HashMap::from([(1, 1)]),
+                HashMap::from([(1, 1.0)]),
+                0,
+            )]],
+        );
+        let encoded = rmp_serde::to_vec(&data).unwrap();
+        let (traces, size) = from_slice(&encoded).unwrap();
+        assert_eq!(traces[0][0].service, "a-much-longer-dictionary-entry");
+        assert_eq!(size, encoded.len() - 1);
+
+        let (_, size) = from_bytes(libdd_tinybytes::Bytes::from(encoded.clone())).unwrap();
+        assert_eq!(size, encoded.len() - 1);
     }
 
     #[test]

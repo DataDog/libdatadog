@@ -225,8 +225,10 @@ impl<K, V, S> VecMap<K, V, S> {
         // The last match is the shadowing entry, the one `get` returns.
         let index = self.data.iter().rposition(|(k, _)| k.borrow() == key)?;
         let (_, removed) = self.data.remove(index);
-        if !self.deduped {
-            // Drop the shadowed duplicates in a single pass.
+        // Shadowed duplicates can only sit before `index`. Check even when `deduped` is set:
+        // [Self::mark_deduped] may have been called on a source that repeats keys.
+        if self.data[..index].iter().any(|(k, _)| k.borrow() == key) {
+            // Drop them in a single pass.
             self.data.retain(|(k, _)| k.borrow() != key);
         }
         Some(removed)
@@ -278,10 +280,16 @@ impl<K, V, S> VecMap<K, V, S> {
 
     /// Assert, without scanning, that this map holds no duplicate keys, setting the `deduped` flag.
     ///
-    /// For builders whose source guarantees key uniqueness (e.g. msgpack decoding, where the wire
-    /// format is a map), to skip the [Self::dedup] pass. A later mutation re-dirties the flag.
+    /// For builders whose source is expected to have unique keys, to skip the [Self::dedup] pass.
+    /// A later mutation re-dirties the flag. [Self::get], [Self::get_mut], [Self::contains_key]
+    /// and [Self::remove] stay correct even if the source did repeat a key (last entry wins, and
+    /// `remove` drops every entry for the key); the msgpack decoders rely on this, since a msgpack
+    /// map on the wire may repeat a key.
     ///
-    /// **Caution**: if the source can actually contain duplicate keys, prefer [Self::dedup].
+    /// **Caution**: if the source can actually contain duplicate keys, everything else that trusts
+    /// the flag will see the duplicates: the deduped views ([Self::iter_unique],
+    /// [Self::len_unique], [Self::as_deduped_map]), [Self::dedup] and [Self::retain_mut] (which
+    /// skip their dedup pass), and the encoders. Prefer [Self::dedup] if that matters.
     #[inline]
     pub fn mark_deduped(&mut self) {
         self.deduped = true;
@@ -619,6 +627,26 @@ mod tests {
         assert!(!map.contains_key("a"));
         assert_eq!(map.len(), 1);
         assert_eq!(map.remove("a"), None);
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "pure &str VecMap logic; dedup/StackBump allocator not reached, no unsafe in path"
+    )]
+    #[test]
+    fn remove_drops_duplicates_of_a_map_marked_deduped() {
+        // A decoder may mark deduped a wire map that repeated a key.
+        let mut map: VecMap<&str, i32> = VecMap::new();
+        map.insert("a", 1);
+        map.insert("b", 2);
+        map.insert("a", 3);
+        map.mark_deduped();
+        assert_eq!(map.remove("a"), Some(3));
+        assert_eq!(map.get("a"), None);
+        assert_eq!(map.len(), 1);
+        // Without duplicates, only the matching entry goes.
+        assert_eq!(map.remove("b"), Some(2));
+        assert!(map.is_empty());
     }
 
     fn with_duplicates() -> VecMap<BytesString, AttributeValue<BytesData>> {
