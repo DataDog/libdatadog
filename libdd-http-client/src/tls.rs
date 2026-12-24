@@ -28,13 +28,13 @@ use crate::HttpClientError;
 /// In FIPS mode, the caller must install the FIPS provider before any TLS use.
 #[cfg(feature = "https")]
 pub(crate) fn ensure_crypto_provider_initialized() {
-    use std::sync::Once;
-
-    static INIT_CRYPTO_PROVIDER: Once = Once::new();
-
-    INIT_CRYPTO_PROVIDER.call_once(|| {
+    // Not a `Once`, which a `fork()` during its initialization would leave the child blocked on.
+    // Installing is idempotent: if another thread installed a provider first, `install_default`
+    // only reports that one is already set. Mirrors `libdd-networking`'s
+    // `connector::https::ensure_crypto_provider_initialized`.
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
         let _ = rustls::crypto::ring::default_provider().install_default();
-    });
+    }
 }
 
 /// In FIPS mode, the caller must install the FIPS-compliant crypto provider

@@ -26,7 +26,9 @@
 //! `libdd-types` for the reqwest backend, so the mitigation is mirrored here.
 //! Keep both copies in sync until the upstream fix removes them.
 
-use std::{collections::HashSet, sync::Arc, sync::LazyLock};
+use std::{collections::HashSet, sync::Arc};
+
+use once_cell::race::OnceBox;
 
 use rustls::{
     CertificateError, DigitallySignedStruct, DistinguishedName, Error, SignatureScheme,
@@ -38,8 +40,16 @@ use rustls::{
 
 // Compare public keys to also reject reissued and cross-signed certificates using the same keys.
 // These fixed, complete DER SPKIs have a two-byte SEQUENCE header followed by 118 bytes of
-// contents. See data/distrusted/README.md for provenance and encoding.
-static DISTRUSTED_SPKIS: LazyLock<HashSet<&'static [u8]>> = LazyLock::new(|| {
+// contents. See data/distrusted/README.md for provenance and encoding. A `OnceBox`, not a
+// `LazyLock`: it is built during the first certificate verification, which a `fork()` can land in,
+// and a `LazyLock` would leave the child blocked on it.
+static DISTRUSTED_SPKIS: OnceBox<HashSet<&'static [u8]>> = OnceBox::new();
+
+fn distrusted_spkis() -> &'static HashSet<&'static [u8]> {
+    DISTRUSTED_SPKIS.get_or_init(|| Box::new(build_distrusted_spkis()))
+}
+
+fn build_distrusted_spkis() -> HashSet<&'static [u8]> {
     const DISTRUSTED_SPKI_BYTES: &[&[u8; 120]] = &[
         include_bytes!("data/distrusted/EMDVTLSCAG3B.spki.der"),
         include_bytes!("data/distrusted/EMDVTLSCAG3C.spki.der"),
@@ -51,7 +61,7 @@ static DISTRUSTED_SPKIS: LazyLock<HashSet<&'static [u8]>> = LazyLock::new(|| {
         include_bytes!("data/distrusted/EMOVCSCAG3C.spki.der"),
     ];
     HashSet::from_iter(DISTRUSTED_SPKI_BYTES.iter().map(AsRef::as_ref))
-});
+}
 
 /// A [`ServerCertVerifier`] that rejects any certificate chain containing a
 /// known-compromised public key before delegating to the wrapped verifier.
@@ -92,7 +102,7 @@ impl ServerCertVerifier for DistrustServerCertVerifier {
     ) -> Result<ServerCertVerified, Error> {
         for cert in core::iter::once(end_entity).chain(intermediates) {
             let spki = ParsedCertificate::try_from(cert)?.subject_public_key_info();
-            if DISTRUSTED_SPKIS.contains(spki.as_ref()) {
+            if distrusted_spkis().contains(spki.as_ref()) {
                 return Err(Error::InvalidCertificate(
                     CertificateError::ApplicationVerificationFailure,
                 ));

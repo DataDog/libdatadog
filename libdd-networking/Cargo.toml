@@ -19,6 +19,9 @@ http.workspace = true
 httparse = { workspace = true, optional = true }
 hyper-rustls = { workspace = true, features = ["http1", "tls12"], optional = true }
 libdd-types = { path = "../libdd-types", version = "1.0.0" }
+# `race::OnceBox` holds the default connector, the reqwest TLS configuration and the distrusted
+# keys without a lock that a `fork()` could strand.
+once_cell = { workspace = true, features = ["alloc"], optional = true }
 rand = { workspace = true, default-features = true, optional = true }
 # Use hickory-dns instead of the default system DNS resolver to avoid fork safety issues.
 # The default resolver can hold locks or other global state that can cause deadlocks
@@ -60,6 +63,9 @@ tokio = { workspace = true, features = ["rt", "macros", "time", "net", "io-util"
 tokio-rustls.workspace = true
 tools = { path = "../tools", default-features = false, features = ["test-utils"] }
 
+[target.'cfg(unix)'.dev-dependencies]
+libc.workspace = true
+
 [features]
 default = ["https"]
 # FIPS mode uses the FIPS-compliant cryptographic provider (Unix only)
@@ -73,6 +79,7 @@ http-client = [
   "dep:hyper-util",
   "dep:libdd-process-utils",
   "dep:libdd-weak-waker",
+  "dep:once_cell",
   "dep:pin-project",
   "dep:tokio",
   "dep:tower-service",
@@ -86,7 +93,7 @@ reqwest = ["http-client", "dep:reqwest", "dep:httparse", "dep:rand"]
 tls-core = ["dep:hyper-rustls", "dep:rustls", "dep:rustls-platform-verifier", "http-client"]
 # Expose the compromised-key distrust verifier (RUSTSEC-2026-0382 mitigation)
 # for crates that build their own TLS configurations, without enabling libdd-networking's own connector TLS stack.
-tls-distrust = ["dep:rustls", "dep:rustls-platform-verifier"]
+tls-distrust = ["dep:once_cell", "dep:rustls", "dep:rustls-platform-verifier"]
 use_webpki_roots = ["dep:webpki-root-certs", "dep:webpki-roots", "hyper-rustls/webpki-roots"]
 
 [lints.clippy]

@@ -22,6 +22,8 @@ libdd-capabilities = { path = "../libdd-capabilities", version = "4.0.1" }
 libdd-types = { path = "../libdd-types", version = "1.0.0", default-features = false }
 libdd-networking = { path = "../libdd-networking", version = "1.0.0", default-features = false, features = ["http-client"] }
 libdd-process-utils = { version = "1.0.0", path = "../libdd-process-utils" }
+# `race::OnceBox` holds each client without a lock that a `fork()` could strand.
+once_cell = { workspace = true, features = ["alloc"] }
 tokio = { workspace = true, features = ["fs", "time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

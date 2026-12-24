@@ -4,7 +4,8 @@
 use std::error;
 use std::fmt;
 use std::path::Path;
-use std::sync::LazyLock;
+
+use once_cell::race::OnceBox;
 
 mod cgroup_inode;
 mod container_id;
@@ -76,39 +77,44 @@ fn get_cgroup_mount_path() -> &'static str {
     DEFAULT_CGROUP_MOUNT_PATH
 }
 
+// Computed the first time an agent request carries the entity headers, which a `fork()` can land
+// in. `OnceBox`es, not `LazyLock`s, so that a child forked meanwhile computes its own instead of
+// blocking forever on the parent's.
+static CONTAINER_ID: OnceBox<Option<String>> = OnceBox::new();
+static ENTITY_ID: OnceBox<Option<String>> = OnceBox::new();
+
 /// The `container_id` if available in the cgroup file, otherwise returns `None`. Value is cached to
 /// avoid recomputing it at each call.
-pub static CONTAINER_ID: LazyLock<Option<&'static str>> = LazyLock::new(|| {
-    // cache container id in a static to avoid recomputing it at each call
-    container_id::extract_container_id(Path::new(get_cgroup_path()))
-        .ok()
-        .map(|s| {
-            let leaked_str: &'static str = Box::leak(s.into_boxed_str());
-            leaked_str
+pub(super) fn container_id() -> Option<&'static str> {
+    CONTAINER_ID
+        .get_or_init(|| {
+            Box::new(container_id::extract_container_id(Path::new(get_cgroup_path())).ok())
         })
-});
+        .as_deref()
+}
 
 /// The `entity_id` if available, either `cid-<container_id>` or `in-<cgroup_inode>`
-pub static ENTITY_ID: LazyLock<Option<&'static str>> = LazyLock::new(|| {
-    compute_entity_id(
-        CGROUP_V1_BASE_CONTROLLER,
-        Path::new(get_cgroup_path()),
-        Path::new(get_cgroup_mount_path()),
-    )
-    .map(|s| {
-        let leaked_str: &'static str = Box::leak(s.into_boxed_str());
-        leaked_str
-    })
-});
+pub(super) fn entity_id() -> Option<&'static str> {
+    ENTITY_ID
+        .get_or_init(|| {
+            Box::new(compute_entity_id(
+                CGROUP_V1_BASE_CONTROLLER,
+                Path::new(get_cgroup_path()),
+                Path::new(get_cgroup_mount_path()),
+            ))
+        })
+        .as_deref()
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use libdd_regex::Regex;
+    use std::sync::LazyLock;
 
     static IN_REGEX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"in-\d+").unwrap());
     static CI_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(&format!(r"ci-{}", container_id::CONTAINER_REGEX.as_str())).unwrap()
+        Regex::new(&format!(r"ci-{}", container_id::container_regex().as_str())).unwrap()
     });
 
     /// The following test can only be run in isolation because of caching behaviour
