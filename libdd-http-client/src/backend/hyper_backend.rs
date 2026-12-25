@@ -223,20 +223,15 @@ fn convert_method(method: HttpMethod) -> hyper::http::Method {
     }
 }
 
-fn collect_response_headers<T>(
-    response: &hyper::http::Response<T>,
-) -> Result<Vec<(String, String)>, HttpClientError> {
+fn collect_response_headers<T>(response: &hyper::http::Response<T>) -> Vec<(String, String)> {
     response
         .headers()
         .iter()
         .map(|(name, value)| {
-            let v = value.to_str().map_err(|_| {
-                HttpClientError::IoError(format!(
-                    "response header '{}' contains non-UTF-8 value",
-                    name
-                ))
-            })?;
-            Ok((name.as_str().to_string(), v.to_string()))
+            (
+                name.as_str().to_string(),
+                crate::response::decode_header_value(value.as_bytes()),
+            )
         })
         .collect()
 }
@@ -315,7 +310,7 @@ impl super::Backend for HyperBackend {
                 .map_err(map_hyper_error)?;
 
             let status = response.status().as_u16();
-            let headers = collect_response_headers(&response)?;
+            let headers = collect_response_headers(&response);
 
             let body_bytes = response
                 .into_body()

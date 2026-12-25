@@ -22,6 +22,8 @@ impl HttpResponse {
     }
 
     /// Returns the response headers as a slice of (name, value) pairs.
+    ///
+    /// Values are decoded as UTF-8; invalid UTF-8 bytes are replaced with U+FFFD.
     #[inline]
     pub fn headers(&self) -> &[(String, String)] {
         &self.headers
@@ -32,6 +34,11 @@ impl HttpResponse {
     pub fn body(&self) -> &bytes::Bytes {
         &self.body
     }
+}
+
+/// Decodes a response header value as documented on [`HttpResponse::headers`].
+pub(crate) fn decode_header_value(value: &[u8]) -> String {
+    String::from_utf8_lossy(value).into_owned()
 }
 
 #[cfg(test)]
