@@ -98,3 +98,30 @@ fn destinations_in_no_proxy_bypass_the_proxy() {
     proxy.set_nonblocking(true).expect("nonblocking");
     assert!(proxy.accept().is_err(), "the request reached the proxy");
 }
+
+#[test]
+#[cfg_attr(miri, ignore)]
+fn a_wildcard_no_proxy_bypasses_the_proxy_for_ip_destinations() {
+    // The proxy never answers: a request that reaches it would fail.
+    let proxy = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let proxy_url = format!("http://{}", proxy.local_addr().unwrap());
+    let destination = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let addr = destination.local_addr().unwrap();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = destination.accept().expect("accept");
+        read_head(&mut stream);
+        stream.write_all(OK).expect("write");
+    });
+    let client = Cfg::for_addr(addr)
+        .proxy(&proxy_url)
+        .no_proxy(" * ")
+        .build()
+        .expect("client");
+
+    let response = client.send(&Req::get("/info")).expect("send");
+
+    assert_eq!(response.status(), 200);
+    server.join().expect("server thread");
+    proxy.set_nonblocking(true).expect("nonblocking");
+    assert!(proxy.accept().is_err(), "the request reached the proxy");
+}

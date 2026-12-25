@@ -47,6 +47,10 @@ impl super::Backend for ReqwestBackend {
             if let Some(url) = proxy_config.https_proxy().or(all) {
                 builder = add_proxy(builder, url, |url| reqwest::Proxy::https(url), &no_proxy)?;
             }
+            // The proxies are added first so their URLs are still validated.
+            if proxy_config.no_proxy_matches_all() {
+                builder = builder.no_proxy();
+            }
         }
 
         // Route reqwest HTTPS through the shared TLS configuration so the

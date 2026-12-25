@@ -105,10 +105,24 @@ impl ProxyConfig {
         &self.no_proxy
     }
 
-    /// The `no_proxy` entries as a comma-separated list.
+    /// Whether a `*` entry makes every destination bypass the proxy.
+    ///
+    /// The backends' matcher treats `*` as a domain, so IP-literal destinations
+    /// would still be proxied; they must connect directly instead. Fixed
+    /// upstream by hyperium/hyper-util#360 (unreleased as of hyper-util 0.1.22).
+    #[cfg(any(feature = "reqwest-backend", feature = "hyper-proxy"))]
+    pub(crate) fn no_proxy_matches_all(&self) -> bool {
+        self.no_proxy.iter().any(|entry| entry.trim() == "*")
+    }
+
+    /// The `no_proxy` entries as a comma-separated list, ASCII-lowercased: the
+    /// matcher compares case-sensitively against URL hosts, which are
+    /// lowercased, so this makes matching case-insensitive like DNS.
     #[cfg(any(feature = "reqwest-backend", feature = "hyper-proxy"))]
     pub(crate) fn no_proxy_joined(&self) -> String {
-        self.no_proxy.join(",")
+        let mut joined = self.no_proxy.join(",");
+        joined.make_ascii_lowercase();
+        joined
     }
 }
 
