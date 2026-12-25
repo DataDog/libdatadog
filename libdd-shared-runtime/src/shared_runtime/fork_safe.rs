@@ -13,6 +13,7 @@ use tracing::{debug, error};
 use super::{
     BlockingRuntime, BoxedWorker, SharedRuntime, SharedRuntimeError, WorkerEntry, WorkerHandle,
     pausable_worker::{PausableWorker, tokio_spawn_fn},
+    shutdown_workers,
 };
 
 fn build_runtime(worker_threads: usize) -> Result<Runtime, io::Error> {
@@ -141,22 +142,21 @@ impl ForkSafeRuntime {
     /// exceeded.
     pub fn shutdown(&self, timeout: Option<std::time::Duration>) -> Result<(), SharedRuntimeError> {
         debug!(?timeout, "Shutting down ForkSafeRuntime");
-        match self.runtime.lock_or_panic().take() {
-            Some(runtime) => {
-                if let Some(timeout) = timeout {
-                    match runtime.block_on(async {
-                        tokio::time::timeout(timeout, <Self as SharedRuntime>::shutdown_async(self))
-                            .await
-                    }) {
-                        Ok(()) => Ok(()),
-                        Err(_) => Err(SharedRuntimeError::ShutdownTimedOut(timeout)),
-                    }
-                } else {
-                    runtime.block_on(<Self as SharedRuntime>::shutdown_async(self));
-                    Ok(())
-                }
+        // Release the runtime lock before blocking: a worker may spawn another worker while
+        // shutting down, and spawn_worker takes this lock.
+        let Some(runtime) = self.runtime.lock_or_panic().take() else {
+            return Ok(());
+        };
+        if let Some(timeout) = timeout {
+            match runtime.block_on(async {
+                tokio::time::timeout(timeout, <Self as SharedRuntime>::shutdown_async(self)).await
+            }) {
+                Ok(()) => Ok(()),
+                Err(_) => Err(SharedRuntimeError::ShutdownTimedOut(timeout)),
             }
-            None => Ok(()),
+        } else {
+            runtime.block_on(<Self as SharedRuntime>::shutdown_async(self));
+            Ok(())
         }
     }
 
@@ -208,23 +208,7 @@ impl SharedRuntime for ForkSafeRuntime {
 
     async fn shutdown_async(&self) {
         debug!("Shutting down all workers asynchronously");
-        let workers = {
-            let mut workers_lock = self.workers.lock_or_panic();
-            std::mem::take(&mut *workers_lock)
-        };
-
-        let futures: FuturesUnordered<_> = workers
-            .into_iter()
-            .map(|mut worker_entry| async move {
-                if let Err(e) = worker_entry.worker.pause().await {
-                    error!("Worker failed to shutdown: {:?}", e);
-                    return;
-                }
-                worker_entry.worker.shutdown().await;
-            })
-            .collect();
-
-        futures.collect::<()>().await;
+        shutdown_workers(&self.workers).await;
     }
 }
 
@@ -243,6 +227,7 @@ impl BlockingRuntime for ForkSafeRuntime {
 mod tests {
     use super::*;
     use async_trait::async_trait;
+    use std::sync::Weak;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
     use tokio::time::sleep;
@@ -458,6 +443,57 @@ mod tests {
             last = v;
         }
         assert_eq!(last, -1);
+    }
+
+    /// Spawns `child` on `runtime` from its shutdown hook.
+    #[derive(Debug)]
+    struct SpawnOnShutdownWorker {
+        runtime: Weak<ForkSafeRuntime>,
+        child: Option<TestWorker>,
+    }
+
+    #[async_trait]
+    impl Worker for SpawnOnShutdownWorker {
+        async fn run(&mut self) {}
+
+        async fn trigger(&mut self) {
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        async fn shutdown(&mut self) {
+            if let (Some(runtime), Some(child)) = (self.runtime.upgrade(), self.child.take()) {
+                let _handle = runtime.spawn_worker(child, false).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_shuts_down_worker_spawned_during_shutdown() {
+        let shared_runtime = Arc::new(ForkSafeRuntime::new().unwrap());
+        let (child, child_receiver) = make_test_worker();
+        let parent = SpawnOnShutdownWorker {
+            runtime: Arc::downgrade(&shared_runtime),
+            child: Some(child),
+        };
+        let _handle = shared_runtime.spawn_worker(parent, false).unwrap();
+
+        // Shut down on a helper thread so a deadlock fails the test instead of hanging it.
+        let (done_sender, done_receiver) = channel();
+        let runtime = shared_runtime.clone();
+        std::thread::spawn(move || {
+            let _ = done_sender.send(runtime.shutdown(Some(Duration::from_secs(1))));
+        });
+        let result = done_receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("shutdown did not return");
+
+        assert!(result.is_ok(), "shutdown failed: {result:?}");
+        let shutdowns = child_receiver.try_iter().filter(|v| *v == -1).count();
+        assert_eq!(
+            shutdowns, 1,
+            "child spawned during shutdown was not shut down"
+        );
+        assert_eq!(shared_runtime.workers.lock_or_panic().len(), 0);
     }
 
     #[test]

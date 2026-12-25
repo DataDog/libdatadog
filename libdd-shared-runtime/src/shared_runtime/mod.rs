@@ -22,12 +22,14 @@ use libdd_capabilities::maybe_send::MaybeSync;
 pub use local::LocalRuntime;
 
 use crate::worker::Worker;
+use futures::stream::{FuturesUnordered, StreamExt};
 use libdd_capabilities::MaybeSend;
 use libdd_types::MutexExt;
 pub use pausable_worker::FlushToken;
 use pausable_worker::{PausableWorker, PausableWorkerError};
 use std::sync::{Arc, Mutex};
 use std::{fmt, io};
+use tracing::error;
 
 /// A worker registered on a [`SharedRuntime`].
 pub(crate) type BoxedWorker = Box<dyn Worker>;
@@ -37,6 +39,36 @@ pub(crate) struct WorkerEntry {
     pub(crate) id: u64,
     pub(crate) restart_on_fork: bool,
     pub(crate) worker: PausableWorker<BoxedWorker>,
+}
+
+/// Pauses and shuts down every worker in `workers` until the registry stays empty.
+///
+/// Workers spawned while a batch is being shut down (e.g. from another worker's `run` or
+/// `shutdown`) land in the emptied registry and are shut down by the next batch. The lock is
+/// released before every await, so such spawns do not deadlock.
+pub(crate) async fn shutdown_workers(workers: &Mutex<Vec<WorkerEntry>>) {
+    loop {
+        let batch = {
+            let mut workers_lock = workers.lock_or_panic();
+            std::mem::take(&mut *workers_lock)
+        };
+        if batch.is_empty() {
+            return;
+        }
+
+        let futures: FuturesUnordered<_> = batch
+            .into_iter()
+            .map(|mut worker_entry| async move {
+                if let Err(e) = worker_entry.worker.pause().await {
+                    error!("Worker failed to shutdown: {:?}", e);
+                    return;
+                }
+                worker_entry.worker.shutdown().await;
+            })
+            .collect();
+
+        futures.collect::<()>().await;
+    }
 }
 
 /// Common interface for all [`SharedRuntime`] implementations.
@@ -70,7 +102,8 @@ pub trait SharedRuntime {
         restart_on_fork: bool,
     ) -> Result<WorkerHandle, SharedRuntimeError>;
 
-    /// Shuts down all tracked workers. The runtime itself is not torn down — call
+    /// Shuts down all tracked workers, including workers spawned while shutdown is in progress
+    /// (e.g. from another worker's shutdown hook). The runtime itself is not torn down — call
     /// [`ForkSafeRuntime::shutdown`] (native only) to also drop the tokio runtime.
     fn shutdown_async(&self) -> impl std::future::Future<Output = ()> + MaybeSend + '_
     where
