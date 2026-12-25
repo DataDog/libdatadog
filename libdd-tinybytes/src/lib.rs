@@ -477,17 +477,6 @@ struct CustomArc<T> {
 /// `unsigned_abs` is the lossless conversion of `isize::MAX` to `usize`.
 const MAX_REFCOUNT: usize = isize::MAX.unsigned_abs();
 
-/// Aborts the process when a [`CustomArc`] reference count overflows.
-///
-/// Aborting rather than panicking matches std::sync::Arc: the count has already been
-/// incremented when the overflow is detected, so a caught panic would let the caller keep
-/// cloning until the count wraps.
-#[cold]
-#[inline(never)]
-fn refcount_overflow() -> ! {
-    std::process::abort()
-}
-
 /// Creates a refcounted cell.
 ///
 /// The data passed to this cell will only be dopped when the last
@@ -503,9 +492,11 @@ fn make_refcounted<T: Send + Sync + 'static>(data: T) -> RefCountedCell {
             // Abort before the count can wrap to 0 (e.g. by `mem::forget`-ing clones in a loop):
             // a wrapped count frees the data while references are still alive. This is the
             // check std::sync::Arc::clone does; with the limit at isize::MAX, wrapping would need
-            // about isize::MAX threads to all increment before any of them aborts.
+            // about isize::MAX threads to all increment before any of them aborts. Abort rather
+            // than panic: the count is already incremented, so a caught panic would let the
+            // caller keep cloning until the count wraps.
             if old > MAX_REFCOUNT {
-                refcount_overflow();
+                std::process::abort();
             }
             RefCountedCell::from_raw(
                 data,
