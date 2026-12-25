@@ -1,8 +1,8 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! Scheme-specific proxies take precedence over the `all` proxy, on every
-//! backend that can proxy.
+//! Scheme-specific proxies take precedence over the `all` proxy, and `no_proxy`
+//! entries bypass the proxy, on every backend that can proxy.
 #![cfg(any(feature = "reqwest-backend", feature = "hyper-proxy"))]
 
 use libdd_http_client::{HttpClient, HttpMethod, HttpRequest, ProxyConfig};
@@ -39,18 +39,37 @@ async fn spawn_counting_proxy() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) 
     (url, hits, authorized)
 }
 
-/// Sends a request to `url` through `proxy`; the outcome is irrelevant, only
-/// which proxy received it.
-async fn send(proxy: &ProxyConfig, url: &str) {
+/// A destination answering every request with `200 OK`.
+async fn spawn_destination() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n")
+                .await;
+        }
+    });
+    addr
+}
+
+/// Sends a request to `url` through `proxy`, returning the response status if
+/// one came back. Most tests ignore it and only check which proxy received the
+/// request.
+async fn send(proxy: &ProxyConfig, url: &str) -> Option<u16> {
     let client = HttpClient::builder()
         .base_url(url.to_owned())
         .timeout(Duration::from_secs(5))
         .proxy(proxy.clone())
         .build()
         .unwrap();
-    let _ = client
+    client
         .send(HttpRequest::new(HttpMethod::Get, url.to_owned()))
-        .await;
+        .await
+        .ok()
+        .map(|response| response.status_code())
 }
 
 #[cfg_attr(miri, ignore)]
@@ -108,4 +127,38 @@ async fn the_all_proxy_credentials_never_reach_a_scheme_specific_proxy() {
         0,
         "the http proxy received the all proxy's credentials"
     );
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn a_wildcard_no_proxy_bypasses_the_proxy_for_ip_destinations() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (proxy_url, proxy_hits, _) = spawn_counting_proxy().await;
+    let destination = spawn_destination().await;
+
+    let proxy = ProxyConfig::all(proxy_url).with_no_proxy(["*".to_owned()]);
+    let status = send(&proxy, &format!("http://{destination}/")).await;
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "the request reached the proxy"
+    );
+    assert_eq!(status, Some(200));
+}
+
+#[cfg_attr(miri, ignore)]
+#[tokio::test]
+async fn no_proxy_entries_match_hosts_case_insensitively() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (proxy_url, proxy_hits, _) = spawn_counting_proxy().await;
+    let destination = spawn_destination().await;
+
+    let proxy = ProxyConfig::all(proxy_url).with_no_proxy(["LOCALHOST".to_owned()]);
+    let status = send(&proxy, &format!("http://localhost:{}/", destination.port())).await;
+    assert_eq!(
+        proxy_hits.load(Ordering::SeqCst),
+        0,
+        "the request reached the proxy"
+    );
+    assert_eq!(status, Some(200));
 }
