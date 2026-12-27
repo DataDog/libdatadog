@@ -95,6 +95,11 @@ impl BytesString {
     ///
     /// * `bytes` - A `tinybytes::Bytes` instance that will be converted into a `BytesString`.
     /// * `slice` - The string slice pointing into the given bytes that will form the `BytesString`.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `slice` is non-empty and does not point into `bytes`. Use
+    /// [`BytesString::try_from_bytes_slice`] for a non-panicking version.
     #[inline]
     pub fn from_bytes_slice(bytes: &Bytes, slice: &str) -> Self {
         // SAFETY: This is safe as a str slice is definitely a valid UTF-8 slice.
