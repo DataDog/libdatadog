@@ -27,6 +27,8 @@ fn hello_slice(range: impl RangeBounds<usize>) -> Bytes {
 fn test_from_underlying_vec() {
     let b = Bytes::from_underlying(vec![1, 2, 3]);
     let b1 = b.clone();
+    // SAFETY: both come from `from_underlying::<Vec<u8>>`.
+    assert!(unsafe { b.is_valid::<Vec<u8>>() && b1.is_valid::<Vec<u8>>() });
     for i in b1.as_slice() {
         black_box(i);
     }
@@ -118,6 +120,8 @@ fn test_bytes_slice_is_shallow() {
             let b1: Bytes = Bytes::from(s.clone());
 
             let b2: Bytes = b1.slice(start..end);
+            // SAFETY: `b2` comes from `from_underlying::<String>`.
+            assert!(unsafe { b2.is_valid::<String>() });
             if b2.is_empty() {
                 assert_eq!(b2, Bytes::empty());
             } else {
@@ -140,6 +144,8 @@ fn test_bytes_slice_ref_is_shallow() {
             let b1: Bytes = Bytes::from(s.clone());
             let b2: Bytes = b1.slice(start..end);
             let b3: Bytes = b1.slice_ref(&b2).unwrap();
+            // SAFETY: `b3` comes from `from_underlying::<String>`.
+            assert!(unsafe { b3.is_valid::<String>() });
             if b2.is_empty() {
                 assert_eq!(b3, Bytes::empty());
             } else {
@@ -162,6 +168,8 @@ fn test_bytes_drop_frees_underlying() {
     let b1 = Bytes::from(underlying);
     assert_eq!(get_counter(&counter), 0);
     let b2 = b1.slice(2..);
+    // SAFETY: `b2` comes from `from_underlying::<CountingU8>`.
+    assert!(unsafe { b2.is_valid::<CountingU8>() });
     assert_eq!(get_counter(&counter), 0);
     drop(b1);
     assert_eq!(get_counter(&counter), 0);
