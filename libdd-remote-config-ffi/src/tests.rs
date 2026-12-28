@@ -98,7 +98,7 @@ impl Fixture {
             .iter()
             .map(|s| {
                 Arc::new(Target::new(
-                    s.to_string(),
+                    (*s).to_string(),
                     "env".to_string(),
                     "1.2.3".to_string(),
                     vec![],
@@ -204,7 +204,7 @@ fn agent_response(files: &[(&str, &str, &str)]) -> Vec<u8> {
                         "hashes": { "sha256": hash },
                         "length": contents.len(),
                     });
-                    (path.to_string(), target)
+                    ((*path).to_string(), target)
                 })
                 .collect::<serde_json::Map<_, _>>(),
             "version": 7,
@@ -215,7 +215,7 @@ fn agent_response(files: &[(&str, &str, &str)]) -> Vec<u8> {
         "target_files": files.iter().map(|(path, contents, _)| serde_json::json!({
             "path": path, "raw": b64.encode(contents),
         })).collect::<Vec<_>>(),
-        "client_configs": files.iter().map(|(path, _, _)| path.to_string()).collect::<Vec<_>>(),
+        "client_configs": files.iter().map(|(path, _, _)| (*path).to_string()).collect::<Vec<_>>(),
     }))
     .unwrap()
 }
