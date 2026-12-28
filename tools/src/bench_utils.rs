@@ -74,10 +74,10 @@ pub fn custom_measurement_output_dir<M: MeasurementName>() -> PathBuf {
 ///
 /// # Adding a new custom measurement
 ///
-/// 1. Implement `criterion::measurement::Measurement` and `MeasurementName` (by convention
-///    a snake_case `name()`, e.g. `"allocations"`).
-/// 2. Construct the harness with `criterion_with_custom_config(MyMeasurement::new(...))`
-///    (or wrap it in a helper like `memory_allocated_criterion` for custom sampling defaults).
+/// 1. Implement `criterion::measurement::Measurement` and `MeasurementName` (by convention a
+///    snake_case `name()`, e.g. `"allocations"`).
+/// 2. Construct the harness with `criterion_with_custom_config(MyMeasurement::new(...))` (or wrap
+///    it in a helper like `memory_allocated_criterion` for custom sampling defaults).
 /// 3. Map `<M::name()>` to a Benchmarking Platform metric name in
 ///    `.gitlab/benchmarks/steps/analyze-results.sh`.
 pub fn criterion_with_custom_config<M>(measurement: M) -> Criterion<M>
@@ -587,11 +587,8 @@ mod tests {
         let criterion_home = tmp.path.join("criterion");
         let _ch = EnvVarGuard::set("CRITERION_HOME", criterion_home.as_os_str());
 
-        // Exercise the public API (which calls configure_from_args; in `cargo test`
-        // without `--bench`, Criterion enters test mode, so run without CLI parsing
-        // below to verify `Criterion::output_directory` writes files to the custom dir).
-        let _ = criterion_with_custom_config(AllocatedBytesMeasurement::new(&SHARED));
-
+        // Skip `configure_from_args` here: Criterion's CLI parser rejects `cargo test` flags like
+        // `--test-threads=1`. Exercise `Criterion::output_directory` directly instead.
         let output_dir = custom_measurement_output_dir::<AllocatedBytesMeasurement<System>>();
         let mut c = Criterion::default()
             .with_measurement(AllocatedBytesMeasurement::new(&SHARED))
