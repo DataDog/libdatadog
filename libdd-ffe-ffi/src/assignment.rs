@@ -405,15 +405,22 @@ unsafe fn get_assignment_with_mode(
         ))));
     };
 
-    let evaluation = config.eval_flag_with_trace(
-        flag_key,
-        context,
-        expected_type.into(),
-        now(),
-        ffe::EvaluationOptions {
-            experimentation_opt_out_mode: mode.into(),
-        },
-    );
+    // Catch here as well as in `catch_assignment_panic`, so that the error keeps its environment.
+    let Ok(evaluation) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        config.eval_flag_with_trace(
+            flag_key,
+            context,
+            expected_type.into(),
+            now(),
+            ffe::EvaluationOptions {
+                experimentation_opt_out_mode: mode.into(),
+            },
+        )
+    })) else {
+        return with_environment(Err(EvaluationError::Internal(Str::from_static_str(
+            "feature flag evaluation failed",
+        ))));
+    };
 
     let mut details = ResolutionDetails::new_with_environment(evaluation.result, Some(environment));
     details.dependencies = evaluation.evaluations;
@@ -1153,6 +1160,61 @@ mod tests {
         assert!(details.flag_metadata.is_empty());
         // SAFETY: all borrows ended; free the owned result once.
         unsafe { ddog_ffe_assignment_drop(&mut result) };
+    }
+
+    #[test]
+    fn entry_point_errors_keep_environment_identity() {
+        for (environment, expected_id) in [
+            (r#"{"id":"env-1","name":"test"}"#, "env-1"),
+            (r#"{"name":"test"}"#, ""),
+        ] {
+            let json = format!(
+                r#"{{"createdAt":"2026-01-01T00:00:00Z","environment":{environment},"flags":{{
+                    "flag":{{"key":"flag","enabled":true,"variationType":"BOOLEAN",
+                        "variations":{{"on":{{"key":"on","value":true}}}},
+                        "allocations":[{{"key":"allocation","doLog":true,"splits":[{{"variationKey":"on","shards":[]}}]}}]}}}}}}"#
+            );
+            let mut config = Handle::new(Configuration::from_server_response(
+                ffe::UniversalFlagConfig::from_json(json.into_bytes()).unwrap(),
+            ));
+            let mut context = Handle::new(EvaluationContext::new(
+                Some("subject".into()),
+                Default::default(),
+            ));
+            // Early errors (NULL and non-UTF-8 keys) and evaluation errors (unknown flag, type
+            // mismatch) all keep the configuration's identity.
+            for (key, expected_type) in [
+                (std::ptr::null(), ExpectedFlagType::Boolean),
+                (c"\xff".as_ptr(), ExpectedFlagType::Boolean),
+                (c"unknown".as_ptr(), ExpectedFlagType::Boolean),
+                (c"flag".as_ptr(), ExpectedFlagType::String),
+            ] {
+                // SAFETY: the copy borrows config, which is freed below.
+                let config_copy = unsafe { std::ptr::read(&config) };
+                // SAFETY: the copy borrows context, which is freed below.
+                let context_copy = unsafe { std::ptr::read(&context) };
+                // SAFETY: both handles are live; the key is NULL or NUL-terminated.
+                let mut result = unsafe {
+                    ddog_ffe_get_assignment(config_copy, key, expected_type, context_copy)
+                };
+                // SAFETY: result is live until it is freed below.
+                let details = unsafe { result.as_ref() };
+                assert!(details.as_ref().is_err());
+                assert_eq!(
+                    metadata(details),
+                    HashMap::from([
+                        ("__dd_environment_id", expected_id),
+                        ("__dd_environment_name", "test"),
+                    ])
+                );
+                // SAFETY: all borrows ended; result is freed exactly once.
+                unsafe { ddog_ffe_assignment_drop(&mut result) };
+            }
+            // SAFETY: all evaluations completed; each handle is freed exactly once.
+            unsafe { Handle::free(&mut context) };
+            // SAFETY: as above.
+            unsafe { Handle::free(&mut config) };
+        }
     }
 
     fn metadata(details: &ResolutionDetails) -> HashMap<&str, &str> {

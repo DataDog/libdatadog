@@ -1125,6 +1125,8 @@ pub struct FfeFlagEvaluation<'a> {
 /// can continue calling the original submission functions safely.
 #[repr(C)]
 pub struct FfeFlagEvaluationV2<'a> {
+    /// The original event. Append new fields to this struct, never to the embedded
+    /// `FfeFlagEvaluation`; use headers and library from the same build.
     pub event: FfeFlagEvaluation<'a>,
     /// Stable ID captured from the configuration used for this evaluation. Empty for legacy
     /// configurations or when no configuration was evaluated.
@@ -2677,6 +2679,44 @@ mod tests {
         );
     }
 
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
+    #[test]
+    fn ffe_flag_evaluation_v2_invalid_environment_field_preserves_sibling() {
+        let invalid = [0xffu8];
+        // SAFETY: the borrowed bytes outlive every conversion below.
+        let malformed = unsafe { CharSlice::from_raw_parts(invalid.as_ptr().cast(), 1) };
+        let event = ffi_flag_evaluation("");
+        for (id, name, expected) in [
+            (
+                malformed,
+                CharSlice::from("Production"),
+                Some(("", "Production")),
+            ),
+            (CharSlice::from("env-1"), malformed, Some(("env-1", ""))),
+            (malformed, malformed, None),
+            (CharSlice::empty(), CharSlice::empty(), None),
+        ] {
+            let converted =
+                ffe_flag_evaluation_from_ffi_with_environment(&event, "svc", Some((id, name)))
+                    .unwrap();
+            assert_eq!(converted.event.evaluation_count, event.evaluation_count);
+            assert_eq!(
+                converted
+                    .environment
+                    .as_ref()
+                    .map(|env| (env.id.as_str(), env.name.as_str())),
+                expected
+            );
+        }
+    }
+
+    #[cfg_attr(
+        miri,
+        ignore = "pure conversion and json pruning logic; no unsafe in path"
+    )]
     #[test]
     fn ffe_flag_evaluation_carries_consent_and_sanitizes_errors() {
         for consent in [false, true] {

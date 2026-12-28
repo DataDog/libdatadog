@@ -456,6 +456,44 @@ mod tests {
         );
     }
 
+    #[test]
+    fn v2_submission_keeps_evaluation_with_partial_or_invalid_environment() {
+        let invalid = [0xffu8];
+        // SAFETY: the borrowed bytes outlive every conversion below.
+        let malformed = unsafe { CharSlice::from_raw_parts(invalid.as_ptr().cast(), 1) };
+        let source = event(false);
+        for (id, name, expected) in [
+            ("".into(), "Legacy".into(), Some(("", "Legacy"))),
+            (malformed, "Production".into(), Some(("", "Production"))),
+            ("env-1".into(), malformed, Some(("env-1", ""))),
+            ("".into(), "".into(), None),
+            (malformed, malformed, None),
+        ] {
+            let request = build_request(
+                &metadata(),
+                &source,
+                Some((id, name)),
+                Slice::empty(),
+                &FfeSnapshotState::default(),
+            )
+            .unwrap();
+            let SidecarInterfaceRequest::EnqueueActions { actions, .. } = request else {
+                panic!("wrong request")
+            };
+            let SidecarAction::FfeFlagEvaluationBatch(batch) = &actions[0] else {
+                panic!("wrong action")
+            };
+            let row = &batch.flag_evaluations[0];
+            assert_eq!(row.event.evaluation_count, 1);
+            assert_eq!(
+                row.environment
+                    .as_ref()
+                    .map(|env| (env.id.as_str(), env.name.as_str())),
+                expected
+            );
+        }
+    }
+
     fn context(event: &service::FfeFlagEvaluationEvent) -> Value {
         serde_json::from_str(event.context.as_ref().unwrap().evaluation.as_ref().unwrap()).unwrap()
     }

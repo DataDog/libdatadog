@@ -362,6 +362,8 @@ async fn bounded_ffe_submission_preserves_http_privacy_and_survives_rejection() 
                                 && row.get("targeting_key").is_none()
                                 && row.get("context").is_none()
                                 && row["features"] == serde_json::json!({"holdout.key": "h1"})
+                                && row["environment"]
+                                    == serde_json::json!({"id": "env-a", "name": "A"})
                         })
                 });
             then.status(202);
@@ -418,8 +420,20 @@ async fn bounded_ffe_submission_preserves_http_privacy_and_survives_rejection() 
         Some("oversize-canary".repeat(libdd_ipc::max_message_size() / 14 + 1));
     for consent in [false, true] {
         oversized.observe_full_evaluation_data = consent;
+        let mut submission = single(oversized.clone());
+        let SidecarInterfaceRequest::EnqueueActions { actions, .. } = &mut submission else {
+            panic!("wrong request")
+        };
+        let [SidecarAction::FfeFlagEvaluationBatch(batch)] = actions.as_mut_slice() else {
+            panic!("wrong actions")
+        };
+        // The retry strips identity and context; it must keep the environment.
+        batch.flag_evaluations[0].environment = Some(crate::service::FlagEvaluationEnvironment {
+            id: "env-a".into(),
+            name: "A".into(),
+        });
         assert_eq!(
-            try_submit_ffe(&mut transport, &mut single(oversized.clone())),
+            try_submit_ffe(&mut transport, &mut submission),
             FfeSubmissionStatus::Accepted
         );
     }
