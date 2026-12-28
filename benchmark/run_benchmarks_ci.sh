@@ -22,7 +22,7 @@ OUTPUT_DIR="${1:-}"
 # while custom measurements write to the sibling <base>/criterion-custom-measurements/.
 # Keep CRITERION_HOME absolute (since binaries run from each crate subdir) and ending
 # in /criterion so both trees always share $(dirname "$CRITERION_HOME") for copying and
-# per-rep isolation.
+# per-repetition isolation.
 CRITERION_HOME="${CRITERION_HOME:-${CARGO_TARGET_DIR:-${PROJECT_DIR}/target}/criterion}"
 CRITERION_HOME="${CRITERION_HOME%/}"
 [[ "${CRITERION_HOME}" == /* ]] || CRITERION_HOME="${CURRENT_PATH}/${CRITERION_HOME}"
@@ -161,7 +161,7 @@ else
     cargo bench "${package_args[@]}" "${feature_args[@]}" --no-run --message-format=json > "${build_json}"
   fi
 
-  # Execute each compiled bench binary directly from its crate cwd (single-rep M = 1 in PR 1).
+  # Execute each compiled bench binary directly from its crate cwd (single repetition).
   while IFS=$'\t' read -r exe manifest_path; do
     [[ -z "${exe}" ]] && continue
     crate_dir="$(dirname "${manifest_path}")"

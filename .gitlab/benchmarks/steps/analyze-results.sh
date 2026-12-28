@@ -46,7 +46,17 @@ function build_extra_params() {
   local config_hash="${config^^}_HASH"
   local config_time="${config^^}_TIME"
   local config_branch="${config^^}_BRANCH"
-  printf '{"config":"%s","baseline_or_candidate":"%s","cpu_model":"%s","ci_job_date":"%s","ci_job_id":"%s","ci_pipeline_id":"%s","git_commit_sha":"%s","git_commit_date":"%s","git_branch":"%s"}' \
+  printf '{
+    "config":"%s",
+    "baseline_or_candidate":"%s",
+    "cpu_model":"%s",
+    "ci_job_date":"%s",
+    "ci_job_id":"%s",
+    "ci_pipeline_id":"%s",
+    "git_commit_sha":"%s",
+    "git_commit_date":"%s",
+    "git_branch":"%s"
+  }' \
     "${config}" \
     "${config}" \
     "${CPU_MODEL}" \
@@ -137,35 +147,35 @@ function convert_root() {
 function convert_benchmarks() {
   local config=$1 input_folder=$2 output_folder=$3
 
-  local rep_dirs=()
+  local repetition_dirs=()
   local d
-  for d in "${input_folder}"/rep-*; do
-    [[ -d "${d}" ]] && rep_dirs+=("${d}")
+  for d in "${input_folder}"/repetition-*; do
+    [[ -d "${d}" ]] && repetition_dirs+=("${d}")
   done
 
-  # Single-rep layout (no rep-* subdirectories): convert directly into output_folder.
-  if (( ${#rep_dirs[@]} == 0 )); then
+  # Single-repetition layout (no repetition-* subdirectories): convert directly into output_folder.
+  if (( ${#repetition_dirs[@]} == 0 )); then
     convert_root "${config}" "${input_folder}" "${output_folder}"
     return
   fi
 
-  # Convert each rep into a temp dir first so output_folder only holds final merged files
+  # Convert each repetition into a temp dir first so output_folder only holds final merged files
   # (downstream upload/compare globs walk output_folder recursively).
   local tmp_dir
   tmp_dir="$(mktemp -d)"
   TMP_DIRS+=("${tmp_dir}")
 
-  local rep_dir
-  for rep_dir in "${rep_dirs[@]}"; do
-    convert_root "${config}" "${rep_dir}" "${tmp_dir}/$(basename "${rep_dir}")"
+  local repetition_dir
+  for repetition_dir in "${repetition_dirs[@]}"; do
+    convert_root "${config}" "${repetition_dir}" "${tmp_dir}/$(basename "${repetition_dir}")"
   done
 
   local keys=()
   local seen_keys=""
-  local rep_out key
-  for rep_out in "${tmp_dir}"/rep-*/*; do
-    [[ -d "${rep_out}" ]] || continue
-    key="$(basename "${rep_out}")"
+  local repetition_out key
+  for repetition_out in "${tmp_dir}"/repetition-*/*; do
+    [[ -d "${repetition_out}" ]] || continue
+    key="$(basename "${repetition_out}")"
     if ! grep -qxF "${key}" <<< "${seen_keys}"; then
       seen_keys+="${key}"$'\n'
       keys+=("${key}")
@@ -174,22 +184,22 @@ function convert_benchmarks() {
 
   local pids=()
   for key in "${keys[@]+"${keys[@]}"}"; do
-    local rep_files=()
-    for rep_dir in "${rep_dirs[@]}"; do
-      local rep_file="${tmp_dir}/$(basename "${rep_dir}")/${key}/benchmark-${config}.converted.json"
-      if [[ -f "${rep_file}" ]]; then
-        rep_files+=("${rep_file}")
+    local repetition_files=()
+    for repetition_dir in "${repetition_dirs[@]}"; do
+      local repetition_file="${tmp_dir}/$(basename "${repetition_dir}")/${key}/benchmark-${config}.converted.json"
+      if [[ -f "${repetition_file}" ]]; then
+        repetition_files+=("${repetition_file}")
       fi
     done
-    (( ${#rep_files[@]} > 0 )) || continue
+    (( ${#repetition_files[@]} > 0 )) || continue
 
     mkdir -p "${output_folder}/${key}"
-    if (( ${#rep_files[@]} == 1 )); then
-      cp "${rep_files[0]}" "${output_folder}/${key}/benchmark-${config}.converted.json"
+    if (( ${#repetition_files[@]} == 1 )); then
+      cp "${repetition_files[0]}" "${output_folder}/${key}/benchmark-${config}.converted.json"
     else
       benchmark_analyzer merge \
         --outpath="${output_folder}/${key}/benchmark-${config}.converted.json" \
-        "${rep_files[@]}" &
+        "${repetition_files[@]}" &
       pids+=($!)
 
       if (( ${#pids[@]} >= BENCHMARK_ANALYZER_PARALLELISM )); then
