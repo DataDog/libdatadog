@@ -5,7 +5,6 @@
 name = "libdd-types"
 version = "1.0.0"
 description = "Shared foundational types for Datadog libraries: endpoints, tags, FFI-safe error messages, synchronization helpers, multipart encoding, and mutable tracer metadata"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-types"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-types"
 
 edition.workspace = true

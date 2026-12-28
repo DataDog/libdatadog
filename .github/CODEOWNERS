@@ -145,6 +145,7 @@ libdd-trace-semantics/mappings.json                     @DataDog/semantic-core @
 datadog-sidecar/src/service/ffe_exposures_flusher.rs    @DataDog/libdatadog-php @DataDog/feature-flagging-and-experimentation-sdk @DataDog/apm-common-components-core-reviewers
 datadog-sidecar/src/service/ffe_metrics_flusher.rs      @DataDog/libdatadog-php @DataDog/feature-flagging-and-experimentation-sdk @DataDog/apm-common-components-core-reviewers
 .github/workflows/nix.yml                               @DataDog/nix-guild @DataDog/apm-common-components-core
+.github/workflows/verify-proto-files.yml                @DataDog/agent-apm @DataDog/apm-common-components-core @DataDog/libdatadog-guild-reviewers
 
 # Release co-ownership
 # @DataDog/libdatadog-release is added as an additional co-owner of every

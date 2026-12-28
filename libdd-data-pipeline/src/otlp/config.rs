@@ -88,6 +88,23 @@ pub struct OtlpGrpcTraceConfig {
     pub otel_trace_semantics_enabled: bool,
 }
 
+/// Parsed OTLP trace-metrics exporter configuration.
+#[derive(Clone, Debug)]
+pub struct OtlpMetricsConfig {
+    /// Full URL to POST metrics to (e.g. `http://localhost:4318/v1/metrics`).
+    pub endpoint_url: String,
+    /// Pre-validated HTTP headers to include in each request.
+    pub headers: HeaderMap,
+    /// Request timeout.
+    pub timeout: Duration,
+    /// Protocol (for future use; currently only HttpJson is supported).
+    #[allow(dead_code)]
+    pub(crate) protocol: OtlpProtocol,
+    /// Retained for downstream compatibility; OTLP trace metrics ignore this value.
+    #[allow(dead_code)]
+    pub otel_trace_semantics_enabled: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -120,21 +137,4 @@ mod tests {
         );
         assert_eq!(OtlpProtocol::Grpc.content_type(), None);
     }
-}
-
-/// Parsed OTLP trace-metrics exporter configuration.
-#[derive(Clone, Debug)]
-pub struct OtlpMetricsConfig {
-    /// Full URL to POST metrics to (e.g. `http://localhost:4318/v1/metrics`).
-    pub endpoint_url: String,
-    /// Pre-validated HTTP headers to include in each request.
-    pub headers: HeaderMap,
-    /// Request timeout.
-    pub timeout: Duration,
-    /// Protocol (for future use; currently only HttpJson is supported).
-    #[allow(dead_code)]
-    pub(crate) protocol: OtlpProtocol,
-    /// Retained for downstream compatibility; OTLP trace metrics ignore this value.
-    #[allow(dead_code)]
-    pub otel_trace_semantics_enabled: bool,
 }

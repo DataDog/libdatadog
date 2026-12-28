@@ -2,7 +2,6 @@
 name = "libdd-tinybytes"
 version= "1.3.0"
 description = "Tiny implementation of a bytes::Bytes like type that supports AsRef<[u8]>"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-tinybytes"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-tinybytes"
 edition.workspace = true
 rust-version.workspace = true

@@ -1,7 +1,6 @@
 [package]
 name = "libdd-dogstatsd-client"
 description = "A dogstatsd client for sending metrics to a dogstatsd server."
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-dogstatsd-client"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-dogstatsd-client"
 rust-version.workspace = true
 edition.workspace = true

@@ -7,7 +7,6 @@ version = "1.0.0"
 rust-version.workspace = true
 edition.workspace = true
 license.workspace = true
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-env"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-env"
 description = "Shared environment-variable parsing conventions for libdatadog crates"
 

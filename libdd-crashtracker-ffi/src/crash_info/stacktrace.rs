@@ -34,7 +34,7 @@ pub unsafe extern "C" fn ddog_crasht_StackTrace_drop(trace: *mut Handle<StackTra
         // Technically, this function has been designed so if it's double-dropped
         // then it's okay, but it's not something that should be relied on.
         if !trace.is_null() {
-            drop((*trace).take())
+            drop((*trace).try_take())
         }
     }
 }

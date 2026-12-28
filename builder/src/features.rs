@@ -172,7 +172,9 @@ mod tests {
             let mut selection = selection_from_bits(bits);
             selection.catch_panic = true;
             assert!(
-                profiling_features(&selection).contains(&"catch_panic".to_string()),
+                profiling_features(&selection)
+                    .iter()
+                    .any(|f| f == "catch_panic"),
                 "catch_panic missing despite being selected, for {selection:?}"
             );
         }
@@ -185,7 +187,9 @@ mod tests {
         for bits in 0..(1u32 << MODULE_SETTERS.len()) {
             let selection = selection_from_bits(bits);
             assert!(
-                !profiling_features(&selection).contains(&"catch_panic".to_string()),
+                !profiling_features(&selection)
+                    .iter()
+                    .any(|f| f == "catch_panic"),
                 "catch_panic emitted without being selected, for {selection:?}"
             );
         }
@@ -273,7 +277,7 @@ mod tests {
             "crashtracker-receiver",
             "demangler",
         ] {
-            assert!(features.contains(&expected.to_string()), "{expected}");
+            assert!(features.iter().any(|f| f == expected), "{expected}");
         }
     }
 

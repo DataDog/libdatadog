@@ -201,3 +201,192 @@ fn default_peer_tag_keys_are_the_peer_concept_entries() {
     expected.dedup();
     assert_eq!(keys, expected.as_slice());
 }
+
+struct MarkerSpan<'a> {
+    present: Option<(&'a str, f64)>,
+    queried: core::cell::RefCell<Vec<String>>,
+}
+
+impl<'a> MarkerSpan<'a> {
+    const fn empty() -> Self {
+        Self {
+            present: None,
+            queried: core::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    const fn with(key: &'a str, value: f64) -> Self {
+        Self {
+            present: Some((key, value)),
+            queried: core::cell::RefCell::new(Vec::new()),
+        }
+    }
+
+    fn queried_keys(&self) -> Vec<String> {
+        self.queried.borrow().clone()
+    }
+}
+
+impl libdd_trace_model::Attributes for MarkerSpan<'_> {
+    type Text = String;
+    type Bytes = Vec<u8>;
+    type Values = libdd_trace_model::StringData;
+
+    fn attribute_str(&self, _key: &str) -> Option<&str> {
+        None
+    }
+
+    fn attribute_f64(&self, key: &str) -> Option<f64> {
+        self.queried.borrow_mut().push(key.to_owned());
+        self.present.and_then(|(k, v)| (k == key).then_some(v))
+    }
+
+    fn attribute(&self, key: &str) -> Option<libdd_trace_model::AttributeRef<'_, Self::Values>> {
+        self.attribute_f64(key)
+            .map(libdd_trace_model::AttributeRef::Float)
+    }
+}
+
+impl libdd_trace_model::SpanEvent for MarkerSpan<'_> {
+    fn name(&self) -> &'static str {
+        ""
+    }
+    fn time_unix_nano(&self) -> u64 {
+        0
+    }
+}
+
+impl libdd_trace_model::SpanLink for MarkerSpan<'_> {
+    fn trace_id(&self) -> u128 {
+        0
+    }
+    fn span_id(&self) -> u64 {
+        0
+    }
+    fn tracestate(&self) -> &'static str {
+        ""
+    }
+    fn flags(&self) -> u32 {
+        0
+    }
+}
+
+impl libdd_trace_model::Span for MarkerSpan<'_> {
+    type SpanEvent = Self;
+    type SpanLink = Self;
+
+    fn service(&self) -> &'static str {
+        ""
+    }
+    fn resource(&self) -> &'static str {
+        ""
+    }
+    fn name(&self) -> &'static str {
+        ""
+    }
+    fn typ(&self) -> &'static str {
+        ""
+    }
+    fn span_id(&self) -> u64 {
+        1
+    }
+    fn parent_id(&self) -> u64 {
+        0
+    }
+    fn start(&self) -> i64 {
+        0
+    }
+    fn duration(&self) -> i64 {
+        0
+    }
+    fn is_error(&self) -> bool {
+        false
+    }
+    fn span_kind(&self) -> Option<&str> {
+        None
+    }
+    fn env(&self) -> Option<&str> {
+        None
+    }
+    fn version(&self) -> Option<&str> {
+        None
+    }
+    fn component(&self) -> Option<&str> {
+        None
+    }
+    fn span_events(&self) -> impl Iterator<Item = &Self::SpanEvent> {
+        core::iter::empty()
+    }
+    fn span_links(&self) -> impl Iterator<Item = &Self::SpanLink> {
+        core::iter::empty()
+    }
+}
+
+/// `libdd_trace_model::Span` keeps hardcoded eligibility defaults because `libdd-trace-model`
+/// cannot depend on `libdd-trace-semantics`. Assert that the keys queried by those defaults match
+/// the registry concepts in both directions (no added or removed aliases, no conditions, numeric
+/// types only) so a registry update cannot silently drift.
+#[cfg_attr(miri, ignore = "no unsafe in crate; pure registry lookup logic")]
+#[test]
+fn eligibility_defaults_cover_registry_keys() {
+    use libdd_trace_model::Span;
+
+    type EligibilityCheck = fn(&MarkerSpan<'static>) -> bool;
+    let cases: &[(Concept, f64, EligibilityCheck, &str)] = &[
+        (
+            Concept::DD_TOP_LEVEL,
+            1.0,
+            MarkerSpan::has_top_level,
+            "Span::has_top_level",
+        ),
+        (
+            Concept::DD_MEASURED,
+            1.0,
+            MarkerSpan::is_measured,
+            "Span::is_measured",
+        ),
+        (
+            Concept::DD_PARTIAL_VERSION,
+            0.0,
+            MarkerSpan::is_partial_snapshot,
+            "Span::is_partial_snapshot",
+        ),
+    ];
+
+    for &(concept, value, check, method) in cases {
+        let mut expected: Vec<&str> = Vec::new();
+        for entry in concept.entries() {
+            assert!(
+                entry.when.is_empty(),
+                "`{}` entry `{}` gained conditions; update `{method}`",
+                concept.name(),
+                entry.name
+            );
+            assert!(
+                matches!(entry.value_type, ValueType::Int64 | ValueType::Float64),
+                "`{}` entry `{}` is no longer numeric; update `{method}`",
+                concept.name(),
+                entry.name
+            );
+            assert!(
+                check(&MarkerSpan::with(entry.name, value)),
+                "`{method}` does not recognize registry key `{}`",
+                entry.name
+            );
+            expected.push(entry.name);
+        }
+
+        // Calling on an empty span visits every fallback key without short-circuiting, catching
+        // keys that were removed from the registry but still hardcoded in `libdd-trace-model`.
+        let empty = MarkerSpan::empty();
+        assert!(!check(&empty));
+        let queried = empty.queried_keys();
+        let queried_refs: Vec<&str> = queried.iter().map(String::as_str).collect();
+        assert_eq!(
+            queried_refs,
+            expected,
+            "`{method}` keys drifted from registry concept `{}`",
+            concept.name()
+        );
+    }
+}

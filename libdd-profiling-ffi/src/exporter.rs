@@ -194,7 +194,7 @@ pub unsafe extern "C" fn ddog_prof_Exporter_drop(mut exporter: *mut Handle<Profi
     unsafe {
         // Technically, this function has been designed so if it's double-dropped
         // then it's okay, but it's not something that should be relied on.
-        drop(exporter.take())
+        drop(exporter.try_take())
     }
 }
 
@@ -393,7 +393,7 @@ pub unsafe extern "C" fn ddog_CancellationToken_cancel(
 pub unsafe extern "C" fn ddog_CancellationToken_drop(
     mut token: *mut Handle<TokioCancellationToken>,
 ) {
-    unsafe { drop(token.take()) }
+    unsafe { drop(token.try_take()) }
 }
 
 // ============================================================================
@@ -555,7 +555,7 @@ pub unsafe extern "C" fn ddog_prof_ExporterManager_postfork_parent(
 /// has not already been dropped.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ddog_prof_ExporterManager_drop(mut manager: *mut Handle<ExporterManager>) {
-    unsafe { drop(manager.take()) }
+    unsafe { drop(manager.try_take()) }
 }
 
 #[cfg(test)]

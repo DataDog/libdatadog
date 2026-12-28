@@ -1,6 +1,7 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(target_os = "linux")]
 use crate::StacktraceCollection;
 #[cfg(target_os = "linux")]
 use crate::ptrace_collector::{crash_site_registers, parse_hex_address};

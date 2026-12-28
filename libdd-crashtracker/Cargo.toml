@@ -1,7 +1,6 @@
 [package]
 name = "libdd-crashtracker"
 description = "Detects program crashes and reports them to datadog backend."
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-crashtracker"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-crashtracker"
 edition.workspace = true
 version = "3.0.0"

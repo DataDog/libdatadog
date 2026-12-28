@@ -268,18 +268,26 @@ pub trait Span: Attributes {
         self.parent_id() == 0
     }
 
-    /// Returns true if the span is marked as top-level, by either the tracer or trace-utils
+    /// Returns true if the span is marked as top-level, by either the tracer or trace-utils.
+    ///
+    /// Prefer `libdd_trace_utils::span::is_top_level` when registry-backed precedence is needed
+    /// (first readable integer wins instead of OR'ing `_dd.top_level` and `_top_level`).
     fn has_top_level(&self) -> bool {
         self.attribute_f64(TRACER_TOP_LEVEL_KEY) == Some(1.0)
             || self.attribute_f64(TOP_LEVEL_KEY) == Some(1.0)
     }
 
-    /// Returns true if the span should be measured (i.e., it should get trace metrics computed)
+    /// Returns true if the span should be measured (i.e., it should get trace metrics computed).
+    ///
+    /// Prefer `libdd_trace_utils::span::is_measured` when registry-backed lookups are needed.
     fn is_measured(&self) -> bool {
         self.attribute_f64(MEASURED_KEY) == Some(1.0)
     }
 
-    /// Returns true if the span is a partial snapshot of a long-running span
+    /// Returns true if the span is a partial snapshot of a long-running span.
+    ///
+    /// Prefer `libdd_trace_utils::span::is_partial_snapshot` when registry-backed lookups are
+    /// needed.
     fn is_partial_snapshot(&self) -> bool {
         self.attribute_f64(PARTIAL_VERSION_KEY)
             .is_some_and(|v| v >= 0.0)
@@ -481,7 +489,7 @@ impl<T: ValueTypes, S: BuildHasher> ValueMapMut<T> for HashMap<T::Text, Attribut
 
 impl<T: ValueTypes> ValueArray<T> for Vec<AttributeValue<T>> {
     fn get(&self, index: usize) -> Option<&AttributeValue<T>> {
-        self.as_slice().get(index)
+        <[_]>::get(self, index)
     }
 
     fn len(&self) -> usize {
@@ -492,13 +500,13 @@ impl<T: ValueTypes> ValueArray<T> for Vec<AttributeValue<T>> {
     where
         T: 'a,
     {
-        self.as_slice().iter()
+        <[_]>::iter(self)
     }
 }
 
 impl<T: ValueTypes> ValueArrayMut<T> for Vec<AttributeValue<T>> {
     fn get_mut(&mut self, index: usize) -> Option<&mut AttributeValue<T>> {
-        self.as_mut_slice().get_mut(index)
+        <[_]>::get_mut(self, index)
     }
 
     fn push(&mut self, value: AttributeValue<T>) {
@@ -513,7 +521,7 @@ impl<T: ValueTypes> ValueArrayMut<T> for Vec<AttributeValue<T>> {
     where
         T: 'a,
     {
-        self.as_mut_slice().iter_mut()
+        <[_]>::iter_mut(self)
     }
 }
 

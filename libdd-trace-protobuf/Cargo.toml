@@ -2,7 +2,6 @@
 name = "libdd-trace-protobuf"
 version = "5.2.0"
 description = "Protobuf utils for Datadog's traces serialization"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-protobuf"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-trace-protobuf"
 edition.workspace = true
 rust-version.workspace = true

@@ -39,7 +39,7 @@ pub unsafe extern "C" fn ddog_crasht_CrashInfoBuilder_drop(builder: *mut Handle<
         // Technically, this function has been designed so if it's double-dropped
         // then it's okay, but it's not something that should be relied on.
         if !builder.is_null() {
-            drop((*builder).take())
+            drop((*builder).try_take())
         }
     }
 }

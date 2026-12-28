@@ -7,7 +7,6 @@ version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
 description = "GitHub Action for reporting modified crates and transitive dependencies"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/.github/actions/crates-reporter"
 repository = "https://github.com/DataDog/libdatadog/tree/main/.github/actions/crates-reporter"
 publish = false
 
