@@ -223,6 +223,31 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
                 }
             }
         }
+        b"CLUSTER" => {
+            // Obfuscate everything after the first AUTH of the MIGRATESLOTS sub-command.
+            // • CLUSTER MIGRATESLOTS SLOTSRANGE start-slot end-slot [start-slot end-slot ...] NODE
+            //   node-id [AUTH username password] [SLOTSRANGE start-slot end-slot [start-slot
+            //   end-slot ...] NODE node-id [AUTH username password] ...]
+            // The migrations that follow are dropped too, so that a password containing spaces
+            // can't leak.
+            if args[0].eq_ignore_ascii_case("MIGRATESLOTS")
+                && let Some(auth) = args.iter().position(|arg| arg.eq_ignore_ascii_case("AUTH"))
+            {
+                args = obfuscate_redis_args_from(args, auth + 1);
+            }
+        }
+        b"EXEC" => {
+            // Obfuscate the value compared by every IFEQ and IFNE condition.
+            // • EXEC [IFEQ key value|IFNE key value|NX nonexisting-key|XX existing-key ...]
+            args = obfuscate_redis_exec(args);
+        }
+        b"PHSET" | b"PHMSET" => {
+            // Obfuscate the value of every field/value pair. Paths are kept, like keys.
+            // • PHSET key path [FNX|FXX] FIELDS numfields field value [field value ...]
+            // • PHMSET key path FIELDS numfields field value [field value ...] [path FIELDS
+            //   numfields field value [field value ...] ...]
+            args = obfuscate_redis_phset(args, uppercase_cmd == b"PHMSET");
+        }
         b"APPEND" | b"GETSET" | b"LPOS" | b"GEORADIUSBYMEMBER" | b"GEORADIUSBYMEMBER_RO"
         | b"PUBLISH" | b"SETNX" | b"SISMEMBER" | b"SPUBLISH" | b"ZRANK"
         | b"ZREVRANK" | b"ZSCORE" => {
@@ -581,6 +606,74 @@ fn obfuscate_redis_args_from(mut args: Vec<&str>, n: usize) -> Vec<&str> {
     if args.len() > n {
         args[n] = "?";
         args.truncate(n + 1);
+    }
+    args
+}
+
+/// Obfuscates the value compared by every `IFEQ` and `IFNE` condition of an `EXEC` command.
+/// • EXEC [IFEQ key value|IFNE key value|NX nonexisting-key|XX existing-key ...]
+fn obfuscate_redis_exec(mut args: Vec<&str>) -> Vec<&str> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i].eq_ignore_ascii_case("IFEQ") || args[i].eq_ignore_ascii_case("IFNE") {
+            args = obfuscate_redis_args_n(args, i + 2);
+            i += 3; // condition key value
+        } else if args[i].eq_ignore_ascii_case("NX") || args[i].eq_ignore_ascii_case("XX") {
+            i += 2; // condition key
+        } else {
+            // Unknown token, likely an unknown condition: fail closed by obfuscating everything
+            // from it.
+            return obfuscate_redis_args_from(args, i);
+        }
+    }
+    args
+}
+
+/// Obfuscates every value of a `PHSET` command, or of a `PHMSET` command if `multi_path`.
+/// • PHSET key path [FNX|FXX] FIELDS numfields field value [field value ...]
+/// • PHMSET key path FIELDS numfields field value [field value ...] [path FIELDS numfields field
+///   value [field value ...] ...]
+fn obfuscate_redis_phset(mut args: Vec<&str>, multi_path: bool) -> Vec<&str> {
+    let mut i = 2; // skip key and path
+    if !multi_path
+        && args
+            .get(i)
+            .is_some_and(|arg| arg.eq_ignore_ascii_case("FNX") || arg.eq_ignore_ascii_case("FXX"))
+    {
+        i += 1;
+    }
+    while i < args.len() {
+        if !args[i].eq_ignore_ascii_case("FIELDS") {
+            // Not a FIELDS block: fail closed by obfuscating everything from here.
+            return obfuscate_redis_args_from(args, i);
+        }
+        let pairs_start = i + 2; // skip FIELDS and numfields
+        if pairs_start >= args.len() {
+            break; // no pairs
+        }
+        // Bounding numfields by the pairs present also rejects the values that don't fit in the
+        // Agent's 64-bit integer, whatever the platform's usize, and keeps pairs_end in bounds.
+        let max_numfields = (args.len() - pairs_start) / 2;
+        let numfields = match args[i + 1].parse::<usize>() {
+            Ok(numfields) if (1..=max_numfields).contains(&numfields) => numfields,
+            // numfields is invalid or doesn't match the arguments: fail closed by obfuscating
+            // everything after it.
+            _ => return obfuscate_redis_args_from(args, pairs_start),
+        };
+        let pairs_end = pairs_start + 2 * numfields;
+        for value in (pairs_start + 1..pairs_end).step_by(2) {
+            args[value] = "?";
+        }
+        // Only another "path FIELDS" group of a PHMSET can follow the pairs. Anything else likely
+        // means that numfields is wrong: fail closed by obfuscating everything after the pairs.
+        let has_next_group = multi_path
+            && args
+                .get(pairs_end + 1)
+                .is_some_and(|arg| arg.eq_ignore_ascii_case("FIELDS"));
+        if !has_next_group {
+            return obfuscate_redis_args_from(args, pairs_end);
+        }
+        i = pairs_end + 1; // skip the path of the next group
     }
     args
 }
@@ -982,6 +1075,11 @@ SET k ?"];
     [test_obfuscate_redis_string_client_kill_user] ["CLIENT KILL USER alice"] ["CLIENT KILL USER ?"];
     [test_obfuscate_redis_string_client_kill_user_as_value] ["CLIENT KILL ADDR user USER bob"] ["CLIENT KILL ADDR user ? ?"];
     [test_obfuscate_redis_string_client_list_user] ["CLIENT LIST USER alice"] ["CLIENT LIST USER ?"];
+    [test_obfuscate_redis_string_exec_dangling_condition] ["EXEC IFEQ k1 v1 NX"] ["EXEC IFEQ k1 ? NX"];
+    [test_obfuscate_redis_string_phset_negative_numfields] ["PHSET tree app FIELDS -1 host s3cret"] ["PHSET tree app FIELDS -1 ?"];
+    [test_obfuscate_redis_string_phset_overflowing_numfields] ["PHSET tree app FIELDS 99999999999999999999 host s3cret"] ["PHSET tree app FIELDS 99999999999999999999 ?"];
+    [test_obfuscate_redis_string_phmset_dangling_path] ["PHMSET tree app FIELDS 1 f1 v1 app/api"] ["PHMSET tree app FIELDS 1 f1 ? ?"];
+    [test_obfuscate_redis_string_phmset_dangling_fields] ["PHMSET tree app FIELDS 1 f1 v1 app/api FIELDS 1"] ["PHMSET tree app FIELDS 1 f1 ? app/api FIELDS 1"];
     [test_obfuscate_redis_string_saddex] ["SADDEX key MNX EX 60 MEMBERS 2 m1 m2"] ["SADDEX key MNX EX 60 MEMBERS 2 ?"];
     [test_obfuscate_redis_string_saddex_key_named_members] ["saddex members members 1 m1"] ["saddex members members 1 ?"];
     [test_obfuscate_redis_string_sexpire] ["SEXPIRE key 60 NX MEMBERS 2 m1 m2"] ["SEXPIRE key 60 NX MEMBERS 2 ?"];
