@@ -196,15 +196,30 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
                 args.drain(2..);
             }
         b"CLIENT" => {
-            // Obfuscate the username of the USER filter, like ACL does.
+            // Obfuscate the username of the USER and NOT-USER filters, like ACL does.
             // • CLIENT KILL ip:port
             // • CLIENT KILL [ID client-id] [TYPE type] [USER username] [ADDR ip:port] [LADDR
             //   ip:port] [SKIPME yes|no] [MAXAGE maxage] ...
-            if args[0].eq_ignore_ascii_case("KILL") {
-                for i in (1..args.len().saturating_sub(1)).step_by(2) {
-                    if args[i].eq_ignore_ascii_case("USER") {
-                        args[i + 1] = "?";
+            // • CLIENT LIST [TYPE type] [ID client-id [client-id ...]]
+            // Valkey adds more filters to both: ID and NOT-ID take several client IDs, NOT-USER
+            // takes a username, and CLIENT LIST takes USER too.
+            // • CLIENT KILL|LIST [ID client-id [client-id ...]] [USER username] [NOT-ID client-id
+            //   [client-id ...]] [NOT-USER username] ...
+            // Filters aren't read as pairs, since a filter can take several values. The argument
+            // after every USER and NOT-USER is obfuscated instead, so that a malformed filter
+            // can't hide the username that follows.
+            if args[0].eq_ignore_ascii_case("KILL") || args[0].eq_ignore_ascii_case("LIST") {
+                let mut after_user = false;
+                for arg in &mut args[1..] {
+                    // Read the original argument before obfuscating it, so that a value spelled
+                    // like USER, like a client named "user", can't hide the USER filter that
+                    // follows it.
+                    let is_user =
+                        arg.eq_ignore_ascii_case("USER") || arg.eq_ignore_ascii_case("NOT-USER");
+                    if after_user {
+                        *arg = "?";
                     }
+                    after_user = is_user;
                 }
             }
         }
@@ -965,8 +980,8 @@ SET k ?"];
     [test_obfuscate_redis_string_msetex_no_field_condition] ["MSETEX 1 k v FNX"] ["MSETEX 1 k ? ?"];
     [test_obfuscate_redis_string_msetex_out_of_range_expiration] ["MSETEX 1 k v PX 9223372036854775808"] ["MSETEX 1 k ? ?"];
     [test_obfuscate_redis_string_client_kill_user] ["CLIENT KILL USER alice"] ["CLIENT KILL USER ?"];
-    [test_obfuscate_redis_string_client_kill_user_as_value] ["CLIENT KILL ADDR user USER bob"] ["CLIENT KILL ADDR user USER ?"];
-    [test_obfuscate_redis_string_client_list_user] ["CLIENT LIST USER alice"] ["CLIENT LIST USER alice"];
+    [test_obfuscate_redis_string_client_kill_user_as_value] ["CLIENT KILL ADDR user USER bob"] ["CLIENT KILL ADDR user ? ?"];
+    [test_obfuscate_redis_string_client_list_user] ["CLIENT LIST USER alice"] ["CLIENT LIST USER ?"];
     [test_obfuscate_redis_string_saddex] ["SADDEX key MNX EX 60 MEMBERS 2 m1 m2"] ["SADDEX key MNX EX 60 MEMBERS 2 ?"];
     [test_obfuscate_redis_string_saddex_key_named_members] ["saddex members members 1 m1"] ["saddex members members 1 ?"];
     [test_obfuscate_redis_string_sexpire] ["SEXPIRE key 60 NX MEMBERS 2 m1 m2"] ["SEXPIRE key 60 NX MEMBERS 2 ?"];
