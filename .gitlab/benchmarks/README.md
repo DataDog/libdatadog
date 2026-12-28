@@ -39,7 +39,7 @@ On `main`, the full workspace runs and the baseline is the previous release tag.
 3. Verify it runs locally:
 
    ```bash
-   cargo bench -p <crate> -- --warm-up-time 1 --measurement-time 5 --sample-size=200
+   cargo bench -p <crate> -- --warm-up-time 1 --measurement-time 5 --sample-size=50
    ```
 
 4. If the crate is expensive to benchmark, give it a weight in `crate_weight` in
@@ -63,10 +63,10 @@ shard balance.
 
 # Running locally
 
-Single benchmark, the way CI runs it:
+Single benchmark, the way CI runs each repetition (CI runs 5 pinned repetitions in parallel for 250 merged samples):
 
 ```bash
-cargo bench -p <crate> -- --warm-up-time 1 --measurement-time 5 --sample-size=200
+cargo bench -p <crate> -- --warm-up-time 1 --measurement-time 5 --sample-size=50
 ```
 
 The full pipeline (candidate branch against `main`, both checkouts, conversion, comparison) in the
