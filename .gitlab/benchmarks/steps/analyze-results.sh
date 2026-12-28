@@ -46,17 +46,7 @@ function build_extra_params() {
   local config_hash="${config^^}_HASH"
   local config_time="${config^^}_TIME"
   local config_branch="${config^^}_BRANCH"
-  printf '{\
-    "config":"%s", \
-    "baseline_or_candidate":"%s", \
-    "cpu_model":"%s", \
-    "ci_job_date":"%s", \
-    "ci_job_id":"%s", \
-    "ci_pipeline_id":"%s", \
-    "git_commit_sha":"%s", \
-    "git_commit_date":"%s", \
-    "git_branch":"%s"\
-  }' \
+  printf '{"config":"%s","baseline_or_candidate":"%s","cpu_model":"%s","ci_job_date":"%s","ci_job_id":"%s","ci_pipeline_id":"%s","git_commit_sha":"%s","git_commit_date":"%s","git_branch":"%s"}' \
     "${config}" \
     "${config}" \
     "${CPU_MODEL}" \
