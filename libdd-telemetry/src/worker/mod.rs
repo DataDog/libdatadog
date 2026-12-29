@@ -1498,7 +1498,10 @@ impl TelemetryWorkerBuilder {
         let contexts = MetricContexts::default();
         let metric_ring = Arc::new(MetricRing::new());
         let token = CancellationToken::new();
-        let config = self.config;
+        let mut config = self.config;
+        // The `Config` interval fields are public, so resolve a zero interval to the default
+        // here, once; the scheduler and the worker's config then only see effective intervals.
+        config.resolve_heartbeat_intervals();
         let telemetry_heartbeat_interval = config.telemetry_heartbeat_interval;
         let telemetry_extended_heartbeat_interval = config.telemetry_extended_heartbeat_interval;
         let capabilities = C::new_periodic();
@@ -1992,6 +1995,117 @@ mod tests {
         assert_eq!(
             flush_data_before, flush_data_after,
             "ExtendedHeartbeat must not reset FlushData's deadline",
+        );
+    }
+
+    /// Builds a worker whose `Config` intervals were assigned directly (the fields are public,
+    /// so this bypasses the setters).
+    fn build_test_worker_with_intervals(
+        heartbeat: std::time::Duration,
+        extended_heartbeat: std::time::Duration,
+    ) -> TelemetryWorker<NativeCapabilities> {
+        let mut b = TelemetryWorkerBuilder::new(
+            "h".into(),
+            "svc".into(),
+            "lang".into(),
+            "1".into(),
+            "tv".into(),
+        );
+        b.config.telemetry_heartbeat_interval = heartbeat;
+        b.config.telemetry_extended_heartbeat_interval = extended_heartbeat;
+        b.build_worker::<NativeCapabilities>().1
+    }
+
+    fn scheduled_delay(
+        worker: &TelemetryWorker<NativeCapabilities>,
+        action: LifecycleAction,
+    ) -> Option<std::time::Duration> {
+        worker
+            .deadlines
+            .delays
+            .iter()
+            .find(|(_, k)| *k == action)
+            .map(|(d, _)| *d)
+    }
+
+    /// A zero heartbeat interval made every FlushData and FlushMetricAggr deadline overdue, so
+    /// the worker sent heartbeats nonstop. Zero means the default interval instead.
+    #[cfg_attr(miri, ignore)] // reqwest in build_worker
+    #[test]
+    fn zero_heartbeat_interval_schedules_like_the_default() {
+        let default = crate::config::Config::default();
+        let reference = build_test_worker_with_intervals(
+            default.telemetry_heartbeat_interval,
+            default.telemetry_extended_heartbeat_interval,
+        );
+        let worker = build_test_worker_with_intervals(
+            std::time::Duration::ZERO,
+            default.telemetry_extended_heartbeat_interval,
+        );
+
+        assert_eq!(
+            scheduled_delay(&worker, LifecycleAction::FlushData),
+            scheduled_delay(&reference, LifecycleAction::FlushData),
+        );
+        assert_eq!(
+            scheduled_delay(&worker, LifecycleAction::FlushMetricAggr),
+            scheduled_delay(&reference, LifecycleAction::FlushMetricAggr),
+        );
+        assert_eq!(
+            worker.metrics_flush_interval,
+            reference.metrics_flush_interval
+        );
+        assert_eq!(
+            worker.config.telemetry_heartbeat_interval,
+            default.telemetry_heartbeat_interval,
+        );
+    }
+
+    /// A zero extended heartbeat interval made the ExtendedHeartbeat deadline permanently
+    /// overdue. Zero means the default interval instead.
+    #[cfg_attr(miri, ignore)] // reqwest in build_worker
+    #[test]
+    fn zero_extended_heartbeat_interval_schedules_like_the_default() {
+        let default = crate::config::Config::default();
+        let reference = build_test_worker_with_intervals(
+            default.telemetry_heartbeat_interval,
+            default.telemetry_extended_heartbeat_interval,
+        );
+        let worker = build_test_worker_with_intervals(
+            default.telemetry_heartbeat_interval,
+            std::time::Duration::ZERO,
+        );
+
+        assert_eq!(
+            scheduled_delay(&worker, LifecycleAction::ExtendedHeartbeat),
+            scheduled_delay(&reference, LifecycleAction::ExtendedHeartbeat),
+        );
+        assert_eq!(
+            worker.config.telemetry_extended_heartbeat_interval,
+            default.telemetry_extended_heartbeat_interval,
+        );
+    }
+
+    /// Small positive intervals are legitimate (tracer tests use sub-second heartbeats) and are
+    /// kept as configured.
+    #[cfg_attr(miri, ignore)] // reqwest in build_worker
+    #[test]
+    fn small_positive_heartbeat_intervals_are_kept() {
+        let heartbeat = std::time::Duration::from_millis(100);
+        let extended_heartbeat = std::time::Duration::from_millis(250);
+        let worker = build_test_worker_with_intervals(heartbeat, extended_heartbeat);
+
+        assert_eq!(
+            scheduled_delay(&worker, LifecycleAction::FlushData),
+            Some(heartbeat)
+        );
+        assert_eq!(
+            scheduled_delay(&worker, LifecycleAction::FlushMetricAggr),
+            Some(heartbeat)
+        );
+        assert_eq!(
+            scheduled_delay(&worker, LifecycleAction::ExtendedHeartbeat),
+            Some(extended_heartbeat)
         );
     }
 

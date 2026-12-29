@@ -106,36 +106,31 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_rust_shared_lib_deps(
     MaybeError::None
 }
 
-/// Sets the interval between heartbeats, in milliseconds. 0 restores the default (60 seconds).
+/// Sets the interval between heartbeats, in milliseconds. 0 restores the default (60 seconds),
+/// per `Config::set_heartbeat_interval`.
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ddog_telemetry_builder_with_heartbeat_interval_ms(
     builder: &mut TelemetryWorkerBuilder,
     interval_ms: u64,
 ) -> MaybeError {
-    let interval = if interval_ms == 0 {
-        config::Config::default().telemetry_heartbeat_interval
-    } else {
-        std::time::Duration::from_millis(interval_ms)
-    };
-    builder.config.set_heartbeat_interval(interval);
+    builder
+        .config
+        .set_heartbeat_interval(std::time::Duration::from_millis(interval_ms));
     MaybeError::None
 }
 
 /// Sets the interval between extended heartbeats, in milliseconds. 0 restores the default
-/// (24 hours).
+/// (24 hours), per `Config::set_extended_heartbeat_interval`.
 #[allow(clippy::missing_safety_doc)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ddog_telemetry_builder_with_extended_heartbeat_interval_ms(
     builder: &mut TelemetryWorkerBuilder,
     interval_ms: u64,
 ) -> MaybeError {
-    let interval = if interval_ms == 0 {
-        config::Config::default().telemetry_extended_heartbeat_interval
-    } else {
-        std::time::Duration::from_millis(interval_ms)
-    };
-    builder.config.set_extended_heartbeat_interval(interval);
+    builder
+        .config
+        .set_extended_heartbeat_interval(std::time::Duration::from_millis(interval_ms));
     MaybeError::None
 }
 
