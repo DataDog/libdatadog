@@ -537,8 +537,8 @@ pub fn ddog_debugger_diagnostics_create_unboxed<'a>(
             diagnostics.exception = Some(DiagnosticsError {
                 r#type: probe.status_exception.to_utf8_lossy(),
                 message: probe.status_msg.to_utf8_lossy(),
-                stacktrace: if !probe.status_exception.is_empty() {
-                    Some(probe.status_exception.to_utf8_lossy())
+                stacktrace: if !probe.status_stacktrace.is_empty() {
+                    Some(probe.status_stacktrace.to_utf8_lossy())
                 } else {
                     None
                 },
@@ -649,9 +649,62 @@ pub extern "C" fn ddog_debugger_diagnostics_set_parent_id<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::ddog_invalid_probe_diagnostics_create_unboxed;
-    use crate::data::InvalidProbe;
+    use super::{
+        ddog_debugger_diagnostics_create_unboxed, ddog_invalid_probe_diagnostics_create_unboxed,
+    };
+    use crate::data::{InvalidProbe, Probe};
+    use libdd_live_debugger::debugger_defs::ProbeStatus;
+    use libdd_live_debugger::{LiveDebuggingData, parse_json};
     use std::borrow::Cow;
+
+    fn error_diagnostics_exception(stacktrace: &'static str) -> serde_json::Value {
+        let json = r#"{
+  "id": "method-probe",
+  "type": "LOG_PROBE",
+  "where": { "typeName": "Foo", "methodName": "bar" },
+  "segments": []
+}"#;
+        let LiveDebuggingData::Probe(probe) = parse_json(json).unwrap() else {
+            unreachable!();
+        };
+        let mut ffi_probe: Probe = (&probe).into();
+        ffi_probe.status = ProbeStatus::Error;
+        ffi_probe.status_msg = "Method does not exist on the given class".into();
+        ffi_probe.status_exception = "METHOD_NOT_FOUND".into();
+        ffi_probe.status_stacktrace = stacktrace.into();
+        let payload = ddog_debugger_diagnostics_create_unboxed(
+            &ffi_probe,
+            Cow::Borrowed("service"),
+            Cow::Borrowed("runtime-id"),
+            1,
+        );
+        let mut payload = serde_json::to_value(&payload).unwrap();
+        payload["debugger"]["diagnostics"]["exception"].take()
+    }
+
+    #[test]
+    fn test_error_diagnostics_carry_the_probe_stacktrace() {
+        assert_eq!(
+            error_diagnostics_exception("at bar()"),
+            serde_json::json!({
+                "type": "METHOD_NOT_FOUND",
+                "message": "Method does not exist on the given class",
+                "stacktrace": "at bar()"
+            })
+        );
+    }
+
+    #[test]
+    fn test_error_diagnostics_without_probe_stacktrace_have_no_stacktrace() {
+        assert_eq!(
+            error_diagnostics_exception(""),
+            serde_json::json!({
+                "type": "METHOD_NOT_FOUND",
+                "message": "Method does not exist on the given class",
+                "stacktrace": null
+            })
+        );
+    }
 
     #[test]
     fn test_invalid_probe_diagnostics_report_error_status() {
