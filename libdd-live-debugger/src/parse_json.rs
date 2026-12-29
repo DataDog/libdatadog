@@ -1098,10 +1098,8 @@ mod tests {
     #[test]
     fn test_probe_with_malformed_version_is_invalid_probe_of_version_zero() {
         for malformed_version in [r#""3""#, "-1", "3.5", "{}"] {
-            let json = line_probe_json(
-                r#"["10"]"#,
-                &format!(r#", "version": {malformed_version}"#),
-            );
+            let json =
+                line_probe_json(r#"["10"]"#, &format!(r#", "version": {malformed_version}"#));
             let LiveDebuggingData::InvalidProbe(InvalidProbe { id, version, error }) =
                 parse_json(&json).unwrap()
             else {
