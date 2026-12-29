@@ -497,6 +497,13 @@ impl<Inner: ShmSafe> ShmLimiter<Inner> {
             .unwrap_or(false)
     }
 
+    /// Try to consume one admission at `admissions_per_second`, which may be fractional, with
+    /// the semantics of [`LocalLimiter::inc_at_rate`].
+    pub fn inc_at_rate(&self, admissions_per_second: f64) -> bool {
+        self.with_limiter(|limiter| limiter.limiter.inc_at_rate(admissions_per_second))
+            .unwrap_or(false)
+    }
+
     pub fn rate(&self, granularity: Duration) -> f64 {
         self.with_limiter(|limiter| limiter.limiter.rate(granularity))
             .unwrap_or(0.0)
@@ -680,6 +687,17 @@ mod tests {
         assert_eq!(allocated.index(), acquired.index());
         assert!(allocated.inc(1, Duration::from_secs(60 * 60)));
         assert!(!acquired.inc(1, Duration::from_secs(7 * 60 * 60)));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_fresh_slot_admits_its_first_hit_at_a_fractional_rate() {
+        let path = CString::new("/ddlimiters-fractional".to_string()).unwrap();
+        let mut limiters = ShmLimiterMemory::<()>::create(path).unwrap();
+        let limiter = limiters.alloc().unwrap();
+
+        assert!(!limiter.inc_at_rate(0.0), "a zero rate admits nothing");
+        assert!(limiter.inc_at_rate(0.5));
     }
 
     /// An index that never came from the allocator is refused rather than dereferenced - and
