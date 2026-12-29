@@ -36,6 +36,15 @@ unsafe impl ShmSafe for ProbeLimiterData {}
 /// The arena of the live debugging configs' limiter slots.
 pub type ProbeLimiterMemory = ShmLimiterMemory<ProbeLimiterData>;
 
+/// The version of the slot layout of [`ProbeLimiterMemory`], which the arena name and the names
+/// of the sidecar's IPC endpoints carry.
+macro_rules! probe_limiter_layout_version {
+    () => {
+        "2"
+    };
+}
+pub(crate) use probe_limiter_layout_version;
+
 pub(crate) struct ShmLimiters {
     pub probes: Option<Arc<Mutex<ProbeLimiterMemory>>>,
     pub exceptions: Option<Arc<Mutex<ManagedExceptionHashRateLimiter>>>,
@@ -147,10 +156,14 @@ impl Config {
 }
 
 pub fn shm_limiter_path() -> CString {
-    // The suffix versions the slot layout: readers open the arena by name, and a sidecar of
-    // another version must not hand them slots of a different size.
+    // Readers open the arena by name, and a sidecar of another layout version must not hand
+    // them slots of a different size.
     #[allow(clippy::unwrap_used)]
-    CString::new(format!("/ddlimiters2-{}", crate::shm_namespace())).unwrap()
+    CString::new(format!(
+        concat!("/ddlimiters", probe_limiter_layout_version!(), "-{}"),
+        crate::shm_namespace()
+    ))
+    .unwrap()
 }
 
 #[cfg(test)]

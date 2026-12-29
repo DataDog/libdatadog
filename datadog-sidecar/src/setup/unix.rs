@@ -223,7 +223,7 @@ impl Liaison for SharedDirLiaison {
             Self::private_dir_path(),
             &format!(
                 "libdd.{}@proc{}-{}.sock",
-                crate::sidecar_version!(),
+                crate::sidecar_endpoint_version!(),
                 std::process::id(),
                 *PROCESS_RANDOM_ID
             ),
@@ -247,7 +247,7 @@ impl SharedDirLiaison {
             base_dir.as_ref().to_path_buf(),
             &format!(
                 "libdd.{}@{}.sock",
-                crate::sidecar_version!(),
+                crate::sidecar_endpoint_version!(),
                 primary_sidecar_identifier()
             ),
             SocketAccess::OwnerOnly,
@@ -286,7 +286,7 @@ impl SharedDirLiaison {
     pub fn ipc_for_pid(pid: u32) -> Self {
         Self::at(
             PathBuf::from("/tmp"),
-            &format!("libdd.{}@pid{pid}.sock", crate::sidecar_version!()),
+            &format!("libdd.{}@pid{pid}.sock", crate::sidecar_endpoint_version!()),
             SocketAccess::ListenerOwned { listener_pid: pid },
         )
     }
@@ -368,7 +368,11 @@ mod linux {
 
         fn ipc_shared() -> AbstractUnixSocketLiaison {
             let path = PathBuf::from(format!(
-                concat!("libdatadog/", crate::sidecar_version!(), "@{}.sock"),
+                concat!(
+                    "libdatadog/",
+                    crate::sidecar_endpoint_version!(),
+                    "@{}.sock"
+                ),
                 crate::primary_sidecar_identifier()
             ));
             Self {
@@ -379,7 +383,11 @@ mod linux {
 
         fn ipc_per_process() -> AbstractUnixSocketLiaison {
             let path = PathBuf::from(format!(
-                concat!("libdatadog/", crate::sidecar_version!(), ".{}.sock"),
+                concat!(
+                    "libdatadog/",
+                    crate::sidecar_endpoint_version!(),
+                    ".{}.sock"
+                ),
                 getpid()
             ));
             Self {
@@ -447,7 +455,11 @@ mod linux {
         /// would silently take over each other's socket.
         pub fn ipc_for_pid(pid: u32) -> Self {
             let path = PathBuf::from(format!(
-                concat!("libdatadog/", crate::sidecar_version!(), "@pid{}.sock"),
+                concat!(
+                    "libdatadog/",
+                    crate::sidecar_endpoint_version!(),
+                    "@pid{}.sock"
+                ),
                 pid
             ));
             Self {
@@ -492,7 +504,7 @@ mod linux {
         let path = PathBuf::from(format!(
             concat!(
                 "libdatadog/",
-                crate::sidecar_version!(),
+                crate::sidecar_endpoint_version!(),
                 ".clientauth.{}.sock"
             ),
             getpid()
