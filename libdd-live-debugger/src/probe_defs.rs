@@ -87,7 +87,9 @@ pub struct LogProbe {
     pub when: ProbeCondition,
     pub capture: CaptureConfiguration,
     pub capture_snapshot: bool,
-    pub sampling_snapshots_per_second: u32,
+    /// The probe's snapshot rate limit, in snapshots per second. A fractional rate below 1
+    /// allows one snapshot per `1 / rate` seconds.
+    pub sampling_snapshots_per_second: f64,
     pub capture_expressions: Vec<CaptureExpression>,
 }
 
@@ -182,7 +184,8 @@ pub struct ServiceConfiguration {
     pub id: String,
     pub allow: FilterList,
     pub deny: FilterList,
-    pub sampling_snapshots_per_second: u32,
+    /// The service's snapshot rate limit, in snapshots per second, which may be fractional.
+    pub sampling_snapshots_per_second: f64,
 }
 
 #[allow(clippy::large_enum_variant)]
