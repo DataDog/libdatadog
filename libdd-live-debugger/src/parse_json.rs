@@ -685,7 +685,8 @@ impl Display for RawExpr {
 mod tests {
     use crate::{
         CaptureConfiguration, EvaluateAt, InvalidProbe, LiveDebuggingData, LogProbe, MetricKind,
-        MetricProbe, Probe, ProbeType, SourceLine, SpanDecorationProbe, SpanProbeTarget, parse_json,
+        MetricProbe, Probe, ProbeType, SourceLine, SpanDecorationProbe, SpanProbeTarget,
+        parse_json,
     };
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
