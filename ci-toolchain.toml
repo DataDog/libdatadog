@@ -10,5 +10,5 @@
 # explicit toolchain arg. The MSRV itself stays in `rust-toolchain.toml`,
 # which rustup reads for local development.
 [toolchain]
-stable = "1.100.0"
-nightly = "nightly-2026-12-21"
+stable = "1.101.0"
+nightly = "nightly-2026-12-28"
