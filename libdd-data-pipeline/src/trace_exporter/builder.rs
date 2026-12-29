@@ -18,8 +18,9 @@ use crate::trace_exporter::agent_response::AgentResponsePayloadVersion;
 use crate::trace_exporter::error::BuilderErrorKind;
 use crate::trace_exporter::log_writer::DEFAULT_LOG_MAX_LINE_SIZE;
 use crate::trace_exporter::{
-    INFO_ENDPOINT, OtlpExportMode, StatsComputationStatus, TraceExporter, TraceExporterError,
-    TraceExporterInputFormat, TraceExporterOutputFormat, TraceSerializer, TracerMetadata, add_path,
+    INFO_ENDPOINT, OtlpExportMode, StatsComputationStatus, TraceEndpoints, TraceExporter,
+    TraceExporterError, TraceExporterInputFormat, TraceExporterOutputFormat, TraceSerializer,
+    TracerMetadata, add_path,
 };
 use arc_swap::ArcSwap;
 #[cfg(feature = "telemetry")]
@@ -1143,16 +1144,19 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             .output_to_log
             .then(|| self.log_max_line_size.unwrap_or(DEFAULT_LOG_MAX_LINE_SIZE));
 
+        let endpoint = {
+            let mut endpoint = Endpoint::from_url(agent_url);
+            endpoint.set_test_token(self.test_session_token.map(|token| token.into()));
+            endpoint.set_timeout_ms(self.connection_timeout.unwrap_or(Endpoint::DEFAULT_TIMEOUT));
+            endpoint
+        };
+        let trace_endpoints = TraceEndpoints::new(&endpoint)?;
+
         Ok(TraceExporter {
             #[cfg(feature = "external-observations")]
             observations: self.observations,
-            endpoint: {
-                let mut endpoint = Endpoint::from_url(agent_url);
-                endpoint.set_test_token(self.test_session_token.map(|token| token.into()));
-                endpoint
-                    .set_timeout_ms(self.connection_timeout.unwrap_or(Endpoint::DEFAULT_TIMEOUT));
-                endpoint
-            },
+            endpoint,
+            trace_endpoints,
             metadata,
             input_format: self.input_format,
             output_format: self.output_format,
@@ -1384,8 +1388,9 @@ mod tests {
 
         assert_eq!(
             exporter
-                .output_format
-                .add_path(exporter.endpoint.url())
+                .trace_endpoints
+                .get(exporter.output_format)
+                .url()
                 .to_string(),
             "http://192.168.1.1:8127/v0.4/traces"
         );
@@ -1459,8 +1464,9 @@ mod tests {
 
         assert_eq!(
             exporter
-                .output_format
-                .add_path(exporter.endpoint.url())
+                .trace_endpoints
+                .get(exporter.output_format)
+                .url()
                 .to_string(),
             "http://127.0.0.1:8126/v0.4/traces"
         );
@@ -1873,8 +1879,9 @@ mod tests {
         );
         assert_eq!(
             exporter
-                .effective_output_format()
-                .add_path(exporter.endpoint.url())
+                .trace_endpoints
+                .get(exporter.effective_output_format())
+                .url()
                 .to_string(),
             "http://127.0.0.1:8126/v0.4/traces"
         );

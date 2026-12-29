@@ -14,6 +14,7 @@ use crate::span::trace_utils::SDK_OTLP_EXPORT_KEY;
 use crate::span::v04::{Span, SpanEvent, SpanLink};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
 use hashbrown::HashMap;
+use libdd_trace_normalization::normalize_utils::normalized_duration;
 use libdd_trace_semantics::Concept;
 use std::borrow::Borrow;
 
@@ -620,11 +621,10 @@ pub(super) fn build_resource(
 
 /// OTLP `(start_time_unix_nano, end_time_unix_nano)` for a span.
 ///
-/// OTLP timestamps are unsigned, so a negative timestamp maps to 0. As in the Datadog Agent
-/// normalizer, a negative duration, or one whose end overflows `i64`, counts as 0, so the end
-/// never precedes the start.
+/// OTLP timestamps are unsigned, so a negative timestamp maps to 0. The duration goes through
+/// [`normalized_duration`], so the end never precedes the start.
 pub(super) fn otlp_span_times(start: i64, duration: i64) -> (u64, u64) {
-    let end = start.checked_add(duration.max(0)).unwrap_or(start);
+    let end = start + normalized_duration(start, duration);
     (
         u64::try_from(start).unwrap_or(0),
         u64::try_from(end).unwrap_or(0),

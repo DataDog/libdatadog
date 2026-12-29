@@ -11,6 +11,7 @@ use tracing::{debug, warn};
 use web_time::{SystemTime, UNIX_EPOCH};
 
 use libdd_trace_model::{Attributes, Span, TraceChunk};
+use libdd_trace_normalization::normalize_utils::normalized_duration;
 use libdd_trace_protobuf::pb;
 use libdd_trace_utils::span::{is_measured, is_partial_snapshot, is_top_level, v1::SpanKind};
 
@@ -113,16 +114,6 @@ fn system_time_to_unix_duration(t: SystemTime) -> Duration {
 #[inline]
 fn align_timestamp(t: u64, bucket_size: u64) -> u64 {
     t - (t % bucket_size)
-}
-
-/// Span duration as the Datadog Agent normalizer sees it: a negative duration, or one whose end
-/// (`start + duration`) overflows `i64`, counts as 0.
-#[inline]
-fn normalized_duration(start: i64, duration: i64) -> u64 {
-    match u64::try_from(duration) {
-        Ok(d) if start.checked_add(duration).is_some() => d,
-        _ => 0,
-    }
 }
 
 /// Result of [`check_span_eligibility`].
@@ -386,12 +377,14 @@ impl SpanConcentrator {
         else {
             return;
         };
+        // Normalize the duration once, as the Agent does, so the arithmetic below and in the
+        // aggregation can't overflow or count a negative duration.
         let duration = normalized_duration(span.start(), span.duration());
-        // Cannot saturate: `normalized_duration` is 0 whenever `start + duration` overflows.
-        let end = span.start().saturating_add_unsigned(duration);
         // A span ending before the epoch lands in the oldest bucket below.
-        let mut bucket_timestamp =
-            align_timestamp(u64::try_from(end).unwrap_or(0), self.bucket_size);
+        let mut bucket_timestamp = align_timestamp(
+            u64::try_from(span.start() + duration).unwrap_or(0),
+            self.bucket_size,
+        );
         // If the span is to old we aggregate it in the latest bucket instead of
         // creating a new one
         if bucket_timestamp < self.oldest_timestamp {

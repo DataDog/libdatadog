@@ -18,6 +18,7 @@ libdd-dogstatsd-client = { version = "11.0.0", path = "../libdd-dogstatsd-client
 libdd-shared-runtime = { version = "9.0.0", path = "../libdd-shared-runtime", default-features = false }
 libdd-telemetry = { version = "13.0.0", path = "../libdd-telemetry", default-features = false, features = ["std"], optional = true }
 libdd-trace-protobuf = { version = "5.2.0", path = "../libdd-trace-protobuf" }
+libdd-trace-normalization = { version = "4.4.0", path = "../libdd-trace-normalization" }
 libdd-trace-obfuscation = { version = "13.0.0", path = "../libdd-trace-obfuscation", default-features = false }
 libdd-trace-utils = { version = "17.0.0", path = "../libdd-trace-utils", default-features = false, features = ["send"] }
 libdd-trace-model = { version = "1.1.0", path = "../libdd-trace-model" }

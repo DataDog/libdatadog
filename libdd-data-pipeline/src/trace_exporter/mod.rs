@@ -140,26 +140,40 @@ pub enum TraceExporterOutputFormat {
     V1,
 }
 
-impl TraceExporterOutputFormat {
-    /// Add the agent trace endpoint path to the URL.
+/// The agent trace endpoint for each output format, built once from the agent URL so the send
+/// path neither rebuilds nor re-validates it.
+#[derive(Debug)]
+struct TraceEndpoints {
+    v04: Endpoint,
+    v05: Endpoint,
+    v1: Endpoint,
+}
+
+impl TraceEndpoints {
+    /// Derive the trace endpoints from the agent `base` endpoint.
     ///
-    /// Fails with [`BuilderErrorKind::InvalidUri`] if `url` cannot carry a path (e.g. it has an
-    /// authority but no scheme).
-    fn trace_url(&self, url: &Uri) -> Result<Uri, TraceExporterError> {
-        add_path(
-            url,
-            match self {
-                TraceExporterOutputFormat::V04 => V04_TRACES_ENDPOINT,
-                TraceExporterOutputFormat::V05 => V05_TRACES_ENDPOINT,
-                TraceExporterOutputFormat::V1 => V1_TRACES_ENDPOINT,
-            },
-        )
+    /// # Errors
+    ///
+    /// Returns [`BuilderErrorKind::InvalidUri`] if the agent URL cannot carry a path.
+    fn new(base: &Endpoint) -> Result<Self, TraceExporterError> {
+        let with_path = |path: &str| -> Result<Endpoint, TraceExporterError> {
+            let mut endpoint = base.clone();
+            endpoint.set_url(add_path(base.url(), path)?);
+            Ok(endpoint)
+        };
+        Ok(Self {
+            v04: with_path(V04_TRACES_ENDPOINT)?,
+            v05: with_path(V05_TRACES_ENDPOINT)?,
+            v1: with_path(V1_TRACES_ENDPOINT)?,
+        })
     }
 
-    /// Test helper: [`Self::trace_url`] for a URL already validated by the builder.
-    #[cfg(test)]
-    fn add_path(&self, url: &Uri) -> Uri {
-        self.trace_url(url).expect("builder-validated URL")
+    fn get(&self, format: TraceExporterOutputFormat) -> &Endpoint {
+        match format {
+            TraceExporterOutputFormat::V04 => &self.v04,
+            TraceExporterOutputFormat::V05 => &self.v05,
+            TraceExporterOutputFormat::V1 => &self.v1,
+        }
     }
 }
 
@@ -258,6 +272,7 @@ pub struct TraceExporter<
     R: SharedRuntime,
 > {
     endpoint: Endpoint,
+    trace_endpoints: TraceEndpoints,
     metadata: TracerMetadata,
     input_format: TraceExporterInputFormat,
     output_format: TraceExporterOutputFormat,
@@ -1085,8 +1100,9 @@ mod tests {
         ));
         assert_eq!(
             exporter
-                .effective_output_format()
-                .add_path(exporter.endpoint.url())
+                .trace_endpoints
+                .get(exporter.effective_output_format())
+                .url()
                 .to_string(),
             "http://127.0.0.1:8126/v1.0/traces"
         );
