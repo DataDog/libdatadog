@@ -7,14 +7,37 @@ use crate::expr_defs::{
 };
 use crate::{
     CaptureConfiguration, CaptureExpression, DslString, EvaluateAt, FilterList, InBodyLocation,
-    LiveDebuggingData, LogProbe, MetricKind, MetricProbe, Probe, ProbeCondition, ProbeTarget,
-    ProbeType, ProbeValue, ServiceConfiguration, SourceLine, SpanDecorationProbe, SpanProbe,
-    SpanProbeDecoration, SpanProbeTarget,
+    InvalidProbe, LiveDebuggingData, LogProbe, MetricKind, MetricProbe, Probe, ProbeCondition,
+    ProbeTarget, ProbeType, ProbeValue, ServiceConfiguration, SourceLine, SpanDecorationProbe,
+    SpanProbe, SpanProbeDecoration, SpanProbeTarget,
 };
 use serde::Deserialize;
 use std::fmt::{Display, Formatter};
 
+/// Parses a Live Debugging configuration.
+///
+/// A probe definition which states its type and id, but is otherwise invalid, parses as
+/// [`LiveDebuggingData::InvalidProbe`], so that the tracer can report the rejection of the probe.
+/// Every other invalid configuration is an error.
 pub fn parse(json: &str) -> anyhow::Result<LiveDebuggingData> {
+    let error = match parse_definition(json) {
+        Ok(data) => return Ok(data),
+        Err(error) => error,
+    };
+    match serde_json::from_str::<RawProbeIdentity>(json) {
+        Ok(identity) if identity.r#type != ContentType::ServiceConfiguration => {
+            Ok(LiveDebuggingData::InvalidProbe(InvalidProbe {
+                id: identity.id,
+                version: identity.version.unwrap_or(0),
+                error: format!("{error:#}"),
+            }))
+        }
+        _ => Err(error),
+    }
+}
+
+/// Parses a Live Debugging configuration which is valid in its entirety.
+fn parse_definition(json: &str) -> anyhow::Result<LiveDebuggingData> {
     let parsed: RawTopLevelItem = serde_json::from_str(json)?;
     fn err<T>(result: Result<T, (&'static str, RawExpr)>) -> anyhow::Result<T> {
         result.map_err(|(str, expr)| anyhow::format_err!("{str}: {expr}"))
@@ -204,6 +227,14 @@ struct RawTopLevelItem {
     sampling: Option<ServiceConfigurationSampling>,
     target_span: Option<SpanProbeTarget>,
     capture_expressions: Option<Vec<RawCaptureExpression>>,
+}
+
+/// The fields which identify a probe, read from a definition which failed to parse.
+#[derive(Deserialize)]
+struct RawProbeIdentity {
+    r#type: ContentType,
+    id: String,
+    version: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -653,8 +684,8 @@ impl Display for RawExpr {
 #[cfg(test)]
 mod tests {
     use crate::{
-        CaptureConfiguration, EvaluateAt, LiveDebuggingData, LogProbe, MetricKind, MetricProbe,
-        Probe, ProbeType, SourceLine, SpanDecorationProbe, SpanProbeTarget, parse_json,
+        CaptureConfiguration, EvaluateAt, InvalidProbe, LiveDebuggingData, LogProbe, MetricKind,
+        MetricProbe, Probe, ProbeType, SourceLine, SpanDecorationProbe, SpanProbeTarget, parse_json,
     };
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
@@ -937,17 +968,17 @@ mod tests {
         )
     }
 
-    fn parse_line_probe(where_lines: &str, extra: &str) -> anyhow::Result<Probe> {
-        match parse_json(&line_probe_json(where_lines, extra))? {
-            LiveDebuggingData::Probe(probe) => Ok(probe),
-            LiveDebuggingData::ServiceConfiguration(_) => unreachable!(),
+    fn parse_line_probe(where_lines: &str, extra: &str) -> Probe {
+        match parse_json(&line_probe_json(where_lines, extra)).unwrap() {
+            LiveDebuggingData::Probe(probe) => probe,
+            other => unreachable!("{other:?}"),
         }
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
     #[test]
     fn test_line_probe_lines_accept_strings_ints_and_ranges() {
-        let probe = parse_line_probe(r#"["10", 12, "20-25", " 30 - 31 "]"#, "").unwrap();
+        let probe = parse_line_probe(r#"["10", 12, "20-25", " 30 - 31 "]"#, "");
         assert_eq!(
             probe.target.lines,
             vec![
@@ -965,10 +996,16 @@ mod tests {
     #[test]
     fn test_line_probe_lines_reject_invalid() {
         for lines in [r#"["0"]"#, r#"["9-3"]"#, r#"["a"]"#, r#"["5-"]"#, r#"[0]"#] {
-            let err = parse_line_probe(lines, "").unwrap_err();
+            let LiveDebuggingData::InvalidProbe(InvalidProbe { id, version, error }) =
+                parse_json(&line_probe_json(lines, "")).unwrap()
+            else {
+                unreachable!("{lines}");
+            };
+            assert_eq!(id, "line-probe");
+            assert_eq!(version, 0);
             assert!(
-                err.to_string().contains("is not a valid Probe line target"),
-                "{lines}: {err}"
+                error.contains("is not a valid Probe line target"),
+                "{lines}: {error}"
             );
         }
     }
@@ -976,7 +1013,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
     #[test]
     fn test_line_probe_source_file_normalized() {
-        let probe = parse_line_probe(r#"["10"]"#, "").unwrap();
+        let probe = parse_line_probe(r#"["10"]"#, "");
         assert_eq!(
             probe.target.source_file.as_deref(),
             Some("src/Controller/Foo.php")
@@ -986,7 +1023,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
     #[test]
     fn test_log_probe_sampling_defaults() {
-        let rate = |extra: &str| match parse_line_probe(r#"["10"]"#, extra).unwrap().probe {
+        let rate = |extra: &str| match parse_line_probe(r#"["10"]"#, extra).probe {
             ProbeType::Log(LogProbe {
                 sampling_snapshots_per_second,
                 ..
@@ -1009,18 +1046,59 @@ mod tests {
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
     #[test]
     fn test_line_probe_evaluate_at_defaults_to_entry() {
-        let probe = parse_line_probe(r#"["10"]"#, "").unwrap();
+        let probe = parse_line_probe(r#"["10"]"#, "");
         assert!(matches!(probe.evaluate_at, EvaluateAt::Entry));
 
-        let probe = parse_line_probe(r#"["10"]"#, r#", "evaluateAt": "EXIT""#).unwrap();
+        let probe = parse_line_probe(r#"["10"]"#, r#", "evaluateAt": "EXIT""#);
         assert!(matches!(probe.evaluate_at, EvaluateAt::Exit));
 
         // The unconditional-snapshot override is for method probes only.
         let probe = parse_line_probe(
             r#"["10"]"#,
             r#", "evaluateAt": "EXIT", "captureSnapshot": true"#,
-        )
-        .unwrap();
+        );
         assert!(matches!(probe.evaluate_at, EvaluateAt::Exit));
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
+    #[test]
+    fn test_log_probe_with_unknown_condition_operator_is_invalid_probe() {
+        let json = r#"
+{
+  "id": "invalid-condition",
+  "version": 3,
+  "type": "LOG_PROBE",
+  "where": { "typeName": "Foo", "methodName": "bar" },
+  "when": {
+    "dsl": "notARealOperator(foo)",
+    "json": { "notARealOperator": [{ "ref": "foo" }] }
+  },
+  "captureSnapshot": true,
+  "segments": [{ "str": "fired" }]
+}
+"#;
+
+        let LiveDebuggingData::InvalidProbe(InvalidProbe { id, version, error }) =
+            parse_json(json).unwrap()
+        else {
+            unreachable!();
+        };
+        assert_eq!(id, "invalid-condition");
+        assert_eq!(version, 3);
+        assert!(!error.is_empty());
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
+    #[test]
+    fn test_invalid_configuration_without_probe_identity_is_error() {
+        for json in [
+            r#"{ "type": "LOG_PROBE", "where": { "methodName": "bar" } }"#,
+            // A service configuration identifies no probe.
+            r#"{ "id": "config", "type": "SERVICE_CONFIGURATION", "sampling": {} }"#,
+            r#"{ "id": "unknown-type", "type": "UNKNOWN_PROBE", "where": {} }"#,
+            r#"{ "id": "truncated", "type": "LOG_PROBE""#,
+        ] {
+            assert!(parse_json(json).is_err(), "{json}");
+        }
     }
 }
