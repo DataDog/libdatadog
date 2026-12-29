@@ -65,7 +65,7 @@ impl<A: Allocator> LinearAllocator<A> {
         self.reserved_bytes() - self.used_bytes()
     }
 
-    fn base_ptr(&self) -> *mut u8 {
+    pub(crate) fn base_ptr(&self) -> *mut u8 {
         self.allocation_ptr.as_ptr()
     }
 
@@ -84,6 +84,29 @@ impl<A: Allocator> LinearAllocator<A> {
         } else {
             false
         }
+    }
+}
+
+#[cfg(any(kani, test))]
+impl<A: Allocator> LinearAllocator<A> {
+    /// The representation invariant, checked by the Kani proofs and the fuzz tests. Not compiled
+    /// into normal builds.
+    pub(crate) fn is_valid(&self) -> bool {
+        let reserved = self.reserved_bytes();
+        let align = self.allocation_layout.align();
+        // The fill level never passes the end of the reservation.
+        self.used_bytes() <= reserved
+            // The reservation is aligned as requested (the underlying allocator's contract).
+            && (self.base_ptr() as usize).is_multiple_of(align)
+            // `allocation_layout` is a valid `Layout`, as the `from_size_align_unchecked` in
+            // `new_in` assumes.
+            && Layout::from_size_align(reserved, align).is_ok()
+    }
+
+    /// Kani only: overwrite the fill level, so proofs can start from an arbitrary state.
+    #[cfg(kani)]
+    pub(crate) fn set_used_bytes_for_proofs(&self, used: usize) {
+        self.size.set(used)
     }
 }
 
@@ -172,7 +195,8 @@ mod tests {
                 .unwrap();
 
                 for (size, align_bits, idx, val) in size_align_vec {
-                    fuzzer_inner_loop(&allocator, *size, *align_bits, *idx, *val, MAX_SIZE)
+                    fuzzer_inner_loop(&allocator, *size, *align_bits, *idx, *val, MAX_SIZE);
+                    assert!(allocator.is_valid());
                 }
             })
     }
@@ -398,5 +422,127 @@ mod alignment_tests {
     #[test]
     fn test_alignment_8() {
         test_alignment(8);
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! Kani proofs for `LinearAllocator`, by induction over any sequence of operations:
+    //! 1. `new_in` produces a valid allocator (`is_valid()`).
+    //! 2. From *any* valid state, `allocate` with *any* layout keeps it valid, and either returns a
+    //!    correct block or fails without side effects, exactly when the layout doesn't fit.
+    //! 3. Dropping it returns exactly the underlying block.
+    //!
+    //! Only the environment is bounded: the stub serves small reservations at a bounded offset (see
+    //! the constants below). Requests to `LinearAllocator` and its fill level are fully symbolic.
+
+    use super::*;
+    use crate::kani_allocators::OneBlockStub;
+    use crate::utils::any_layout;
+
+    /// The largest request the stub serves.
+    const MAX_REQUEST: usize = 32;
+    /// The stub over-allocates by up to this many bytes, so reservations are at most
+    /// `MAX_REQUEST + MAX_EXTRA` bytes.
+    const MAX_EXTRA: usize = 16;
+    /// The stub's block starts up to this many bytes into its buffer, and the stub refuses
+    /// requests it can't align. CBMC gives the buffer one fixed address, so the base ranges over
+    /// `MAX_OFFSET + 1` (64) consecutive addresses, restricted to those aligned as requested: every
+    /// residue modulo 64 is reached, but higher alignments see only some of their residues.
+    const MAX_OFFSET: usize = 63;
+    const BACKING_LEN: usize = MAX_OFFSET + MAX_REQUEST + MAX_EXTRA;
+
+    /// Underlying allocator: at most one block, at a symbolic offset and with symbolic
+    /// over-allocation; any call may fail. `deallocate` asserts that it gets back exactly that
+    /// block, with a layout that fits it.
+    type Stub = OneBlockStub<BACKING_LEN, MAX_OFFSET, MAX_EXTRA>;
+    const _: () = if Stub::MAX_REQUEST != MAX_REQUEST {
+        panic!("the stub must serve requests of up to `MAX_REQUEST` bytes")
+    };
+
+    /// A `LinearAllocator` in an arbitrary valid state, or `None` if `new_in` failed.
+    fn any_valid(stub: &Stub) -> Option<LinearAllocator<&Stub>> {
+        let linear = LinearAllocator::new_in(any_layout()?, stub).ok()?;
+        // Step 1: `new_in` establishes validity, with nothing allocated yet.
+        assert!(linear.is_valid());
+        assert_eq!(linear.used_bytes(), 0);
+        linear.set_used_bytes_for_proofs(kani::any()); // Forget the fill level...
+        kani::assume(linear.is_valid()); // ...keeping only what validity says.
+        Some(linear)
+    }
+
+    /// Step 2: from any valid state, `allocate(any layout)` keeps the allocator valid. "Fits"
+    /// means: the first address at or after the old fill level aligned for the layout, plus the
+    /// size, is within the reservation (computed independently of the implementation, and
+    /// `has_capacity_for` agrees). Then `allocate` either
+    /// - returns a writable block of exactly the requested size at that first aligned address,
+    ///   ending at the new fill level (so it can't overlap an earlier block, which all lie below
+    ///   the old fill level), if the layout fits and isn't zero-sized; or
+    /// - fails without changing anything otherwise.
+    ///
+    /// In both cases, data written earlier below the old fill level is unchanged. Step 3:
+    /// dropping the allocator then returns exactly the underlying block.
+    #[kani::proof]
+    fn linear_allocate_is_correct() {
+        let stub = Stub::new();
+        if let (Some(linear), Some(layout)) = (any_valid(&stub), any_layout()) {
+            let base = linear.base_ptr() as usize;
+            let used_before = linear.used_bytes();
+            let fill = base + used_before;
+            let spec_fits = fill
+                .checked_next_multiple_of(layout.align())
+                .and_then(|start| start.checked_add(layout.size()))
+                .is_some_and(|end| end <= base + linear.reserved_bytes());
+            let fits = linear.has_capacity_for(layout);
+            assert_eq!(fits, spec_fits);
+            // Caller data in memory handed out earlier: any byte below the old fill level, set to
+            // any value. Neither `allocate` nor writes to the new block may change it.
+            let old = (used_before > 0).then(|| {
+                let i = kani::any_where(|i: &usize| *i < used_before);
+                let byte: u8 = kani::any();
+                // SAFETY: `i < used_before <= reserved`, so this is inside the reservation.
+                unsafe { linear.base_ptr().add(i).write(byte) };
+                (i, byte)
+            });
+
+            match linear.allocate(layout) {
+                Ok(block) => {
+                    let start = block.as_ptr().cast::<u8>();
+                    let addr = start as usize;
+                    assert!(fits && layout.size() != 0);
+                    assert!(addr.is_multiple_of(layout.align()));
+                    assert_eq!(block.len(), layout.size());
+                    // The first aligned address at or after the old fill level.
+                    assert!(addr >= fill);
+                    assert!(addr - fill < layout.align());
+                    assert_eq!(addr + block.len(), base + linear.used_bytes());
+                    // SAFETY: the asserts put the block inside the reservation: it starts at or
+                    // after the old fill level and ends at the new one, which `is_valid()`
+                    // (asserted below) keeps <= reserved. Kani itself only flags writes outside
+                    // the stub's whole buffer.
+                    unsafe { start.write_bytes(kani::any(), block.len()) };
+                    kani::cover!(addr > fill, "padding before the block");
+                    kani::cover!(
+                        addr > fill && layout.align() == MAX_OFFSET + 1,
+                        "padding before a block with the highest fully covered alignment"
+                    );
+                    kani::cover!(old.is_some(), "allocated after earlier data");
+                }
+                Err(_) => {
+                    assert!(!fits || layout.size() == 0);
+                    assert_eq!(linear.used_bytes(), used_before);
+                    kani::cover!(
+                        !fits && layout.size() != 0 && layout.size() <= linear.remaining_capacity(),
+                        "fails only because of the alignment padding"
+                    );
+                }
+            }
+            if let Some((i, byte)) = old {
+                // SAFETY: as above.
+                assert_eq!(unsafe { linear.base_ptr().add(i).read() }, byte);
+            }
+            assert!(linear.is_valid());
+        }
+        assert!(!stub.is_live(), "underlying block leaked");
     }
 }
