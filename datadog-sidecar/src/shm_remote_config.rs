@@ -1512,7 +1512,9 @@ mod tests {
                 .expect("downcast to LiveDebuggingData should succeed");
             match parsed {
                 LiveDebuggingData::ServiceConfiguration(sc) => assert_eq!(sc.id, "ld-1"),
-                LiveDebuggingData::Probe(_) => unreachable!("expected ServiceConfiguration"),
+                LiveDebuggingData::Probe(_) | LiveDebuggingData::InvalidProbe(_) => {
+                    unreachable!("expected ServiceConfiguration")
+                }
             }
         } else {
             unreachable!("expected RemoteConfigUpdate::Add for the LiveDebugger config");
