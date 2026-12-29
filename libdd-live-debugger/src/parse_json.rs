@@ -11,7 +11,8 @@ use crate::{
     ProbeType, ProbeValue, ServiceConfiguration, SourceLine, SpanDecorationProbe, SpanProbe,
     SpanProbeDecoration, SpanProbeTarget,
 };
-use serde::Deserialize;
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use std::fmt::{Display, Formatter};
 
 pub fn parse(json: &str) -> anyhow::Result<LiveDebuggingData> {
@@ -28,7 +29,7 @@ pub fn parse(json: &str) -> anyhow::Result<LiveDebuggingData> {
                 sampling_snapshots_per_second: parsed
                     .sampling
                     .map(|s| s.snapshots_per_second)
-                    .unwrap_or(5000),
+                    .unwrap_or(5000.0),
             })
         }
         probe_type => LiveDebuggingData::Probe({
@@ -93,9 +94,9 @@ pub fn parse(json: &str) -> anyhow::Result<LiveDebuggingData> {
                                     .as_ref()
                                     .is_some_and(|exprs| !exprs.is_empty())
                             {
-                                1
+                                1.0
                             } else {
-                                5000
+                                5000.0
                             },
                             |s| s.snapshots_per_second,
                         ),
@@ -201,15 +202,33 @@ struct RawTopLevelItem {
     evaluate_at: Option<EvaluateAt>,
     allow: Option<FilterList>,
     deny: Option<FilterList>,
-    sampling: Option<ServiceConfigurationSampling>,
+    sampling: Option<RawSampling>,
     target_span: Option<SpanProbeTarget>,
     capture_expressions: Option<Vec<RawCaptureExpression>>,
 }
 
+/// The `sampling` object of a probe or of the service configuration.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ServiceConfigurationSampling {
-    snapshots_per_second: u32,
+struct RawSampling {
+    /// The snapshot rate limit, in snapshots per second.
+    #[serde(deserialize_with = "deserialize_snapshots_per_second")]
+    snapshots_per_second: f64,
+}
+
+/// Read a `snapshotsPerSecond` rate, which may be fractional and must be finite and
+/// non-negative.
+fn deserialize_snapshots_per_second<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<f64, D::Error> {
+    let rate = f64::deserialize(deserializer)?;
+    if rate.is_finite() && rate >= 0.0 {
+        Ok(rate)
+    } else {
+        Err(D::Error::custom(format_args!(
+            "snapshotsPerSecond must be a finite non-negative number, got {rate}"
+        )))
+    }
 }
 
 #[derive(Deserialize)]
@@ -878,7 +897,7 @@ mod tests {
             assert_eq!(max_collection_size, 1);
             assert_eq!(max_length, 255);
             assert_eq!(max_field_count, 20);
-            assert_eq!(sampling_snapshots_per_second, 10);
+            assert_eq!(sampling_snapshots_per_second, 10.0);
             assert!(capture_snapshot);
         } else {
             unreachable!();
@@ -983,26 +1002,72 @@ mod tests {
         );
     }
 
-    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
-    #[test]
-    fn test_log_probe_sampling_defaults() {
-        let rate = |extra: &str| match parse_line_probe(r#"["10"]"#, extra).unwrap().probe {
+    fn log_probe_rate(extra: &str) -> anyhow::Result<f64> {
+        match parse_line_probe(r#"["10"]"#, extra)?.probe {
             ProbeType::Log(LogProbe {
                 sampling_snapshots_per_second,
                 ..
-            }) => sampling_snapshots_per_second,
+            }) => Ok(sampling_snapshots_per_second),
             _ => unreachable!(),
-        };
-        assert_eq!(rate(""), 5000);
-        assert_eq!(rate(r#", "captureSnapshot": true"#), 1);
+        }
+    }
+
+    fn service_configuration_rate(extra: &str) -> f64 {
+        let json = format!(r#"{{"id": "service", "type": "SERVICE_CONFIGURATION"{extra}}}"#);
+        match parse_json(&json).unwrap() {
+            LiveDebuggingData::ServiceConfiguration(config) => config.sampling_snapshots_per_second,
+            LiveDebuggingData::Probe(_) => unreachable!(),
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
+    #[test]
+    fn test_log_probe_sampling_defaults() {
+        let rate = |extra: &str| log_probe_rate(extra).unwrap();
+        assert_eq!(rate(""), 5000.0);
+        assert_eq!(rate(r#", "captureSnapshot": true"#), 1.0);
         assert_eq!(
             rate(r#", "captureExpressions": [{"name": "x", "expr": {"json": {"ref": "x"}}}]"#),
-            1
+            1.0
         );
-        assert_eq!(rate(r#", "captureExpressions": []"#), 5000);
+        assert_eq!(rate(r#", "captureExpressions": []"#), 5000.0);
         assert_eq!(
             rate(r#", "captureSnapshot": true, "sampling": {"snapshotsPerSecond": 100}"#),
-            100
+            100.0
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
+    #[test]
+    fn test_log_probe_sampling_accepts_fractional_and_whole_number_float_rates() {
+        let rate = |value: &str| {
+            let extra = format!(r#", "sampling": {{"snapshotsPerSecond": {value}}}"#);
+            log_probe_rate(&extra).unwrap()
+        };
+        assert_eq!(rate("0.5"), 0.5);
+        assert_eq!(rate("2.5"), 2.5);
+        assert_eq!(rate("2.0"), 2.0);
+        assert_eq!(rate("0"), 0.0);
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
+    #[test]
+    fn test_log_probe_sampling_rejects_negative_rates() {
+        let err = log_probe_rate(r#", "sampling": {"snapshotsPerSecond": -0.5}"#).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("snapshotsPerSecond must be a finite non-negative number, got -0.5"),
+            "{err}"
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
+    #[test]
+    fn test_service_configuration_sampling_accepts_fractional_rates_and_defaults_to_5000() {
+        assert_eq!(service_configuration_rate(""), 5000.0);
+        assert_eq!(
+            service_configuration_rate(r#", "sampling": {"snapshotsPerSecond": 0.25}"#),
+            0.25
         );
     }
 
