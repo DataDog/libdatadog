@@ -28,7 +28,7 @@ pub fn parse(json: &str) -> anyhow::Result<LiveDebuggingData> {
         Ok(identity) if identity.r#type != ContentType::ServiceConfiguration => {
             Ok(LiveDebuggingData::InvalidProbe(InvalidProbe {
                 id: identity.id,
-                version: identity.version.unwrap_or(0),
+                version: identity.version.as_u64().unwrap_or(0),
                 error: format!("{error:#}"),
             }))
         }
@@ -232,9 +232,14 @@ struct RawTopLevelItem {
 /// The fields which identify a probe, read from a definition which failed to parse.
 #[derive(Deserialize)]
 struct RawProbeIdentity {
+    /// The probe type stated by the definition.
     r#type: ContentType,
+    /// The probe id stated by the definition.
     id: String,
-    version: Option<u64>,
+    /// The version stated by the definition, kept as raw JSON so that a malformed version does
+    /// not prevent the probe from being identified.
+    #[serde(default)]
+    version: serde_json::Value,
 }
 
 #[derive(Deserialize)]
@@ -1087,6 +1092,25 @@ mod tests {
         assert_eq!(id, "invalid-condition");
         assert_eq!(version, 3);
         assert!(!error.is_empty());
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
+    #[test]
+    fn test_probe_with_malformed_version_is_invalid_probe_of_version_zero() {
+        for malformed_version in [r#""3""#, "-1", "3.5", "{}"] {
+            let json = line_probe_json(
+                r#"["10"]"#,
+                &format!(r#", "version": {malformed_version}"#),
+            );
+            let LiveDebuggingData::InvalidProbe(InvalidProbe { id, version, error }) =
+                parse_json(&json).unwrap()
+            else {
+                unreachable!("{malformed_version}");
+            };
+            assert_eq!(id, "line-probe");
+            assert_eq!(version, 0);
+            assert!(!error.is_empty(), "{malformed_version}");
+        }
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
