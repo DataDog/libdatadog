@@ -413,26 +413,23 @@ pub fn get_root_span_index(trace: &[pb::Span]) -> anyhow::Result<usize> {
 ///   - OR its parent belongs to another service (in that case it's a "local root" being the highest
 ///     ancestor of other spans belonging to this service and attached to it).
 pub fn compute_top_level_span(trace: &mut [pb::Span]) {
-    let mut span_id_to_service: HashMap<u64, String> = HashMap::new();
-    for span in trace.iter() {
-        span_id_to_service.insert(span.span_id, span.service.clone());
-    }
-    for span in trace.iter_mut() {
-        if span.parent_id == 0 {
-            set_top_level_span(span);
-            continue;
-        }
-        match span_id_to_service.get(&span.parent_id) {
-            Some(parent_span_service) => {
-                if !parent_span_service.eq(&span.service) {
-                    // parent is not in the same service
-                    set_top_level_span(span)
-                }
-            }
-            None => {
-                // span has no parent in chunk
-                set_top_level_span(span)
-            }
+    // Map span_id to the span's index rather than to a cloned `service`, so that building the
+    // lookup table doesn't allocate a `String` per span.
+    let span_id_idx: HashMap<u64, usize> = trace
+        .iter()
+        .enumerate()
+        .map(|(i, span)| (span.span_id, i))
+        .collect();
+    for span_idx in 0..trace.len() {
+        let span = &trace[span_idx];
+        // Top-level if it's a root, its parent is not in the chunk, or its parent belongs to
+        // another service.
+        let is_top_level = span.parent_id == 0
+            || span_id_idx
+                .get(&span.parent_id)
+                .is_none_or(|&parent_idx| trace[parent_idx].service != span.service);
+        if is_top_level {
+            set_top_level_span(&mut trace[span_idx]);
         }
     }
 }
