@@ -7,12 +7,13 @@ use publication::{PublicationStore, publish_directory};
 
 use crate::service::{DynamicInstrumentationConfigState, InstanceId};
 use crate::shm_path::keyed_shm_path;
+use crate::tracer::{ProbeLimiterData, ProbeLimiterMemory};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use libdd_capabilities_impl::{HttpClientCapability, NativeCapabilities};
 use libdd_ipc::one_way_shared_memory::{OneWayShmReader, OneWayShmWriter, open_named_shm};
 use libdd_ipc::platform::{FileBackedHandle, NamedShmHandle};
-use libdd_ipc::rate_limiter::{ShmLimiter, ShmLimiterMemory};
+use libdd_ipc::rate_limiter::ShmLimiter;
 use libdd_live_debugger::LiveDebuggingData;
 use libdd_remote_config::config::dynamic::{Configs, parse_json};
 use libdd_remote_config::fetch::{
@@ -185,7 +186,7 @@ struct TargetInfo {
 #[derive(Clone)]
 struct ConfigFileStorage<N: NotifyTarget + 'static> {
     invariants: RemoteConfigInvariants,
-    limiter: Option<Arc<Mutex<ShmLimiterMemory<()>>>>,
+    limiter: Option<Arc<Mutex<ProbeLimiterMemory>>>,
     /// All writers
     writers: Arc<Mutex<HashMap<Arc<Target>, RemoteConfigWriter>>>,
     targets: Arc<Mutex<HashMap<Arc<Target>, TargetInfo>>>,
@@ -197,7 +198,7 @@ struct ConfigFileStorage<N: NotifyTarget + 'static> {
 
 struct StoredShmFile {
     handle: Mutex<Option<NamedShmHandle>>, // just an option to use the handle under lock
-    limiter: Mutex<Option<ShmLimiter<()>>>,
+    limiter: Mutex<Option<ShmLimiter<ProbeLimiterData>>>,
     refcount: FileRefcountData,
 }
 
@@ -211,9 +212,12 @@ impl<N: NotifyTarget + 'static> ConfigFileStorage<N> {
     /// No limiter means no rate limiting: either the segment could not be created, which is
     /// already reported where it happened, or no slot is available right now. The latter is
     /// retried on the next update of the file.
-    fn alloc_live_debugging_limiter(&self, path: &RemoteConfigPath) -> Option<ShmLimiter<()>> {
+    fn alloc_live_debugging_limiter(
+        &self,
+        path: &RemoteConfigPath,
+    ) -> Option<ShmLimiter<ProbeLimiterData>> {
         let limiter = self.limiter.as_ref()?;
-        let allocated = limiter.lock_or_panic().alloc();
+        let allocated = limiter.lock_or_panic().alloc_with(ProbeLimiterData::reset);
         if allocated.is_none() {
             warn!(
                 "No rate limiter slot available for live debugging config {path}; \
@@ -503,7 +507,7 @@ impl<N: NotifyTarget + 'static> ShmRemoteConfigs<N> {
         invariants: ConfigInvariants,
         on_dead: Box<dyn Fn() + Sync + Send>,
         interval: Duration,
-        limiter: Option<Arc<Mutex<ShmLimiterMemory<()>>>>,
+        limiter: Option<Arc<Mutex<ProbeLimiterMemory>>>,
     ) -> Self {
         Self::with_publications(
             invariants,
@@ -518,7 +522,7 @@ impl<N: NotifyTarget + 'static> ShmRemoteConfigs<N> {
         invariants: ConfigInvariants,
         on_dead: Box<dyn Fn() + Sync + Send>,
         interval: Duration,
-        limiter: Option<Arc<Mutex<ShmLimiterMemory<()>>>>,
+        limiter: Option<Arc<Mutex<ProbeLimiterMemory>>>,
         publications: PublicationStore,
     ) -> Self {
         let storage = ConfigFileStorage {
@@ -1517,6 +1521,62 @@ mod tests {
         } else {
             unreachable!("expected RemoteConfigUpdate::Add for the LiveDebugger config");
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_recycled_live_debugging_limiter_slot_starts_with_a_fresh_evaluation_error_budget() {
+        let arena = ProbeLimiterMemory::create(
+            CString::new(format!("/ddtestpl-{}", std::process::id())).unwrap(),
+        )
+        .unwrap();
+        let storage = ConfigFileStorage::<NotifyDummy> {
+            invariants: ConfigInvariants {
+                language: "php".to_string(),
+                tracer_version: "1.0.0".to_string(),
+                endpoint: libdd_types::Endpoint::from_slice("http://localhost:8126"),
+                agentless: None,
+            }
+            .into(),
+            limiter: Some(Arc::new(Mutex::new(arena))),
+            writers: Default::default(),
+            targets: Default::default(),
+            on_dead: Default::default(),
+            publications: PublicationStore::default(),
+            _phantom: PhantomData,
+        };
+        let path = Arc::new(
+            RemoteConfigPath::parse(&format!(
+                "employee/LIVE_DEBUGGING/recycled-{}/config",
+                std::process::id()
+            ))
+            .unwrap(),
+        );
+        let slot_index =
+            |file: &StoredShmFile| file.limiter.lock_or_panic().as_ref().unwrap().index();
+        let evaluation_error_admitted = |file: &StoredShmFile| {
+            file.limiter
+                .lock_or_panic()
+                .as_ref()
+                .and_then(|slot| {
+                    slot.with_data(|data| data.evaluation_errors.inc(1, Duration::from_secs(300)))
+                })
+                .unwrap()
+        };
+
+        let first = storage.store(1, path.clone(), b"{}".to_vec()).unwrap();
+        assert!(evaluation_error_admitted(&first));
+        assert!(!evaluation_error_admitted(&first));
+        let first_index = slot_index(&first);
+        drop(first);
+
+        let second = storage.store(2, path, b"{}".to_vec()).unwrap();
+        assert_eq!(
+            slot_index(&second),
+            first_index,
+            "the freed slot is the next one allocated"
+        );
+        assert!(evaluation_error_admitted(&second));
     }
 
     /// Identical config files and limiter indices still refer to a new arena after restart.
