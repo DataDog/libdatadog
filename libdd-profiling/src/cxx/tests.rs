@@ -712,6 +712,21 @@ fn test_profile_serialize_returns_encoded_profile_and_resets() {
 }
 
 #[test]
+fn test_profile_reset_and_return_previous() {
+    let mut profile = create_test_profile();
+    assert!(profile.add_sample(&create_test_sample()));
+
+    let mut previous = profile.reset_and_return_previous().unwrap();
+
+    let reset_pprof =
+        deserialize_compressed_pprof(&serialize_test_profile_to_vec(&mut profile)).unwrap();
+    let previous_pprof =
+        deserialize_compressed_pprof(&serialize_test_profile_to_vec(&mut previous)).unwrap();
+    assert!(reset_pprof.samples.is_empty());
+    assert_eq!(previous_pprof.samples.len(), 1);
+}
+
+#[test]
 fn test_send_encoded_profile_with_attachments() {
     let mut profile = create_test_profile();
     profile.add_sample(&create_test_sample());
