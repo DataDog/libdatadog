@@ -18,7 +18,7 @@ CLEANUP_PIDS=()
 function cleanup_on_exit() {
   local pid path
   for pid in "${CLEANUP_PIDS[@]+"${CLEANUP_PIDS[@]}"}"; do
-    kill "${pid}" 2>/dev/null || :
+    [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || :
   done
   for path in "${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}"; do
     rm -rf "${path}"
@@ -44,13 +44,33 @@ function bench_features_for_crate() {
   esac
 }
 
-# Multi-threaded bench binaries spawn worker threads (`profiles_dictionary` inside
-# `libdd-profiling`'s `main` binary, `trace_buffer`, and `libdd-ipc`'s client/server `ipc`
-# bench). Run them sequentially across `24-47` so they never oversubscribe or share 1 CPU.
-function is_multithreaded_bench() {
+# Exclusive CPU count required by one repetition of `<crate>:<target>`.
+# Matches code-verified max active threads during measurement:
+# - libdd-profiling:main (`profiles_dictionary`): 16 scoped worker threads
+# - *:trace_buffer: 8 senders + 1 coordinator + 1 ForkSafeRuntime Tokio worker = 10 threads
+# - libdd-ipc:ipc: 1 main client + 1 spawned current_thread Tokio server = 2 threads
+# - all other targets: 1 thread (Criterion's rayon pool is capped via RAYON_NUM_THREADS=1)
+function bench_cpu_width() {
   case "$1:$2" in
-    libdd-profiling:main | *:profiles_dictionary | *:trace_buffer | libdd-ipc:ipc) return 0 ;;
-    *) return 1 ;;
+    libdd-profiling:main | *:profiles_dictionary) echo 16 ;;
+    *:trace_buffer) echo 10 ;;
+    libdd-ipc:ipc) echo 2 ;;
+    *) echo 1 ;;
+  esac
+}
+
+# Relative LPT priority for known long-running binaries (higher starts earlier at t = 0).
+# Ties break by descending compiled binary size so discovery never executes `--list`.
+function bench_priority() {
+  case "$1:$2" in
+    libdd-trace-utils:vec_map_bench) echo 50 ;;
+    libdd-trace-obfuscation:trace_obfuscation) echo 40 ;;
+    libdd-ddsketch:ddsketch_bench) echo 35 ;;
+    libdd-sampling:sampling_bench) echo 30 ;;
+    libdd-profiling-heap-allocator:sampler_overhead) echo 25 ;;
+    libdd-sampling:glob_matcher_bench) echo 20 ;;
+    libdd-ffe-test-suite:ffe-eval | libdd-trace-utils:main) echo 15 ;;
+    *) echo 10 ;;
   esac
 }
 
@@ -63,98 +83,388 @@ function can_pin_cpus() {
   taskset -c "${FIRST_CPU}" true > /dev/null 2>&1 && taskset -c "${LAST_CPU}" true > /dev/null 2>&1
 }
 
-# Run `repetitions` processes of a compiled bench binary with per-repetition `CRITERION_HOME`.
-# Output: the first repetition of each batch streams live to the job log so you can see the
-# bench is running. The others write to a file that is printed only if that repetition fails,
-# so parallel Criterion output does not interleave.
-# Reads PINNING_ENABLED ("true"/"false") and MAX_WORKERS (default: MAX_CPUS).
-function run_bench_repetitions() {
-  local exe=$1 crate_dir=$2 bench_id=$3 repetitions=$4 repetitions_root=$5
-  shift 5
-  local criterion_args=("$@")
-
-  local crate_name="${bench_id%%:*}"
-  local target_name="${bench_id#*:}"
-  local multithreaded="false"
-  if is_multithreaded_bench "${crate_name}" "${target_name}"; then
-    multithreaded="true"
+# Validate and resolve `MAX_WORKERS` from `BENCH_MAX_WORKERS`, `PINNING_ENABLED`, and host CPUs.
+function resolve_max_workers() {
+  local pinning_enabled=$1 host_cpus=$2
+  local upper_bound="${MAX_CPUS}"
+  if [[ "${pinning_enabled}" != "true" ]] && (( host_cpus < upper_bound )); then
+    upper_bound="${host_cpus}"
   fi
+  (( upper_bound < 1 )) && upper_bound=1
 
-  local concurrency="${MAX_WORKERS:-${MAX_CPUS}}"
-  if [[ "${multithreaded}" == "true" ]]; then
-    concurrency=1
-  fi
-  (( repetitions < concurrency )) && concurrency="${repetitions}"
-
-  local log_dir
-  log_dir="$(mktemp -d)"
-  CLEANUP_PATHS+=("${log_dir}")
-
-  local repetition=1 exit_code=0
-  while (( repetition <= repetitions )); do
-    CLEANUP_PIDS=()
-    local repetition_ids=() repetition_logs=() slot=0
-    local batch_last=$(( repetition + concurrency - 1 ))
-    (( batch_last > repetitions )) && batch_last="${repetitions}"
-    if (( batch_last > repetition )); then
-      message "${bench_id}: running repetitions ${repetition}-${batch_last} in parallel. Output below is repetition ${repetition} only; the others are shown only if they fail."
+  local requested="${BENCH_MAX_WORKERS:-}"
+  if [[ -n "${requested}" ]]; then
+    if ! [[ "${requested}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "ERROR: BENCH_MAX_WORKERS must be a positive integer, got '${requested}'" >&2
+      return 2
     fi
-    while (( slot < concurrency && repetition <= repetitions )); do
-      local repetition_home="${repetitions_root}/repetition-${repetition}/criterion"
-      mkdir -p "${repetition_home}"
+    if (( requested > upper_bound )); then
+      echo "${upper_bound}"
+    else
+      echo "${requested}"
+    fi
+  else
+    echo "${upper_bound}"
+  fi
+}
 
-      local cmd=("${exe}" --bench "${criterion_args[@]+"${criterion_args[@]}"}")
-      if [[ "${PINNING_ENABLED:-false}" == "true" ]]; then
-        local cpu_spec="${CPU_RANGE}"
-        if [[ "${multithreaded}" != "true" ]]; then
-          cpu_spec="$(( FIRST_CPU + slot ))"
-        fi
-        cmd=(taskset -c "${cpu_spec}" "${cmd[@]}")
-      fi
-
-      local repetition_log=""
-      if (( slot == 0 )); then
-        # Live: inherits the job's stdout/stderr.
-        (
-          export CRITERION_HOME="${repetition_home}"
-          cd "${crate_dir}"
-          exec "${cmd[@]}"
-        ) &
+# Format a sorted space-separated list of 0-based slot indices as compact `taskset -c` ranges
+# anchored at `FIRST_CPU` (e.g. "0 1 2 3" -> "24-27", "0 1 4" -> "24-25,28").
+function format_cpu_spec() {
+  local slots_str=$1
+  local spec="" range_start="" range_prev="" slot cpu
+  for slot in ${slots_str}; do
+    cpu=$(( FIRST_CPU + slot ))
+    if [[ -z "${range_start}" ]]; then
+      range_start="${cpu}"
+      range_prev="${cpu}"
+    elif (( cpu == range_prev + 1 )); then
+      range_prev="${cpu}"
+    else
+      if [[ -n "${spec}" ]]; then spec="${spec},"; fi
+      if (( range_start == range_prev )); then
+        spec="${spec}${range_start}"
       else
-        # Hidden: buffered to a file, printed only on failure.
-        repetition_log="${log_dir}/repetition-${repetition}.log"
-        (
-          export CRITERION_HOME="${repetition_home}"
-          cd "${crate_dir}"
-          exec "${cmd[@]}"
-        ) > "${repetition_log}" 2>&1 &
+        spec="${spec}${range_start}-${range_prev}"
       fi
-      CLEANUP_PIDS+=($!)
-      repetition_ids+=("${repetition}")
-      repetition_logs+=("${repetition_log}")
-      slot=$(( slot + 1 ))
-      repetition=$(( repetition + 1 ))
-    done
+      range_start="${cpu}"
+      range_prev="${cpu}"
+    fi
+  done
+  if [[ -n "${range_start}" ]]; then
+    if [[ -n "${spec}" ]]; then spec="${spec},"; fi
+    if (( range_start == range_prev )); then
+      spec="${spec}${range_start}"
+    else
+      spec="${spec}${range_start}-${range_prev}"
+    fi
+  fi
+  echo "${spec}"
+}
 
-    local idx=0
-    while (( idx < ${#CLEANUP_PIDS[@]} )); do
-      if wait "${CLEANUP_PIDS[$idx]}"; then
-        message "Repetition ${repetition_ids[$idx]} of ${bench_id} finished${repetition_logs[$idx]:+ (output hidden)}"
-      else
-        local child_exit_code=$?
-        message "ERROR: repetition ${repetition_ids[$idx]} of ${bench_id} failed with exit code ${child_exit_code}" >&2
-        if [[ -n "${repetition_logs[$idx]}" ]]; then
-          cat "${repetition_logs[$idx]}" >&2
-        fi
-        (( exit_code == 0 )) && exit_code="${child_exit_code}"
+# Merge one finished work item's isolated `criterion` and `criterion-custom-measurements`
+# `*/new` scenario directories into `${repetitions_root}/repetition-${repetition}/`, failing
+# loudly if two work items ever produce the same scenario directory.
+function merge_item_results() {
+  local item_rep_dir=$1 repetitions_root=$2 repetition=$3
+  local dest_rep_dir="${repetitions_root}/repetition-${repetition}"
+  local tree dir rel target_dir
+
+  for tree in criterion criterion-custom-measurements; do
+    [[ -d "${item_rep_dir}/${tree}" ]] || continue
+    while IFS= read -r dir; do
+      rel="${dir#${item_rep_dir}/}"
+      target_dir="${dest_rep_dir}/${rel}"
+      if [[ -d "${target_dir}" ]]; then
+        message "ERROR: duplicate benchmark scenario directory '${rel}' in repetition ${repetition}" >&2
+        return 1
       fi
-      idx=$(( idx + 1 ))
-    done
-    CLEANUP_PIDS=()
-    (( exit_code != 0 )) && return "${exit_code}"
+      mkdir -p "${target_dir}"
+      cp -r "${dir}/." "${target_dir}"
+    done < <(find "${item_rep_dir}/${tree}" -type d -name new)
   done
 
+  rm -rf "${item_rep_dir}"
   return 0
+}
+
+# Run all `(binary, repetition)` work items from `<binaries_tsv>` (lines: `<bench_id>\t<exe>\t<crate_dir>`)
+# across a unified width-aware dynamic CPU pool.
+# Reads: PINNING_ENABLED ("true"/"false"), MAX_WORKERS, BENCH_ISOLATE_WIDE ("true"/"false").
+function run_benchmark_pool() {
+  local repetitions=$1 repetitions_root=$2 binaries_tsv=$3
+  shift 3
+  local criterion_args=("$@")
+
+  local max_workers="${MAX_WORKERS:-${MAX_CPUS}}"
+  local isolate_wide="${BENCH_ISOLATE_WIDE:-false}"
+  if [[ "${isolate_wide}" != "true" && "${isolate_wide}" != "false" ]]; then
+    echo "ERROR: BENCH_ISOLATE_WIDE must be 'true' or 'false', got '${isolate_wide}'" >&2
+    return 2
+  fi
+
+  # Sort binaries widest-first, then longest-first (LPT) without executing `--list`.
+  local sorted_tsv
+  sorted_tsv="$(mktemp)"
+  CLEANUP_PATHS+=("${sorted_tsv}")
+
+  local bench_id exe crate_dir crate_name target_name width priority size_bytes
+  while IFS=$'\t' read -r bench_id exe crate_dir; do
+    [[ -z "${exe}" ]] && continue
+    crate_name="${bench_id%%:*}"
+    target_name="${bench_id#*:}"
+    width="$(bench_cpu_width "${crate_name}" "${target_name}")"
+    priority="$(bench_priority "${crate_name}" "${target_name}")"
+    size_bytes="$(stat -c%s "${exe}" 2>/dev/null || stat -f%z "${exe}" 2>/dev/null || echo 0)"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${width}" "${priority}" "${size_bytes}" "${bench_id}" "${exe}" "${crate_dir}" >> "${sorted_tsv}"
+  done < "${binaries_tsv}"
+
+  if [[ ! -s "${sorted_tsv}" ]]; then
+    return 0
+  fi
+
+  # Expand sorted binaries into contiguous `(binary, repetition 1..M)` work items so all M
+  # repetitions of the widest/longest binary launch first at t = 0.
+  local item_bench_ids=() item_exes=() item_crate_dirs=() item_widths=() item_reps=()
+  local eff_width rep
+  while IFS=$'\t' read -r width priority size_bytes bench_id exe crate_dir; do
+    eff_width="${width}"
+    (( eff_width > max_workers )) && eff_width="${max_workers}"
+    rep=1
+    while (( rep <= repetitions )); do
+      item_bench_ids+=("${bench_id}")
+      item_exes+=("${exe}")
+      item_crate_dirs+=("${crate_dir}")
+      item_widths+=("${eff_width}")
+      item_reps+=("${rep}")
+      rep=$(( rep + 1 ))
+    done
+  done < <(sort -t$'\t' -k1,1nr -k2,2nr -k3,3nr "${sorted_tsv}")
+
+  local total_items="${#item_bench_ids[@]}"
+  if (( total_items == 0 )); then
+    return 0
+  fi
+
+  local work_root
+  work_root="$(mktemp -d)"
+  CLEANUP_PATHS+=("${work_root}")
+
+  # CPU slot pool: slot_free[i] = 1 (free) or 0 (busy) for 0 <= i < max_workers.
+  local slot_free=() i
+  i=0
+  while (( i < max_workers )); do
+    slot_free+=("1")
+    i=$(( i + 1 ))
+  done
+  local free_slots="${max_workers}"
+
+  # Active job arrays indexed by job_idx (0..total_items-1).
+  local item_state=() item_pids=() item_reserved_slots=() item_cpu_labels=() item_rc_files=() item_logs=() item_homes=() item_starts=()
+  i=0
+  while (( i < total_items )); do
+    item_state+=("queued")
+    item_pids+=("")
+    item_reserved_slots+=("")
+    item_cpu_labels+=("")
+    item_rc_files+=("")
+    item_logs+=("")
+    item_homes+=("")
+    item_starts+=("0")
+    i=$(( i + 1 ))
+  done
+
+  local active_count=0 queued_count="${total_items}" exit_code=0 stop_dispatch="false"
+
+  while (( active_count > 0 )) || { (( queued_count > 0 )) && [[ "${stop_dispatch}" != "true" ]]; }; do
+    # 1. Dispatch ready queued items (widest-first LPT order; scan allows narrow items to
+    # backfill free CPUs while a wide item waits, unless BENCH_ISOLATE_WIDE=true).
+    if [[ "${stop_dispatch}" != "true" ]] && (( queued_count > 0 && free_slots > 0 )); then
+      local wide_waiting="false"
+      i=0
+      while (( i < total_items && free_slots > 0 )); do
+        if [[ "${item_state[$i]}" != "queued" ]]; then
+          i=$(( i + 1 ))
+          continue
+        fi
+
+        local need="${item_widths[$i]}"
+        local reserve_count="${need}"
+        if [[ "${isolate_wide}" == "true" ]] && (( need > 1 )); then
+          reserve_count="${max_workers}"
+          if (( free_slots < max_workers )); then
+            # Avoid starving an isolated wide item behind an endless stream of 1-CPU items.
+            wide_waiting="true"
+            i=$(( i + 1 ))
+            continue
+          fi
+        fi
+
+        if [[ "${wide_waiting}" == "true" ]] && (( need == 1 )); then
+          i=$(( i + 1 ))
+          continue
+        fi
+
+        if (( free_slots < reserve_count )); then
+          i=$(( i + 1 ))
+          continue
+        fi
+
+        # Allocate `need` CPUs for taskset (preferring a contiguous slice) and mark
+        # `reserve_count` slots busy (all slots when BENCH_ISOLATE_WIDE=true and need > 1).
+        local taskset_slots="" reserved_slots=""
+        if (( reserve_count == max_workers )); then
+          local s=0
+          while (( s < max_workers )); do
+            slot_free[$s]=0
+            reserved_slots="${reserved_slots:+${reserved_slots} }${s}"
+            if (( s < need )); then
+              taskset_slots="${taskset_slots:+${taskset_slots} }${s}"
+            fi
+            s=$(( s + 1 ))
+          done
+        else
+          # First pass: look for a contiguous run of `need` free slots.
+          local run_start=-1 run_len=0 s=0
+          while (( s < max_workers )); do
+            if (( slot_free[$s] == 1 )); then
+              (( run_len == 0 )) && run_start="${s}"
+              run_len=$(( run_len + 1 ))
+              if (( run_len == need )); then
+                break
+              fi
+            else
+              run_start=-1
+              run_len=0
+            fi
+            s=$(( s + 1 ))
+          done
+
+          if (( run_len == need )); then
+            local k=0
+            while (( k < need )); do
+              local idx=$(( run_start + k ))
+              slot_free[$idx]=0
+              taskset_slots="${taskset_slots:+${taskset_slots} }${idx}"
+              k=$(( k + 1 ))
+            done
+          else
+            # Fallback when fragmented: pick the lowest `need` free slots.
+            local picked=0 s=0
+            while (( s < max_workers && picked < need )); do
+              if (( slot_free[$s] == 1 )); then
+                slot_free[$s]=0
+                taskset_slots="${taskset_slots:+${taskset_slots} }${s}"
+                picked=$(( picked + 1 ))
+              fi
+              s=$(( s + 1 ))
+            done
+          fi
+          reserved_slots="${taskset_slots}"
+        fi
+        free_slots=$(( free_slots - reserve_count ))
+
+        local cpu_spec="" cpu_label=""
+        local cmd=("${item_exes[$i]}" --bench "${criterion_args[@]+"${criterion_args[@]}"}")
+        if [[ "${PINNING_ENABLED:-false}" == "true" ]]; then
+          cpu_spec="$(format_cpu_spec "${taskset_slots}")"
+          cpu_label="cpus ${cpu_spec}"
+          cmd=(taskset -c "${cpu_spec}" "${cmd[@]}")
+        else
+          cpu_label="unpinned x${need}"
+        fi
+
+        local item_rep_dir="${work_root}/item-${i}/repetition-${item_reps[$i]}"
+        local item_home="${item_rep_dir}/criterion"
+        local item_log="${work_root}/item-${i}.log"
+        local rc_file="${work_root}/item-${i}.rc"
+        mkdir -p "${item_home}"
+
+        local crate_wd="${item_crate_dirs[$i]}"
+        # Atomic `.rc` sentinel avoids bash 4.3+ `wait -n` and `kill -0` zombie ambiguity.
+        # Forward TERM/INT directly to the bench child so cleanup leaves zero orphans.
+        (
+          export CRITERION_HOME="${item_home}"
+          export RAYON_NUM_THREADS=1
+          cd "${crate_wd}"
+          child_pid=""
+          forward_signal() {
+            if [[ -n "${child_pid}" ]]; then
+              kill "${child_pid}" 2>/dev/null || :
+            fi
+            exit 143
+          }
+          trap forward_signal TERM INT
+          "${cmd[@]}" &
+          child_pid=$!
+          rc=0
+          wait "${child_pid}" || rc=$?
+          printf '%s\n' "${rc}" > "${rc_file}.tmp"
+          mv "${rc_file}.tmp" "${rc_file}"
+          exit "${rc}"
+        ) > "${item_log}" 2>&1 &
+        local worker_pid=$!
+
+        item_state[$i]="running"
+        item_pids[$i]="${worker_pid}"
+        item_reserved_slots[$i]="${reserved_slots}"
+        item_cpu_labels[$i]="${cpu_label}"
+        item_rc_files[$i]="${rc_file}"
+        item_logs[$i]="${item_log}"
+        item_homes[$i]="${item_rep_dir}"
+        item_starts[$i]="$(date +%s)"
+        CLEANUP_PIDS+=("${worker_pid}")
+        active_count=$(( active_count + 1 ))
+        queued_count=$(( queued_count - 1 ))
+
+        message "[${cpu_label}] started ${item_bench_ids[$i]} rep ${item_reps[$i]}/${repetitions}"
+        i=$(( i + 1 ))
+      done
+    fi
+
+    # 2. Reap any finished workers via their atomic `.rc` sentinel files.
+    local reaped="false"
+    i=0
+    while (( i < total_items )); do
+      if [[ "${item_state[$i]}" == "running" && -f "${item_rc_files[$i]}" ]]; then
+        reaped="true"
+        local child_rc=0
+        if wait "${item_pids[$i]}"; then
+          child_rc=0
+        else
+          child_rc=$?
+        fi
+
+        local now_ts elapsed_s
+        now_ts="$(date +%s)"
+        elapsed_s=$(( now_ts - item_starts[$i] ))
+
+        # Free all slots reserved by this item.
+        local s
+        for s in ${item_reserved_slots[$i]}; do
+          slot_free[$s]=1
+          free_slots=$(( free_slots + 1 ))
+        done
+
+        # Prune reaped PID from CLEANUP_PIDS so cleanup_on_exit never signals recycled PIDs.
+        local new_cleanup_pids=() p
+        for p in "${CLEANUP_PIDS[@]+"${CLEANUP_PIDS[@]}"}"; do
+          if [[ "${p}" != "${item_pids[$i]}" ]]; then
+            new_cleanup_pids+=("${p}")
+          fi
+        done
+        CLEANUP_PIDS=("${new_cleanup_pids[@]+"${new_cleanup_pids[@]}"}")
+
+        item_state[$i]="done"
+        active_count=$(( active_count - 1 ))
+
+        if (( child_rc != 0 )); then
+          message "ERROR: [${item_cpu_labels[$i]}] repetition ${item_reps[$i]} of ${item_bench_ids[$i]} failed with exit code ${child_rc} (${elapsed_s}s)" >&2
+          if [[ -s "${item_logs[$i]}" ]]; then
+            cat "${item_logs[$i]}" >&2
+          fi
+          (( exit_code == 0 )) && exit_code="${child_rc}"
+          stop_dispatch="true"
+        else
+          if ! merge_item_results "${item_homes[$i]}" "${repetitions_root}" "${item_reps[$i]}"; then
+            (( exit_code == 0 )) && exit_code=1
+            stop_dispatch="true"
+          else
+            message "[${item_cpu_labels[$i]}] finished ${item_bench_ids[$i]} rep ${item_reps[$i]}/${repetitions} (${elapsed_s}s)"
+          fi
+        fi
+        rm -f "${item_logs[$i]}" "${item_rc_files[$i]}"
+      fi
+      i=$(( i + 1 ))
+    done
+
+    if [[ "${reaped}" != "true" ]] && (( active_count > 0 )); then
+      sleep 0.2
+    fi
+  done
+
+  return "${exit_code}"
 }
 
 function copy_repetition_results() {
@@ -238,6 +548,20 @@ function main() {
     return 2
   fi
 
+  local isolate_wide="${BENCH_ISOLATE_WIDE:-false}"
+  if [[ "${isolate_wide}" != "true" && "${isolate_wide}" != "false" ]]; then
+    echo "ERROR: BENCH_ISOLATE_WIDE must be 'true' or 'false', got '${isolate_wide}'" >&2
+    return 2
+  fi
+
+  local host_cpus
+  host_cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+  PINNING_ENABLED="false"
+  if can_pin_cpus; then
+    PINNING_ENABLED="true"
+  fi
+  MAX_WORKERS="$(resolve_max_workers "${PINNING_ENABLED}" "${host_cpus}")"
+
   # Standard WallTime benches write to CRITERION_HOME (default: <target>/criterion),
   # while custom measurements write to the sibling <base>/criterion-custom-measurements/.
   # Keep CRITERION_HOME absolute (since binaries run from each crate subdir) and ending
@@ -251,12 +575,14 @@ function main() {
   repetitions_root="${criterion_parent}/criterion-repetitions"
 
   SCCACHE_FAILURES_LOG="${CI_PROJECT_DIR:-${TMPDIR:-/tmp}}/.cache-failures.log"
-  trap cleanup_on_exit EXIT INT TERM
+  trap cleanup_on_exit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 
   pushd "${project_dir}" > /dev/null
   rm -rf "${repetitions_root}"
 
-  message "Running benchmarks (BENCH_REPETITIONS=${bench_repetitions})"
+  message "Running benchmarks (BENCH_REPETITIONS=${bench_repetitions}, MAX_WORKERS=${MAX_WORKERS}, BENCH_ISOLATE_WIDE=${isolate_wide})"
 
   # Crate metadata for THIS checkout. Candidate and baseline checkouts can have different
   # members (e.g. a PR adding a new crate), so BENCH_PACKAGES resolves against this checkout.
@@ -328,31 +654,29 @@ function main() {
     cargo bench "${package_args[@]}" "${feature_args[@]}" --no-run --message-format=json > "${build_json}"
   fi
 
-  PINNING_ENABLED="false"
-  if can_pin_cpus; then
-    PINNING_ENABLED="true"
-    MAX_WORKERS="${MAX_CPUS}"
-    message "Pinning repetitions to CPUs ${CPU_RANGE} (max ${MAX_WORKERS} busy threads)"
+  if [[ "${PINNING_ENABLED}" == "true" ]]; then
+    message "Pinning benchmarks to CPUs ${FIRST_CPU}-$(( FIRST_CPU + MAX_WORKERS - 1 )) (max ${MAX_WORKERS} busy CPUs, RAYON_NUM_THREADS=1)"
   else
-    local host_cpus cpuset_info
-    host_cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+    local cpuset_info
     cpuset_info="$(cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null || cat /sys/fs/cgroup/cpuset/cpuset.effective_cpus 2>/dev/null || echo "unknown")"
-    MAX_WORKERS="${host_cpus}"
-    (( MAX_WORKERS > MAX_CPUS )) && MAX_WORKERS="${MAX_CPUS}"
-    message "CPU pinning (${CPU_RANGE}) unavailable (nproc=${host_cpus}, cpuset=${cpuset_info}); repetitions run unpinned, so the OS scheduler picks their CPUs (up to ${MAX_WORKERS} in parallel)"
+    message "CPU pinning (${CPU_RANGE}) unavailable (nproc=${host_cpus}, cpuset=${cpuset_info}); benchmarks run unpinned, so the OS scheduler picks their CPUs (up to ${MAX_WORKERS} busy CPUs, RAYON_NUM_THREADS=1)"
   fi
 
   mkdir -p "${repetitions_root}"
-  # Run every bench binary that the build above reported. jq turns each bench artifact in
-  # the cargo JSON output into one tab-separated line: <bench name> <binary> <Cargo.toml>.
+  # Build the list of compiled bench binaries reported by cargo's JSON output.
+  local binaries_tsv
+  binaries_tsv="$(mktemp)"
+  CLEANUP_PATHS+=("${binaries_tsv}")
+
   local target_name exe manifest_path crate_dir crate_name
   while IFS=$'\t' read -r target_name exe manifest_path; do
     [[ -z "${exe}" ]] && continue
     crate_dir="$(dirname "${manifest_path}")"
     crate_name="$(basename "${crate_dir}")"
-    message "Executing ${crate_name}/${target_name} (${bench_repetitions} repetitions) in ${crate_dir}"
-    run_bench_repetitions "${exe}" "${crate_dir}" "${crate_name}:${target_name}" "${bench_repetitions}" "${repetitions_root}" "${criterion_args[@]}"
+    printf '%s:%s\t%s\t%s\n' "${crate_name}" "${target_name}" "${exe}" "${crate_dir}" >> "${binaries_tsv}"
   done < <(jq -r 'select(.reason == "compiler-artifact" and (.target.kind | index("bench")) and .executable != null) | "\(.target.name)\t\(.executable)\t\(.manifest_path)"' "${build_json}")
+
+  run_benchmark_pool "${bench_repetitions}" "${repetitions_root}" "${binaries_tsv}" "${criterion_args[@]}"
 
   message "Finished running benchmarks"
   report_sccache_failures

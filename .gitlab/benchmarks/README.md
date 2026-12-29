@@ -69,6 +69,12 @@ Single benchmark, the way CI runs each repetition (CI runs 5 pinned repetitions 
 cargo bench -p <crate> -- --warm-up-time 1 --measurement-time 5 --sample-size=50
 ```
 
+`benchmark/run_benchmarks_ci.sh` packs all `(binary, repetition)` work items across a dynamic pool of pinned socket-1 CPUs (`24-47` on CI bare-metal runners) using each binary's `bench_cpu_width` (`16` for `libdd-profiling:main`, `10` for `trace_buffer`, `2` for `libdd-ipc:ipc`, `1` for all other targets) and `RAYON_NUM_THREADS=1` so Criterion's post-measurement analysis pool stays bounded. Optional environment variables:
+
+- `BENCH_MAX_WORKERS`: positive integer capping concurrent busy CPUs (default: `24` when pinned, `min(nproc, 24)` when unpinned).
+- `BENCH_ISOLATE_WIDE`: set to `true` to reserve all worker CPUs exclusively whenever a `width > 1` binary runs (default: `false`).
+- Any new benchmark target that spawns threads (`std::thread`, multi-threaded Tokio runtime, or `rayon`) must be registered in `bench_cpu_width` in `benchmark/run_benchmarks_ci.sh`.
+
 The full pipeline (candidate branch against `main`, both checkouts, conversion, comparison) in the
 CI image:
 
