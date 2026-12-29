@@ -143,7 +143,8 @@ impl ForkSafeRuntime {
     pub fn shutdown(&self, timeout: Option<std::time::Duration>) -> Result<(), SharedRuntimeError> {
         debug!(?timeout, "Shutting down ForkSafeRuntime");
         // Release the runtime lock before blocking: a worker may spawn another worker while
-        // shutting down, and spawn_worker takes this lock.
+        // shutting down, and spawn_worker takes this lock. With the slot empty, that worker is
+        // registered paused, and shutdown_async shuts it down with the others.
         let Some(runtime) = self.runtime.lock_or_panic().take() else {
             return Ok(());
         };

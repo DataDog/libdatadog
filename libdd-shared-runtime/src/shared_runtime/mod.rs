@@ -102,9 +102,9 @@ pub trait SharedRuntime {
         restart_on_fork: bool,
     ) -> Result<WorkerHandle, SharedRuntimeError>;
 
-    /// Shuts down all tracked workers, including workers spawned while shutdown is in progress
-    /// (e.g. from another worker's shutdown hook). The runtime itself is not torn down — call
-    /// [`ForkSafeRuntime::shutdown`] (native only) to also drop the tokio runtime.
+    /// Shuts down all tracked workers. Workers spawned before this returns, for example from
+    /// another worker's shutdown hook, are shut down too. The runtime itself is not torn down —
+    /// call [`ForkSafeRuntime::shutdown`] (native only) to also drop the tokio runtime.
     fn shutdown_async(&self) -> impl std::future::Future<Output = ()> + MaybeSend + '_
     where
         Self: Sync;
