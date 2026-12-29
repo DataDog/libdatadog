@@ -4,7 +4,7 @@
 use crate::service::exception_hash_rate_limiter::ManagedExceptionHashRateLimiter;
 use crossbeam_utils::atomic::AtomicCell;
 use http::uri::PathAndQuery;
-use libdd_ipc::rate_limiter::ShmLimiterMemory;
+use libdd_ipc::rate_limiter::{LocalLimiter, ShmLimiterMemory, ShmSafe};
 use libdd_trace_utils::config_utils::trace_intake_url_prefixed;
 use libdd_types::Endpoint;
 use std::borrow::Cow;
@@ -14,8 +14,30 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tracing::error;
 
+/// The per-probe state that a live debugging config's limiter slot shares between processes,
+/// alongside the slot's own limiter of the probe's snapshots.
+#[repr(C)]
+#[derive(Default)]
+pub struct ProbeLimiterData {
+    /// The limiter of the probe's evaluation-error snapshots.
+    pub evaluation_errors: LocalLimiter,
+}
+
+impl ProbeLimiterData {
+    /// Clear the state that a recycled slot carries over from the probe that held it before.
+    pub fn reset(&self) {
+        self.evaluation_errors.reset();
+    }
+}
+
+// SAFETY: `#[repr(C)]` and made of `ShmSafe` fields only.
+unsafe impl ShmSafe for ProbeLimiterData {}
+
+/// The arena of the live debugging configs' limiter slots.
+pub type ProbeLimiterMemory = ShmLimiterMemory<ProbeLimiterData>;
+
 pub(crate) struct ShmLimiters {
-    pub probes: Option<Arc<Mutex<ShmLimiterMemory<()>>>>,
+    pub probes: Option<Arc<Mutex<ProbeLimiterMemory>>>,
     pub exceptions: Option<Arc<Mutex<ManagedExceptionHashRateLimiter>>>,
 }
 
@@ -24,7 +46,7 @@ static EXIT_LIMITERS: AtomicCell<Option<Arc<ShmLimiters>>> = AtomicCell::new(Non
 
 impl ShmLimiters {
     pub fn create() -> Arc<Self> {
-        let probes = match ShmLimiterMemory::create(shm_limiter_path()) {
+        let probes = match ProbeLimiterMemory::create(shm_limiter_path()) {
             Ok(memory) => Some(Arc::new(Mutex::new(memory))),
             Err(e) => {
                 error!(
@@ -125,8 +147,10 @@ impl Config {
 }
 
 pub fn shm_limiter_path() -> CString {
+    // The suffix versions the slot layout: readers open the arena by name, and a sidecar of
+    // another version must not hand them slots of a different size.
     #[allow(clippy::unwrap_used)]
-    CString::new(format!("/ddlimiters-{}", crate::shm_namespace())).unwrap()
+    CString::new(format!("/ddlimiters2-{}", crate::shm_namespace())).unwrap()
 }
 
 #[cfg(test)]
