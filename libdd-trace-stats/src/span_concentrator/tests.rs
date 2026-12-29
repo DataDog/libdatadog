@@ -703,7 +703,7 @@ fn test_ignore_partial_spans() {
     let now = SystemTime::now();
     let mut spans = vec![get_test_span(now, 1, 0, 50, 5, "A1", "resource1", 0)];
     spans
-        .get_mut(0)
+        .first_mut()
         .unwrap()
         .metrics
         .insert(Cow::Borrowed("_dd.partial_version"), 830604.0);
