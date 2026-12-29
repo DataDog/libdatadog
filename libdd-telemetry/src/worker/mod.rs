@@ -367,6 +367,22 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> Tel
         telemetry_worker_log!(self, ERROR, "{}", err);
     }
 
+    /// Queues a log, or bumps the count of the identical queued one.
+    ///
+    /// Logs stay queued until a send succeeds, so the queue is capped at [`MAX_ITEMS`]: a new log
+    /// evicts the oldest one when it is full.
+    fn add_log(&mut self, identifier: LogIdentifier, log: Log) {
+        let logs = &mut self.data.logs;
+        // The extra lookup only runs once the queue is full.
+        if logs.len() >= MAX_ITEMS && logs.get(&identifier).is_none() {
+            logs.pop_front();
+        }
+        let (l, new) = logs.get_mut_or_insert(identifier, log);
+        if !new {
+            l.count += 1;
+        }
+    }
+
     /// Fold one batch of published metric points into the aggregation buckets.
     fn drain_metric_ring(&mut self) {
         // Clone the Arc so the drain closure can mutably borrow `data.metric_buckets` without also
@@ -447,12 +463,7 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> Tel
                     self.data.started = true;
                 }
             }
-            AddLog((identifier, log)) => {
-                let (l, new) = self.data.logs.get_mut_or_insert(identifier, log);
-                if !new {
-                    l.count += 1;
-                }
-            }
+            AddLog((identifier, log)) => self.add_log(identifier, log),
             AddPoint((point, key, extra_tags)) => {
                 self.data.metric_buckets.add_point(key, point, extra_tags)
             }
@@ -566,12 +577,7 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> Tel
             AddEndpoint(endpoint) => {
                 self.data.endpoints.insert(endpoint);
             }
-            AddLog((identifier, log)) => {
-                let (l, new) = self.data.logs.get_mut_or_insert(identifier, log);
-                if !new {
-                    l.count += 1;
-                }
-            }
+            AddLog((identifier, log)) => self.add_log(identifier, log),
             AddPoint((point, key, extra_tags)) => {
                 self.data.metric_buckets.add_point(key, point, extra_tags)
             }
@@ -752,6 +758,9 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> Tel
     }
 
     // Builds telemetry payloads containing logs, metrics and distributions
+    //
+    // Metric series and sketches are drained from the buckets here, so a metrics payload whose
+    // send fails is not retried; logs stay queued until a send succeeds.
     fn build_observability_batch(&mut self) -> Vec<Payload> {
         let mut payloads = Vec::new();
 
@@ -907,6 +916,12 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> Tel
         self.seq_id.fetch_add(1, Ordering::Release)
     }
 
+    /// Sends `payload` and reports whether it left the queue.
+    ///
+    /// `Ok` means the agent took the payload, or answered with a status that will not change on
+    /// retry (e.g. 400), so callers drop it with [`Self::payload_sent_success`]. `Err` means it
+    /// did not arrive (transport error, timeout, cancellation) or the agent asked for a retry
+    /// (5xx, 408, 429), so callers keep it for the next flush.
     async fn send_payload(&self, payload: &data::Payload) -> anyhow::Result<()> {
         debug!(
             worker.runtime_id = %self.mutable_metadata.load().runtime_id,
@@ -915,22 +930,44 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static> Tel
             "Sending telemetry payload"
         );
         let req = self.build_request(payload)?;
-        let result = self.send_request(req).await;
-        match &result {
-            Ok(resp) => debug!(
-                worker.runtime_id = %self.mutable_metadata.load().runtime_id,
-                payload.type = payload.request_type(),
-                response.status = resp.status().as_u16(),
-                "Successfully sent telemetry payload"
-            ),
-            Err(e) => debug!(
-                worker.runtime_id = %self.mutable_metadata.load().runtime_id,
-                payload.type = payload.request_type(),
-                error = ?e,
-                "Failed to send telemetry payload"
-            ),
+        match self.send_request(req).await {
+            Ok(resp) if is_retryable_status(resp.status()) => {
+                debug!(
+                    worker.runtime_id = %self.mutable_metadata.load().runtime_id,
+                    payload.type = payload.request_type(),
+                    response.status = resp.status().as_u16(),
+                    "Telemetry payload got a retryable status, keeping it queued"
+                );
+                Err(SendPayloadError::RetryableStatus(resp.status()).into())
+            }
+            Ok(resp) if !resp.status().is_success() => {
+                debug!(
+                    worker.runtime_id = %self.mutable_metadata.load().runtime_id,
+                    payload.type = payload.request_type(),
+                    response.status = resp.status().as_u16(),
+                    "Telemetry payload rejected, dropping it"
+                );
+                Ok(())
+            }
+            Ok(resp) => {
+                debug!(
+                    worker.runtime_id = %self.mutable_metadata.load().runtime_id,
+                    payload.type = payload.request_type(),
+                    response.status = resp.status().as_u16(),
+                    "Successfully sent telemetry payload"
+                );
+                Ok(())
+            }
+            Err(e) => {
+                debug!(
+                    worker.runtime_id = %self.mutable_metadata.load().runtime_id,
+                    payload.type = payload.request_type(),
+                    error = ?e,
+                    "Failed to send telemetry payload"
+                );
+                Err(SendPayloadError::Transport(e).into())
+            }
         }
-        Ok(())
     }
 
     fn build_request(&self, payload: &data::Payload) -> anyhow::Result<http::Request<Bytes>> {
@@ -1396,8 +1433,25 @@ impl<C: HttpClientCapability + SleepCapability + MaybeSend + Sync + 'static>
     }
 }
 
-/// How many dependencies/integrations/configs we keep in memory at most
+/// How many dependencies/integrations/configs/logs we keep in memory at most
 pub const MAX_ITEMS: usize = 5000;
+
+/// Why a payload was not delivered and stays queued for the next flush.
+#[derive(Debug, thiserror::Error)]
+enum SendPayloadError {
+    #[error("failed to send telemetry payload: {0}")]
+    Transport(HttpError),
+    #[error("telemetry payload got retryable status {0}")]
+    RetryableStatus(http::StatusCode),
+}
+
+/// Statuses that mean the agent did not take the payload but may take it later: server errors,
+/// request timeout and rate limiting. Any other status is final, so retrying cannot help.
+fn is_retryable_status(status: http::StatusCode) -> bool {
+    status.is_server_error()
+        || status == http::StatusCode::REQUEST_TIMEOUT
+        || status == http::StatusCode::TOO_MANY_REQUESTS
+}
 
 #[derive(Debug, Default, Clone, Copy)]
 pub enum TelemetryWorkerFlavor {
@@ -3026,5 +3080,310 @@ mod tests {
         let (_, tags, points) = worker.data.metric_buckets.flush_series().next().unwrap();
         assert_eq!(tags, vec![tag]);
         assert_eq!(points[0].1, 2.0);
+    }
+
+    /// Whether the agent took a payload decides if it leaves the queue: transport failures and
+    /// retryable statuses keep it for the next flush, other statuses drop it.
+    mod delivery_ack {
+        use super::super::*;
+        use crate::config::TelemetryEndpoint;
+        use crate::data::LogLevel;
+        use std::cell::RefCell;
+        use std::collections::VecDeque;
+
+        #[derive(Debug, Clone, Copy)]
+        enum Reply {
+            Status(u16),
+            NetworkError,
+        }
+
+        thread_local! {
+            /// Replies for the next requests, in order; an empty script answers 202.
+            static SCRIPT: RefCell<VecDeque<Reply>> = const { RefCell::new(VecDeque::new()) };
+            /// Every request body the worker sent, paired with the reply it got.
+            static SENT: RefCell<Vec<(Reply, String)>> = const { RefCell::new(Vec::new()) };
+        }
+
+        fn reply_next(replies: &[Reply]) {
+            SCRIPT.with(|s| s.borrow_mut().extend(replies.iter().copied()));
+        }
+
+        fn take_sent() -> Vec<(Reply, String)> {
+            SENT.with(|s| std::mem::take(&mut *s.borrow_mut()))
+        }
+
+        /// Fake agent: answers each request from `SCRIPT`. Timers never fire, so every
+        /// lifecycle action is driven by the test.
+        #[derive(Debug, Clone, Copy)]
+        struct ScriptedAgent;
+
+        impl HttpClientCapability for ScriptedAgent {
+            fn new_client() -> Self {
+                ScriptedAgent
+            }
+            fn new_periodic() -> Self {
+                ScriptedAgent
+            }
+            fn request(
+                &self,
+                req: http::Request<Bytes>,
+            ) -> impl Future<Output = Result<http::Response<Bytes>, HttpError>> + MaybeSend
+            {
+                let reply = SCRIPT
+                    .with(|s| s.borrow_mut().pop_front())
+                    .unwrap_or(Reply::Status(202));
+                let body = String::from_utf8_lossy(req.body()).into_owned();
+                SENT.with(|s| s.borrow_mut().push((reply, body)));
+                async move {
+                    match reply {
+                        Reply::Status(code) => Ok(http::Response::builder()
+                            .status(code)
+                            .body(Bytes::new())
+                            .unwrap()),
+                        Reply::NetworkError => {
+                            Err(HttpError::Network(anyhow::anyhow!("connection refused")))
+                        }
+                    }
+                }
+            }
+        }
+
+        impl SleepCapability for ScriptedAgent {
+            fn new() -> Self {
+                ScriptedAgent
+            }
+            fn sleep(&self, _duration: Duration) -> impl Future<Output = ()> + MaybeSend {
+                std::future::pending()
+            }
+        }
+
+        fn build_scripted_worker(flavor: TelemetryWorkerFlavor) -> TelemetryWorker<ScriptedAgent> {
+            let mut b = TelemetryWorkerBuilder::new(
+                "h".into(),
+                "svc".into(),
+                "lang".into(),
+                "1".into(),
+                "tv".into(),
+            );
+            b.config
+                .set_endpoint(TelemetryEndpoint {
+                    url: Some("http://localhost:8126".to_owned()),
+                    ..Default::default()
+                })
+                .unwrap();
+            b.runtime_id = Some("rid".into());
+            b.flavor = flavor;
+            b.build_worker::<ScriptedAgent>().1
+        }
+
+        async fn dispatch(worker: &mut TelemetryWorker<ScriptedAgent>, action: TelemetryActions) {
+            let _ = match worker.flavor {
+                TelemetryWorkerFlavor::Full => worker.dispatch_action(action).await,
+                TelemetryWorkerFlavor::MetricsLogs => {
+                    worker.dispatch_metrics_logs_action(action).await
+                }
+            };
+        }
+
+        async fn started_worker(flavor: TelemetryWorkerFlavor) -> TelemetryWorker<ScriptedAgent> {
+            let mut worker = build_scripted_worker(flavor);
+            dispatch(
+                &mut worker,
+                TelemetryActions::Lifecycle(LifecycleAction::Start),
+            )
+            .await;
+            take_sent();
+            worker
+        }
+
+        fn flush() -> TelemetryActions {
+            TelemetryActions::Lifecycle(LifecycleAction::FlushData)
+        }
+
+        fn serde_dep() -> TelemetryActions {
+            TelemetryActions::AddDependency(Dependency {
+                name: "serde".into(),
+                version: None,
+                hash: None,
+                metadata: None,
+            })
+        }
+
+        fn make_log(id: u64) -> (LogIdentifier, Log) {
+            (
+                LogIdentifier { identifier: id },
+                Log {
+                    message: format!("log-{id}"),
+                    level: LogLevel::Warn,
+                    stack_trace: None,
+                    count: 1,
+                    tags: String::new(),
+                    is_sensitive: false,
+                    is_crash: false,
+                },
+            )
+        }
+
+        /// Bodies the agent accepted (2xx).
+        fn delivered(sent: &[(Reply, String)]) -> Vec<&str> {
+            sent.iter()
+                .filter(|(r, _)| matches!(r, Reply::Status(c) if (200..300).contains(c)))
+                .map(|(_, b)| b.as_str())
+                .collect()
+        }
+
+        #[cfg_attr(miri, ignore)]
+        #[tokio::test]
+        async fn dependency_survives_network_error_until_next_flush() {
+            let mut worker = started_worker(TelemetryWorkerFlavor::Full).await;
+            dispatch(&mut worker, serde_dep()).await;
+
+            reply_next(&[Reply::NetworkError]);
+            dispatch(&mut worker, flush()).await;
+            dispatch(&mut worker, flush()).await;
+
+            let sent = take_sent();
+            assert!(
+                delivered(&sent)
+                    .iter()
+                    .any(|b| b.contains(r#""name":"serde""#)),
+                "the dependency was dropped after a network error: {sent:?}"
+            );
+        }
+
+        #[cfg_attr(miri, ignore)]
+        #[tokio::test]
+        async fn dependency_survives_retryable_status_until_next_flush() {
+            for status in [500, 503, 408, 429] {
+                let mut worker = started_worker(TelemetryWorkerFlavor::Full).await;
+                dispatch(&mut worker, serde_dep()).await;
+
+                reply_next(&[Reply::Status(status)]);
+                dispatch(&mut worker, flush()).await;
+                dispatch(&mut worker, flush()).await;
+
+                let sent = take_sent();
+                assert!(
+                    delivered(&sent)
+                        .iter()
+                        .any(|b| b.contains(r#""name":"serde""#)),
+                    "the dependency was dropped after a {status}: {sent:?}"
+                );
+            }
+        }
+
+        /// A permanent rejection must not loop forever: the payload counts as handled.
+        #[cfg_attr(miri, ignore)]
+        #[tokio::test]
+        async fn client_error_status_is_not_retried() {
+            for status in [400, 404, 413] {
+                let mut worker = started_worker(TelemetryWorkerFlavor::Full).await;
+                dispatch(&mut worker, serde_dep()).await;
+
+                reply_next(&[Reply::Status(status)]);
+                dispatch(&mut worker, flush()).await;
+                dispatch(&mut worker, flush()).await;
+
+                let sent = take_sent();
+                assert_eq!(sent.len(), 2, "{sent:?}");
+                assert!(sent[0].1.contains(r#""name":"serde""#), "{sent:?}");
+                assert!(
+                    !sent[1].1.contains(r#""name":"serde""#),
+                    "a payload rejected with {status} was sent again: {sent:?}"
+                );
+                assert_eq!(worker.data.dependencies.len_unflushed(), 0);
+            }
+        }
+
+        #[cfg_attr(miri, ignore)]
+        #[tokio::test]
+        async fn failed_first_endpoints_send_keeps_is_first() {
+            let mut worker = started_worker(TelemetryWorkerFlavor::Full).await;
+            dispatch(
+                &mut worker,
+                TelemetryActions::AddEndpoint(Endpoint {
+                    operation_name: "http.request".into(),
+                    resource_name: "GET /a".into(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+
+            reply_next(&[Reply::NetworkError]);
+            dispatch(&mut worker, flush()).await;
+            assert!(
+                worker.data.endpoints_is_first,
+                "a failed send flipped endpoints_is_first"
+            );
+
+            dispatch(&mut worker, flush()).await;
+            let sent = take_sent();
+            let delivered = delivered(&sent);
+            assert!(
+                delivered
+                    .iter()
+                    .any(|b| b.contains("GET /a") && b.contains(r#""is_first":true"#)),
+                "the first endpoints payload was not delivered with is_first: {sent:?}"
+            );
+            assert!(!worker.data.endpoints_is_first);
+        }
+
+        /// The MetricsLogs flavor (data-pipeline) has no extended heartbeat, so a failed flush
+        /// must keep its logs for the next one.
+        #[cfg_attr(miri, ignore)]
+        #[tokio::test]
+        async fn metrics_logs_logs_survive_failed_flush() {
+            let mut worker = started_worker(TelemetryWorkerFlavor::MetricsLogs).await;
+            dispatch(&mut worker, TelemetryActions::AddLog(make_log(7))).await;
+
+            reply_next(&[Reply::Status(503)]);
+            dispatch(&mut worker, flush()).await;
+            dispatch(&mut worker, flush()).await;
+
+            let sent = take_sent();
+            assert!(
+                delivered(&sent).iter().any(|b| b.contains("log-7")),
+                "the log was dropped after a failed send: {sent:?}"
+            );
+            assert!(worker.data.logs.is_empty());
+        }
+
+        /// Logs stay queued while sends fail, so the queue is capped at `MAX_ITEMS`: a new log
+        /// evicts the oldest, and a repeat of a queued log only bumps its count.
+        #[cfg_attr(miri, ignore)]
+        #[tokio::test]
+        async fn logs_queue_is_bounded() {
+            for flavor in [
+                TelemetryWorkerFlavor::Full,
+                TelemetryWorkerFlavor::MetricsLogs,
+            ] {
+                let mut worker = started_worker(flavor).await;
+                let total = u64::try_from(MAX_ITEMS).unwrap() + 10;
+                for id in 0..total {
+                    dispatch(&mut worker, TelemetryActions::AddLog(make_log(id))).await;
+                }
+                assert_eq!(worker.data.logs.len(), MAX_ITEMS, "{flavor:?}");
+                let ids: Vec<u64> = worker.data.logs.iter().map(|(k, _)| k.identifier).collect();
+                assert_eq!(
+                    ids.first(),
+                    Some(&10),
+                    "{flavor:?}: oldest logs evicted first"
+                );
+                assert_eq!(ids.last(), Some(&(total - 1)), "{flavor:?}");
+
+                // A repeat of a queued log at capacity bumps the count and evicts nothing.
+                dispatch(&mut worker, TelemetryActions::AddLog(make_log(10))).await;
+                assert_eq!(worker.data.logs.len(), MAX_ITEMS, "{flavor:?}");
+                assert_eq!(
+                    worker
+                        .data
+                        .logs
+                        .get(&LogIdentifier { identifier: 10 })
+                        .map(|l| l.count),
+                    Some(2),
+                    "{flavor:?}"
+                );
+            }
+        }
     }
 }
