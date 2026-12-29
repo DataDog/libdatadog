@@ -3,7 +3,7 @@
 
 use http::{Uri, uri::PathAndQuery};
 use libdd_types::{Endpoint, parse_uri};
-use std::{borrow::Cow, time::Duration};
+use std::{borrow::Cow, net::Ipv6Addr, time::Duration};
 
 pub const DEFAULT_DD_SITE: &str = "datadoghq.com";
 pub const PROD_INTAKE_SUBDOMAIN: &str = "instrumentation-telemetry-intake";
@@ -16,6 +16,17 @@ const TRACE_SOCKET_PATH: &str = "/var/run/datadog/apm.socket";
 
 const DEFAULT_AGENT_HOST: &str = "localhost";
 const DEFAULT_AGENT_PORT: u16 = 8126;
+
+/// Builds an `http://host:port` URL, wrapping a bare IPv6 literal host in
+/// brackets as RFC 3986 section 3.2.2 requires. Already-bracketed hosts, IPv4
+/// addresses and DNS names are used as-is.
+fn http_host_port_url(host: &str, port: u16) -> String {
+    if host.parse::<Ipv6Addr>().is_ok() {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
 
 const DEFAULT_HEARTBEAT_INTERVAL: u64 = 60; // seconds
 const DEFAULT_HEARTBEAT_EXTENDED_INTERVAL: u64 =
@@ -225,8 +236,7 @@ impl Config {
         })
         .or_else(|| match (&settings.agent_host, settings.trace_agent_port) {
             (None, None) => None,
-            _ => Some(format!(
-                "http://{}:{}",
+            _ => Some(http_host_port_url(
                 settings.agent_host.as_deref().unwrap_or(DEFAULT_AGENT_HOST),
                 settings.trace_agent_port.unwrap_or(DEFAULT_AGENT_PORT),
             )),
@@ -351,11 +361,16 @@ impl Config {
             endpoints_message_limit: settings.endpoints_message_limit,
         };
 
-        _ = this.set_endpoint(TelemetryEndpoint {
+        if let Err(e) = this.set_endpoint(TelemetryEndpoint {
             url: Some(url),
             api_key: api_key.map(Cow::into_owned),
             ..Default::default()
-        });
+        }) {
+            tracing::warn!(
+                error = ?e,
+                "Invalid telemetry endpoint from settings, telemetry will not be sent"
+            );
+        }
         this
     }
 
@@ -477,6 +492,45 @@ mod tests {
             };
             let cfg = Config::from_settings(&settings);
             assert_eq!(cfg.endpoint.unwrap().url().to_string(), expected);
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure url/env config parsing; no unsafe in path")]
+    #[test]
+    fn from_settings_brackets_ipv6_agent_host() {
+        // (agent_host, trace_agent_port, expected host, expected port)
+        let cases = [
+            ("::1", None, "[::1]", 8126),
+            ("::1", Some(1), "[::1]", 1),
+            ("2001:db8::1", Some(8126), "[2001:db8::1]", 8126),
+            ("[::1]", None, "[::1]", 8126),
+            ("[2001:db8::1]", Some(1), "[2001:db8::1]", 1),
+            ("127.0.0.1", Some(1), "127.0.0.1", 1),
+            ("example.org", None, "example.org", 8126),
+        ];
+        for (agent_host, trace_agent_port, expected_host, expected_port) in cases {
+            let settings = Settings {
+                agent_host: Some(agent_host.to_owned()),
+                trace_agent_port,
+                agent_uds_socket_found: false,
+                ..Default::default()
+            };
+            let cfg = Config::from_settings(&settings);
+            let endpoint = cfg
+                .endpoint()
+                .unwrap_or_else(|| panic!("no endpoint for agent_host {agent_host:?}"));
+            assert_eq!(endpoint.url().scheme_str(), Some("http"), "{agent_host}");
+            assert_eq!(endpoint.url().host(), Some(expected_host), "{agent_host}");
+            assert_eq!(
+                endpoint.url().port_u16(),
+                Some(expected_port),
+                "{agent_host}"
+            );
+            assert_eq!(
+                endpoint.url().path(),
+                "/telemetry/proxy/api/v2/apmtelemetry",
+                "{agent_host}"
+            );
         }
     }
 
