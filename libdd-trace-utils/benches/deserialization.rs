@@ -3,11 +3,16 @@
 
 use std::alloc::System;
 
-use criterion::{Criterion, black_box, criterion_group};
+use criterion::{Criterion, black_box, criterion_group, criterion_main};
 use libdd_trace_utils::msgpack_decoder;
 use libdd_trace_utils::tracer_payload::{TraceEncoding, decode_to_trace_chunks};
 use serde_json::{Value, json};
-use tools::bench_utils::{AllocatedBytesMeasurement, memory_allocated_criterion};
+use tools::bench_utils::{
+    AllocatedBytesMeasurement, ReportingAllocator, memory_allocated_criterion,
+};
+
+#[global_allocator]
+static GLOBAL: ReportingAllocator<System> = ReportingAllocator::new(System);
 
 fn generate_spans(num_spans: usize, trace_id: u64) -> Vec<Value> {
     let mut spans = Vec::with_capacity(num_spans);
@@ -148,8 +153,10 @@ criterion_group!(
     deserialize_msgpack_to_slice
 );
 // Not `criterion_group!`: its `config =` would be overridden by the command-line flags.
-pub fn deserialize_alloc_benches() {
-    let mut criterion = memory_allocated_criterion(&super::GLOBAL);
+fn deserialize_alloc_benches() {
+    let mut criterion = memory_allocated_criterion(&GLOBAL);
     deserialize_msgpack_to_internal_allocs(&mut criterion);
     deserialize_msgpack_to_slice_allocs(&mut criterion);
 }
+
+criterion_main!(deserialize_benches, deserialize_alloc_benches);

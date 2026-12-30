@@ -1,13 +1,19 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use std::alloc::System;
+use std::time::Duration;
+
 use criterion::measurement::Measurement;
-use criterion::{Criterion, Throughput, black_box, criterion_group};
+use criterion::{Criterion, Throughput, black_box, criterion_group, criterion_main};
 use libdd_tinybytes::BytesString;
 use libdd_trace_utils::span::BytesData;
 use libdd_trace_utils::span::v1::span_pool::SpanPoolV1;
 use libdd_trace_utils::span::v1::{AttributeValue, Span, TraceChunk};
-use tools::bench_utils::{MeasurementName, memory_allocated_criterion};
+use tools::bench_utils::{MeasurementName, ReportingAllocator, memory_allocated_criterion};
+
+#[global_allocator]
+static GLOBAL: ReportingAllocator<System> = ReportingAllocator::new(System);
 
 /// Configurations exercised by the benchmarks: `(number of chunks, spans per chunk)`.
 /// The small one resembles a single trace flush; the large one resembles a full payload.
@@ -134,6 +140,15 @@ fn bench_iter<
 /// Dequeue chunks/spans from the pool, populate them, then enqueue the chunks back into the pool
 /// (recycling spans and chunk shells on drop). Throughput is reported per span.
 fn enqueue_dequeue<M: Measurement + MeasurementName + 'static>(c: &mut Criterion<M>) {
+    if M::name() == "wall_time" {
+        // Workaround: each `20x100/allocating` iteration allocates and drops ~2.4 MiB.
+        // With glibc's default 128 KiB trim threshold on a cold heap, glibc gives those pages
+        // back to the OS on every drop (~4M minor page faults/run, ~2x slower). Freeing 4 MiB
+        // raises glibc's dynamic mmap/trim thresholds, and 3 MiB pre-grows the heap above the
+        // working set. Follow-up PR will replace this with explicit `mallopt` or `GLIBC_TUNABLES`.
+        drop(black_box(vec![1u8; 4 * 1024 * 1024]));
+        drop(black_box(vec![1u8; 3 * 1024 * 1024]));
+    }
     let mut group = c.benchmark_group(format!("span_pool_v1/{}", M::name()));
     for &(num_chunks, spans_per_chunk) in CONFIGS {
         let total = num_chunks * spans_per_chunk;
@@ -165,7 +180,14 @@ fn enqueue_dequeue<M: Measurement + MeasurementName + 'static>(c: &mut Criterion
 
 criterion_group!(span_pool_v1_benches, enqueue_dequeue,);
 // Not `criterion_group!`: its `config =` would be overridden by the command-line flags.
-pub fn span_pool_v1_alloc_benches() {
-    let mut criterion = memory_allocated_criterion(&super::GLOBAL);
+fn span_pool_v1_alloc_benches() {
+    // `1x10/pooled` drops 1 in every 10 chunks. Raise `memory_allocated_criterion()`'s
+    // 1 ms / 10 sample default to 200 ms / 50 samples so each sample packs enough
+    // iterations for the 1-in-10 drop to average out.
+    let mut criterion = memory_allocated_criterion(&GLOBAL)
+        .measurement_time(Duration::from_millis(200))
+        .sample_size(50);
     enqueue_dequeue(&mut criterion);
 }
+
+criterion_main!(span_pool_v1_benches, span_pool_v1_alloc_benches);

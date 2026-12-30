@@ -19,14 +19,19 @@
 
 use std::alloc::System;
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use libdd_tinybytes::BytesString;
 use libdd_trace_utils::msgpack_decoder;
 use libdd_trace_utils::span::SharedDictBytes;
 use libdd_trace_utils::span::v04::SpanBytes;
 use libdd_trace_utils::span::v05::{self, from_v04_span};
 use libdd_trace_utils::span::vec_map::VecMap;
-use tools::bench_utils::{AllocatedBytesMeasurement, memory_allocated_criterion};
+use tools::bench_utils::{
+    AllocatedBytesMeasurement, ReportingAllocator, memory_allocated_criterion,
+};
+
+#[global_allocator]
+static GLOBAL: ReportingAllocator<System> = ReportingAllocator::new(System);
 
 /// Number of meta tags per span. Picked to resemble a typical instrumented span (service/runtime
 /// metadata, a couple of resource attributes, thread info, etc.).
@@ -219,6 +224,8 @@ fn deserialize_msgpack_v05_allocs(c: &mut Criterion<AllocatedBytesMeasurement<Sy
 
 criterion_group!(deserialize_v05_benches, deserialize_msgpack_v05);
 // Not `criterion_group!`: its `config =` would be overridden by the command-line flags.
-pub fn deserialize_v05_alloc_benches() {
-    deserialize_msgpack_v05_allocs(&mut memory_allocated_criterion(&super::GLOBAL));
+fn deserialize_v05_alloc_benches() {
+    deserialize_msgpack_v05_allocs(&mut memory_allocated_criterion(&GLOBAL));
 }
+
+criterion_main!(deserialize_v05_benches, deserialize_v05_alloc_benches);

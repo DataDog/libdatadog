@@ -3,7 +3,10 @@
 
 use super::TraceData;
 use super::v04::Span;
+#[cfg(not(feature = "bench-internals"))]
 use rand::{Rng as _, SeedableRng as _};
+#[cfg(feature = "bench-internals")]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -14,15 +17,16 @@ use thread_local::ThreadLocal;
 ///
 /// Why are we doing this?
 ///
-/// If we keep recylcing spans forever, two things are going to happen
+/// If we keep recycling spans forever, two things are going to happen:
 /// * We will keep the **maximum** number of spans ever used by the program alive, even if memory
-///   usage scales down
-/// * As spans get reused and atributes data structure are pushed and popped, they will tend to grow
-///   to have the maximum size of attributes
+///   usage scales down.
+/// * As spans get reused and attributes data structures are pushed and popped, they will tend to
+///   grow to have the maximum size of attributes.
 ///
 /// The policy operates at chunk granularity: `add_chunks` draws once per chunk and either
 /// recycles the whole chunk or drops it. Dropping a fixed pct of chunks returned ensures that
 /// we eventually free memory if span usage spikes, and then goes down.
+#[cfg(not(feature = "bench-internals"))]
 fn drop_policy() -> bool {
     const PCT_OF_SPANS_RETURNED_DROPPED: f64 = 0.1;
     thread_local! {
@@ -30,6 +34,19 @@ fn drop_policy() -> bool {
         static RNG: RefCell<rand::rngs::SmallRng> = RefCell::new(rand::rngs::SmallRng::seed_from_u64(4));
     }
     RNG.with_borrow_mut(|r| r.gen_bool(PCT_OF_SPANS_RETURNED_DROPPED))
+}
+
+/// Deterministic 1-in-10 drop policy used only under `bench-internals` so short allocation
+/// benchmarks do not fluctuate from RNG coin-flip variance.
+#[cfg(feature = "bench-internals")]
+fn drop_policy() -> bool {
+    const DROP_EVERY_N_CHUNKS: u8 = 10;
+    thread_local! {
+        static COUNTER: Cell<u8> = const { Cell::new(0) };
+    }
+    let next = (COUNTER.get() + 1) % DROP_EVERY_N_CHUNKS;
+    COUNTER.set(next);
+    next == 0
 }
 
 /// Reset fields to default, keeping collection capacity for reuse.
@@ -407,14 +424,17 @@ mod tests {
             // If we drop 10% of spans, the likelyhood all spans are dropped is 1/10**100
             // which is basically never happening if we ran this test until the heat death of
             // this universe
-            let chunks = pool.wrap_chunks(vec![
-                vec![SpanBytes {
-                    name: "a".into(),
-                    meta: VecMap::with_capacity(100),
-                    ..Default::default()
-                }];
-                100
-            ]);
+            let chunks = pool.wrap_chunks(
+                (0..100)
+                    .map(|_| {
+                        vec![SpanBytes {
+                            name: "a".into(),
+                            meta: VecMap::with_capacity(100),
+                            ..Default::default()
+                        }]
+                    })
+                    .collect(),
+            );
             drop(chunks);
         }
         let mut retained_capacity = false;
@@ -550,6 +570,13 @@ mod tests {
                 "n={n}: spans were lost, duplicated, or reordered"
             );
         }
+    }
+
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn drop_policy_drops_exact_ten_percent() {
+        let dropped = (0..100).filter(|_| drop_policy()).count();
+        assert_eq!(dropped, 10);
     }
 
     #[test]
