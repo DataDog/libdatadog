@@ -39,8 +39,10 @@ enum Kind {
     Savepoint,
     /// A value that is always replaced, including a bind parameter.
     Literal,
-    /// A double-quoted string, or a bracketed SQL Server identifier. It is a value after `=`.
+    /// A double-quoted string, which is a value or an identifier.
     DoubleQuoted,
+    /// A bracketed SQL Server identifier. Like the Agent, take it for a value right after `=`.
+    Bracketed,
     Comment,
     /// A keyword or operator that no filter tests for.
     Other,
@@ -134,12 +136,22 @@ impl Token<'_> {
         })
     }
 
+    /// Whether this is a bracket, an operator or other punctuation, and not a word or a value.
+    fn is_punctuation(&self) -> bool {
+        matches!(self.kind, Kind::Char(_) | Kind::Identifier | Kind::Other)
+            && self.text.as_ref().is_some_and(|text| {
+                text.bytes()
+                    .all(|b| b.is_ascii_punctuation() && !matches!(b, b'_' | b'?'))
+            })
+    }
+
     /// The Agent's `replaceFilter`. Replaces values with `?`, and digits in identifiers too if
-    /// `replace_digits`.
-    fn replace(self, last: Kind, replace_digits: bool) -> Self {
+    /// `replace_digits`. `assigned` is whether this can be the value of a `=`.
+    fn replace(self, last: Kind, assigned: bool, replace_digits: bool) -> Self {
         if self.kind == Kind::Literal
             || last == Kind::Savepoint
-            || (last == Kind::Char('=') && self.kind == Kind::DoubleQuoted)
+            || (last == Kind::Char('=') && self.kind == Kind::Bracketed)
+            || (assigned && self.kind == Kind::DoubleQuoted)
         {
             return Self {
                 kind: self.kind.filtered_groupable(),
@@ -248,7 +260,14 @@ impl<'a> Tokenizer<'a> {
         let mut out = String::with_capacity(self.s.len());
         let mut grouping = GroupingFilter::default();
         let mut last = Kind::Other;
+        let mut assigned = false;
         while let Some(token) = self.scan()? {
+            // Unlike the Agent, a double-quoted string is a value until the first word or value
+            // after a `=`, and not only right after it. The Agent shows `a = ("b")` and `a =
+            // ["b"]`.
+            let can_be_value = assigned;
+            assigned = token.kind == Kind::Char('=')
+                || (assigned && (token.kind == Kind::Comment || token.is_punctuation()));
             // Unlike the Agent, look past a comment that comes before a value or an alias. The
             // Agent shows a double-quoted value or a savepoint name after one, and shows the
             // comment itself before an alias that is kept.
@@ -258,9 +277,11 @@ impl<'a> Tokenizer<'a> {
             {
                 continue;
             }
-            let token = token
-                .discard(last, self.config.keep_sql_alias)?
-                .replace(last, self.config.replace_digits);
+            let token = token.discard(last, self.config.keep_sql_alias)?.replace(
+                last,
+                can_be_value,
+                self.config.replace_digits,
+            );
             let token = grouping.filter(token, last);
             if let Some(text) = &token.text {
                 let space = match token.kind {
@@ -347,7 +368,7 @@ impl<'a> Tokenizer<'a> {
             '\'' => return self.scan_string(ch, Kind::Literal).map(Some),
             '"' => return self.scan_string(ch, Kind::DoubleQuoted).map(Some),
             '`' => return self.scan_string(ch, Kind::Identifier).map(Some),
-            '[' if mssql => return self.scan_string(']', Kind::DoubleQuoted).map(Some),
+            '[' if mssql => return self.scan_string(']', Kind::Bracketed).map(Some),
             '=' | ',' | ';' | '(' | ')' | '[' | ']' => Kind::Char(ch),
             ':' => self.scan_colon()?,
             '~' => {
@@ -1012,6 +1033,44 @@ mod tests {
         );
     }
 
+    /// Only punctuation and comments can come between a `=` and its double-quoted value.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn looks_past_punctuation_before_a_value() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                ("a = (\"hunter2\")", Ok("a = ( ? )")),
+                ("a = ((\"hunter2\"))", Ok("a = ( ( ? ) )")),
+                ("a = [\"hunter2\"]", Ok("a = [ ? ]")),
+                ("a = -\"5\"", Ok("a = - ?")),
+                ("a = +\"5\"", Ok("a = + ?")),
+                ("a = !\"5\"", Ok("a = ! ?")),
+                ("a = ~\"5\"", Ok("a = ~ ?")),
+                ("a = @\"hunter2\"", Ok("a = @ ?")),
+                ("a = (-\"5\")", Ok("a = ( - ? )")),
+                ("a = /* b */ ( -- c\n \"hunter2\")", Ok("a = ( ? )")),
+                // Only the first value is known to be one.
+                ("a = (\"b\", \"c\")", Ok("a = ( ? c )")),
+                ("a = (1, \"c\")", Ok("a = ( ? c )")),
+                // A word ends the search.
+                ("a = (SELECT \"id\" FROM u)", Ok("a = ( SELECT id FROM u )")),
+                ("a = (ARRAY[\"c\"])", Ok("a = ( ARRAY [ c ] )")),
+                ("a = f(\"c\")", Ok("a = f ( c )")),
+                ("a = b AND \"c\" > 1", Ok("a = b AND c > ?")),
+            ],
+        );
+        assert_all(
+            DbmsKind::Mssql,
+            &[
+                ("a = (\"hunter2\")", Ok("a = ( ? )")),
+                ("a = ([b] + 1)", Ok("a = ( b + ? )")),
+                ("a = [b]", Ok("a = ?")),
+            ],
+        );
+        assert_all(DbmsKind::Postgresql, &[("a = @\"hunter2\"", Ok("a = @ ?"))]);
+    }
+
     /// See DataDog/datadog-agent#63892.
     #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
     #[test]
@@ -1151,6 +1210,7 @@ mod tests {
     const AMBIGUOUS: &str = "the wrong reading of a backslash would show a string";
     const FUNC_BODY: &str = "a misread backslash would show a string in a `$func$` body";
     const COMMENT_BEFORE_VALUE: &str = "a comment would show the value after it, or itself";
+    const PUNCTUATION: &str = "a double-quoted string after `=` and punctuation can be a value";
     const EMPTY_HASH_COMMENT: &str =
         "an empty `#` comment would drop the next line, which may hold a quote";
     const QUOTED_BRACE: &str = "a `}` in a string would show the rest of the string";
@@ -1199,6 +1259,12 @@ mod tests {
         ("SELECT का FROM t", ALL, Some("SELECT का FROM t"), ALPHABETIC),
         ("ſavepoint x", ALL, Some("ſavepoint x"), ASCII_CASE),
         ("SELECT $a$ hunterĤaĤ x $a$", &["default", "dollar_quoted_func", "replace_digits", "keep_sql_alias", "postgresql"], Some("SELECT ?"), DOLLAR_TAG),
+        ("UPDATE t SET a = (\"hunter2\") WHERE id = 1", ALL, Some("UPDATE t SET a = ( ? ) WHERE id = ?"), PUNCTUATION),
+        ("SELECT * FROM t WHERE a = [\"hunter2\"]", &["default", "dollar_quoted_func", "replace_digits", "keep_sql_alias", "postgresql"], Some("SELECT * FROM t WHERE a = [ ? ]"), PUNCTUATION),
+        ("UPDATE t SET a = -\"5\"", ALL, Some("UPDATE t SET a = - ?"), PUNCTUATION),
+        ("SELECT * FROM t WHERE a = @\"hunter2\"", ALL, Some("SELECT * FROM t WHERE a = @ ?"), PUNCTUATION),
+        ("SELECT * FROM t WHERE a = ( /* b */ \"hunter2\")", ALL, Some("SELECT * FROM t WHERE a = ( ? )"), PUNCTUATION),
+        ("SELECT * FROM t WHERE a = (\"b\", \"c\")", ALL, Some("SELECT * FROM t WHERE a = ( ? c )"), PUNCTUATION),
     ];
 
     /// Compares us with the Agent's `pkg/obfuscate` at datadog-agent commit 8c167577. The inputs

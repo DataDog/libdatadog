@@ -922,3 +922,14 @@
 {"input":"SELECT का FROM t","go":{"default":null}}
 {"input":"ſavepoint x","go":{"default":"ſavepoint ?"}}
 {"input":"SELECT $a$ hunterĤaĤ x $a$","go":{"default":null,"mssql":"SELECT $a$ hunterĤaĤ x $a$"}}
+{"input":"UPDATE t SET a = (\"hunter2\") WHERE id = 1","go":{"default":"UPDATE t SET a = ( hunter2 ) WHERE id = ?"}}
+{"input":"SELECT * FROM t WHERE a = [\"hunter2\"]","go":{"default":"SELECT * FROM t WHERE a = [ hunter2 ]","mssql":"SELECT * FROM t WHERE a = ?"}}
+{"input":"UPDATE t SET a = -\"5\"","go":{"default":"UPDATE t SET a = - 5"}}
+{"input":"SELECT * FROM t WHERE a = @\"hunter2\"","go":{"default":"SELECT * FROM t WHERE a = @ hunter2"}}
+{"input":"SELECT * FROM t WHERE a = ( /* b */ \"hunter2\")","go":{"default":"SELECT * FROM t WHERE a = ( hunter2 )"}}
+{"input":"SELECT * FROM t WHERE a = (\"b\", \"c\")","go":{"default":"SELECT * FROM t WHERE a = ( b, c )"}}
+{"input":"SELECT * FROM t WHERE a = (SELECT \"id\" FROM u)","go":{"default":"SELECT * FROM t WHERE a = ( SELECT id FROM u )"}}
+{"input":"SELECT * FROM t WHERE a = (ARRAY[\"c\"])","go":{"default":"SELECT * FROM t WHERE a = ( ARRAY [ c ] )","mssql":"SELECT * FROM t WHERE a = ( ARRAY \"c\" )"}}
+{"input":"SELECT * FROM t WHERE id IN (?, ?, ?)","go":{"default":"SELECT * FROM t WHERE id IN ( ? )","postgresql":"SELECT * FROM t WHERE id IN ( ?, ?, ? )"}}
+{"input":"INSERT INTO t (a, b) VALUES (?, ?), (?, ?)","go":{"default":"INSERT INTO t ( a, b ) VALUES ( ? )","postgresql":"INSERT INTO t ( a, b ) VALUES ( ?, ? ), ( ?, ? )"}}
+{"input":"SELECT * FROM t WHERE (a, b) IN ((1, 2), (3, 4)) AND c = 5","go":{"default":"SELECT * FROM t WHERE ( a, b ) IN ( ( ? )"}}
