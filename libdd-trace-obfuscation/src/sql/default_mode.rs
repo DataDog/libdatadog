@@ -1,0 +1,1087 @@
+// Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
+// SPDX-License-Identifier: Apache-2.0
+
+//! SQL obfuscation in the default (`Unspecified`) mode.
+//!
+//! This is a port of the Agent's tokenizer (`pkg/obfuscate/sql_tokenizer.go`) and token filters
+//! (`pkg/obfuscate/sql.go`). It keeps their structure so that the two can be compared, and later
+//! fixes copied over. Like them, it returns an error for SQL that it can't read.
+//!
+//! It differs from the Agent on purpose where the Agent would show the contents of a literal or a
+//! comment, or misreads text that isn't valid SQL. Those places have a comment that starts with
+//! "Unlike the Agent".
+
+use super::{
+    DOLLAR_QUOTED_FUNC_TAG, SqlObfuscationError, apply_replace_digits, find_dollar_quote_end,
+    find_oracle_quote_end, is_number_byte, number_prefix_base,
+};
+use crate::obfuscation_config::{DbmsKind, SqlConfig};
+use alloc::borrow::Cow;
+
+/// Obfuscates `s`. An empty result is an error.
+pub(super) fn obfuscate(
+    s: &str,
+    config: &SqlConfig,
+    dbms: DbmsKind,
+) -> Result<String, SqlObfuscationError> {
+    Tokenizer::new(s, false, config, dbms).obfuscate_checked(true)
+}
+
+/// What the filters need to know about a token.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// A single-character token that a filter tests for.
+    Char(char),
+    Identifier,
+    /// `SELECT`, `UPDATE` or `DELETE`, which can start a subquery.
+    Statement,
+    As,
+    Savepoint,
+    /// A value that is always replaced, including a bind parameter.
+    Literal,
+    /// A double-quoted string, or a bracketed SQL Server identifier. It is a value after `=`.
+    DoubleQuoted,
+    Comment,
+    /// A keyword or operator that no filter tests for.
+    Other,
+    /// Dropped from the output.
+    Filtered,
+    /// Replaced by `?`, or dropped because it repeats a value.
+    FilteredGroupable,
+    /// An opening parenthesis that was dropped because it repeats a group of values.
+    FilteredGroupableParenthesis,
+    /// Part of a dropped `AS [alias]`, up to its closing bracket.
+    FilteredBracketedIdentifier,
+}
+
+impl Kind {
+    /// The Agent's `markFilteredGroupable`.
+    const fn filtered_groupable(self) -> Self {
+        match self {
+            Self::Char('(') => Self::FilteredGroupableParenthesis,
+            _ => Self::FilteredGroupable,
+        }
+    }
+
+    const fn is_filtered_groupable(self) -> bool {
+        matches!(
+            self,
+            Self::FilteredGroupable | Self::FilteredGroupableParenthesis
+        )
+    }
+}
+
+/// The words that are not identifiers.
+const KEYWORDS: &[(&str, Kind)] = &[
+    ("NULL", Kind::Literal),
+    ("TRUE", Kind::Literal),
+    ("FALSE", Kind::Literal),
+    ("SAVEPOINT", Kind::Savepoint),
+    ("LIMIT", Kind::Other),
+    ("AS", Kind::As),
+    ("ALTER", Kind::Other),
+    ("CREATE", Kind::Other),
+    ("GRANT", Kind::Other),
+    ("REVOKE", Kind::Other),
+    ("COMMIT", Kind::Other),
+    ("BEGIN", Kind::Other),
+    ("TRUNCATE", Kind::Other),
+    ("DROP", Kind::Other),
+    ("SELECT", Kind::Statement),
+    ("FROM", Kind::Other),
+    ("UPDATE", Kind::Statement),
+    ("DELETE", Kind::Statement),
+    ("INSERT", Kind::Other),
+    ("INTO", Kind::Other),
+    ("JOIN", Kind::Other),
+];
+
+struct Token<'a> {
+    kind: Kind,
+    /// What to write for this token, or `None` to write nothing.
+    text: Option<Cow<'a, str>>,
+}
+
+impl Token<'_> {
+    const fn dropped(kind: Kind) -> Self {
+        Self { kind, text: None }
+    }
+
+    /// The Agent's `discardFilter`. Drops comments, semicolons and, unless `keep_sql_alias`,
+    /// aliases.
+    fn discard(self, last: Kind, keep_sql_alias: bool) -> Result<Self, SqlObfuscationError> {
+        let in_brackets = last == Kind::FilteredBracketedIdentifier;
+        if in_brackets && self.kind != Kind::Char(']') {
+            if self.kind != Kind::Identifier {
+                return Err(SqlObfuscationError::InvalidBracketedAlias);
+            }
+            return Ok(Self::dropped(Kind::FilteredBracketedIdentifier));
+        }
+        if in_brackets || last == Kind::As {
+            return Ok(if self.kind == Kind::Char('[') {
+                Self::dropped(Kind::FilteredBracketedIdentifier)
+            } else if keep_sql_alias {
+                self
+            } else {
+                Self::dropped(Kind::Filtered)
+            });
+        }
+        Ok(match self.kind {
+            Kind::Comment => Self::dropped(Kind::Filtered),
+            Kind::Char(';') => Self::dropped(Kind::FilteredGroupable),
+            Kind::As if !keep_sql_alias => Self::dropped(Kind::As),
+            _ => self,
+        })
+    }
+
+    /// The Agent's `replaceFilter`. Replaces values with `?`, and digits in identifiers too if
+    /// `replace_digits`.
+    fn replace(self, last: Kind, replace_digits: bool) -> Self {
+        if self.kind == Kind::Literal
+            || last == Kind::Savepoint
+            || (last == Kind::Char('=') && self.kind == Kind::DoubleQuoted)
+        {
+            return Self {
+                kind: self.kind.filtered_groupable(),
+                text: Some(Cow::Borrowed("?")),
+            };
+        }
+        match self {
+            Self {
+                kind: Kind::Identifier,
+                text: Some(text),
+            } if replace_digits => Self {
+                kind: Kind::Identifier,
+                text: Some(Cow::Owned(apply_replace_digits(&text))),
+            },
+            token => token,
+        }
+    }
+}
+
+/// The Agent's `isLeadingLetter`.
+///
+/// Unlike the Agent, this accepts every alphabetic character, such as the combining vowel signs of
+/// Indic scripts, so that identifiers in those scripts can be read.
+fn is_leading_letter(c: char) -> bool {
+    c.is_alphabetic() || matches!(c, '_' | '@')
+}
+
+fn is_letter(c: char) -> bool {
+    is_leading_letter(c) || c == '#'
+}
+
+fn is_letter_or_digit(c: char) -> bool {
+    is_letter(c) || c.is_ascii_digit()
+}
+
+struct Tokenizer<'a> {
+    s: &'a str,
+    config: &'a SqlConfig,
+    dbms: DbmsKind,
+    /// Start of the current token.
+    start: usize,
+    /// Byte offset of `last`, which is also the end of the current token.
+    pos: usize,
+    /// The next character to read. `None` is the end of the input.
+    last: Option<char>,
+    /// Number of open braces, counted from one that opens the query.
+    curlys: usize,
+    /// Whether a backslash in a quoted string is an ordinary character, as in standard SQL,
+    /// instead of escaping the next one, as in `MySQL`.
+    literal_escapes: bool,
+    /// Whether a quoted string held a backslash right before its delimiter.
+    seen_escaped_quote: bool,
+    seen_comment: bool,
+}
+
+impl<'a> Tokenizer<'a> {
+    fn new(s: &'a str, literal_escapes: bool, config: &'a SqlConfig, dbms: DbmsKind) -> Self {
+        Self {
+            s,
+            config,
+            dbms,
+            start: 0,
+            pos: 0,
+            last: s.chars().next(),
+            curlys: 0,
+            literal_escapes,
+            seen_escaped_quote: false,
+            seen_comment: false,
+        }
+    }
+
+    /// Obfuscates the query, and again with the other reading of backslashes when this one may be
+    /// wrong. `retry_errors` is whether any error calls for that.
+    ///
+    /// The Agent remembers which reading worked and starts with it for later queries. This doesn't,
+    /// so that the output depends on the query only.
+    fn obfuscate_checked(mut self, retry_errors: bool) -> Result<String, SqlObfuscationError> {
+        let first = self.obfuscate();
+        let retry = match first {
+            Ok(_) => true,
+            Err(error) => retry_errors || error == SqlObfuscationError::AmbiguousBackslash,
+        };
+        // Without an escaped quote, strings end at the same place in both readings.
+        if !(self.seen_escaped_quote && retry) {
+            return first;
+        }
+        let mut other = Self::new(self.s, !self.literal_escapes, self.config, self.dbms);
+        match (first, other.obfuscate()) {
+            (Ok(first), Ok(second)) if first != second => {
+                // A misread backslash can make the rest of a string look like a comment.
+                if self.seen_comment && !other.seen_comment {
+                    Ok(second)
+                } else {
+                    // Unlike the Agent, don't guess when nothing tells which reading is right: the
+                    // wrong one can show the contents of a string.
+                    Err(SqlObfuscationError::AmbiguousBackslash)
+                }
+            }
+            (Ok(first), _) => Ok(first),
+            (first, second) => second.or(first),
+        }
+    }
+
+    /// The Agent's `attemptObfuscation`.
+    fn obfuscate(&mut self) -> Result<String, SqlObfuscationError> {
+        let mut out = String::with_capacity(self.s.len());
+        let mut grouping = GroupingFilter::default();
+        let mut last = Kind::Other;
+        while let Some(token) = self.scan()? {
+            // Unlike the Agent, look past a comment that comes before a value or an alias. The
+            // Agent shows a double-quoted value or a savepoint name after one, and shows the
+            // comment itself before an alias that is kept.
+            if token.kind == Kind::Comment
+                && (matches!(last, Kind::Char('=') | Kind::Savepoint)
+                    || (last == Kind::As && self.config.keep_sql_alias))
+            {
+                continue;
+            }
+            let token = token
+                .discard(last, self.config.keep_sql_alias)?
+                .replace(last, self.config.replace_digits);
+            let token = grouping.filter(token, last);
+            if let Some(text) = &token.text {
+                let space = match token.kind {
+                    Kind::Char(',') => false,
+                    Kind::Char('=') => last != Kind::Char(':'),
+                    _ => true,
+                };
+                if space && !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push_str(text);
+            }
+            last = token.kind;
+        }
+        if out.is_empty() {
+            return Err(SqlObfuscationError::EmptyResult);
+        }
+        Ok(out)
+    }
+
+    fn seek(&mut self, pos: usize) {
+        self.pos = pos;
+        self.last = self.s[pos..].chars().next();
+    }
+
+    fn advance(&mut self) {
+        if let Some(c) = self.last {
+            self.seek(self.pos + c.len_utf8());
+        }
+    }
+
+    fn advance_while(&mut self, accept: impl Fn(char) -> bool) {
+        while self.last.is_some_and(&accept) {
+            self.advance();
+        }
+    }
+
+    /// Advances past `c` if it is the next character.
+    fn accept(&mut self, c: char) -> bool {
+        let found = self.last == Some(c);
+        if found {
+            self.advance();
+        }
+        found
+    }
+
+    /// Advances past the next `end`. Returns whether there is one.
+    fn advance_past(&mut self, end: &str) -> bool {
+        let found = self.s[self.pos..].find(end);
+        self.seek(found.map_or(self.s.len(), |i| self.pos + i + end.len()));
+        found.is_some()
+    }
+
+    /// The current token, written as it is in the query.
+    fn token(&self, kind: Kind) -> Token<'a> {
+        Token {
+            kind,
+            text: Some(Cow::Borrowed(&self.s[self.start..self.pos])),
+        }
+    }
+
+    /// Reads the next token. `None` is the end of the input.
+    fn scan(&mut self) -> Result<Option<Token<'a>>, SqlObfuscationError> {
+        // The Agent takes a NUL here for a tokenizer that hasn't started, and skips it.
+        if self.pos > 0 {
+            self.accept('\0');
+        }
+        self.advance_while(char::is_whitespace);
+        self.start = self.pos;
+        let Some(ch) = self.last else {
+            return Ok(None);
+        };
+        let postgresql = self.dbms == DbmsKind::Postgresql;
+        let mssql = self.dbms == DbmsKind::Mssql;
+        if is_leading_letter(ch) && !(postgresql && ch == '@') {
+            return self.scan_identifier().map(Some);
+        }
+        if ch.is_ascii_digit() {
+            self.scan_number(false);
+            return Ok(Some(self.token(Kind::Literal)));
+        }
+        self.advance();
+        let kind = match ch {
+            '\'' => return self.scan_string(ch, Kind::Literal).map(Some),
+            '"' => return self.scan_string(ch, Kind::DoubleQuoted).map(Some),
+            '`' => return self.scan_string(ch, Kind::Identifier).map(Some),
+            '[' if mssql => return self.scan_string(']', Kind::DoubleQuoted).map(Some),
+            '=' | ',' | ';' | '(' | ')' | '[' | ']' => Kind::Char(ch),
+            ':' => self.scan_colon()?,
+            '~' => {
+                self.accept('*');
+                Kind::Other
+            }
+            '?' if postgresql => {
+                let _ = self.accept('|') || self.accept('&');
+                Kind::Other
+            }
+            '?' => Kind::Literal,
+            '.' if self.last.is_some_and(|c| c.is_ascii_digit()) => {
+                self.scan_number(true);
+                Kind::Literal
+            }
+            '/' if self.accept('/') => self.scan_line_comment(),
+            '/' if self.accept('*') => {
+                self.seen_comment = true;
+                if !self.advance_past("*/") {
+                    return Err(SqlObfuscationError::UnterminatedComment);
+                }
+                Kind::Comment
+            }
+            '-' if self.accept('-') => self.scan_line_comment(),
+            '-' if postgresql && self.accept('>') => {
+                self.accept('>');
+                Kind::Other
+            }
+            '-' => self.scan_minus(),
+            '#' if mssql => {
+                // Unlike the Agent, a `#` that doesn't start the name of a temporary table is a
+                // token of its own: it must not hide a quote that follows it.
+                if self.last.is_some_and(is_letter_or_digit) {
+                    return self.scan_identifier().map(Some);
+                }
+                Kind::Other
+            }
+            '#' if postgresql => {
+                if self.accept('>') {
+                    self.accept('>');
+                } else {
+                    self.accept('-');
+                }
+                Kind::Other
+            }
+            // Unlike the Agent, an empty comment ends on its own line. The Agent also drops the
+            // next line, and so may start reading in the middle of a string.
+            '#' => self.scan_line_comment(),
+            '<' => {
+                if self.accept('=') {
+                    self.accept('>');
+                } else if !self.accept('>') && postgresql {
+                    self.accept('@');
+                }
+                Kind::Other
+            }
+            '>' => {
+                self.accept('=');
+                Kind::Other
+            }
+            '!' => self.scan_exclamation_mark()?,
+            '%' => self.scan_percent()?,
+            '$' => return self.scan_dollar().map(Some),
+            // Only reached in PostgreSQL.
+            '@' => {
+                self.accept('>');
+                Kind::Other
+            }
+            '{' => self.scan_brace()?,
+            '}' if self.curlys > 0 => {
+                self.curlys -= 1;
+                Kind::Other
+            }
+            '.' | '/' | '+' | '*' | '&' | '|' | '^' => Kind::Other,
+            _ => return Err(SqlObfuscationError::UnexpectedCharacter(Some(ch))),
+        };
+        Ok(Some(self.token(kind)))
+    }
+
+    fn scan_identifier(&mut self) -> Result<Token<'a>, SqlObfuscationError> {
+        self.advance();
+        self.advance_while(|c| is_letter_or_digit(c) || matches!(c, '.' | '*' | '$'));
+        let word = &self.s[self.start..self.pos];
+        if self.last == Some('\'') && self.is_oracle_quote_prefix(word) {
+            let end = find_oracle_quote_end(self.s, self.pos)
+                .ok_or(SqlObfuscationError::UnterminatedString)?;
+            self.seek(end);
+            return Ok(self.token(Kind::Literal));
+        }
+        // Unlike the Agent, only ASCII letters match regardless of case: `ſ` is not an `S`.
+        let keyword = KEYWORDS
+            .iter()
+            .find(|(keyword, _)| keyword.eq_ignore_ascii_case(word));
+        Ok(self.token(keyword.map_or(Kind::Identifier, |&(_, kind)| kind)))
+    }
+
+    /// Whether `word`, which comes right before a quote, is the prefix of an Oracle quoted string
+    /// such as `q'[it's]'`. The DBMS is often unknown, so this applies unless it is another one.
+    fn is_oracle_quote_prefix(&self, word: &str) -> bool {
+        matches!(self.dbms, DbmsKind::Generic | DbmsKind::Oracle)
+            && (word.eq_ignore_ascii_case("q") || word.eq_ignore_ascii_case("nq"))
+            && !matches!(
+                self.s.as_bytes().get(self.pos + 1),
+                None | Some(b' ' | b'\t' | b'\n' | b'\r')
+            )
+    }
+
+    /// Reads a number, starting after its decimal point if `seen_decimal_point`.
+    fn scan_number(&mut self, seen_decimal_point: bool) {
+        let bytes = self.s.as_bytes();
+        let end_of_digits = |mut pos, base| {
+            while is_number_byte(bytes, pos, base) {
+                pos += 1;
+            }
+            pos
+        };
+        let mut pos = self.pos;
+        if !seen_decimal_point {
+            if let Some(base) = number_prefix_base(bytes, pos) {
+                self.seek(end_of_digits(pos + 2, base));
+                return;
+            }
+            pos = end_of_digits(pos, 10);
+            if bytes.get(pos) == Some(&b'.') {
+                pos += 1;
+            }
+        }
+        pos = end_of_digits(pos, 10);
+        if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+            pos += 1;
+            if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+                pos += 1;
+            }
+            pos = end_of_digits(pos, 10);
+        }
+        self.seek(pos);
+    }
+
+    /// Reads a quoted string up to `delim`. Its text is what the string holds, without the
+    /// delimiters.
+    fn scan_string(&mut self, delim: char, kind: Kind) -> Result<Token<'a>, SqlObfuscationError> {
+        let mut text = Cow::Borrowed("");
+        // Start of the part that is not in `text` yet.
+        let mut part = self.pos;
+        let mut escaped_quote = false;
+        loop {
+            let end = self.pos;
+            let Some(ch) = self.last else {
+                return Err(SqlObfuscationError::UnterminatedString);
+            };
+            self.advance();
+            if ch == delim {
+                text += &self.s[part..end];
+                part = end;
+                // A doubled delimiter stands for one, and doesn't end the string.
+                if !self.accept(delim) {
+                    break;
+                }
+                part += delim.len_utf8();
+            } else if ch == '\\' {
+                if self.last == Some(delim) {
+                    escaped_quote = true;
+                    self.seen_escaped_quote = true;
+                }
+                if !self.literal_escapes {
+                    text += &self.s[part..end];
+                    part = self.pos;
+                    self.advance();
+                }
+            }
+        }
+        // Unlike the Agent, reject this reading if the string would end right before a word or a
+        // value, which valid SQL keeps apart. Then the backslash was misread, the string ended at
+        // another quote, and what follows is part of a literal, as in `'it\'s'`.
+        if escaped_quote
+            && self
+                .last
+                .is_some_and(|c| is_letter_or_digit(c) || "$?([{'\"`".contains(c))
+        {
+            return Err(SqlObfuscationError::AmbiguousBackslash);
+        }
+        if text.chars().all(char::is_whitespace) {
+            // Keep the delimiters of a blank identifier, or the query would become invalid. The
+            // Agent writes the closing one twice, which gives `]]` for `[]`.
+            text = Cow::Owned(format!("{delim}{delim}"));
+        }
+        Ok(Token {
+            kind,
+            text: Some(text),
+        })
+    }
+
+    fn scan_line_comment(&mut self) -> Kind {
+        self.seen_comment = true;
+        self.advance_past("\n");
+        Kind::Comment
+    }
+
+    /// Reads what follows a `:`, which can be a cast, a bind variable, or a plain `:` as in
+    /// `a[1:]` or before the `=` of `:=`.
+    fn scan_colon(&mut self) -> Result<Kind, SqlObfuscationError> {
+        if self.accept(':') {
+            return Ok(Kind::Other);
+        }
+        match self.last {
+            Some(c) if c.is_whitespace() || matches!(c, ']' | '$' | '=') => Ok(Kind::Char(':')),
+            Some(c) if is_letter_or_digit(c) => {
+                self.advance_while(|c| is_letter_or_digit(c) || c == '.');
+                Ok(Kind::Other)
+            }
+            _ => Err(SqlObfuscationError::InvalidBindVariable),
+        }
+    }
+
+    /// Reads what follows a `-` that isn't a comment or a `PostgreSQL` operator.
+    fn scan_minus(&mut self) -> Kind {
+        match self.last {
+            // Only PostgreSQL has a `->` operator. Elsewhere its `-` is a number.
+            Some('>') => Kind::Literal,
+            Some('0'..='9') => {
+                self.scan_number(false);
+                Kind::Literal
+            }
+            // Unlike the Agent, a `-.` that doesn't start a number is two tokens. The Agent then
+            // reads the next character as a dot, so a string would lose its opening quote.
+            Some('.') if matches!(self.s.as_bytes().get(self.pos + 1), Some(b'0'..=b'9')) => {
+                self.advance();
+                self.scan_number(true);
+                Kind::Literal
+            }
+            _ => Kind::Other,
+        }
+    }
+
+    fn scan_exclamation_mark(&mut self) -> Result<Kind, SqlObfuscationError> {
+        if self.accept('~') {
+            self.accept('*');
+        } else if !self.accept('=')
+            && !self.last.is_some_and(|c| {
+                is_letter_or_digit(c)
+                    || c.is_whitespace()
+                    || matches!(c, '(' | '`' | '\'' | '"' | '+' | '-')
+            })
+        {
+            return Err(SqlObfuscationError::UnexpectedCharacter(self.last));
+        }
+        Ok(Kind::Other)
+    }
+
+    /// Reads what follows a `%`: a format parameter (`%s` or `%(name)s`), or nothing for a modulo.
+    fn scan_percent(&mut self) -> Result<Kind, SqlObfuscationError> {
+        let named = self.accept('(');
+        if named {
+            self.advance_past(")");
+        }
+        if self.last.is_some_and(is_letter) {
+            self.advance();
+            Ok(Kind::Literal)
+        } else if named {
+            Err(SqlObfuscationError::InvalidVariable)
+        } else {
+            Ok(Kind::Other)
+        }
+    }
+
+    fn scan_dollar(&mut self) -> Result<Token<'a>, SqlObfuscationError> {
+        if self.last.is_some_and(|c| c.is_ascii_digit()) {
+            self.scan_number(false);
+            return Ok(self.token(Kind::Literal));
+        }
+        if self.accept('?') {
+            return Ok(self.token(Kind::Literal));
+        }
+        // An SQL Server identifier such as `$action`.
+        if self.dbms == DbmsKind::Mssql && self.last.is_some_and(is_letter) {
+            return self.scan_identifier();
+        }
+        let (body_start, body_end, end) = find_dollar_quote_end(self.s, self.start)
+            .ok_or(SqlObfuscationError::UnterminatedDollarQuote)?;
+        self.seek(end);
+        if self.config.dollar_quoted_func
+            && &self.s[self.start..body_start] == DOLLAR_QUOTED_FUNC_TAG
+        {
+            let body = &self.s[body_start..body_end];
+            // Unlike the Agent, check for a misread backslash as in a whole query.
+            let body = Tokenizer::new(body, self.literal_escapes, self.config, self.dbms)
+                .obfuscate_checked(false);
+            if let Ok(body) = body {
+                return Ok(Token {
+                    kind: Kind::Other,
+                    text: Some(Cow::Owned(format!(
+                        "{DOLLAR_QUOTED_FUNC_TAG}{body}{DOLLAR_QUOTED_FUNC_TAG}"
+                    ))),
+                });
+            }
+        }
+        Ok(self.token(Kind::Literal))
+    }
+
+    /// Reads what follows a `{`. One that opens the query, as in `{call f(1)}`, or that is inside
+    /// such a brace is kept. Any other becomes a value, up to its `}`.
+    fn scan_brace(&mut self) -> Result<Kind, SqlObfuscationError> {
+        // The Agent also takes a non-ASCII character after the `{` to mean that it doesn't open
+        // the query.
+        let opens_query = self.start == 0 && self.last.is_none_or(|c| c.is_ascii());
+        if opens_query || self.curlys > 0 {
+            self.curlys += 1;
+            return Ok(Kind::Other);
+        }
+        // Unlike the Agent, a `}` in a quoted string doesn't end the sequence, or the rest of the
+        // string would be read as SQL.
+        loop {
+            let Some(c) = self.last else {
+                return Err(SqlObfuscationError::UnterminatedEscapeSequence);
+            };
+            self.advance();
+            match c {
+                '}' => return Ok(Kind::Literal),
+                '\'' | '"' => {
+                    self.scan_string(c, Kind::Literal)?;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// The Agent's `groupingFilter`. Writes repeated values, and repeated groups of values, once:
+/// `(1, 2), (3, 4)` becomes `( ? )`.
+#[derive(Default)]
+struct GroupingFilter {
+    /// Number of values in the current group.
+    values: usize,
+    /// Number of groups.
+    groups: usize,
+}
+
+impl GroupingFilter {
+    fn filter<'a>(&mut self, token: Token<'a>, last: Kind) -> Token<'a> {
+        let Token { kind, text } = token;
+        if (last == Kind::Char('(') && kind.is_filtered_groupable())
+            || (kind == Kind::Char('(') && self.groups > 0)
+        {
+            self.groups += 1;
+        }
+
+        let starts_subquery = matches!(kind, Kind::Statement | Kind::Identifier);
+        if self.groups > 0 && last == Kind::FilteredGroupableParenthesis && starts_subquery {
+            // The dropped parenthesis opened a subquery, not another group of values.
+            *self = Self::default();
+            return Token {
+                kind,
+                text: text.map(|text| Cow::Owned(format!("( {text}"))),
+            };
+        }
+        if kind.is_filtered_groupable() {
+            self.values += 1;
+            if self.values > 1 {
+                return Token::dropped(kind.filtered_groupable());
+            }
+        } else if (self.values > 0 && kind == Kind::Char(',')) || self.groups > 1 {
+            return Token::dropped(kind.filtered_groupable());
+        } else if !matches!(kind, Kind::Char(',' | '(' | ')')) {
+            *self = Self::default();
+        }
+        Token { kind, text }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{SqlObfuscationError as Error, obfuscate_sql};
+    use crate::obfuscation_config::{DbmsKind, SqlConfig};
+
+    #[track_caller]
+    fn assert_with(config: &SqlConfig, dbms: DbmsKind, query: &str, expected: Result<&str, Error>) {
+        assert_eq!(
+            obfuscate_sql(query, config, dbms),
+            expected.map(str::to_owned),
+            "query: {query:?}, dbms: {dbms:?}, config: {config:?}"
+        );
+    }
+
+    /// Checks `(query, expected)` pairs with the default configuration.
+    #[track_caller]
+    fn assert_all(dbms: DbmsKind, cases: &[(&str, Result<&str, Error>)]) {
+        for &(query, expected) in cases {
+            assert_with(&SqlConfig::default(), dbms, query, expected);
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn rejects_what_the_agent_rejects() {
+        let unexpected = |c| Err(Error::UnexpectedCharacter(c));
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                ("SELECT 'a", Err(Error::UnterminatedString)),
+                ("SELECT \"a", Err(Error::UnterminatedString)),
+                ("SELECT `a", Err(Error::UnterminatedString)),
+                ("SELECT 'a\\", Err(Error::UnterminatedString)),
+                ("SELECT q'[a", Err(Error::UnterminatedString)),
+                ("SELECT q'", Err(Error::UnterminatedString)),
+                ("SELECT $a$b", Err(Error::UnterminatedDollarQuote)),
+                ("SELECT /* a", Err(Error::UnterminatedComment)),
+                ("SELECT /*/", Err(Error::UnterminatedComment)),
+                ("SELECT {a", Err(Error::UnterminatedEscapeSequence)),
+                (" {call f(1)", Err(Error::UnterminatedEscapeSequence)),
+                ("SELECT a }", unexpected(Some('}'))),
+                ("SELECT {a {b} }", unexpected(Some('}'))),
+                ("SELECT %(a)", Err(Error::InvalidVariable)),
+                ("SELECT %(a", Err(Error::InvalidVariable)),
+                ("SELECT :%b", Err(Error::InvalidBindVariable)),
+                ("SELECT :", Err(Error::InvalidBindVariable)),
+                ("SELECT a !* b", unexpected(Some('*'))),
+                ("SELECT a !", unexpected(None)),
+                ("SELECT a \\ b", unexpected(Some('\\'))),
+                ("SELECT \u{1}", unexpected(Some('\u{1}'))),
+                ("SELECT 😀", unexpected(Some('😀'))),
+                ("SELECT “a”", unexpected(Some('“'))),
+                ("SELECT ‘a’", unexpected(Some('‘'))),
+                ("SELECT a AS [1] FROM t", Err(Error::InvalidBracketedAlias)),
+                (
+                    "SELECT a AS [select] FROM t",
+                    Err(Error::InvalidBracketedAlias),
+                ),
+                ("AS", Err(Error::EmptyResult)),
+                ("-- a", Err(Error::EmptyResult)),
+            ],
+        );
+        assert_all(
+            DbmsKind::Mssql,
+            &[("SELECT [a FROM t", Err(Error::UnterminatedString))],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn accepts_similar_valid_sql() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                ("{call f(1)}", Ok("{ call f ( ? ) }")),
+                ("{call f(1)", Ok("{ call f ( ? )")),
+                ("{", Ok("{")),
+                ("SELECT {call f(1)}", Ok("SELECT ?")),
+                ("SELECT a[1:2]", Ok("SELECT a [ ? :2 ]")),
+                ("SELECT a[$1:]", Ok("SELECT a [ ? : ]")),
+                ("SET a := 1", Ok("SET a := ?")),
+                ("SELECT a !b", Ok("SELECT a ! b")),
+                ("SELECT a AS [b c] FROM t", Ok("SELECT a FROM t")),
+                ("SELECT %(a)s", Ok("SELECT ?")),
+                ("SELECT $1_000", Ok("SELECT ?")),
+                ("; x'AB'", Ok("x ?")),
+                ("AS ; ?", Ok("?")),
+                ("SELECT \" \"", Ok("SELECT \"\"")),
+            ],
+        );
+        assert_all(
+            DbmsKind::Mssql,
+            &[
+                ("SELECT [a]]b] FROM t", Ok("SELECT a]b FROM t")),
+                ("SELECT [] FROM t", Ok("SELECT ]] FROM t")),
+                ("SELECT [ ] FROM t", Ok("SELECT ]] FROM t")),
+            ],
+        );
+        assert_all(DbmsKind::Postgresql, &[("SELECT @a", Ok("SELECT @ a"))]);
+    }
+
+    /// The Agent takes one NUL after a token for a blank, but not at the start or after another
+    /// character that is not part of a token.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn accepts_a_nul_only_after_a_token() {
+        let unexpected = Err(Error::UnexpectedCharacter(Some('\0')));
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                ("a\0b", Ok("a b")),
+                ("a\0", Ok("a")),
+                ("SELECT 'a\0b'", Ok("SELECT ?")),
+                ("\0a", unexpected),
+                ("a\0\0b", unexpected),
+                ("a \0b", unexpected),
+            ],
+        );
+    }
+
+    /// These options only apply to the other modes, as in the Agent.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn ignores_options_of_the_other_modes() {
+        let config = SqlConfig {
+            keep_null: true,
+            keep_boolean: true,
+            keep_json_path: true,
+            ..Default::default()
+        };
+        for (dbms, expected) in [
+            (DbmsKind::Generic, "SELECT ? a, ? b ? > ? c ? > > ?"),
+            (DbmsKind::Postgresql, "SELECT ? a, ? b -> ? c ->> ?"),
+        ] {
+            assert_with(
+                &config,
+                dbms,
+                "SELECT NULL, a, TRUE, b -> 'x', c ->> 'y'",
+                Ok(expected),
+            );
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn retries_with_the_other_reading() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                ("a = 'C:\\' AND b = 'hunter2'", Ok("a = ? AND b = ?")),
+                ("a = 'it\\'s'", Ok("a = ?")),
+                ("a = 'say \\' hunter2'", Ok("a = ?")),
+                ("a = \"x\\\" = hunter2\"", Ok("a = ?")),
+                // Only the second reading sees no comment.
+                (
+                    "a = 'C:\\', b = '; hunter2', c = '--'",
+                    Ok("a = ? b = ? c = ?"),
+                ),
+                // Without an escaped quote, both readings end each string at the same place.
+                ("a = 'C:\\\\' AND \"b\\n\" = 1 -- c", Ok("a = ? AND bn = ?")),
+            ],
+        );
+    }
+
+    /// A string that ends right before a word or a value shows that a backslash was misread.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn rejects_a_reading_that_ends_a_string_before_a_word() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                ("a = 'it\\'s hunter2' -- it's", Ok("a = ?")),
+                (
+                    "a = 'it\\'s hunter2' AND b = 'cut",
+                    Err(Error::UnterminatedString),
+                ),
+                (
+                    "a = 'C:\\' AND b = 'hunter2' -- it's",
+                    Ok("a = ? AND b = ?"),
+                ),
+                (
+                    "a = 'C:\\' AND b = '{\"k\": \"hunter2\"}' -- it's",
+                    Ok("a = ? AND b = ?"),
+                ),
+                (
+                    "a = 'C:\\' AND b = 'hunter2' AND c = 'cut",
+                    Err(Error::AmbiguousBackslash),
+                ),
+                (
+                    "a = 'C:\\' AND b = 'hunter2 --' -- end",
+                    Ok("a = ? AND b = ?"),
+                ),
+                (
+                    "UPDATE t SET a = 'O\\'Brien', b = 'Apt #5' WHERE id = 1 -- end",
+                    Ok("UPDATE t SET a = ? b = ? WHERE id = ?"),
+                ),
+            ],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn rejects_ambiguous_backslash() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                (
+                    "a = 'C:\\' AND b = ' hunter2 --' -- end",
+                    Err(Error::AmbiguousBackslash),
+                ),
+                (
+                    "a = 'C:\\' AND b = ' hunter2' -- it's",
+                    Err(Error::AmbiguousBackslash),
+                ),
+            ],
+        );
+    }
+
+    /// See DataDog/datadog-agent#63888.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn retries_func_body() {
+        for (keep_sql_alias, query, expected) in [
+            (
+                false,
+                "DO $func$ BEGIN UPDATE t SET dir = 'C:\\', token = 'hunter2', note = '--'; END $func$",
+                "DO $func$BEGIN UPDATE t SET dir = ? token = ? note = ? END$func$",
+            ),
+            (
+                true,
+                "CREATE FUNCTION f() RETURNS void AS $func$ BEGIN UPDATE t SET dir = 'C:\\', token = 'hunter2', note = '--'; END $func$ LANGUAGE plpgsql",
+                "CREATE FUNCTION f ( ) RETURNS void AS $func$BEGIN UPDATE t SET dir = ? token = ? note = ? END$func$ LANGUAGE plpgsql",
+            ),
+            (
+                false,
+                "DO $func$ BEGIN UPDATE t SET token = 'hunter2'; -- rotate\nEND $func$",
+                "DO $func$BEGIN UPDATE t SET token = ? END$func$",
+            ),
+            (
+                false,
+                "DO $func$ BEGIN UPDATE t SET dir = 'C:\\' -- x', token = 'hunter2' -- y\nEND $func$",
+                "DO ?",
+            ),
+            // A body that can't be read, or that is empty, is a value.
+            (false, "DO $func$ SELECT 'a $func$", "DO ?"),
+            (false, "DO $func$ SELECT 'C:\\' $func$", "DO ?"),
+            (false, "DO $func$ $func$", "DO ?"),
+        ] {
+            let config = SqlConfig {
+                dollar_quoted_func: true,
+                keep_sql_alias,
+                ..Default::default()
+            };
+            assert_with(&config, DbmsKind::Generic, query, Ok(expected));
+        }
+    }
+
+    /// See DataDog/datadog-agent#63890 for the comments after `=`.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn looks_past_a_comment_before_a_value() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                (
+                    "UPDATE users SET password = /* rotated */ \"hunter2\" WHERE id = 1",
+                    Ok("UPDATE users SET password = ? WHERE id = ?"),
+                ),
+                (
+                    "UPDATE users SET token = /**/\"hunter2\" WHERE id = 1",
+                    Ok("UPDATE users SET token = ? WHERE id = ?"),
+                ),
+                (
+                    "UPDATE users SET token = /* a */ -- b\n \"hunter2\" WHERE id = 1",
+                    Ok("UPDATE users SET token = ? WHERE id = ?"),
+                ),
+                ("SAVEPOINT /* a */ \"hunter2\"", Ok("SAVEPOINT ?")),
+                (
+                    "SELECT a AS /* hunter2 */ b FROM t",
+                    Ok("SELECT a b FROM t"),
+                ),
+            ],
+        );
+        let config = SqlConfig {
+            keep_sql_alias: true,
+            ..Default::default()
+        };
+        assert_with(
+            &config,
+            DbmsKind::Generic,
+            "SELECT a AS /* hunter2 */ b FROM t",
+            Ok("SELECT a AS b FROM t"),
+        );
+    }
+
+    /// See DataDog/datadog-agent#63892.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn lone_hash_does_not_hide_a_quote() {
+        assert_all(
+            DbmsKind::Mssql,
+            &[
+                (
+                    "select * from files where path = 'C:\\' and token = 'hunter2' and REPLACE(code, '#', '') = 'abc'",
+                    Ok(
+                        "select * from files where path = ? and token = ? and REPLACE ( code, ? ) = ?",
+                    ),
+                ),
+                ("SELECT #'hunter2'", Ok("SELECT # ?")),
+                ("a #> b", Ok("a # > b")),
+                ("SELECT * FROM #t JOIN ##t", Ok("SELECT * FROM #t JOIN ##t")),
+            ],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn empty_hash_comment_ends_on_its_line() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                ("SELECT a #\nFROM t", Ok("SELECT a FROM t")),
+                ("SELECT 1 #\n, 'it\nhunter2' -- it's", Ok("SELECT ?, ?")),
+            ],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn quoted_brace_does_not_end_an_escape_sequence() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                (
+                    "INSERT INTO t VALUES ({'k': 'a}hunter2'}) -- it's",
+                    Ok("INSERT INTO t VALUES ( ? )"),
+                ),
+                ("SELECT {fn f(\"a}hunter2\")} -- \"", Ok("SELECT ?")),
+            ],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn minus_dot_does_not_hide_a_quote() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                ("SELECT -.'hunter2'", Ok("SELECT - . ?")),
+                ("SELECT -.x", Ok("SELECT - . x")),
+                ("SELECT -.5", Ok("SELECT ?")),
+            ],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn reads_non_ascii_identifiers() {
+        assert_all(
+            DbmsKind::Generic,
+            &[
+                ("SELECT का FROM t", Ok("SELECT का FROM t")),
+                // `ſ` is an `S` in the Agent, regardless of case.
+                ("ſavepoint x", Ok("ſavepoint x")),
+            ],
+        );
+    }
+}

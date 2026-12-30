@@ -1,6 +1,8 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+mod default_mode;
+
 use crate::obfuscation_config::{DbmsKind, SqlConfig, SqlObfuscationMode};
 
 const fn is_whitespace(b: u8) -> bool {
@@ -168,6 +170,23 @@ fn number_prefix_base(bytes: &[u8], pos: usize) -> Option<u32> {
         _ => return None,
     };
     is_number_byte(bytes, pos + 2, base).then_some(base)
+}
+
+/// Returns the index just past the Oracle quoted string (`q'[it's]'`) whose opening quote is at
+/// `quote`, or `None` when it never closes. Only its closing delimiter followed by a quote ends it.
+fn find_oracle_quote_end(s: &str, quote: usize) -> Option<usize> {
+    let mut chars = s.get(quote + 1..)?.chars();
+    let closing = match chars.next()? {
+        '[' => ']',
+        '{' => '}',
+        '(' => ')',
+        '<' => '>',
+        c => c,
+    };
+    let body = chars.as_str();
+    let terminator = format!("{closing}'");
+    let end = body.find(&terminator)? + terminator.len();
+    Some(s.len() - body.len() + end)
 }
 
 struct Tokenizer<'a> {
@@ -399,20 +418,9 @@ impl<'a> Tokenizer<'a> {
     /// to the end of the input in the others.
     fn handle_oracle_quoted_string(&mut self) -> Result<(), SqlObfuscationError> {
         let start = self.pos;
-        let mut chars = self.s[start..].chars();
-        chars.find(|&c| c == '\''); // skip the prefix and the opening quote
-        let closing = match chars.next() {
-            Some('[') => ']',
-            Some('{') => '}',
-            Some('(') => ')',
-            Some('<') => '>',
-            Some(c) => c,
-            None => '\'',
-        };
-        let body = chars.as_str();
-        let terminator = format!("{closing}'");
-        self.pos = match body.find(&terminator) {
-            Some(i) => self.s.len() - body.len() + i + terminator.len(),
+        let quote = start + self.s[start..].find('\'').unwrap_or_default();
+        self.pos = match find_oracle_quote_end(self.s, quote) {
+            Some(end) => end,
             None if self.is_unspecified_obfuscate_mode() => {
                 return Err(SqlObfuscationError::UnterminatedString);
             }
@@ -2279,11 +2287,36 @@ pub enum SqlObfuscationError {
     /// other modes replace an unterminated dollar-quoted string instead, as go-sqllexer does.
     #[error("unexpected EOF in dollar-quoted string")]
     UnterminatedDollarQuote,
-    /// In the default (`Unspecified`) mode, an Oracle quoted string (`q'[...]'`) has no closing
+    /// In the default (`Unspecified`) mode, a quoted string or identifier has no closing
     /// delimiter, for example because the query was truncated.
-    // TODO: return this for other unterminated quoted strings too, as the Agent does.
     #[error("unexpected EOF in string")]
     UnterminatedString,
+    /// In the default (`Unspecified`) mode, a `/*` comment has no closing `*/`.
+    #[error("unexpected EOF in comment")]
+    UnterminatedComment,
+    /// In the default (`Unspecified`) mode, a `{` that doesn't open the query has no closing `}`.
+    #[error("unexpected EOF in escape sequence")]
+    UnterminatedEscapeSequence,
+    /// In the default (`Unspecified`) mode, a `%(name)` variable has no format character, such as
+    /// the `s` of `%(name)s`, or no closing parenthesis.
+    #[error("invalid character after variable identifier")]
+    InvalidVariable,
+    /// In the default (`Unspecified`) mode, a `:` is followed by something that can't be the name
+    /// of a bind variable.
+    #[error("bind variables should start with letters or digits")]
+    InvalidBindVariable,
+    /// In the default (`Unspecified`) mode, a bracketed alias (`AS [alias]`) holds something other
+    /// than identifiers.
+    #[error("expected identifier in bracketed alias")]
+    InvalidBracketedAlias,
+    /// In the default (`Unspecified`) mode, a character can't start a token, or can't follow a `!`.
+    /// `None` is the end of the query.
+    #[error("unexpected {}", .0.map_or_else(|| "end of query".to_owned(), |c| format!("character {c:?}")))]
+    UnexpectedCharacter(Option<char>),
+    /// In the default (`Unspecified`) mode, a backslash in a quoted string may or may not escape
+    /// the next character, and choosing wrong could show the contents of a string.
+    #[error("ambiguous backslash in string")]
+    AmbiguousBackslash,
 }
 
 /// Obfuscates a SQL string using a proper tokenizer.
@@ -2291,7 +2324,8 @@ pub enum SqlObfuscationError {
 /// # Errors
 ///
 /// Returns [`SqlObfuscationError::EmptyResult`] when obfuscation leaves nothing behind, and another
-/// [`SqlObfuscationError`] when the default mode can't read the query. A failed query must never be
+/// [`SqlObfuscationError`] when the default mode can't read the query, for example because it was
+/// truncated inside a string. The other modes never fail that way. A failed query must never be
 /// forwarded as sent: callers replace it with a marker for their context, either
 /// [`SQL_NON_PARSABLE_REPLACEMENT`] for a span or stats resource (see [`obfuscate_sql_resource`])
 /// or [`SQL_OBFUSCATION_FAILURE_REPLACEMENT`] for a value inside a JSON document.
@@ -2315,6 +2349,10 @@ fn obfuscate_sql_inner(
 ) -> Result<String, SqlObfuscationError> {
     if s.is_empty() {
         return Ok(String::new());
+    }
+    #[allow(deprecated)]
+    if config.obfuscation_mode == SqlObfuscationMode::Unspecified {
+        return default_mode::obfuscate(s, config, dbms);
     }
     let mut tokenizer = Tokenizer::new(s, config, dbms);
     tokenizer.process()?;
@@ -2973,35 +3011,42 @@ mod tests {
         let config = SqlConfig::default();
         let empty = Err(SqlObfuscationError::EmptyResult);
         for (query, generic, mssql, postgresql) in [
-            ("#", empty, None, None),
-            (" #", empty, None, None),
-            ("# comment only", empty, None, None),
-            ("#>", empty, None, Some(Ok("#>"))),
-            ("#>>", empty, None, Some(Ok("#>>"))),
-            ("#-", empty, None, Some(Ok("#-"))),
-            ("#temp", empty, Some(Ok("#temp")), None),
-            ("##global", empty, Some(Ok("##global")), None),
-            ("# c\nSELECT 1", Ok("SELECT ?"), None, None),
-            ("--", empty, Some(empty), Some(empty)),
-            ("-- c", empty, Some(empty), Some(empty)),
-            ("/* c */", empty, Some(empty), Some(empty)),
+            ("#", empty, Ok("#"), Ok("#")),
+            (" #", empty, Ok("#"), Ok("#")),
+            (
+                "# comment only",
+                empty,
+                Ok("# comment only"),
+                Ok("# comment only"),
+            ),
+            ("#>", empty, Ok("# >"), Ok("#>")),
+            ("#>>", empty, Ok("# > >"), Ok("#>>")),
+            ("#-", empty, Ok("# -"), Ok("#-")),
+            ("#temp", empty, Ok("#temp"), Ok("# temp")),
+            ("##global", empty, Ok("##global"), Ok("# # global")),
+            (
+                "# c\nSELECT 1",
+                Ok("SELECT ?"),
+                Ok("# c SELECT ?"),
+                Ok("# c SELECT ?"),
+            ),
+            ("--", empty, empty, empty),
+            ("-- c", empty, empty, empty),
+            ("/* c */", empty, empty, empty),
         ] {
             for (dbms, expected) in [
-                (DbmsKind::Generic, Some(generic)),
-                (DbmsKind::Mysql, Some(generic)),
+                (DbmsKind::Generic, generic),
+                (DbmsKind::Mysql, generic),
                 (DbmsKind::Mssql, mssql),
                 (DbmsKind::Postgresql, postgresql),
             ] {
-                let got = obfuscate_sql(query, &config, dbms);
-                // TODO: `None` is output that differs from the Agent, where `#` does not start a
-                // comment in these dialects. It must only not panic.
-                if let Some(expected) = expected {
-                    assert_eq!(
-                        got.as_deref().map_err(|err| *err),
-                        expected,
-                        "query: {query:?}, dbms: {dbms:?}"
-                    );
-                }
+                assert_eq!(
+                    obfuscate_sql(query, &config, dbms)
+                        .as_deref()
+                        .map_err(|err| *err),
+                    expected,
+                    "query: {query:?}, dbms: {dbms:?}"
+                );
             }
         }
     }
@@ -3232,23 +3277,23 @@ mod tests {
         ),
         (
             "INSERT INTO \"VALUE\" (\"col1\",\"col2\",\"col3\") VALUES (\'blah\',12983,X'ff')",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? X ? )",
         ),
         (
             "INSERT INTO \"VALUE\" (\"col1\", \"col2\", \"col3\") VALUES (\'blah\',12983,X'ff')",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (\'blah\',12983,X'ff')",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (12983,X'ff',\'blah\')",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (X'ff',\'blah\',12983)",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES ('a',\'b\',1)",
@@ -3276,11 +3321,11 @@ mod tests {
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (X'ff',\'罿潯罿潯罿潯罿潯罿潯\',12983)",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (X'ff',\'罿\',12983)",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( X ? )",
         ),
         // AS resets groupFilter: comma after alias IS kept (verified against Go)
         (
@@ -3329,11 +3374,11 @@ mod tests {
         ),
         (
             "SELECT COUNT(*) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > x'ff'",
-            "SELECT COUNT ( * ) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > ?",
+            "SELECT COUNT ( * ) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > x ?",
         ),
         (
             "SELECT COUNT(*) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > X'ff'",
-            "SELECT COUNT ( * ) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > ?",
+            "SELECT COUNT ( * ) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > X ?",
         ),
         (
             "SELECT COUNT(*) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > 0xff",

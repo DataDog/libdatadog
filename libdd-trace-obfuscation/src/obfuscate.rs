@@ -769,18 +769,21 @@ fn should_obfuscate_cc_key(key: &str, config: &ObfuscationConfig) -> bool {
 mod sql_test_cases {
     use crate::sql::SQL_NON_PARSABLE_REPLACEMENT;
 
-    /// Non-empty SQL resources that tokenize to nothing, so obfuscation fails and the Agent's
-    /// `Non-parsable SQL query` marker has to replace them. The comment-only cases carry text no
-    /// test expects to see again, so a resource forwarded as sent instead of discarded fails
-    /// loudly.
+    /// Non-empty SQL resources that can't be read or tokenize to nothing, so obfuscation fails and
+    /// the Agent's `Non-parsable SQL query` marker has to replace them. The cases with text carry
+    /// some that no test expects to see again, so a resource forwarded as sent instead of discarded
+    /// fails loudly.
     const UNOBFUSCATABLE_LINE_COMMENT: &str = "-- SELECT secret-hunter2-must-not-leak";
     const UNOBFUSCATABLE_BLOCK_COMMENT: &str = "/* SELECT secret-hunter2-must-not-leak */";
+
+    const UNTERMINATED_STRING: &str = "SELECT 'secret-hunter2-must-not-leak FROM t";
 
     pub(super) const UNOBFUSCATABLE_SQL: &[&str] = &[
         "   ",
         "\n\t \r\n",
         UNOBFUSCATABLE_LINE_COMMENT,
         UNOBFUSCATABLE_BLOCK_COMMENT,
+        UNTERMINATED_STRING,
     ];
 
     pub(super) struct SqlSpanCase {
@@ -920,6 +923,22 @@ mod sql_test_cases {
                     expected_attrs: &[
                         ("sql.query", Some(SQL_NON_PARSABLE_REPLACEMENT)),
                         ("db.statement", Some(SQL_NON_PARSABLE_REPLACEMENT)),
+                        ("db.query.text", Some(SQL_NON_PARSABLE_REPLACEMENT)),
+                    ],
+                },
+                SqlSpanCase {
+                    name: "unterminated_strings",
+                    span_type,
+                    resource: UNTERMINATED_STRING,
+                    attrs: &[
+                        ("sql.query", UNTERMINATED_STRING),
+                        ("db.statement", "SELECT 1"),
+                        ("db.query.text", "SELECT \"hunter2"),
+                    ],
+                    expected_resource: SQL_NON_PARSABLE_REPLACEMENT,
+                    expected_attrs: &[
+                        ("sql.query", Some(SQL_NON_PARSABLE_REPLACEMENT)),
+                        ("db.statement", Some("SELECT ?")),
                         ("db.query.text", Some(SQL_NON_PARSABLE_REPLACEMENT)),
                     ],
                 },
