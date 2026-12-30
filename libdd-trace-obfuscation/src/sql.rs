@@ -2083,10 +2083,10 @@ pub enum SqlObfuscationError {
     /// than identifiers.
     #[error("expected identifier in bracketed alias")]
     InvalidBracketedAlias,
-    /// In the default (`Unspecified`) mode, a character can't start a token, or can't follow a `!`.
-    /// `None` is the end of the query.
-    #[error("unexpected {}", .0.map_or_else(|| "end of query".to_owned(), |c| format!("character {c:?}")))]
-    UnexpectedCharacter(Option<char>),
+    /// In the default (`Unspecified`) mode, a character can't start a token, or a `!` is followed
+    /// by a character that can't follow it or by the end of the query.
+    #[error("unexpected character: it can't start a token, or can't follow a `!`")]
+    UnexpectedCharacter,
     /// In the default (`Unspecified`) mode, a backslash in a quoted string may or may not escape
     /// the next character, and choosing wrong could show the contents of a string.
     #[error("ambiguous backslash in string")]

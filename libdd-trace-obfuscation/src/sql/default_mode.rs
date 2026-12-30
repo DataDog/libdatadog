@@ -422,7 +422,7 @@ impl<'a> Tokenizer<'a> {
                 Kind::Other
             }
             '.' | '/' | '+' | '*' | '&' | '|' | '^' => Kind::Other,
-            _ => return Err(SqlObfuscationError::UnexpectedCharacter(Some(ch))),
+            _ => return Err(SqlObfuscationError::UnexpectedCharacter),
         };
         Ok(Some(self.token(kind)))
     }
@@ -592,7 +592,7 @@ impl<'a> Tokenizer<'a> {
                     || matches!(c, '(' | '`' | '\'' | '"' | '+' | '-')
             })
         {
-            return Err(SqlObfuscationError::UnexpectedCharacter(self.last));
+            return Err(SqlObfuscationError::UnexpectedCharacter);
         }
         Ok(Kind::Other)
     }
@@ -742,7 +742,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
     #[test]
     fn rejects_what_the_agent_rejects() {
-        let unexpected = |c| Err(Error::UnexpectedCharacter(c));
+        let unexpected = Err(Error::UnexpectedCharacter);
         assert_all(
             DbmsKind::Generic,
             &[
@@ -757,19 +757,19 @@ mod tests {
                 ("SELECT /*/", Err(Error::UnterminatedComment)),
                 ("SELECT {a", Err(Error::UnterminatedEscapeSequence)),
                 (" {call f(1)", Err(Error::UnterminatedEscapeSequence)),
-                ("SELECT a }", unexpected(Some('}'))),
-                ("SELECT {a {b} }", unexpected(Some('}'))),
+                ("SELECT a }", unexpected),
+                ("SELECT {a {b} }", unexpected),
                 ("SELECT %(a)", Err(Error::InvalidVariable)),
                 ("SELECT %(a", Err(Error::InvalidVariable)),
                 ("SELECT :%b", Err(Error::InvalidBindVariable)),
                 ("SELECT :", Err(Error::InvalidBindVariable)),
-                ("SELECT a !* b", unexpected(Some('*'))),
-                ("SELECT a !", unexpected(None)),
-                ("SELECT a \\ b", unexpected(Some('\\'))),
-                ("SELECT \u{1}", unexpected(Some('\u{1}'))),
-                ("SELECT 😀", unexpected(Some('😀'))),
-                ("SELECT “a”", unexpected(Some('“'))),
-                ("SELECT ‘a’", unexpected(Some('‘'))),
+                ("SELECT a !* b", unexpected),
+                ("SELECT a !", unexpected),
+                ("SELECT a \\ b", unexpected),
+                ("SELECT \u{1}", unexpected),
+                ("SELECT 😀", unexpected),
+                ("SELECT “a”", unexpected),
+                ("SELECT ‘a’", unexpected),
                 ("SELECT a AS [1] FROM t", Err(Error::InvalidBracketedAlias)),
                 (
                     "SELECT a AS [select] FROM t",
@@ -823,7 +823,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
     #[test]
     fn accepts_a_nul_only_after_a_token() {
-        let unexpected = Err(Error::UnexpectedCharacter(Some('\0')));
+        let unexpected = Err(Error::UnexpectedCharacter);
         assert_all(
             DbmsKind::Generic,
             &[
