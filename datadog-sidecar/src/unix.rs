@@ -336,8 +336,9 @@ pub fn use_thread_sidecar_shm_namespace(master_pid: Option<u32>) {
     THREAD_SIDECAR_PID.store(master_pid.unwrap_or(0), Ordering::Relaxed);
 }
 
-/// Qualify SHM names by effective UID for subprocess sidecars and master PID for thread mode.
-/// Multiple masters for one UID must not replace each other's live segments.
+/// Qualify SHM names by effective UID for subprocess sidecars and master PID for thread mode, and
+/// by the endpoint version tag. Multiple masters for one UID must not replace each other's live
+/// segments.
 pub fn shm_namespace() -> ShmNamespace {
     match THREAD_SIDECAR_PID.load(Ordering::Relaxed) {
         0 => ShmNamespace::User(primary_sidecar_identifier()),
@@ -356,7 +357,8 @@ impl std::fmt::Display for ShmNamespace {
         match self {
             ShmNamespace::User(uid) => write!(f, "{uid}"),
             ShmNamespace::Thread(pid) => write!(f, "t{pid}"),
-        }
+        }?;
+        write!(f, "-{}", crate::shm_path::endpoint_version_tag())
     }
 }
 
@@ -1692,6 +1694,17 @@ mod tests {
         );
         let status = sidecar.wait(std::time::Duration::from_secs(5));
         assert_eq!(status.and_then(|status| status.code()), Some(0));
+    }
+
+    #[cfg_attr(miri, ignore = "pure shm namespace formatting; no unsafe in path")]
+    #[test]
+    fn shm_namespaces_carry_the_endpoint_version_tag() {
+        let tag = crate::shm_path::endpoint_version_tag();
+        assert_eq!(ShmNamespace::User(1000).to_string(), format!("1000-{tag}"));
+        assert_eq!(
+            ShmNamespace::Thread(4242).to_string(),
+            format!("t4242-{tag}")
+        );
     }
 
     /// Isolate the process-wide namespace change from other tests.

@@ -240,9 +240,18 @@ pub fn primary_sidecar_identifier() -> &'static str {
     &SIDECAR_IDENTIFIER
 }
 
-/// What shared-memory names are qualified by: one sidecar per user session.
+/// The namespace of the shared-memory names: the sidecar identifier and the endpoint version tag.
+static SHM_NAMESPACE: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{}-{}",
+        primary_sidecar_identifier(),
+        crate::shm_path::endpoint_version_tag()
+    )
+});
+
+/// What shared-memory names are qualified by: one sidecar per user session and endpoint version.
 pub fn shm_namespace() -> &'static str {
-    primary_sidecar_identifier()
+    &SHM_NAMESPACE
 }
 
 #[test]
