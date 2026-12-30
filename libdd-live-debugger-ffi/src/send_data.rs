@@ -498,6 +498,24 @@ pub extern "C" fn ddog_evaluation_error_snapshot<'a>(
     })
 }
 
+/// Appends evaluation errors to the `evaluationErrors` list of a snapshot
+/// payload, so that errors raised while building the snapshot are sent with
+/// it.
+///
+/// Passing a diagnostics payload aborts the process.
+// allow(ffi-panic-boundary): a diagnostics payload violates the caller
+// contract, and aborting on it matches the other snapshot builders here.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddog_snapshot_add_evaluation_errors(
+    payload: &mut DebuggerPayload,
+    errors: Box<Vec<SnapshotEvaluationError>>,
+) {
+    let DebuggerData::Snapshot(ref mut snapshot) = payload.debugger else {
+        unreachable!();
+    };
+    snapshot.evaluation_errors.extend(*errors);
+}
+
 pub fn serialize_debugger_payload(payload: &DebuggerPayload) -> String {
     #[allow(clippy::unwrap_used)]
     serde_json::to_string(payload).unwrap()
@@ -603,4 +621,70 @@ pub extern "C" fn ddog_debugger_diagnostics_set_parent_id<'a>(
         unreachable!();
     };
     diagnostics.parent_id = Some(parent_id.to_utf8_lossy());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ddog_create_log_probe_snapshot, ddog_snapshot_add_evaluation_errors,
+        serialize_debugger_payload,
+    };
+    use crate::data::Probe;
+    use libdd_live_debugger::debugger_defs::SnapshotEvaluationError;
+    use libdd_live_debugger::{LiveDebuggingData, parse_json};
+    use libdd_types_ffi::CharSlice;
+
+    fn evaluation_error(expr: &str, message: &str) -> SnapshotEvaluationError {
+        SnapshotEvaluationError {
+            expr: expr.to_string(),
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_add_evaluation_errors_appends_errors_to_log_probe_snapshot() {
+        let json = r#"{
+  "id": "log-probe",
+  "type": "LOG_PROBE",
+  "where": { "typeName": "Foo", "methodName": "bar" },
+  "segments": []
+}"#;
+        let LiveDebuggingData::Probe(probe) = parse_json(json).unwrap() else {
+            unreachable!();
+        };
+        let ffi_probe: Probe = (&probe).into();
+        let message = CharSlice::from("message");
+        let mut payload = ddog_create_log_probe_snapshot(
+            &ffi_probe,
+            Some(&message),
+            CharSlice::from("service"),
+            CharSlice::from("php"),
+            0,
+            CharSlice::from(""),
+        );
+
+        ddog_snapshot_add_evaluation_errors(
+            &mut payload,
+            Box::new(vec![evaluation_error("first", "first failed")]),
+        );
+        ddog_snapshot_add_evaluation_errors(
+            &mut payload,
+            Box::new(vec![
+                evaluation_error("second", "second failed"),
+                evaluation_error("third", "third failed"),
+            ]),
+        );
+
+        let serialized: serde_json::Value =
+            serde_json::from_str(&serialize_debugger_payload(&payload)).unwrap();
+        assert_eq!(serialized["message"], "message");
+        assert_eq!(
+            serialized["debugger"]["snapshot"]["evaluationErrors"],
+            serde_json::json!([
+                { "expr": "first", "message": "first failed" },
+                { "expr": "second", "message": "second failed" },
+                { "expr": "third", "message": "third failed" },
+            ])
+        );
+    }
 }
