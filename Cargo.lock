@@ -2917,6 +2917,7 @@ dependencies = [
  "httpmock",
  "hyper",
  "hyper-util",
+ "libc",
  "libdd-capabilities",
  "libdd-capabilities-impl",
  "libdd-data-pipeline-core",
