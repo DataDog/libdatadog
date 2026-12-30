@@ -723,25 +723,35 @@ impl<'a> Tokenizer<'a> {
         None
     }
 
+    /// The position of the `]` that ends the bracketed alias starting at `start`. Only a name
+    /// can follow `AS [`, so a quote in it is part of that name, as in `AS [it's]`.
+    fn bracketed_alias_end(&self, start: usize) -> Option<usize> {
+        let alias = &self.s[start..];
+        let len = alias.find(['[', ']'])?;
+        (alias.starts_with(is_sqllexer_letter) && alias[len..].starts_with(']'))
+            .then_some(start + len)
+    }
+
     /// The end of the identifier that starts at `start`, as go-sqllexer reads it. A double quote in
     /// it is an ordinary character, except that `."` opens a quoted part, where we stop.
     ///
     /// go-sqllexer also accepts `/`, `!` and `?`. We don't, because that would keep the `5` of
-    /// `a/5`.
+    /// `a/5`. It also reads the quote of `SELECT"it's"` as part of a name, and then shows what
+    /// follows the apostrophe. We end a keyword there.
     fn identifier_end(&self, start: usize) -> usize {
         let rest = &self.s[start..];
+        let is_mysql = matches!(self.dbms, DbmsKind::Mysql);
         let mut after_dot = false;
         for (i, c) in rest.char_indices() {
             match c {
                 c if is_sqllexer_letter(c) => {}
                 '.' if is_sqllexer_keyword(&rest[..i]) => return start + i, // `SELECT.5`
                 '*' if after_dot => return start + i + 1,                   // `t.*`
-                // The `"` arm reads the quoted part.
-                '"' if after_dot
-                    && !matches!(self.dbms, DbmsKind::Mysql)
-                    && rest[i + 1..].contains('"') =>
-                {
-                    return start + i;
+                // The arms for `"` read what it opens.
+                '"' if is_sqllexer_keyword(&rest[..i]) || (after_dot && !is_mysql) => {
+                    if is_mysql || rest[i + 1..].contains('"') {
+                        return start + i;
+                    }
                 }
                 '.' | '$' | '#' | '@' | '"' | '0'..='9' => {}
                 _ => return start + i,
@@ -1057,7 +1067,7 @@ impl<'a> Tokenizer<'a> {
                         // Non-mssql: emit [ as operator, let content be tokenized normally
                         // But if in alias mode, consume the whole [...] block as the alias
                         if self.before_as_len.is_some()
-                            && let Some(end) = self.plain_name_end(self.pos + 1, b']')
+                            && let Some(end) = self.bracketed_alias_end(self.pos + 1)
                         {
                             self.pos = end + 1;
                             self.maybe_consume_alias_next();
@@ -5659,6 +5669,13 @@ mod tests {
                 ("SELECT €1234", EVERY_DBMS, "SELECT € ?"),
                 ("SELECT.1234", EVERY_DBMS, "SELECT ?"),
                 ("SELECT.\"hunter2\"", &[DbmsKind::Mysql], "SELECT.?"),
+                (
+                    "SELECT\"it's\" FROM t WHERE a = 'hunter2'",
+                    &[DbmsKind::Mysql],
+                    "SELECT ? FROM t WHERE a = ?",
+                ),
+                // Not a name, because the quote never closes.
+                ("SELECT\"'hunter2'", NOT_MYSQL, "SELECT\" ?"),
                 ("SELECT t.5 FROM t", EVERY_DBMS, "SELECT t.5 FROM t"),
                 (
                     "SELECT key.id, t.key FROM t",
@@ -5666,6 +5683,15 @@ mod tests {
                     "SELECT key.id, t.key FROM t",
                 ),
             ],
+        );
+        assert_sqllexer_masks_by_mode(
+            &SqlConfig::default(),
+            &[(
+                "SELECT\"it's\" FROM t WHERE a = 'hunter2'",
+                NOT_MYSQL,
+                "SELECT \"it's\" FROM t WHERE a = ?",
+                "SELECT it's FROM t WHERE a = ?",
+            )],
         );
         assert_sqllexer_masks_by_mode(
             &SqlConfig {
@@ -5679,6 +5705,28 @@ mod tests {
                 "SELECT t? FROM t",
             )],
         );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_sqllexer_bracketed_alias() {
+        for (query, expected) in [
+            ("SELECT a AS [it's], 'hunter2' FROM t", "SELECT a, ? FROM t"),
+            // Not an alias.
+            ("SELECT a AS ['b]c', 'hunter2'", "SELECT a AS [ ?, ?"),
+            (
+                "SELECT a AS [b, [c'd]', 'hunter2'",
+                "SELECT a AS [ b, [ c ?, ?",
+            ),
+        ] {
+            assert_sqllexer(
+                &SqlConfig::default(),
+                SqlObfuscationMode::ObfuscateAndNormalize,
+                NOT_MSSQL,
+                query,
+                expected,
+            );
+        }
     }
 
     #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
