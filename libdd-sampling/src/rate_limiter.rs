@@ -3,27 +3,30 @@
 
 use libdd_types::MutexExt;
 use std::fmt;
+#[cfg(any(test, feature = "bench-internals"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-#[cfg(test)]
+#[cfg(any(test, feature = "bench-internals"))]
 use std::time::Duration;
 use std::time::Instant;
 
 /// Monotonic clock used by [`RateLimiter`].
 ///
-/// Production code uses [`Clock::system`] (real wall-clock). Tests inject
-/// [`Clock::mock`] so token replenishment and window rollover are
-/// deterministic and do not depend on wall-clock timing.
+/// Production code uses `Clock::system` (real wall-clock). Tests and
+/// benchmarks inject [`Clock::mock`] so token replenishment and window rollover
+/// are deterministic and do not depend on wall-clock timing.
 #[derive(Clone)]
-pub(crate) enum Clock {
+pub enum Clock {
     System,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "bench-internals"))]
     Mock(Arc<MockClockInner>),
 }
 
 /// Shared state for the mock clock variant.
-#[cfg(test)]
-pub(crate) struct MockClockInner {
-    now: Mutex<Instant>,
+#[cfg(any(test, feature = "bench-internals"))]
+pub struct MockClockInner {
+    base: Instant,
+    offset_ns: AtomicU64,
 }
 
 impl Clock {
@@ -32,12 +35,13 @@ impl Clock {
         Clock::System
     }
 
-    /// Controllable clock for tests. Starts at an arbitrary `Instant` and only
-    /// advances when [`Clock::advance`] is called.
-    #[cfg(test)]
-    pub(crate) fn mock() -> Self {
+    /// Controllable clock for tests and benchmarks. Starts at an arbitrary
+    /// `Instant` and only advances when [`Clock::advance`] is called.
+    #[cfg(any(test, feature = "bench-internals"))]
+    pub fn mock() -> Self {
         Clock::Mock(Arc::new(MockClockInner {
-            now: Mutex::new(Instant::now()),
+            base: Instant::now(),
+            offset_ns: AtomicU64::new(0),
         }))
     }
 
@@ -45,8 +49,10 @@ impl Clock {
     pub(crate) fn now(&self) -> Instant {
         match self {
             Clock::System => Instant::now(),
-            #[cfg(test)]
-            Clock::Mock(inner) => *inner.now.lock().unwrap(),
+            #[cfg(any(test, feature = "bench-internals"))]
+            Clock::Mock(inner) => {
+                inner.base + Duration::from_nanos(inner.offset_ns.load(Ordering::Relaxed))
+            }
         }
     }
 
@@ -56,11 +62,14 @@ impl Clock {
         match self {
             Clock::System => panic!("cannot advance the system clock"),
             Clock::Mock(inner) => {
-                let mut g = inner.now.lock().unwrap();
-                // `Instant + Duration` is infallible on Rust ≥ 1.75; use
-                // checked_add for defensiveness in case the test harness ever
-                // runs on an older toolchain.
-                *g = g.checked_add(dur).expect("clock overflow");
+                let delta_ns = u64::try_from(dur.as_nanos()).expect("clock duration overflow");
+                let prev = inner.offset_ns.fetch_add(delta_ns, Ordering::Relaxed);
+                let next = prev.checked_add(delta_ns).expect("clock offset overflow");
+                // Validate that `base + next` does not overflow `Instant`.
+                let _ = inner
+                    .base
+                    .checked_add(Duration::from_nanos(next))
+                    .expect("clock overflow");
             }
         }
     }

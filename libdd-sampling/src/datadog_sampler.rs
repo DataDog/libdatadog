@@ -20,6 +20,8 @@ use std::sync::Arc;
 use super::stack_str::StackStr;
 
 use super::agent_service_sampler::{AgentRates, ServicesSampler};
+#[cfg(feature = "bench-internals")]
+use super::rate_limiter::Clock;
 use super::rate_limiter::RateLimiter;
 use super::rules_sampler::RulesSampler;
 use super::sampling_rule::SamplingRule;
@@ -42,6 +44,19 @@ impl DatadogSampler {
     pub fn new(rules: Vec<SamplingRule>, rate_limit: i32) -> Self {
         // Create rate limiter with default value of 100 if not provided
         let limiter = RateLimiter::new(rate_limit, None);
+
+        DatadogSampler {
+            rules: RulesSampler::new(rules),
+            service_samplers: ServicesSampler::default(),
+            rate_limiter: limiter,
+        }
+    }
+
+    /// Creates a new `DatadogSampler` with an explicit `Clock` for deterministic benchmarking.
+    #[cfg(feature = "bench-internals")]
+    #[doc(hidden)]
+    pub fn new_with_clock(rules: Vec<SamplingRule>, rate_limit: i32, clock: Clock) -> Self {
+        let limiter = RateLimiter::new_with_clock(clock, rate_limit, None);
 
         DatadogSampler {
             rules: RulesSampler::new(rules),

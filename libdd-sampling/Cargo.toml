@@ -19,7 +19,7 @@ bench = false
 name = "sampling_bench"
 harness = false
 path = "benches/sampling_bench.rs"
-required-features = ["v04_span"]
+required-features = ["v04_span", "bench-internals"]
 
 [[bench]]
 name = "span_sampler_bench"
