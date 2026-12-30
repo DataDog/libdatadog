@@ -4,15 +4,24 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// A rate limiter whose complete mutable state is one atomic deadline.
+/// A rate limiter whose state is the deadline of its virtual-time debt and
+/// the admission cost of that debt.
 ///
-/// Granularity is supplied by the caller and is not part of the limiter state. Calls at a lower
-/// rate can leave more debt than the burst of a higher rate allows. A call at the higher rate
-/// drops that excess, so that the higher rate applies without waiting for the excess to expire.
-#[repr(transparent)]
+/// The rate is supplied by the caller and is not part of the limiter state.
+/// A call whose admission cost is below the recorded cost has a raised rate.
+/// It drops the debt beyond its own burst, so that the raised rate applies
+/// without waiting for debt taken at a lower rate. Calls at an unchanged or
+/// lowered rate keep all outstanding debt.
+#[repr(C)]
 #[derive(Default)]
 pub struct LocalLimiter {
+    /// The monotonic time, as `u64` nanoseconds, at which the outstanding
+    /// debt is repaid.
     deadline: AtomicU64,
+    /// The admission cost, as `u64` nanoseconds, of the outstanding debt: the
+    /// highest cost of the call that last raised the rate and of the
+    /// admissions since.
+    debt_cost_ns: AtomicU64,
 }
 
 const TIME_PER_SECOND: u64 = 1_000_000_000; // nanoseconds
@@ -87,9 +96,10 @@ fn monotonic_now() -> Option<u64> {
 }
 
 impl LocalLimiter {
-    /// Clear all accumulated virtual-time debt.
+    /// Clear all accumulated virtual-time debt and its admission cost.
     pub fn reset(&self) {
         self.deadline.store(0, Ordering::Relaxed);
+        self.debt_cost_ns.store(0, Ordering::Relaxed);
     }
 
     /// Try to consume one of `limit` admissions per `granularity`.
@@ -111,7 +121,52 @@ impl LocalLimiter {
 
     /// Try to consume one admission priced at `admission`, at the current time.
     fn admit_now(&self, admission: Admission) -> bool {
-        monotonic_now().is_some_and(|now| admit(&self.deadline, admission, now))
+        monotonic_now().is_some_and(|now| self.admit(admission, now))
+    }
+
+    /// Atomically add one admission's virtual-time debt at `now`.
+    ///
+    /// Idle time clears debt, and the limiter accepts at most
+    /// `admission.burst` outstanding costs. A call at a raised rate reduces
+    /// outstanding debt beyond that capacity to the capacity.
+    fn admit(&self, admission: Admission, now: u64) -> bool {
+        let Admission { cost_ns, burst } = admission;
+        let Some(capacity_ns) = burst.checked_mul(cost_ns) else {
+            return false;
+        };
+        let Some(max_deadline) = now.checked_add(capacity_ns) else {
+            return false;
+        };
+        // The deadline and the debt cost are separate words. A raised call
+        // lowers the debt cost before it may drop debt, and an admission
+        // raises the debt cost after it adds debt. With sequentially
+        // consistent ordering, debt that a concurrent admission adds at a
+        // higher cost is either dropped by the update of the raised call, or
+        // leaves that higher cost recorded for the next call.
+        let rate_raised = cost_ns < self.debt_cost_ns.load(Ordering::SeqCst);
+        if rate_raised {
+            self.debt_cost_ns.fetch_min(cost_ns, Ordering::SeqCst);
+        }
+        let mut admitted = false;
+        // `try_update` is the new name, but is not available on the workspace MSRV.
+        #[allow(deprecated)]
+        let update =
+            self.deadline
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |previous_deadline| {
+                    let next_deadline = previous_deadline
+                        .max(now)
+                        .checked_add(cost_ns)
+                        .filter(|next_deadline| *next_deadline <= max_deadline);
+                    admitted = next_deadline.is_some();
+                    next_deadline.or_else(|| {
+                        (rate_raised && previous_deadline > max_deadline).then_some(max_deadline)
+                    })
+                });
+        let admitted = update.is_ok() && admitted;
+        if admitted {
+            self.debt_cost_ns.fetch_max(cost_ns, Ordering::SeqCst);
+        }
+        admitted
     }
 
     /// Return the outstanding virtual-time debt as a fraction of `granularity`.
@@ -185,36 +240,6 @@ fn rate_admission(admissions_per_second: f64) -> Option<Admission> {
     })
 }
 
-/// Atomically add one admission's virtual-time debt.
-///
-/// Idle time clears debt, and the limiter accepts at most `admission.burst` outstanding
-/// costs. Outstanding debt beyond that capacity is reduced to the capacity.
-fn admit(deadline: &AtomicU64, admission: Admission, now: u64) -> bool {
-    let Admission { cost_ns, burst } = admission;
-    let Some(capacity_ns) = burst.checked_mul(cost_ns) else {
-        return false;
-    };
-    let Some(max_deadline) = now.checked_add(capacity_ns) else {
-        return false;
-    };
-    let mut admitted = false;
-    // `try_update` is the new name, but is not available on the workspace MSRV.
-    #[allow(deprecated)]
-    let update = deadline.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |previous_deadline| {
-        let next_deadline = previous_deadline
-            .max(now)
-            .checked_add(cost_ns)
-            .filter(|next_deadline| *next_deadline <= max_deadline);
-        admitted = next_deadline.is_some();
-        if admitted || previous_deadline <= max_deadline {
-            next_deadline
-        } else {
-            Some(max_deadline)
-        }
-    });
-    update.is_ok() && admitted
-}
-
 fn debt(deadline: &AtomicU64, granularity: u64, now: u64) -> f64 {
     // Floating-point precision is sufficient for this diagnostic ratio.
     deadline.load(Ordering::Relaxed).saturating_sub(now) as f64 / granularity as f64
@@ -223,10 +248,10 @@ fn debt(deadline: &AtomicU64, granularity: u64, now: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        Admission, LocalLimiter, MOCK_NOW, TIME_PER_SECOND, admit, debt, duration_nanos,
+        Admission, LocalLimiter, MOCK_NOW, TIME_PER_SECOND, debt, duration_nanos,
         interval_admission, now, rate_admission,
     };
-    use core::sync::atomic::{AtomicU64, Ordering};
+    use core::sync::atomic::Ordering;
     use core::time::Duration;
 
     fn set_mock_time(nanos: u64) {
@@ -284,26 +309,27 @@ mod tests {
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
     #[test]
     fn test_local_limiter_algorithm() {
-        let deadline = AtomicU64::new(0);
+        let limiter = LocalLimiter::default();
         assert_eq!(interval_admission(100, 0), None);
         let admission = interval_admission(100, 3).unwrap();
         for _ in 0..3 {
-            assert!(admit(&deadline, admission, 1000));
+            assert!(limiter.admit(admission, 1000));
         }
-        assert!(!admit(&deadline, admission, 1000));
-        assert_eq!(deadline.load(Ordering::Relaxed), 1102);
-        assert_eq!(debt(&deadline, 100, 1000), 1.02);
-        assert!(!admit(&deadline, admission, 1033));
-        assert!(admit(&deadline, admission, 1034));
+        assert!(!limiter.admit(admission, 1000));
+        assert_eq!(limiter.deadline.load(Ordering::Relaxed), 1102);
+        assert_eq!(debt(&limiter.deadline, 100, 1000), 1.02);
+        assert!(!limiter.admit(admission, 1033));
+        assert!(limiter.admit(admission, 1034));
 
         assert_eq!(duration_nanos(Duration::ZERO), None);
         assert_eq!(duration_nanos(Duration::from_secs(1)), Some(1_000_000_000));
 
         let limiter = LocalLimiter::default();
-        assert_eq!(size_of::<LocalLimiter>(), size_of::<AtomicU64>());
         limiter.deadline.store(42, Ordering::Relaxed);
+        limiter.debt_cost_ns.store(42, Ordering::Relaxed);
         limiter.reset();
         assert_eq!(limiter.deadline.load(Ordering::Relaxed), 0);
+        assert_eq!(limiter.debt_cost_ns.load(Ordering::Relaxed), 0);
     }
 
     #[cfg_attr(miri, ignore = "pure arithmetic; no unsafe in path")]
@@ -348,65 +374,71 @@ mod tests {
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
     #[test]
     fn fractional_rates_admit_a_burst_of_the_whole_part_and_then_one_per_cost() {
-        let deadline = AtomicU64::new(0);
+        let limiter = LocalLimiter::default();
         let half_per_second = rate_admission(0.5).unwrap();
-        assert!(admit(&deadline, half_per_second, 1000));
-        assert!(!admit(&deadline, half_per_second, 1000));
-        assert!(!admit(
-            &deadline,
-            half_per_second,
-            1000 + 2 * TIME_PER_SECOND - 1
-        ));
-        assert!(admit(
-            &deadline,
-            half_per_second,
-            1000 + 2 * TIME_PER_SECOND
-        ));
+        assert!(limiter.admit(half_per_second, 1000));
+        assert!(!limiter.admit(half_per_second, 1000));
+        assert!(!limiter.admit(half_per_second, 1000 + 2 * TIME_PER_SECOND - 1));
+        assert!(limiter.admit(half_per_second, 1000 + 2 * TIME_PER_SECOND));
 
-        let deadline = AtomicU64::new(0);
+        let limiter = LocalLimiter::default();
         let two_and_a_half_per_second = rate_admission(2.5).unwrap();
-        assert!(admit(&deadline, two_and_a_half_per_second, 1000));
-        assert!(admit(&deadline, two_and_a_half_per_second, 1000));
-        assert!(!admit(&deadline, two_and_a_half_per_second, 1000));
-        assert!(admit(
-            &deadline,
-            two_and_a_half_per_second,
-            1000 + 400_000_000
-        ));
+        assert!(limiter.admit(two_and_a_half_per_second, 1000));
+        assert!(limiter.admit(two_and_a_half_per_second, 1000));
+        assert!(!limiter.admit(two_and_a_half_per_second, 1000));
+        assert!(limiter.admit(two_and_a_half_per_second, 1000 + 400_000_000));
     }
 
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
     #[test]
     fn a_raised_rate_applies_without_waiting_for_the_debt_left_at_a_lower_rate() {
-        let deadline = AtomicU64::new(0);
+        let limiter = LocalLimiter::default();
         let once_per_thousand_seconds = rate_admission(0.001).unwrap();
         let two_and_a_half_per_second = rate_admission(2.5).unwrap();
-        assert!(admit(&deadline, once_per_thousand_seconds, 1000));
+        assert!(limiter.admit(once_per_thousand_seconds, 1000));
 
         // The debt of 1000 s exceeds the 800 ms burst of 2.5 per second, and is reduced to it.
-        assert!(!admit(&deadline, two_and_a_half_per_second, 1000));
-        assert!(!admit(
-            &deadline,
-            two_and_a_half_per_second,
-            1000 + 400_000_000 - 1
-        ));
-        assert!(admit(
-            &deadline,
-            two_and_a_half_per_second,
-            1000 + 400_000_000
-        ));
+        assert!(!limiter.admit(two_and_a_half_per_second, 1000));
+        assert!(!limiter.admit(two_and_a_half_per_second, 1000 + 400_000_000 - 1));
+        assert!(limiter.admit(two_and_a_half_per_second, 1000 + 400_000_000));
     }
 
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
     #[test]
     fn a_lowered_rate_waits_for_the_debt_left_at_a_higher_rate() {
-        let deadline = AtomicU64::new(0);
+        let limiter = LocalLimiter::default();
         let two_and_a_half_per_second = rate_admission(2.5).unwrap();
         let half_per_second = rate_admission(0.5).unwrap();
-        assert!(admit(&deadline, two_and_a_half_per_second, 1000));
+        assert!(limiter.admit(two_and_a_half_per_second, 1000));
 
-        assert!(!admit(&deadline, half_per_second, 1000));
-        assert!(!admit(&deadline, half_per_second, 1000 + 400_000_000 - 1));
-        assert!(admit(&deadline, half_per_second, 1000 + 400_000_000));
+        assert!(!limiter.admit(half_per_second, 1000));
+        assert!(!limiter.admit(half_per_second, 1000 + 400_000_000 - 1));
+        assert!(limiter.admit(half_per_second, 1000 + 400_000_000));
+    }
+
+    #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
+    #[test]
+    fn a_lowered_rate_waits_for_debt_beyond_its_own_burst_left_at_a_higher_rate() {
+        let limiter = LocalLimiter::default();
+        let two_per_second = rate_admission(2.0).unwrap();
+        let one_and_a_quarter_per_second = rate_admission(1.25).unwrap();
+        assert!(limiter.admit(two_per_second, 1000));
+        assert!(limiter.admit(two_per_second, 1000));
+
+        assert!(!limiter.admit(one_and_a_quarter_per_second, 1000));
+        assert!(!limiter.admit(one_and_a_quarter_per_second, 1000 + TIME_PER_SECOND - 1));
+        assert!(limiter.admit(one_and_a_quarter_per_second, 1000 + TIME_PER_SECOND));
+    }
+
+    #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
+    #[test]
+    fn a_delayed_call_at_an_unchanged_rate_keeps_the_deadline_of_a_later_admission() {
+        let limiter = LocalLimiter::default();
+        let once_per_second = rate_admission(1.0).unwrap();
+        assert!(limiter.admit(once_per_second, 2 * TIME_PER_SECOND));
+
+        assert!(!limiter.admit(once_per_second, TIME_PER_SECOND));
+        assert!(!limiter.admit(once_per_second, 3 * TIME_PER_SECOND - 1));
+        assert!(limiter.admit(once_per_second, 3 * TIME_PER_SECOND));
     }
 }
