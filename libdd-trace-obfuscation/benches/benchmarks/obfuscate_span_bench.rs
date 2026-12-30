@@ -50,15 +50,29 @@ fn config(credit_cards: bool, wildcard_rules: bool) -> ObfuscationConfig {
     }
 }
 
+/// One cell of the `obfuscate_span` matrix: the bench label, its config, and whether the
+/// cell allocates.
+struct SpanScenario {
+    label: String,
+    config: ObfuscationConfig,
+    /// Only cells that actually allocate on the steady-state path are benchmarked under
+    /// `allocated_bytes`; the zero-allocation `cc=false rules=false` cell is checked in
+    /// `tests/no_alloc.rs`.
+    allocates: bool,
+}
+
 /// The `obfuscate_span` matrix: credit-card scan on/off × wildcard rule on/off.
-fn span_scenarios() -> Vec<(String, ObfuscationConfig)> {
+fn span_scenarios() -> Vec<SpanScenario> {
     let mut scenarios = Vec::new();
     for credit_cards in [true, false] {
         for wildcard_rules in [true, false] {
-            scenarios.push((
-                format!("cc={credit_cards} rules={wildcard_rules}"),
-                config(credit_cards, wildcard_rules),
-            ));
+            scenarios.push(SpanScenario {
+                label: format!("cc={credit_cards} rules={wildcard_rules}"),
+                config: config(credit_cards, wildcard_rules),
+                // Every cell but (false, false) has obfuscation work that allocates: the
+                // card scan's map dedup, or the wildcard rule's rewrites.
+                allocates: credit_cards || wildcard_rules,
+            });
         }
     }
     scenarios
@@ -193,7 +207,18 @@ fn bench_obfuscate_span<M: criterion::measurement::Measurement + MeasurementName
     c: &mut Criterion<M>,
 ) {
     let measurement = M::name();
-    for (label, config) in span_scenarios() {
+    for SpanScenario {
+        label,
+        config,
+        allocates,
+    } in span_scenarios()
+    {
+        // A constant 0 reads as ±555% relative noise under `AllocatedBytesMeasurement`'s
+        // near-zero epsilon, so the zero-allocation cell is asserted in `tests/no_alloc.rs`
+        // instead of benched.
+        if !allocates && measurement == "allocated_bytes" {
+            continue;
+        }
         c.bench_function(&format!("obfuscate_span/{label}/{measurement}"), |b| {
             b.iter_batched(
                 web_span,

@@ -412,9 +412,14 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 }
 
 fn criterion_benchmark_allocs(c: &mut Criterion<AllocatedBytesMeasurement<System>>) {
+    // Only scenarios that allocate in steady state (Unicode lowercasing) are benchmarked here;
+    // zero-allocation ASCII paths are verified in `tests/no_alloc.rs`.
     let configs = make_configs();
 
-    for config in &configs {
+    for config in configs
+        .iter()
+        .filter(|config| config.name == "unicode_uppercase_service_rule")
+    {
         c.bench_function(
             &format!("datadog_sample_span/{}/allocated_bytes", config.name),
             |b| {
