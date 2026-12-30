@@ -106,7 +106,7 @@ impl LocalLimiter {
     pub fn inc(&self, limit: u32, granularity: Duration) -> bool {
         duration_nanos(granularity)
             .and_then(|interval_ns| interval_admission(interval_ns, limit))
-            .is_some_and(|admission| self.admit_now(admission))
+            .is_some_and(|admission| self.admit(admission, monotonic_now))
     }
 
     /// Try to consume one admission at `admissions_per_second`, which may be fractional.
@@ -116,25 +116,20 @@ impl LocalLimiter {
     /// rate below 1 admits one event and then one per `1 / admissions_per_second` seconds.
     /// NaN, infinite, zero and negative rates admit nothing.
     pub fn inc_at_rate(&self, admissions_per_second: f64) -> bool {
-        rate_admission(admissions_per_second).is_some_and(|admission| self.admit_now(admission))
+        rate_admission(admissions_per_second)
+            .is_some_and(|admission| self.admit(admission, monotonic_now))
     }
 
-    /// Try to consume one admission priced at `admission`, at the current time.
-    fn admit_now(&self, admission: Admission) -> bool {
-        monotonic_now().is_some_and(|now| self.admit(admission, now))
-    }
-
-    /// Atomically add one admission's virtual-time debt at `now`.
+    /// Atomically add one admission's virtual-time debt at the time `clock`
+    /// returns.
     ///
     /// Idle time clears debt, and the limiter accepts at most
     /// `admission.burst` outstanding costs. A call at a raised rate reduces
-    /// outstanding debt beyond that capacity to the capacity.
-    fn admit(&self, admission: Admission, now: u64) -> bool {
+    /// outstanding debt beyond that capacity to the capacity. A `clock`
+    /// returning `None` admits nothing.
+    fn admit(&self, admission: Admission, mut clock: impl FnMut() -> Option<u64>) -> bool {
         let Admission { cost_ns, burst } = admission;
         let Some(capacity_ns) = burst.checked_mul(cost_ns) else {
-            return false;
-        };
-        let Some(max_deadline) = now.checked_add(capacity_ns) else {
             return false;
         };
         // The deadline and the debt cost are separate words. A raised call
@@ -153,6 +148,12 @@ impl LocalLimiter {
         let update =
             self.deadline
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |previous_deadline| {
+                    // The clock is read after the deadline, on every attempt,
+                    // so it is no earlier than the time of any admission that
+                    // the deadline includes. Dropping debt beyond the capacity
+                    // therefore cannot undo such an admission.
+                    let now = clock()?;
+                    let max_deadline = now.checked_add(capacity_ns)?;
                     let next_deadline = previous_deadline
                         .max(now)
                         .checked_add(cost_ns)
@@ -262,6 +263,10 @@ mod tests {
         MOCK_NOW.fetch_add(nanos, Ordering::Relaxed);
     }
 
+    fn admit_at(limiter: &LocalLimiter, admission: Admission, now: u64) -> bool {
+        limiter.admit(admission, || Some(now))
+    }
+
     #[test]
     #[cfg_attr(miri, ignore)]
     fn test_rate_limiter() {
@@ -313,13 +318,13 @@ mod tests {
         assert_eq!(interval_admission(100, 0), None);
         let admission = interval_admission(100, 3).unwrap();
         for _ in 0..3 {
-            assert!(limiter.admit(admission, 1000));
+            assert!(admit_at(&limiter, admission, 1000));
         }
-        assert!(!limiter.admit(admission, 1000));
+        assert!(!admit_at(&limiter, admission, 1000));
         assert_eq!(limiter.deadline.load(Ordering::Relaxed), 1102);
         assert_eq!(debt(&limiter.deadline, 100, 1000), 1.02);
-        assert!(!limiter.admit(admission, 1033));
-        assert!(limiter.admit(admission, 1034));
+        assert!(!admit_at(&limiter, admission, 1033));
+        assert!(admit_at(&limiter, admission, 1034));
 
         assert_eq!(duration_nanos(Duration::ZERO), None);
         assert_eq!(duration_nanos(Duration::from_secs(1)), Some(1_000_000_000));
@@ -376,17 +381,29 @@ mod tests {
     fn fractional_rates_admit_a_burst_of_the_whole_part_and_then_one_per_cost() {
         let limiter = LocalLimiter::default();
         let half_per_second = rate_admission(0.5).unwrap();
-        assert!(limiter.admit(half_per_second, 1000));
-        assert!(!limiter.admit(half_per_second, 1000));
-        assert!(!limiter.admit(half_per_second, 1000 + 2 * TIME_PER_SECOND - 1));
-        assert!(limiter.admit(half_per_second, 1000 + 2 * TIME_PER_SECOND));
+        assert!(admit_at(&limiter, half_per_second, 1000));
+        assert!(!admit_at(&limiter, half_per_second, 1000));
+        assert!(!admit_at(
+            &limiter,
+            half_per_second,
+            1000 + 2 * TIME_PER_SECOND - 1
+        ));
+        assert!(admit_at(
+            &limiter,
+            half_per_second,
+            1000 + 2 * TIME_PER_SECOND
+        ));
 
         let limiter = LocalLimiter::default();
         let two_and_a_half_per_second = rate_admission(2.5).unwrap();
-        assert!(limiter.admit(two_and_a_half_per_second, 1000));
-        assert!(limiter.admit(two_and_a_half_per_second, 1000));
-        assert!(!limiter.admit(two_and_a_half_per_second, 1000));
-        assert!(limiter.admit(two_and_a_half_per_second, 1000 + 400_000_000));
+        assert!(admit_at(&limiter, two_and_a_half_per_second, 1000));
+        assert!(admit_at(&limiter, two_and_a_half_per_second, 1000));
+        assert!(!admit_at(&limiter, two_and_a_half_per_second, 1000));
+        assert!(admit_at(
+            &limiter,
+            two_and_a_half_per_second,
+            1000 + 400_000_000
+        ));
     }
 
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
@@ -395,12 +412,20 @@ mod tests {
         let limiter = LocalLimiter::default();
         let once_per_thousand_seconds = rate_admission(0.001).unwrap();
         let two_and_a_half_per_second = rate_admission(2.5).unwrap();
-        assert!(limiter.admit(once_per_thousand_seconds, 1000));
+        assert!(admit_at(&limiter, once_per_thousand_seconds, 1000));
 
         // The debt of 1000 s exceeds the 800 ms burst of 2.5 per second, and is reduced to it.
-        assert!(!limiter.admit(two_and_a_half_per_second, 1000));
-        assert!(!limiter.admit(two_and_a_half_per_second, 1000 + 400_000_000 - 1));
-        assert!(limiter.admit(two_and_a_half_per_second, 1000 + 400_000_000));
+        assert!(!admit_at(&limiter, two_and_a_half_per_second, 1000));
+        assert!(!admit_at(
+            &limiter,
+            two_and_a_half_per_second,
+            1000 + 400_000_000 - 1
+        ));
+        assert!(admit_at(
+            &limiter,
+            two_and_a_half_per_second,
+            1000 + 400_000_000
+        ));
     }
 
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
@@ -409,11 +434,11 @@ mod tests {
         let limiter = LocalLimiter::default();
         let two_and_a_half_per_second = rate_admission(2.5).unwrap();
         let half_per_second = rate_admission(0.5).unwrap();
-        assert!(limiter.admit(two_and_a_half_per_second, 1000));
+        assert!(admit_at(&limiter, two_and_a_half_per_second, 1000));
 
-        assert!(!limiter.admit(half_per_second, 1000));
-        assert!(!limiter.admit(half_per_second, 1000 + 400_000_000 - 1));
-        assert!(limiter.admit(half_per_second, 1000 + 400_000_000));
+        assert!(!admit_at(&limiter, half_per_second, 1000));
+        assert!(!admit_at(&limiter, half_per_second, 1000 + 400_000_000 - 1));
+        assert!(admit_at(&limiter, half_per_second, 1000 + 400_000_000));
     }
 
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
@@ -422,12 +447,20 @@ mod tests {
         let limiter = LocalLimiter::default();
         let two_per_second = rate_admission(2.0).unwrap();
         let one_and_a_quarter_per_second = rate_admission(1.25).unwrap();
-        assert!(limiter.admit(two_per_second, 1000));
-        assert!(limiter.admit(two_per_second, 1000));
+        assert!(admit_at(&limiter, two_per_second, 1000));
+        assert!(admit_at(&limiter, two_per_second, 1000));
 
-        assert!(!limiter.admit(one_and_a_quarter_per_second, 1000));
-        assert!(!limiter.admit(one_and_a_quarter_per_second, 1000 + TIME_PER_SECOND - 1));
-        assert!(limiter.admit(one_and_a_quarter_per_second, 1000 + TIME_PER_SECOND));
+        assert!(!admit_at(&limiter, one_and_a_quarter_per_second, 1000));
+        assert!(!admit_at(
+            &limiter,
+            one_and_a_quarter_per_second,
+            1000 + TIME_PER_SECOND - 1
+        ));
+        assert!(admit_at(
+            &limiter,
+            one_and_a_quarter_per_second,
+            1000 + TIME_PER_SECOND
+        ));
     }
 
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
@@ -435,10 +468,67 @@ mod tests {
     fn a_delayed_call_at_an_unchanged_rate_keeps_the_deadline_of_a_later_admission() {
         let limiter = LocalLimiter::default();
         let once_per_second = rate_admission(1.0).unwrap();
-        assert!(limiter.admit(once_per_second, 2 * TIME_PER_SECOND));
+        assert!(admit_at(&limiter, once_per_second, 2 * TIME_PER_SECOND));
 
-        assert!(!limiter.admit(once_per_second, TIME_PER_SECOND));
-        assert!(!limiter.admit(once_per_second, 3 * TIME_PER_SECOND - 1));
-        assert!(limiter.admit(once_per_second, 3 * TIME_PER_SECOND));
+        assert!(!admit_at(&limiter, once_per_second, TIME_PER_SECOND));
+        assert!(!admit_at(
+            &limiter,
+            once_per_second,
+            3 * TIME_PER_SECOND - 1
+        ));
+        assert!(admit_at(&limiter, once_per_second, 3 * TIME_PER_SECOND));
+    }
+
+    #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
+    #[test]
+    fn a_call_admits_nothing_without_a_clock_reading_or_a_representable_deadline() {
+        let limiter = LocalLimiter::default();
+        let once_per_second = rate_admission(1.0).unwrap();
+
+        assert!(!limiter.admit(once_per_second, || None));
+        assert!(!admit_at(&limiter, once_per_second, u64::MAX));
+        assert!(admit_at(&limiter, once_per_second, 1000));
+    }
+
+    #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
+    #[test]
+    fn a_raised_rate_keeps_an_admission_made_between_a_callers_clock_reading_and_its_update() {
+        let limiter = LocalLimiter::default();
+        let once_per_thousand_seconds = rate_admission(0.001).unwrap();
+        let two_and_a_half_per_second = rate_admission(2.5).unwrap();
+        assert!(admit_at(&limiter, once_per_thousand_seconds, 1000));
+        let first_reading = 1000 + 1000 * TIME_PER_SECOND;
+        let concurrent_admissions_time = first_reading + 100_000_000;
+
+        let mut clock_readings = 0;
+        let admitted = limiter.admit(two_and_a_half_per_second, || {
+            clock_readings += 1;
+            if clock_readings > 1 {
+                return Some(concurrent_admissions_time);
+            }
+            assert!(admit_at(
+                &limiter,
+                two_and_a_half_per_second,
+                concurrent_admissions_time
+            ));
+            assert!(admit_at(
+                &limiter,
+                two_and_a_half_per_second,
+                concurrent_admissions_time
+            ));
+            Some(first_reading)
+        });
+
+        assert!(!admitted);
+        assert!(!admit_at(
+            &limiter,
+            two_and_a_half_per_second,
+            concurrent_admissions_time + 400_000_000 - 1
+        ));
+        assert!(admit_at(
+            &limiter,
+            two_and_a_half_per_second,
+            concurrent_admissions_time + 400_000_000
+        ));
     }
 }
