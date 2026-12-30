@@ -148,6 +148,28 @@ const fn is_dollar_tag_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii()
 }
 
+/// Whether `bytes[pos]` continues a number in `base`: a digit, or a `_` separator before a digit.
+fn is_number_byte(bytes: &[u8], pos: usize, base: u32) -> bool {
+    let is_digit = |pos| {
+        bytes
+            .get(pos)
+            .is_some_and(|&b| char::from(b).is_digit(base))
+    };
+    is_digit(pos) || (bytes.get(pos) == Some(&b'_') && is_digit(pos + 1))
+}
+
+/// The base of the prefixed number (`0x1F`, `0b10`, `0o17`) that starts at `pos`, if there is one.
+/// Like the Agent, `0x` needs no digit after it, but `0b` and `0o` do.
+fn number_prefix_base(bytes: &[u8], pos: usize) -> Option<u32> {
+    let base = match bytes.get(pos..pos + 2)? {
+        b"0x" | b"0X" => return Some(16),
+        b"0b" | b"0B" => 2,
+        b"0o" | b"0O" => 8,
+        _ => return None,
+    };
+    is_number_byte(bytes, pos + 2, base).then_some(base)
+}
+
 struct Tokenizer<'a> {
     s: &'a str,
     bytes: &'a [u8],
@@ -349,6 +371,62 @@ impl<'a> Tokenizer<'a> {
             // Unterminated string: consume to end of input, emit ?
             self.pos = self.bytes.len();
         }
+        self.emit_quoted_string(str_start);
+    }
+
+    /// Whether an Oracle quoted string, `q'[it's]'` or `nq'[it's]'` in any case, starts here.
+    ///
+    /// The default mode also reads them when the DBMS is unknown, as the Agent does. go-sqllexer
+    /// reads them only for Oracle.
+    fn at_oracle_quoted_string(&self) -> bool {
+        let enabled = match self.dbms {
+            DbmsKind::Oracle => true,
+            DbmsKind::Generic => self.is_unspecified_obfuscate_mode(),
+            _ => false,
+        };
+        // Only look at a fixed prefix: searching for the quote would be quadratic.
+        match &self.bytes[self.pos..] {
+            [b'q' | b'Q', b'\'', delimiter, ..]
+            | [b'n' | b'N', b'q' | b'Q', b'\'', delimiter, ..] => {
+                enabled && !matches!(delimiter, b' ' | b'\t' | b'\n' | b'\r')
+            }
+            _ => false,
+        }
+    }
+
+    /// Handle the string found by [`Self::at_oracle_quoted_string`]. Only its closing delimiter
+    /// followed by a quote ends it. One that never closes is an error in the default mode, and runs
+    /// to the end of the input in the others.
+    fn handle_oracle_quoted_string(&mut self) -> Result<(), SqlObfuscationError> {
+        let start = self.pos;
+        let mut chars = self.s[start..].chars();
+        chars.find(|&c| c == '\''); // skip the prefix and the opening quote
+        let closing = match chars.next() {
+            Some('[') => ']',
+            Some('{') => '}',
+            Some('(') => ')',
+            Some('<') => '>',
+            Some(c) => c,
+            None => '\'',
+        };
+        let body = chars.as_str();
+        let quote = body
+            .match_indices(closing)
+            .map(|(i, delimiter)| i + delimiter.len())
+            .find(|&i| body[i..].starts_with('\''));
+        self.pos = match quote {
+            Some(quote) => self.s.len() - body.len() + quote + 1,
+            None if self.is_unspecified_obfuscate_mode() => {
+                return Err(SqlObfuscationError::UnterminatedString);
+            }
+            None => self.s.len(),
+        };
+        self.emit_quoted_string(start);
+        Ok(())
+    }
+
+    /// Emit the quoted string `s[str_start..self.pos]`: '?', or as sent when it must be kept.
+    fn emit_quoted_string(&mut self, str_start: usize) {
         if self.pending_json_path || self.is_normalize_only() {
             self.pending_json_path = false;
             // Keep the string as-is (don't quantize)
@@ -537,11 +615,18 @@ impl<'a> Tokenizer<'a> {
     }
 
     /// Consume and emit the rest of a numeric literal starting at current pos.
-    const fn consume_number(&mut self) {
+    fn consume_number(&mut self) {
         self.consume_number_inner(false);
     }
 
-    const fn consume_number_inner(&mut self, seen_dot: bool) {
+    fn consume_number_inner(&mut self, seen_dot: bool) {
+        if !seen_dot && let Some(base) = number_prefix_base(self.bytes, self.pos) {
+            self.pos += 2;
+            while is_number_byte(self.bytes, self.pos, base) {
+                self.pos += 1;
+            }
+            return;
+        }
         // Consume digits, '.', 'e'/'E', optional sign after 'e', suffix letters.
         // `seen_dot`: true when caller already consumed the leading '.', so don't allow another.
         // This mirrors Go's scanNumber(seenDecimalPoint) which goes straight to `exponent`
@@ -552,6 +637,9 @@ impl<'a> Tokenizer<'a> {
             let b = self.bytes[self.pos];
             match b {
                 b'0'..=b'9' => {
+                    self.pos += 1;
+                }
+                b'_' if is_number_byte(self.bytes, self.pos, 10) => {
                     self.pos += 1;
                 }
                 b'.' if !saw_dot => {
@@ -1109,10 +1197,7 @@ impl<'a> Tokenizer<'a> {
 
                 // Hex literal: 0x...
                 b'0' if matches!(self.peek(1), Some(b'x' | b'X')) => {
-                    self.pos += 2; // skip '0x'
-                    while !self.at_end() && self.bytes[self.pos].is_ascii_hexdigit() {
-                        self.pos += 1;
-                    }
+                    self.consume_number();
                     if self.maybe_consume_alias_next() {
                         continue;
                     }
@@ -1131,6 +1216,11 @@ impl<'a> Tokenizer<'a> {
                         continue;
                     }
                     self.emit_placeholder();
+                }
+
+                // Oracle quoted string: q'[...]' or nq'[...]'
+                b'q' | b'Q' | b'n' | b'N' if self.at_oracle_quoted_string() => {
+                    self.handle_oracle_quoted_string()?;
                 }
 
                 // % bind param: %s, %d, %b, %i, %(name)s
@@ -2192,18 +2282,22 @@ pub enum SqlObfuscationError {
     /// other modes replace an unterminated dollar-quoted string instead, as go-sqllexer does.
     #[error("unexpected EOF in dollar-quoted string")]
     UnterminatedDollarQuote,
+    /// In the default (`Unspecified`) mode, an Oracle quoted string (`q'[...]'`) has no closing
+    /// delimiter, for example because the query was truncated.
+    // TODO: return this for other unterminated quoted strings too, as the Agent does.
+    #[error("unexpected EOF in string")]
+    UnterminatedString,
 }
 
 /// Obfuscates a SQL string using a proper tokenizer.
 ///
 /// # Errors
 ///
-/// Returns [`SqlObfuscationError::EmptyResult`] when obfuscation leaves nothing behind, and
-/// [`SqlObfuscationError::UnterminatedDollarQuote`] when a dollar-quoted string never closes in the
-/// default mode. A failed query must never be forwarded as sent: callers replace it with a marker
-/// for their context, either [`SQL_NON_PARSABLE_REPLACEMENT`] for a span or stats resource (see
-/// [`obfuscate_sql_resource`]) or [`SQL_OBFUSCATION_FAILURE_REPLACEMENT`] for a value inside a JSON
-/// document.
+/// Returns [`SqlObfuscationError::EmptyResult`] when obfuscation leaves nothing behind, and another
+/// [`SqlObfuscationError`] when the default mode can't read the query. A failed query must never be
+/// forwarded as sent: callers replace it with a marker for their context, either
+/// [`SQL_NON_PARSABLE_REPLACEMENT`] for a span or stats resource (see [`obfuscate_sql_resource`])
+/// or [`SQL_OBFUSCATION_FAILURE_REPLACEMENT`] for a value inside a JSON document.
 pub fn obfuscate_sql(
     s: &str,
     config: &SqlConfig,
@@ -2742,6 +2836,174 @@ mod tests {
             ),
             super::SQL_NON_PARSABLE_REPLACEMENT
         );
+    }
+
+    /// Obfuscates `SELECT {literal}` and compares the result with `SELECT {expected}`.
+    #[track_caller]
+    fn assert_select(
+        literal: &str,
+        expected: &str,
+        obfuscation_mode: SqlObfuscationMode,
+        dbms: DbmsKind,
+    ) {
+        let config = SqlConfig {
+            obfuscation_mode,
+            ..Default::default()
+        };
+        assert_eq!(
+            obfuscate_sql(&format!("SELECT {literal}"), &config, dbms),
+            Ok(format!("SELECT {expected}")),
+            "literal: {literal:?}, mode: {obfuscation_mode:?}, dbms: {dbms:?}"
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    #[allow(deprecated)]
+    fn test_number_literals_do_not_leak() {
+        for mode in [
+            SqlObfuscationMode::Unspecified,
+            SqlObfuscationMode::ObfuscateOnly,
+            SqlObfuscationMode::ObfuscateAndNormalize,
+        ] {
+            for literal in [
+                "1_500_000",
+                "1_000.50",
+                "1.5_0",
+                ".5_0",
+                "1e1_0",
+                "0_987",
+                "0b1010",
+                "0B1",
+                "0b_10",
+                "0o777",
+                "0xFF_FF",
+                "0x_FF",
+                "-0x1F",
+                "-0b1010",
+                "-0o17",
+                "-1_000",
+            ] {
+                assert_select(literal, "?", mode, DbmsKind::Generic);
+            }
+            assert_select("+0o17", "+ ?", mode, DbmsKind::Generic);
+
+            // Not a separator or a prefix, so the number ends before it.
+            for (literal, expected) in [
+                ("0b2", "? b2"),
+                ("0o8", "? o8"),
+                ("1_users", "? _users"),
+                ("1_000_", "? _"),
+            ] {
+                assert_select(literal, expected, mode, DbmsKind::Generic);
+            }
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_normalize_only_keeps_separated_numbers() {
+        for literal in ["1_500_000", "0b1010", "0o777"] {
+            assert_select(
+                literal,
+                literal,
+                SqlObfuscationMode::NormalizeOnly,
+                DbmsKind::Generic,
+            );
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    #[allow(deprecated)]
+    fn test_oracle_quoted_strings() {
+        let mode = SqlObfuscationMode::Unspecified;
+        for dbms in [DbmsKind::Generic, DbmsKind::Oracle] {
+            for (literal, expected) in [
+                ("q'[it's secret]'", "?"),
+                ("nq'{O'B secret}'", "?"),
+                ("NQ'(it's secret)' FROM t", "? FROM t"),
+                ("Q'<it's secret>' FROM t", "? FROM t"),
+                ("q'!don't tell!'", "?"),
+                ("q'éit's secreté' FROM t", "? FROM t"),
+                ("a AS q'[it's secret]' FROM t", "a FROM t"),
+                // Whitespace is not a delimiter, and only `q` and `nq` are prefixes.
+                ("q' x'", "q ?"),
+                ("faq'x'", "faq ?"),
+            ] {
+                assert_select(literal, expected, mode, dbms);
+            }
+            for query in ["SELECT q'[secret", "SELECT q'x' FROM t"] {
+                assert_eq!(
+                    obfuscate_sql(query, &SqlConfig::default(), dbms),
+                    Err(SqlObfuscationError::UnterminatedString),
+                    "query: {query:?}, dbms: {dbms:?}"
+                );
+            }
+        }
+        for dbms in [DbmsKind::Mysql, DbmsKind::Mssql, DbmsKind::Postgresql] {
+            assert_select("q'x' FROM t", "q ? FROM t", mode, dbms);
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_oracle_quoted_strings_sqllexer_modes() {
+        for mode in [
+            SqlObfuscationMode::ObfuscateOnly,
+            SqlObfuscationMode::ObfuscateAndNormalize,
+        ] {
+            for literal in ["q'[it's secret]'", "q'[it's secret"] {
+                assert_select(literal, "?", mode, DbmsKind::Oracle);
+            }
+            assert_select("q'x' FROM t", "q ? FROM t", mode, DbmsKind::Generic);
+        }
+        assert_select(
+            "q'[it's  secret]'",
+            "q'[it's  secret]'",
+            SqlObfuscationMode::NormalizeOnly,
+            DbmsKind::Oracle,
+        );
+    }
+
+    /// See <https://github.com/DataDog/libdatadog/issues/2542>.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_hash_at_start() {
+        let config = SqlConfig::default();
+        let empty = Err(SqlObfuscationError::EmptyResult);
+        for (query, generic, mssql, postgresql) in [
+            ("#", empty, None, None),
+            (" #", empty, None, None),
+            ("# comment only", empty, None, None),
+            ("#>", empty, None, Some(Ok("#>"))),
+            ("#>>", empty, None, Some(Ok("#>>"))),
+            ("#-", empty, None, Some(Ok("#-"))),
+            ("#temp", empty, Some(Ok("#temp")), None),
+            ("##global", empty, Some(Ok("##global")), None),
+            ("# c\nSELECT 1", Ok("SELECT ?"), None, None),
+            ("--", empty, Some(empty), Some(empty)),
+            ("-- c", empty, Some(empty), Some(empty)),
+            ("/* c */", empty, Some(empty), Some(empty)),
+        ] {
+            for (dbms, expected) in [
+                (DbmsKind::Generic, Some(generic)),
+                (DbmsKind::Mysql, Some(generic)),
+                (DbmsKind::Mssql, mssql),
+                (DbmsKind::Postgresql, postgresql),
+            ] {
+                let got = obfuscate_sql(query, &config, dbms);
+                // TODO: `None` is output that differs from the Agent, where `#` does not start a
+                // comment in these dialects. It must only not panic.
+                if let Some(expected) = expected {
+                    assert_eq!(
+                        got.as_deref().map_err(|err| *err),
+                        expected,
+                        "query: {query:?}, dbms: {dbms:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
