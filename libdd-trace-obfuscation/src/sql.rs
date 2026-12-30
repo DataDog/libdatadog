@@ -171,11 +171,11 @@ struct Tokenizer<'a> {
     before_as_len: Option<usize>,
     // After SAVEPOINT keyword, next token should become ?
     pending_savepoint: bool,
-    // When keep_json_path=true, set after -> or ->> to keep next literal as-is
-    pending_json_path: bool,
     // True when the last emitted operator was a standalone = (assignment/comparison)
     // Used to detect value context for double-quoted strings
     last_was_assign: bool,
+    // The length of result before an open `{`, and how many are open
+    brace: Option<(usize, usize)>,
     // The length of result before the first string with a quote right after a backslash. The query
     // may come from a dialect that reads that quote the other way.
     misreadable_from: Option<usize>,
@@ -195,8 +195,8 @@ impl<'a> Tokenizer<'a> {
             config,
             before_as_len: None,
             pending_savepoint: false,
-            pending_json_path: false,
             last_was_assign: false,
+            brace: None,
             misreadable_from: None,
             has_stray_quote: false,
         }
@@ -206,6 +206,19 @@ impl<'a> Tokenizer<'a> {
     fn truncate_result(&mut self, len: usize) {
         self.result.truncate(len);
         self.misreadable_from = self.misreadable_from.map(|from| from.min(len));
+    }
+
+    /// Closes one `{`. Once all are closed, replaces what was written since the first with `?`.
+    fn close_brace(&mut self) {
+        if let Some((start, depth)) = self.brace {
+            self.brace = (depth > 1).then_some((start, depth - 1));
+            if depth == 1 {
+                self.truncate_result(start);
+                self.before_as_len = None;
+                self.pending_savepoint = false;
+                self.emit_placeholder();
+            }
+        }
     }
 
     fn peek(&self, offset: usize) -> Option<u8> {
@@ -410,8 +423,7 @@ impl<'a> Tokenizer<'a> {
 
     /// Emit the quoted string `s[str_start..self.pos]`: '?', or as sent when it must be kept.
     fn emit_quoted_string(&mut self, str_start: usize) {
-        if self.pending_json_path || self.is_normalize_only() {
-            self.pending_json_path = false;
+        if self.is_normalize_only() {
             // Keep the string as-is (don't quantize)
             let raw = &self.s[str_start..self.pos].to_string();
             if !self.maybe_consume_alias_next() {
@@ -595,48 +607,22 @@ impl<'a> Tokenizer<'a> {
     }
 
     /// Consume and emit the rest of a numeric literal starting at current pos.
+    ///
+    /// Like go-sqllexer, reads any run of digits, dots and exponents, so `1.2.3` and `1ee9` are one
+    /// number. Letter suffixes such as the `f` of `1f` are not part of it.
     fn consume_number(&mut self) {
-        self.consume_number_inner(false);
-    }
-
-    fn consume_number_inner(&mut self, seen_dot: bool) {
-        if !seen_dot && let Some(base) = number_prefix_base(self.bytes, self.pos) {
+        if let Some(base) = number_prefix_base(self.bytes, self.pos) {
             self.pos += 2;
             while is_number_byte(self.bytes, self.pos, base) {
                 self.pos += 1;
             }
             return;
         }
-        // Consume digits, '.', 'e'/'E', optional sign after 'e', suffix letters.
-        // `seen_dot`: true when caller already consumed the leading '.', so don't allow another.
-        // This mirrors Go's scanNumber(seenDecimalPoint) which goes straight to `exponent`
-        // without looping back to `fraction`, leaving a second '.' as a separate token.
-        let mut saw_dot = seen_dot;
-        let mut saw_exp = false;
-        while !self.at_end() {
-            let b = self.bytes[self.pos];
+        while let Some(&b) = self.bytes.get(self.pos) {
             match b {
-                b'0'..=b'9' => {
-                    self.pos += 1;
-                }
-                b'_' if is_number_byte(self.bytes, self.pos, 10) => {
-                    self.pos += 1;
-                }
-                b'.' if !saw_dot => {
-                    saw_dot = true;
-                    self.pos += 1;
-                }
-                b'e' | b'E' if !saw_exp => {
-                    saw_exp = true;
-                    self.pos += 1;
-                    // optional sign
-                    if !self.at_end() && matches!(self.bytes[self.pos], b'+' | b'-') {
-                        self.pos += 1;
-                    }
-                }
-                // Note: letter suffixes like 'f'/'d'/'l' are NOT consumed here.
-                // Go's old SQL tokenizer does not treat them as numeric suffixes,
-                // so "0D" parses as number "0" + identifier "D".
+                b'e' | b'E' if matches!(self.peek(1), Some(b'+' | b'-')) => self.pos += 2,
+                b'e' | b'E' | b'.' => self.pos += 1,
+                _ if is_number_byte(self.bytes, self.pos, 10) => self.pos += 1,
                 _ => break,
             }
         }
@@ -779,6 +765,72 @@ impl<'a> Tokenizer<'a> {
         start + rest.find(|c| !is_parameter_char(c)).unwrap_or(rest.len())
     }
 
+    /// With `keep_json_path`, keeps the string or number that directly follows a JSON operator.
+    fn keep_json_path_literal(&mut self, operator: usize) {
+        // go-sqllexer reads an operator such as `<->` as one token, which is not a JSON operator.
+        let is_json_operator = !self.bytes[..operator]
+            .last()
+            .is_some_and(|b| b"+-*/=<>!&|^%~?@:#".contains(b));
+        if !self.config.keep_json_path || !is_json_operator {
+            return;
+        }
+        // go-sqllexer takes any other whitespace for a token of its own.
+        loop {
+            match self.peek(0) {
+                Some(b' ' | b'\t' | b'\n' | b'\r') => self.pos += 1,
+                _ if self.skip_comment() => {}
+                _ => break,
+            }
+        }
+        let start = self.pos;
+        match self.peek(0) {
+            Some(b'\'') => self.skip_string(),
+            Some(b'0'..=b'9') => self.consume_number(),
+            _ => return,
+        }
+        self.emit(&self.s[start..self.pos]);
+    }
+
+    /// Handles a `#` as go-sqllexer does for every DBMS but `MySQL`, where it starts a comment.
+    ///
+    /// It starts a name such as `#temp` for SQL Server. For any other DBMS it is a JSON operator
+    /// (`#>>`, `#>`, `#-`) or a plain one. `obfuscate_only` keeps the spacing of the query, so
+    /// there we emit `#temp` whole for every DBMS.
+    fn sqllexer_hash(&mut self) {
+        let start = self.pos;
+        let rest = &self.s[start..];
+        let is_sqlserver = matches!(self.dbms, DbmsKind::Mssql);
+        let json_op = ["#>>", "#>", "#-"]
+            .into_iter()
+            .find(|op| !is_sqlserver && rest.starts_with(op));
+        if let Some(op) = json_op {
+            self.pos += op.len();
+        } else {
+            let name = rest.trim_start_matches('#');
+            self.pos += rest.len() - name.len();
+            if is_sqlserver || (self.is_obfuscate_only() && name.starts_with(is_sqllexer_letter)) {
+                self.pos = self.identifier_end(self.pos);
+            }
+        }
+        if is_sqlserver {
+            if self.maybe_consume_alias_next() {
+                return;
+            }
+        } else {
+            // go-sqllexer only drops a name that follows `AS`.
+            self.before_as_len = None;
+        }
+        let token = &self.s[start..self.pos];
+        if self.config.replace_digits {
+            self.emit(&apply_replace_digits(token));
+        } else {
+            self.emit(token);
+        }
+        if json_op.is_some() || self.last_char() == Some(b'#') {
+            self.space();
+        }
+    }
+
     #[allow(clippy::too_many_lines, reason = "FIXME: split this function")]
     fn process(&mut self) {
         while !self.at_end() {
@@ -797,67 +849,7 @@ impl<'a> Tokenizer<'a> {
 
                 b'-' | b'/' | b'#' if self.skip_comment() => {}
 
-                // Line comment: // ...
-                b'/' if self.peek(1) == Some(b'/') => {
-                    self.pos += 2;
-                    self.skip_line_comment();
-                }
-
-                // MySQL-style comment: # ...
-                // In Go's old tokenizer, # is ALWAYS a comment unless DBMS is SQL Server.
-                b'#' => {
-                    let next = self.peek(1);
-                    let is_sqlserver = matches!(self.dbms, DbmsKind::Mssql);
-                    match next {
-                        Some(b)
-                            if is_sqlserver
-                                && (b.is_ascii_alphanumeric() || b == b'_' || b == b'#') =>
-                        {
-                            // SQL Server temp table identifier like #temp or ##global
-                            let start = self.pos;
-                            while !self.at_end() && is_ident_char(self.bytes[self.pos]) {
-                                self.pos += 1;
-                            }
-                            let ident = &self.s[start..self.pos];
-                            if self.maybe_consume_alias_next() {
-                                continue;
-                            }
-                            let out = if self.config.replace_digits {
-                                apply_replace_digits(ident)
-                            } else {
-                                ident.to_string()
-                            };
-                            self.emit(&out);
-                        }
-                        // PostgreSQL JSON operators: #>, #>>, #-
-                        Some(b'>') if matches!(self.dbms, DbmsKind::Postgresql) => {
-                            if self.maybe_consume_alias_next() {
-                                continue;
-                            }
-                            if self.peek(2) == Some(b'>') {
-                                self.emit("#>>");
-                                self.pos += 3;
-                            } else {
-                                self.emit("#>");
-                                self.pos += 2;
-                            }
-                            self.space();
-                        }
-                        Some(b'-') if matches!(self.dbms, DbmsKind::Postgresql) => {
-                            if self.maybe_consume_alias_next() {
-                                continue;
-                            }
-                            self.emit("#-");
-                            self.pos += 2;
-                            self.space();
-                        }
-                        _ => {
-                            // MySQL-style comment: skip to end of line
-                            self.pos += 1;
-                            self.skip_line_comment();
-                        }
-                    }
-                }
+                b'#' => self.sqllexer_hash(),
 
                 // Semicolon
                 b';' => {
@@ -1064,16 +1056,13 @@ impl<'a> Tokenizer<'a> {
                     } else {
                         // Non-mssql: emit [ as operator, let content be tokenized normally
                         // But if in alias mode, consume the whole [...] block as the alias
-                        if self.before_as_len.is_some() {
-                            self.pos += 1; // skip '['
-                            while !self.at_end() && self.bytes[self.pos] != b']' {
-                                self.pos += 1;
-                            }
-                            if !self.at_end() {
-                                self.pos += 1; // skip ']'
-                            }
+                        if self.before_as_len.is_some()
+                            && let Some(end) = self.plain_name_end(self.pos + 1, b']')
+                        {
+                            self.pos = end + 1;
                             self.maybe_consume_alias_next();
                         } else {
+                            self.before_as_len = None;
                             self.space();
                             self.result.push('[');
                             self.pos += 1;
@@ -1166,14 +1155,11 @@ impl<'a> Tokenizer<'a> {
                             }
                             self.emit_placeholder();
                         }
-                        Some(b'(') => {
-                            self.pos += 2; // skip '%('
-                            while !self.at_end() && self.bytes[self.pos] != b')' {
+                        Some(b'(') if self.plain_name_end(self.pos + 2, b')').is_some() => {
+                            while self.peek(0).is_some_and(|b| b != b')') {
                                 self.pos += 1;
                             }
-                            if !self.at_end() {
-                                self.pos += 1;
-                            } // skip ')'
+                            self.pos += 1; // skip ')'
                             // Skip the format character
                             if !self.at_end() && self.bytes[self.pos].is_ascii_alphabetic() {
                                 self.pos += 1;
@@ -1223,9 +1209,7 @@ impl<'a> Tokenizer<'a> {
                 b'.' if self.peek(1).is_some_and(|b| b.is_ascii_digit()) => {
                     let num_start = self.pos;
                     self.pos += 1; // skip '.'
-                    // Go's scanNumber(seenDecimalPoint=true) doesn't loop back to fraction,
-                    // so a second '.' is NOT consumed (e.g. ".0.x" → number ".0" + dot + "x")
-                    self.consume_number_inner(true);
+                    self.consume_number();
                     if self.maybe_consume_alias_next() {
                         continue;
                     }
@@ -1261,8 +1245,7 @@ impl<'a> Tokenizer<'a> {
                     if self.maybe_consume_alias_next() {
                         continue;
                     }
-                    if self.pending_json_path || self.is_normalize_only() {
-                        self.pending_json_path = false;
+                    if self.is_normalize_only() {
                         let raw = self.s[num_start..self.pos].to_string();
                         self.emit(&raw);
                     } else {
@@ -1285,34 +1268,25 @@ impl<'a> Tokenizer<'a> {
                         && self.bytes[peek_pos..peek_pos + 4].eq_ignore_ascii_case(b"call")
                         && (peek_pos + 4 >= self.bytes.len()
                             || !self.bytes[peek_pos + 4].is_ascii_alphanumeric());
-                    if is_call {
+                    if is_call && self.brace.is_none() {
                         self.space();
                         self.result.push('{');
                         self.pos += 1;
                         self.skip_whitespace();
                         self.result.push(' ');
                     } else {
-                        // Cassandra maps, {fn ...}, etc. → scan to matching } and emit ?
-                        let mut depth = 1usize;
-                        self.pos += 1; // skip '{'
-                        while !self.at_end() && depth > 0 {
-                            match self.bytes[self.pos] {
-                                b'{' => {
-                                    depth += 1;
-                                    self.pos += 1;
-                                }
-                                b'}' => {
-                                    depth -= 1;
-                                    self.pos += 1;
-                                }
-                                b'\'' => self.skip_string(),
-                                _ => {
-                                    self.pos += 1;
-                                }
-                            }
-                        }
-                        self.emit_placeholder();
+                        // Cassandra maps, {fn ...}, etc. become one ?. Read the inside like the
+                        // rest of the query, and replace its output at the matching `}`.
+                        self.brace = match self.brace {
+                            Some((start, depth)) => Some((start, depth + 1)),
+                            None => Some((self.result.trim_end_matches(' ').len(), 1)),
+                        };
+                        self.pos += 1;
                     }
+                }
+                b'}' if self.brace.is_some() => {
+                    self.pos += 1;
+                    self.close_brace();
                 }
                 b'}' => {
                     if self.maybe_consume_alias_next() {
@@ -1429,6 +1403,7 @@ impl<'a> Tokenizer<'a> {
 
                 // Minus: ->, ->>, or operator, or signed number
                 b'-' => {
+                    let operator = self.pos;
                     match self.peek(1) {
                         Some(b'>') if self.peek(2) == Some(b'>') => {
                             // ->> operator
@@ -1438,9 +1413,7 @@ impl<'a> Tokenizer<'a> {
                             self.emit("->>");
                             self.pos += 3;
                             self.result.push(' ');
-                            if self.config.keep_json_path {
-                                self.pending_json_path = true;
-                            }
+                            self.keep_json_path_literal(operator);
                         }
                         Some(b'>') => {
                             // -> operator
@@ -1450,73 +1423,13 @@ impl<'a> Tokenizer<'a> {
                             self.emit("->");
                             self.pos += 2;
                             self.result.push(' ');
-                            if self.config.keep_json_path {
-                                self.pending_json_path = true;
-                            }
+                            self.keep_json_path_literal(operator);
                         }
-                        Some(b) if b.is_ascii_digit() => {
-                            // Go's old tokenizer ALWAYS scans -digit as a negative number
-                            // regardless of preceding context (tkn.lastChar check is only on next
-                            // char).
-                            {
-                                self.pos += 1; // skip '-'
-                                self.consume_number();
-                                if self.maybe_consume_alias_next() {
-                                    continue;
-                                }
-                                self.emit_placeholder();
-                            }
-                        }
-                        Some(b'.')
-                            if self.peek(2).is_some()
-                                && !self.peek(2).is_some_and(|d| d.is_ascii_digit()) =>
-                        {
-                            // '-' followed by '.' followed by a non-digit non-EOF char:
-                            // Go's tokenizer peeks at '.' then backtracks; because off advances
-                            // past '.', bytes() captures '-.' as a
-                            // single token. Emit '-.' together.
-                            // When '.' is at EOF, Go's advance() doesn't change off (EndChar path),
-                            // so bytes() only returns '-' — handled by the fallthrough `_` arm.
-                            //
-                            // Additionally, Go's advance() for the peek also advances off past the
-                            // non-digit char ('v' in '-.v5'), making it the first byte of the NEXT
-                            // token's bytes() output. Replicate that off-leak inline:
-                            if self.maybe_consume_alias_next() {
-                                continue;
-                            }
-                            self.space();
-                            self.result.push_str("-.");
-                            self.pos += 2;
-                            self.result.push(' ');
-                            // Handle the off-leak: the char at pos was advanced past by Go's peek.
-                            // It becomes the first byte of the next token in Go's model.
-                            if !self.at_end() {
-                                let c_len =
-                                    self.s[self.pos..].chars().next().map_or(1, char::len_utf8);
-                                let after_c = self.pos + c_len;
-                                if after_c < self.bytes.len()
-                                    && self.bytes[after_c].is_ascii_digit()
-                                {
-                                    // Leaked char + following digits = Number in Go → '?'
-                                    self.pos = after_c;
-                                    self.consume_number();
-                                    self.emit_placeholder();
-                                } else {
-                                    // Leaked char becomes the bytes of a '.' token in Go → emit
-                                    // as-is
-                                    let n = c_len.min(self.bytes.len() - self.pos);
-                                    let leaked = self.s[self.pos..self.pos + n].to_owned();
-                                    self.pos += n;
-                                    self.result.push_str(&leaked);
-                                    self.result.push(' ');
-                                }
-                            }
-                        }
-                        Some(b'.') if self.peek(2).is_some_and(|d| d.is_ascii_digit()) => {
-                            // -.digit: Go ALWAYS treats this as a signed float number,
-                            // regardless of the preceding token context.
-                            self.pos += 2; // skip '-.'
-                            self.consume_number_inner(true);
+                        // Signed number. go-sqllexer reads `-.` as the start of one whatever
+                        // follows.
+                        Some(b) if b.is_ascii_digit() || b == b'.' => {
+                            self.pos += 1; // skip '-'
+                            self.consume_number();
                             if self.maybe_consume_alias_next() {
                                 continue;
                             }
@@ -1593,21 +1506,10 @@ impl<'a> Tokenizer<'a> {
                         continue;
                     }
                     match next {
-                        // <@ containment operator: always PG operator when dbms=postgresql,
-                        // but when non-PG and followed by identifier, treat as < @ident
+                        // <@ containment operator
                         Some(b'@') => {
-                            let next2_is_ident = self
-                                .peek(2)
-                                .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_');
-                            if matches!(self.dbms, DbmsKind::Postgresql) || !next2_is_ident {
-                                self.emit("<@");
-                                self.pos += 2;
-                            } else {
-                                // Non-PG dbms with <@name → emit < then @name handled separately
-                                self.space();
-                                self.result.push('<');
-                                self.pos += 1;
-                            }
+                            self.emit("<@");
+                            self.pos += 2;
                         }
                         Some(b'>') => {
                             self.emit("<>");
@@ -1795,7 +1697,11 @@ impl<'a> Tokenizer<'a> {
         {
             self.truncate_result(start);
             self.before_as_len = None;
+            self.brace = self.brace.filter(|&(brace_start, _)| brace_start < start);
             self.emit_placeholder();
+        }
+        while self.brace.is_some() {
+            self.close_brace();
         }
     }
 
@@ -5812,6 +5718,179 @@ mod tests {
                     EVERY_DBMS,
                     "SELECT $1 ? ?",
                     "SELECT ? ? ?",
+                ),
+            ],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_sqllexer_numbers_and_brackets() {
+        assert_sqllexer_masks(
+            &SqlConfig::default(),
+            &[
+                ("SELECT 1ee1234, 1.2.3", EVERY_DBMS, "SELECT ?, ?"),
+                ("SELECT .0b11234", EVERY_DBMS, "SELECT ? ?"),
+                ("SELECT -.'hunter2'", EVERY_DBMS, "SELECT ? ?"),
+                (
+                    "SELECT a // 2, 'x\nhunter2'",
+                    EVERY_DBMS,
+                    "SELECT a / / ?, ?",
+                ),
+                (
+                    "SELECT {\"a}\": 'hunter2'}, {d '2020-01-01'}",
+                    EVERY_DBMS,
+                    "SELECT ?, ?",
+                ),
+                (
+                    "SELECT {fn f({call g(1)}, 'hunter2')}, a",
+                    EVERY_DBMS,
+                    "SELECT ?, a",
+                ),
+                ("SELECT %(name)s, %s", EVERY_DBMS, "SELECT ?, ?"),
+            ],
+        );
+        assert_sqllexer_masks_by_mode(
+            &SqlConfig::default(),
+            &[
+                (
+                    "SELECT 5 %('a)b', 'hunter2')",
+                    EVERY_DBMS,
+                    "SELECT ? % (?, ?)",
+                    "SELECT ? % ( ? )",
+                ),
+                (
+                    "SELECT a AS [b c] FROM t",
+                    NOT_MSSQL,
+                    "SELECT a AS [ b c ] FROM t",
+                    "SELECT a FROM t",
+                ),
+            ],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_keep_json_path_keeps_only_the_path() {
+        assert_sqllexer_masks(
+            &SqlConfig {
+                keep_json_path: true,
+                ..Default::default()
+            },
+            &[
+                (
+                    "SELECT * FROM t WHERE data -> -1 = 'hunter2'",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE data -> ? = ?",
+                ),
+                (
+                    "SELECT * FROM t WHERE data ->> k = 'hunter2'",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE data ->> k = ?",
+                ),
+                (
+                    "SELECT * FROM t WHERE data -> /* c */ 'k' = 'hunter2'",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE data -> 'k' = ?",
+                ),
+                (
+                    "SELECT * FROM t WHERE a <-> 'hunter2'",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE a < -> ?",
+                ),
+            ],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_normalize_only_uses_the_same_scanning() {
+        for (query, dialects, expected) in [
+            (
+                "SELECT price*1234, t.* FROM t",
+                EVERY_DBMS,
+                "SELECT price * 1234, t.* FROM t",
+            ),
+            (
+                "SELECT a[1:1234] FROM t",
+                NOT_MSSQL_OR_ORACLE,
+                "SELECT a [ 1 : 1234 ] FROM t",
+            ),
+            ("SELECT 1ee1234, 1.2.3", EVERY_DBMS, "SELECT 1ee1234, 1.2.3"),
+            (
+                "SELECT * FROM t WHERE a IN (\"hunter2\", \"it's\")",
+                &[DbmsKind::Mysql],
+                "SELECT * FROM t WHERE a IN ( \"hunter2\", \"it's\" )",
+            ),
+        ] {
+            let mode = SqlObfuscationMode::NormalizeOnly;
+            assert_sqllexer(&SqlConfig::default(), mode, dialects, query, expected);
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_sqllexer_modes_hash_matches_go() {
+        use SqlObfuscationMode::{NormalizeOnly, ObfuscateAndNormalize, ObfuscateOnly};
+        const MYSQL: &[DbmsKind] = &[DbmsKind::Mysql];
+        const MSSQL: &[DbmsKind] = &[DbmsKind::Mssql];
+        /// Where `#` is an operator.
+        const OTHERS: &[DbmsKind] = &[DbmsKind::Generic, DbmsKind::Postgresql, DbmsKind::Oracle];
+        const MASK: &[SqlObfuscationMode] = &[ObfuscateOnly, ObfuscateAndNormalize];
+        const EVERY_MODE: &[SqlObfuscationMode] =
+            &[ObfuscateOnly, ObfuscateAndNormalize, NormalizeOnly];
+
+        const JSON_PATH: &str = "SELECT data #>> '{a}' FROM t WHERE id = 42";
+        const TEMP_TABLE: &str = "SELECT * FROM #tmp WHERE id = 1";
+        const XOR: &str = "SELECT a # b FROM t WHERE x = 'hunter2'";
+        const MULTILINE: &str = "SELECT * FROM #tmp WHERE n = 'line\nhunter2'";
+        const NOTE: &str = "SELECT 1 # note\nFROM t";
+        const ALIAS: &str = "SELECT x AS #y FROM t";
+
+        #[rustfmt::skip]
+        let cases: &[(&str, &[DbmsKind], &[SqlObfuscationMode], &str)] = &[
+            (JSON_PATH, OTHERS, MASK, "SELECT data #>> ? FROM t WHERE id = ?"),
+            (JSON_PATH, OTHERS, &[NormalizeOnly], JSON_PATH),
+            (JSON_PATH, MYSQL, EVERY_MODE, "SELECT data"),
+            ("SELECT data #> '{a}' FROM t", OTHERS, MASK, "SELECT data #> ? FROM t"),
+            ("SELECT data #- '{a}' FROM t", OTHERS, MASK, "SELECT data #- ? FROM t"),
+            (TEMP_TABLE, NOT_MYSQL, &[ObfuscateOnly], "SELECT * FROM #tmp WHERE id = ?"),
+            (TEMP_TABLE, OTHERS, &[ObfuscateAndNormalize], "SELECT * FROM # tmp WHERE id = ?"),
+            (TEMP_TABLE, MSSQL, &[ObfuscateAndNormalize], "SELECT * FROM #tmp WHERE id = ?"),
+            (TEMP_TABLE, MYSQL, EVERY_MODE, "SELECT * FROM"),
+            (XOR, NOT_MYSQL, MASK, "SELECT a # b FROM t WHERE x = ?"),
+            (XOR, MYSQL, EVERY_MODE, "SELECT a"),
+            ("SELECT a # 5", NOT_MYSQL, MASK, "SELECT a # ?"),
+            (MULTILINE, NOT_MYSQL, &[ObfuscateOnly], "SELECT * FROM #tmp WHERE n = ?"),
+            (MULTILINE, OTHERS, &[ObfuscateAndNormalize], "SELECT * FROM # tmp WHERE n = ?"),
+            (NOTE, NOT_MYSQL, MASK, "SELECT ? # note FROM t"),
+            (NOTE, MYSQL, MASK, "SELECT ? FROM t"),
+            (ALIAS, OTHERS, &[ObfuscateAndNormalize], "SELECT x AS # y FROM t"),
+            (ALIAS, MSSQL, &[ObfuscateAndNormalize], "SELECT x FROM t"),
+            ("#", NOT_MYSQL, EVERY_MODE, "#"),
+        ];
+        for (query, dialects, modes, expected) in cases {
+            for &mode in *modes {
+                assert_sqllexer(&SqlConfig::default(), mode, dialects, query, expected);
+            }
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_sqllexer_modes_contained_by_is_one_operator() {
+        assert_sqllexer_masks(
+            &SqlConfig::default(),
+            &[
+                (
+                    "SELECT * FROM t WHERE a <@5",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE a <@ ?",
+                ),
+                (
+                    "SELECT * FROM t WHERE a <@name",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE a <@ name",
                 ),
             ],
         );
