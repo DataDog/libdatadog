@@ -933,3 +933,19 @@
 {"input":"SELECT * FROM t WHERE id IN (?, ?, ?)","go":{"default":"SELECT * FROM t WHERE id IN ( ? )","postgresql":"SELECT * FROM t WHERE id IN ( ?, ?, ? )"}}
 {"input":"INSERT INTO t (a, b) VALUES (?, ?), (?, ?)","go":{"default":"INSERT INTO t ( a, b ) VALUES ( ? )","postgresql":"INSERT INTO t ( a, b ) VALUES ( ?, ? ), ( ?, ? )"}}
 {"input":"SELECT * FROM t WHERE (a, b) IN ((1, 2), (3, 4)) AND c = 5","go":{"default":"SELECT * FROM t WHERE ( a, b ) IN ( ( ? )"}}
+{"input":"SELECT * FROM t WHERE {fn f(q'[it's]')} = '{a}' AND b = 'hunter2 -- x'","go":{"default":"SELECT * FROM t WHERE ? = ? AND b = ?"}}
+{"input":"SELECT {fn f(nq'{it's }}')} = 'x'","go":{"default":null}}
+{"input":"SELECT {fn f($$it's }$$)} = 'x'","go":{"default":null}}
+{"input":"SELECT {fn f($a$it's }$a$)} = 'x'","go":{"default":null}}
+{"input":"SELECT {fn f(`it's }`)} = 'x'","go":{"default":null}}
+{"input":"SELECT {fn f(/* it's } */ 1)} = 'x'","go":{"default":null}}
+{"input":"SELECT {fn f(1) -- it's }\n} = 'x'","go":{"default":null}}
+{"input":"SELECT {fn f(1) # it's }\n} = 'x'","go":{"default":null}}
+{"input":"SELECT {a # b}","go":{"default":"SELECT ?"}}
+{"input":"SELECT {a $b}","go":{"default":"SELECT ?"}}
+{"input":"SELECT {a {b}","go":{"default":"SELECT ?"}}
+{"input":"SELECT {fn ABS({fn ABS(1)})}","go":{"default":null}}
+{"input":"{\"password\": \"hunter2\"}","go":{"default":"{ password : hunter2 }"}}
+{"input":"{call f({fn g(\"hunter2\")})}","go":{"default":"{ call f ( { fn g ( hunter2 ) } ) }"}}
+{"input":"{call \"a\".\"b\"(\"c\")}","go":{"default":"{ call a . b ( c ) }"}}
+{"input":"{? = call \"a\"(1)}","go":{"default":"{ ? = call a ( ? ) }"}}

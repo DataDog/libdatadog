@@ -199,6 +199,8 @@ struct Tokenizer<'a> {
     last: Option<char>,
     /// Number of open braces, counted from one that opens the query.
     curlys: usize,
+    /// Whether the brace that opens the query is a procedure call, `{call ...}`.
+    in_call: bool,
     /// Whether a backslash in a quoted string is an ordinary character, as in standard SQL,
     /// instead of escaping the next one, as in `MySQL`.
     literal_escapes: bool,
@@ -217,6 +219,7 @@ impl<'a> Tokenizer<'a> {
             pos: 0,
             last: s.chars().next(),
             curlys: 0,
+            in_call: false,
             literal_escapes,
             seen_escaped_quote: false,
             seen_comment: false,
@@ -364,10 +367,15 @@ impl<'a> Tokenizer<'a> {
             return Ok(Some(self.token(Kind::Literal)));
         }
         self.advance();
+        // Unlike the Agent, take a quoted name for a value in a brace that opens the query, which
+        // can be a JSON document. Only a call has names there, and not in a nested brace.
+        let in_document = self.curlys > usize::from(self.in_call);
         let kind = match ch {
             '\'' => return self.scan_string(ch, Kind::Literal).map(Some),
+            '"' if in_document => return self.scan_string(ch, Kind::Literal).map(Some),
             '"' => return self.scan_string(ch, Kind::DoubleQuoted).map(Some),
             '`' => return self.scan_string(ch, Kind::Identifier).map(Some),
+            '[' if mssql && in_document => return self.scan_string(']', Kind::Literal).map(Some),
             '[' if mssql => return self.scan_string(']', Kind::Bracketed).map(Some),
             '=' | ',' | ';' | '(' | ')' | '[' | ']' => Kind::Char(ch),
             ':' => self.scan_colon()?,
@@ -675,22 +683,30 @@ impl<'a> Tokenizer<'a> {
         // the query.
         let opens_query = self.start == 0 && self.last.is_none_or(|c| c.is_ascii());
         if opens_query || self.curlys > 0 {
+            if opens_query {
+                let word = self.s[self.pos..].trim_start();
+                let word = word.split(|c: char| !c.is_alphanumeric()).next();
+                self.in_call = word.is_some_and(|word| word.eq_ignore_ascii_case("call"));
+            }
             self.curlys += 1;
             return Ok(Kind::Other);
         }
-        // Unlike the Agent, a `}` in a quoted string doesn't end the sequence, or the rest of the
-        // string would be read as SQL.
+        // Unlike the Agent, a `}` in a string or a comment doesn't end the sequence, or the rest of
+        // it would be read as SQL. Read what can start one as anywhere else.
         loop {
-            let Some(c) = self.last else {
-                return Err(SqlObfuscationError::UnterminatedEscapeSequence);
-            };
-            self.advance();
-            match c {
-                '}' => return Ok(Kind::Literal),
-                '\'' | '"' => {
-                    self.scan_string(c, Kind::Literal)?;
+            match self.last {
+                None => return Err(SqlObfuscationError::UnterminatedEscapeSequence),
+                // The Agent ends the sequence at the inner `}`, then rejects the outer one. Unlike
+                // it, don't rely on finding the outer one.
+                Some('{') => return Err(SqlObfuscationError::UnexpectedCharacter),
+                Some('}') => {
+                    self.advance();
+                    return Ok(Kind::Literal);
                 }
-                _ => {}
+                Some(c) if is_letter(c) || "'\"`$-/".contains(c) => {
+                    self.scan()?;
+                }
+                Some(_) => self.advance(),
             }
         }
     }
@@ -1103,19 +1119,76 @@ mod tests {
         );
     }
 
+    /// Whatever can hold a quote or a brace is read in `{...}` as it is anywhere else.
     #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
     #[test]
     fn quoted_brace_does_not_end_an_escape_sequence() {
+        for quoted in [
+            "'it''s }'",
+            "\"it's }\"",
+            "`it's }`",
+            "q'[it's }]'",
+            "NQ'{it's }}'",
+            "$$it's }$$",
+            "$a$it's }$a$",
+            "/* it's } */ 1",
+            "1 -- it's }\n",
+            "1 // it's }\n",
+            "1 # it's }\n",
+        ] {
+            let query = format!("SELECT {{fn f({quoted})}} = '{{a}}' AND b = 'hunter2 -- x'");
+            assert_all(
+                DbmsKind::Generic,
+                &[(query.as_str(), Ok("SELECT ? = ? AND b = ?"))],
+            );
+        }
         assert_all(
             DbmsKind::Generic,
             &[
                 (
-                    "INSERT INTO t VALUES ({'k': 'a}hunter2'}) -- it's",
+                    "INSERT INTO t VALUES ({'k':'a}hunter2'}) -- it's",
                     Ok("INSERT INTO t VALUES ( ? )"),
                 ),
-                ("SELECT {fn f(\"a}hunter2\")} -- \"", Ok("SELECT ?")),
+                // An error is safer than looking for the end of these.
+                (
+                    "SELECT {fn f(1) # b}",
+                    Err(Error::UnterminatedEscapeSequence),
+                ),
+                ("SELECT {a $b}", Err(Error::UnterminatedDollarQuote)),
+                ("SELECT {a {b}", Err(Error::UnexpectedCharacter)),
             ],
         );
+    }
+
+    /// A query can be a JSON document, where a double-quoted string is a value.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn masks_strings_in_a_brace_that_opens_the_query() {
+        for dbms in [DbmsKind::Generic, DbmsKind::Mssql] {
+            assert_all(
+                dbms,
+                &[
+                    ("{\"password\": \"hunter2\"}", Ok("{ ? : ? }")),
+                    (
+                        "{\"a\": {\"b\": [\"c\"]}}",
+                        Ok(if dbms == DbmsKind::Mssql {
+                            "{ ? : { ? : ? } }"
+                        } else {
+                            "{ ? : { ? : [ ? ] } }"
+                        }),
+                    ),
+                    // The names of a call are kept, and what follows the brace is read as usual.
+                    ("{call \"a\".\"b\"(1)}", Ok("{ call a . b ( ? ) }")),
+                    ("{ CALL \"a\"(1)}", Ok("{ CALL a ( ? ) }")),
+                    (
+                        "{call f({fn g(\"hunter2\")})}",
+                        Ok("{ call f ( { fn g ( ? ) } ) }"),
+                    ),
+                    ("{caller \"a\"}", Ok("{ caller ? }")),
+                    ("{a} \"b\"", Ok("{ a } b")),
+                ],
+            );
+        }
     }
 
     #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
@@ -1213,7 +1286,9 @@ mod tests {
     const PUNCTUATION: &str = "a double-quoted string after `=` and punctuation can be a value";
     const EMPTY_HASH_COMMENT: &str =
         "an empty `#` comment would drop the next line, which may hold a quote";
-    const QUOTED_BRACE: &str = "a `}` in a string would show the rest of the string";
+    const QUOTED_BRACE: &str =
+        "a quote or a brace in a string, a comment or a nested brace would show a string";
+    const JSON_DOCUMENT: &str = "a double-quoted string in a JSON document is a value";
     const MINUS_DOT: &str = "`-.` would drop a quote after it; no valid SQL has it";
     const ALPHABETIC: &str = "combining vowel signs are part of an identifier";
     const ASCII_CASE: &str = "`ſ` is not a letter of a keyword; no valid SQL has it";
@@ -1236,6 +1311,20 @@ mod tests {
         ("a #- b", &["mssql"], Some("a # - b"), LONE_HASH),
         ("SELECT a #\nFROM t", &["mssql"], Some("SELECT a # FROM t"), LONE_HASH),
         ("SELECT 1 #\n, 'it\nhunter2' -- it's", &["mssql"], Some("SELECT ? #, ?"), LONE_HASH),
+        ("{\"Plan\": {\"Node Type\": \"Seq Scan\", \"Relation Name\": \"users\", \"Total Cost\": 10.50}}", ALL, Some("{ ? : { ? : ? : ? : ? } }"), JSON_DOCUMENT),
+        ("{\"Plan\": {\"Node Type\": \"Index Scan\", \"Index Name\": \"users_pkey\", \"Filter\": \"(id = 42)\"}}", ALL, Some("{ ? : { ? : ? : ? : ? } }"), JSON_DOCUMENT),
+        ("{\"Plan\": {\"Node Type\": \"Hash Join\", \"Hash Cond\": \"(u.id = o.user_id)\"}}", ALL, Some("{ ? : { ? : ? : ? } }"), JSON_DOCUMENT),
+        ("{\"Plan\": null}", ALL, Some("{ ? : ? }"), JSON_DOCUMENT),
+        ("{\"Plan\": {\"Filter\": \"((status)::text = 'active'::text)\", \"Rows\": 1000}}", ALL, Some("{ ? : { ? : ? : ? } }"), JSON_DOCUMENT),
+        ("{\"Plan\": {\"Output\": [\"id\", \"name\", \"email\"], \"Total Cost\": 123.45}}", &["default", "dollar_quoted_func", "replace_digits", "keep_sql_alias", "postgresql"], Some("{ ? : { ? : [ ? ], ? : ? } }"), JSON_DOCUMENT),
+        ("{\"Plan\": {\"Output\": [\"id\", \"name\", \"email\"], \"Total Cost\": 123.45}}", &["mssql"], Some("{ ? : { ? : ? : ? } }"), JSON_DOCUMENT),
+        ("{\"Plan\": {\"Node Type\": \"Aggregate\", \"Group Key\": [\"user_id\"], \"Filter\": \"(count(*) > 10)\"}}", &["default", "dollar_quoted_func", "replace_digits", "keep_sql_alias", "postgresql"], Some("{ ? : { ? : ? : [ ? ], ? : ? } }"), JSON_DOCUMENT),
+        ("{\"Plan\": {\"Node Type\": \"Aggregate\", \"Group Key\": [\"user_id\"], \"Filter\": \"(count(*) > 10)\"}}", &["mssql"], Some("{ ? : { ? : ? : ? : ? } }"), JSON_DOCUMENT),
+        ("{\"Plan\": {\"Node Type\": \"Index Scan\", \"Total Cost\": 123.45, \"Rows\": 1000}}", ALL, Some("{ ? : { ? : ? : ? : ? } }"), JSON_DOCUMENT),
+        ("{\"Plan\": {\"Filter\": \"((status)::text = 'active'::text)\"}}", ALL, Some("{ ? : { ? : ? } }"), JSON_DOCUMENT),
+        ("{\"password\": \"hunter2\"}", ALL, Some("{ ? : ? }"), JSON_DOCUMENT),
+        ("{call f({fn g(\"hunter2\")})}", ALL, Some("{ call f ( { fn g ( ? ) } ) }"), JSON_DOCUMENT),
+        ("{? = call \"a\"(1)}", ALL, Some("{ ? = call ? ( ) }"), JSON_DOCUMENT),
         ("SELECT * FROM t WHERE a = 'it\\'s hunter2' -- it's", ALL, Some("SELECT * FROM t WHERE a = ?"), QUOTE_BEFORE_WORD),
         ("SELECT * FROM t WHERE a = 'it\\'s hunter2' AND b = 'cut", ALL, None, QUOTE_BEFORE_WORD),
         ("SELECT * FROM t WHERE a = 'C:\\' AND b = 'hunter2' -- it's", ALL, Some("SELECT * FROM t WHERE a = ? AND b = ?"), QUOTE_BEFORE_WORD),
@@ -1254,6 +1343,17 @@ mod tests {
         ("SELECT a #\nFROM t", NO_DBMS, Some("SELECT a FROM t"), EMPTY_HASH_COMMENT),
         ("SELECT 1 #\n, 'it\nhunter2' -- it's", NO_DBMS, Some("SELECT ?, ?"), EMPTY_HASH_COMMENT),
         ("INSERT INTO t VALUES ({'k': 'a}hunter2'}) -- it's", ALL, Some("INSERT INTO t VALUES ( ? )"), QUOTED_BRACE),
+        ("SELECT * FROM t WHERE {fn f(q'[it's]')} = '{a}' AND b = 'hunter2 -- x'", &["mssql", "postgresql"], None, QUOTED_BRACE),
+        ("SELECT {fn f(nq'{it's }}')} = 'x'", NO_DBMS, Some("SELECT ? = ?"), QUOTED_BRACE),
+        ("SELECT {fn f($$it's }$$)} = 'x'", ALL, Some("SELECT ? = ?"), QUOTED_BRACE),
+        ("SELECT {fn f($a$it's }$a$)} = 'x'", &["default", "dollar_quoted_func", "replace_digits", "keep_sql_alias", "postgresql"], Some("SELECT ? = ?"), QUOTED_BRACE),
+        ("SELECT {fn f(`it's }`)} = 'x'", ALL, Some("SELECT ? = ?"), QUOTED_BRACE),
+        ("SELECT {fn f(/* it's } */ 1)} = 'x'", ALL, Some("SELECT ? = ?"), QUOTED_BRACE),
+        ("SELECT {fn f(1) -- it's }\n} = 'x'", ALL, Some("SELECT ? = ?"), QUOTED_BRACE),
+        ("SELECT {fn f(1) # it's }\n} = 'x'", NO_DBMS, Some("SELECT ? = ?"), QUOTED_BRACE),
+        ("SELECT {a # b}", NO_DBMS, None, QUOTED_BRACE),
+        ("SELECT {a $b}", &["default", "dollar_quoted_func", "replace_digits", "keep_sql_alias", "postgresql"], None, QUOTED_BRACE),
+        ("SELECT {a {b}", ALL, None, QUOTED_BRACE),
         ("SELECT -.'hunter2'", ALL, Some("SELECT - . ?"), MINUS_DOT),
         ("SELECT -.x", ALL, Some("SELECT - . x"), MINUS_DOT),
         ("SELECT का FROM t", ALL, Some("SELECT का FROM t"), ALPHABETIC),
