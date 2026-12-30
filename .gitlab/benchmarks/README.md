@@ -23,9 +23,10 @@ Execution flow on each PR:
 
 1. `compute_impacted_crates` works out which crates the PR touches.
 2. Each `benchmarks` shard picks its crates, clones the candidate and baseline checkouts into
-   `workspace/`, runs `benchmark/run_benchmarks_ci.sh` on both, converts the criterion output with
-   `benchmark_analyzer`, and uploads the results to S3 and the Benchmarking Platform API.
-3. `benchmarks_combine` merges the shard reports and posts a single PR comment.
+   `workspace/`, runs `benchmark/run_benchmarks_ci.sh` on both, converts the criterion output to
+   JSON with `benchmark_analyzer`, and uploads the results to S3 and the Benchmarking Platform API.
+3. `benchmarks_combine` runs a single `benchmark_analyzer` comparison and analysis across all
+   shards' converted JSONs and posts one PR comment.
 
 On `main`, the full workspace runs and the baseline is the previous release tag.
 

@@ -5,15 +5,10 @@
 
 set -eu
 
-CI_JOB_DATE=$(date +%s)
-export CI_JOB_DATE
-CPU_MODEL=$(grep -Eo 'Model name: .*' "$ARTIFACTS_DIR/lscpu.txt" | sed 's/Model name://' | awk '{$1=$1;print}')
-export CPU_MODEL
-
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" &> /dev/null && pwd 2> /dev/null)"
 readonly SCRIPT_DIR
 # shellcheck disable=1091 # The script is not run from this directory so ./ relative path is incorrect
-source "${SCRIPT_DIR}/config-benchmark-env.sh"
+source "${SCRIPT_DIR}/config-logging.sh"
 # shellcheck disable=1091 # The script is not run from this directory so ./ relative path is incorrect
 source "${SCRIPT_DIR}/config-benchmark-analyzer.sh"
 
@@ -43,9 +38,15 @@ function map_custom_measurement_to_metric() {
 
 function build_extra_params() {
   local config=$1
-  local config_hash="${config^^}_HASH"
-  local config_time="${config^^}_TIME"
-  local config_branch="${config^^}_BRANCH"
+  local prefix
+  case "${config}" in
+    baseline) prefix="BASELINE" ;;
+    candidate) prefix="CANDIDATE" ;;
+    *) prefix="$(printf '%s' "${config}" | tr '[:lower:]' '[:upper:]')" ;;
+  esac
+  local config_hash="${prefix}_HASH"
+  local config_time="${prefix}_TIME"
+  local config_branch="${prefix}_BRANCH"
   printf '{
     "config":"%s",
     "baseline_or_candidate":"%s",
@@ -215,63 +216,110 @@ function convert_benchmarks() {
   done
 }
 
-function analyze_reports() {
-  local config=$1 folder=$2
-  local converted_files=()
-  local file
-  while IFS= read -r file; do
-    converted_files+=("${file}")
-  done < <(find "${folder}" -type f -name "benchmark-${config}.converted.json")
-  (( ${#converted_files[@]} > 0 )) || return 0
+function collect_converted_files() {
+  local config=$1
+  shift
+  local dir file
+  for dir in "$@"; do
+    [[ -d "${dir}/${config}" ]] || continue
+    while IFS= read -r file; do
+      echo "${file}"
+    done < <(find "${dir}/${config}" -type f -name "benchmark-${config}.converted.json" | sort)
+  done
+}
 
+function analyze_reports() {
+  local config=$1 out_folder=$2
+  shift 2
+  (( $# > 0 )) || return 0
+  mkdir -p "${out_folder}"
   benchmark_analyzer analyze \
     --format=md \
     --groupby=group \
-    --outpath="${folder}/analysis-${config}.md" \
-    "${converted_files[@]}"
+    --outpath="${out_folder}/analysis-${config}.md" \
+    "$@"
 }
 
-message "$(basename "$0") started"
+# Convert raw Criterion outputs in CANDIDATE_REPORTS_PATH / BASELINE_REPORTS_PATH into
+# merged `benchmark-{candidate,baseline}.converted.json` files inside ARTIFACTS_DIR.
+function run_convert() {
+  CI_JOB_DATE=$(date +%s)
+  export CI_JOB_DATE
+  CPU_MODEL=$(grep -Eo 'Model name: .*' "${ARTIFACTS_DIR}/lscpu.txt" | sed 's/Model name://' | awk '{$1=$1;print}')
+  export CPU_MODEL
 
-# Clear stale outputs, but keep the .txt files: capture-hardware-software-info.sh wrote the
-# hardware/software info there (lscpu, hwinfo, uname, ...), and it belongs in the artifacts.
-find "${ARTIFACTS_DIR:?}" -mindepth 1 -maxdepth 1 ! -name '*.txt' -exec rm -rf {} +
+  # shellcheck disable=1091 # The script is not run from this directory so ./ relative path is incorrect
+  source "${SCRIPT_DIR}/config-benchmark-env.sh"
 
-for config in baseline candidate; do
-  crp="${config^^}_REPORTS_PATH"
-  if [[ -d "${!crp}" ]]; then
-    convert_benchmarks "${config}" "${!crp}" "${ARTIFACTS_DIR}/${config}"
-    analyze_reports "${config}" "${ARTIFACTS_DIR}/${config}"
-  fi
-done
+  # Clear stale outputs, but keep the .txt files: capture-hardware-software-info.sh wrote the
+  # hardware/software info there (lscpu, hwinfo, uname, ...), and it belongs in the artifacts.
+  find "${ARTIFACTS_DIR:?}" -mindepth 1 -maxdepth 1 ! -name '*.txt' -exec rm -rf {} +
 
-if [[ -d "${ARTIFACTS_DIR}/baseline" ]]; then
-  # TODO: remove this guard once main produces criterion-custom-measurements/ (every
-  # baseline will emit *-<metric>).
-  # Older baselines may still emit custom-measurement scenarios (e.g. `allocated_bytes`)
-  # under `criterion/` as `execution_time`, while candidate emits them under
-  # `criterion-custom-measurements/` as `allocated_mem`. `benchmark_analyzer compare
-  # pairwise` crashes with IndexError if a scenario is present on both sides with disjoint
-  # metrics, so exclude `candidate/*-<metric>` from pairwise comparison whenever `baseline`
-  # has no `*-<metric>` files (conversion, analysis, S3, and BP API upload still keep them).
-  skip_candidate_metrics=()
-  for metric in "${CUSTOM_METRICS[@]}"; do
-    has_baseline_metric=false
-    for f in "${ARTIFACTS_DIR}/baseline"/*-"${metric}"/benchmark-baseline.converted.json; do
-      if [[ -f "${f}" ]]; then
-        has_baseline_metric=true
-        break
-      fi
-    done
-    if [[ "${has_baseline_metric}" != "true" ]]; then
-      skip_candidate_metrics+=("${metric}")
+  local config crp
+  for config in baseline candidate; do
+    case "${config}" in
+      baseline) crp="BASELINE_REPORTS_PATH" ;;
+      candidate) crp="CANDIDATE_REPORTS_PATH" ;;
+    esac
+    if [[ -d "${!crp}" ]]; then
+      convert_benchmarks "${config}" "${!crp}" "${ARTIFACTS_DIR}/${config}"
     fi
   done
+}
 
-  converted_files=()
+# Generate a single unified Markdown analysis and pairwise comparison in ARTIFACTS_DIR from
+# already-converted JSON files across one or more shard directories (defaults to ARTIFACTS_DIR).
+function run_report() {
+  local input_dirs=("$@")
+  if (( ${#input_dirs[@]} == 0 )); then
+    input_dirs=("${ARTIFACTS_DIR}")
+  fi
+
+  local baseline_files=() candidate_files=() file
   while IFS= read -r file; do
-    skip_file=false
-    if [[ "${file}" == "${ARTIFACTS_DIR}/candidate/"* ]]; then
+    baseline_files+=("${file}")
+  done < <(collect_converted_files "baseline" "${input_dirs[@]}")
+
+  while IFS= read -r file; do
+    candidate_files+=("${file}")
+  done < <(collect_converted_files "candidate" "${input_dirs[@]}")
+
+  if (( ${#baseline_files[@]} > 0 )); then
+    analyze_reports "baseline" "${ARTIFACTS_DIR}/baseline" "${baseline_files[@]}"
+  fi
+  if (( ${#candidate_files[@]} > 0 )); then
+    analyze_reports "candidate" "${ARTIFACTS_DIR}/candidate" "${candidate_files[@]}"
+  fi
+
+  if (( ${#baseline_files[@]} > 0 )); then
+    # TODO: remove this guard once main produces criterion-custom-measurements/ (every
+    # baseline will emit *-<metric>).
+    # Older baselines may still emit custom-measurement scenarios (e.g. `allocated_bytes`)
+    # under `criterion/` as `execution_time`, while candidate emits them under
+    # `criterion-custom-measurements/` as `allocated_mem`. `benchmark_analyzer compare
+    # pairwise` crashes with IndexError if a scenario is present on both sides with disjoint
+    # metrics, so exclude `candidate/*-<metric>` from pairwise comparison whenever `baseline`
+    # has no `*-<metric>` files across any shard (conversion, analysis, S3, and BP API upload
+    # still keep them).
+    local skip_candidate_metrics=()
+    local metric has_baseline_metric f
+    for metric in "${CUSTOM_METRICS[@]}"; do
+      has_baseline_metric=false
+      for f in "${baseline_files[@]}"; do
+        if [[ "$(basename "$(dirname "${f}")")" == *"-${metric}" ]]; then
+          has_baseline_metric=true
+          break
+        fi
+      done
+      if [[ "${has_baseline_metric}" != "true" ]]; then
+        skip_candidate_metrics+=("${metric}")
+      fi
+    done
+
+    local compare_files=("${baseline_files[@]}")
+    local parent_dir skip_file
+    for file in "${candidate_files[@]+"${candidate_files[@]}"}"; do
+      skip_file=false
       parent_dir="$(basename "$(dirname "${file}")")"
       for metric in "${skip_candidate_metrics[@]+"${skip_candidate_metrics[@]}"}"; do
         if [[ "${parent_dir}" == *"-${metric}" ]]; then
@@ -279,19 +327,50 @@ if [[ -d "${ARTIFACTS_DIR}/baseline" ]]; then
           break
         fi
       done
-    fi
-    if [[ "${skip_file}" != "true" ]]; then
-      converted_files+=("${file}")
-    fi
-  done < <(find "${ARTIFACTS_DIR}" -type f -name "benchmark-*.converted.json")
-  if (( ${#converted_files[@]} > 0 )); then
-    benchmark_analyzer compare pairwise \
-      --baseline='{"config":"baseline"}' \
-      --candidate='{"config":"candidate"}' \
-      --format=md-nodejs \
-      --outpath="${ARTIFACTS_DIR}/comparison-baseline-vs-candidate.md" \
-      "${converted_files[@]}"
-  fi
-fi
+      if [[ "${skip_file}" != "true" ]]; then
+        compare_files+=("${file}")
+      fi
+    done
 
-message "$(basename "$0") finished"
+    if (( ${#compare_files[@]} > 0 )); then
+      benchmark_analyzer compare pairwise \
+        --baseline='{"config":"baseline"}' \
+        --candidate='{"config":"candidate"}' \
+        --format=md-nodejs \
+        --outpath="${ARTIFACTS_DIR}/comparison-baseline-vs-candidate.md" \
+        "${compare_files[@]}"
+    fi
+  fi
+}
+
+function main() {
+  local mode="${1:-all}"
+  if (( $# > 0 )); then
+    shift
+  fi
+
+  message "$(basename "$0") (${mode}) started"
+
+  case "${mode}" in
+    convert)
+      run_convert
+      ;;
+    report)
+      run_report "$@"
+      ;;
+    all)
+      run_convert
+      run_report "${ARTIFACTS_DIR}"
+      ;;
+    *)
+      echo "ERROR: unknown mode '${mode}'. Expected: convert | report [dir...] | all" >&2
+      return 2
+      ;;
+  esac
+
+  message "$(basename "$0") (${mode}) finished"
+}
+
+if [[ "${BASH_SOURCE[0]:-}" == "${0}" ]]; then
+  main "$@"
+fi
