@@ -176,6 +176,8 @@ struct Tokenizer<'a> {
     last_was_assign: bool,
     // The length of result before an open `{`, and how many are open
     brace: Option<(usize, usize)>,
+    // The end of the last comment
+    comment_end: usize,
     // The length of result before the first string with a quote right after a backslash. The query
     // may come from a dialect that reads that quote the other way.
     misreadable_from: Option<usize>,
@@ -197,6 +199,7 @@ impl<'a> Tokenizer<'a> {
             pending_savepoint: false,
             last_was_assign: false,
             brace: None,
+            comment_end: 0,
             misreadable_from: None,
             has_stray_quote: false,
         }
@@ -321,6 +324,7 @@ impl<'a> Tokenizer<'a> {
             }
             _ => return false,
         }
+        self.comment_end = self.pos;
         self.has_stray_quote |=
             self.misreadable_from.is_some() && self.bytes[start..self.pos].contains(&b'\'');
         true
@@ -778,9 +782,10 @@ impl<'a> Tokenizer<'a> {
     /// With `keep_json_path`, keeps the string or number that directly follows a JSON operator.
     fn keep_json_path_literal(&mut self, operator: usize) {
         // go-sqllexer reads an operator such as `<->` as one token, which is not a JSON operator.
-        let is_json_operator = !self.bytes[..operator]
-            .last()
-            .is_some_and(|b| b"+-*/=<>!&|^%~?@:#".contains(b));
+        let is_json_operator = operator == self.comment_end
+            || !self.bytes[..operator]
+                .last()
+                .is_some_and(|b| b"+-*/=<>!&|^%~?@:#".contains(b));
         if !self.config.keep_json_path || !is_json_operator {
             return;
         }
@@ -795,6 +800,7 @@ impl<'a> Tokenizer<'a> {
         let start = self.pos;
         match self.peek(0) {
             Some(b'\'') => self.skip_string(),
+            Some(b'"') if matches!(self.dbms, DbmsKind::Mysql) => self.skip_string(),
             Some(b'0'..=b'9') => self.consume_number(),
             _ => return,
         }
@@ -5840,6 +5846,16 @@ mod tests {
                     "SELECT * FROM t WHERE data -> /* c */ 'k' = 'hunter2'",
                     EVERY_DBMS,
                     "SELECT * FROM t WHERE data -> 'k' = ?",
+                ),
+                (
+                    "SELECT * FROM t WHERE data /* c */-> 'k' = 'hunter2'",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE data -> 'k' = ?",
+                ),
+                (
+                    "SELECT * FROM t WHERE data -> \"$.a\" = \"hunter2\"",
+                    &[DbmsKind::Mysql],
+                    "SELECT * FROM t WHERE data -> \"$.a\" = ?",
                 ),
                 (
                     "SELECT * FROM t WHERE a <-> 'hunter2'",
