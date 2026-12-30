@@ -228,6 +228,7 @@ pub enum DbmsKind {
     Mysql,
     Postgresql,
     Oracle,
+    Db2,
 }
 
 /// See `DbmsKind` for the list of supported DBMS.

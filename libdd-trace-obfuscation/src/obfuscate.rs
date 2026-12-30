@@ -57,6 +57,21 @@ const SQL_QUERY_ATTRIBUTES: [&str; 3] = [TAG_SQLQUERY, TAG_DB_STATEMENT, TAG_DB_
 const TAG_HTTPURL: &str = "http.url";
 /// `TAG_DBMS` represents a DBMS tag. It selects the SQL dialect in the go-sqllexer modes only.
 const TAG_DBMS: &str = "db.type";
+
+/// The SQL dialect that a span's `db.type` names.
+///
+/// Like go-sqllexer, whose names these are, we match them exactly.
+fn sql_dialect(db_type: Option<&str>) -> DbmsKind {
+    match db_type {
+        Some("mssql" | "sqlserver" | "sql-server") => DbmsKind::Mssql,
+        Some("postgresql" | "postgres") => DbmsKind::Postgresql,
+        Some("mysql") => DbmsKind::Mysql,
+        Some("oracle") => DbmsKind::Oracle,
+        Some("ibm_db2") => DbmsKind::Db2,
+        _ => DbmsKind::Generic,
+    }
+}
+
 /// Obfuscate a resource name for client-side stats (Version 1).
 ///
 /// Applies the same resource transformations as `obfuscate_pb_span`, but only for span types whose
@@ -81,9 +96,7 @@ pub fn obfuscate_resource_for_stats(
 ) -> Option<String> {
     match span_type {
         "sql" | "cassandra" if !resource.is_empty() => {
-            let dbms: DbmsKind = dbms_hint
-                .and_then(|d| d.try_into().ok())
-                .unwrap_or_default();
+            let dbms = sql_dialect(dbms_hint);
             Some(obfuscate_sql_resource(resource, obfuscation_config, dbms))
         }
         "redis" | "valkey" => Some(quantize_redis_string(resource)),
@@ -183,12 +196,7 @@ pub fn obfuscate_pb_span(span: &mut pb::Span, config: &ObfuscationConfig) {
 /// Obfuscates the resource and SQL query attributes of a `pb::Span`, matching the Datadog Agent's
 /// `obfuscateSQLSpan` / `obfuscateSQLAttributes`.
 fn obfuscate_pb_sql_span(span: &mut pb::Span, config: &ObfuscationConfig) {
-    let dbms: DbmsKind = span
-        .meta
-        .get(TAG_DBMS)
-        .map(String::as_str)
-        .and_then(|dbms| TryInto::try_into(dbms).ok())
-        .unwrap_or_default();
+    let dbms = sql_dialect(span.meta.get(TAG_DBMS).map(String::as_str));
     let obfuscated_resource = (!span.resource.is_empty()).then(|| {
         // On failure the resource is discarded for the Agent's marker rather than forwarded
         // as sent; see `obfuscate_sql_resource`.
@@ -381,12 +389,7 @@ pub fn obfuscate_v04_span<T: TraceData>(span: &mut v04::Span<T>, config: &Obfusc
 /// Obfuscates the resource and SQL query attributes of a [`v04::Span`], matching the Datadog
 /// Agent's `obfuscateSQLSpan` / `obfuscateSQLAttributes`.
 fn obfuscate_v04_sql_span<T: TraceData>(span: &mut v04::Span<T>, config: &ObfuscationConfig) {
-    let dbms: DbmsKind = span
-        .meta
-        .get(TAG_DBMS)
-        .map(as_str)
-        .and_then(|dbms| TryInto::try_into(dbms).ok())
-        .unwrap_or_default();
+    let dbms = sql_dialect(span.meta.get(TAG_DBMS).map(as_str));
     let raw_resource = as_str(&span.resource);
     let obfuscated_resource = (!raw_resource.is_empty()).then(|| {
         // On failure the resource is discarded for the Agent's marker rather than forwarded
@@ -574,10 +577,7 @@ pub fn obfuscate_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig) {
 /// Obfuscates the resource and SQL query attributes of a [`SpanMut`], matching the Datadog Agent's
 /// `obfuscateSQLSpan` / `obfuscateSQLAttributes`.
 fn obfuscate_trait_sql_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig) {
-    let dbms: DbmsKind = span
-        .attribute_str(TAG_DBMS)
-        .and_then(|dbms| dbms.try_into().ok())
-        .unwrap_or_default();
+    let dbms = sql_dialect(span.attribute_str(TAG_DBMS));
     let obfuscated_resource = (!span.resource().is_empty()).then(|| {
         // On failure the resource is discarded for the Agent's marker rather than forwarded
         // as sent; see `obfuscate_sql_resource`.
@@ -1271,6 +1271,96 @@ mod tests {
         for key in keys {
             assert_eq!(span.meta.get(key).unwrap(), "4111111111111111", "{key}");
         }
+    }
+
+    /// The go-sqllexer modes know every `db.type` that go-sqllexer does, in stats and in each kind
+    /// of span.
+    #[cfg_attr(miri, ignore = "obfuscates plain span strings; no unsafe in path")]
+    #[test]
+    #[allow(deprecated)]
+    fn test_sql_dialect_names() {
+        use super::{obfuscate_v1_span, obfuscate_v04_span};
+        use libdd_trace_utils::span::{v1, v04};
+
+        const BACKSLASH: &str = r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2'";
+        const BRACKETS: &str = "SELECT [it's], 'hunter2'";
+        const BOTH_MASKED: &str = "SELECT * FROM t WHERE a = ? AND b = ?";
+
+        for (resource, db_type, expected) in [
+            (BACKSLASH, "sqlserver", BOTH_MASKED),
+            (BACKSLASH, "sql-server", BOTH_MASKED),
+            (BACKSLASH, "postgres", BOTH_MASKED),
+            (BACKSLASH, "ibm_db2", BOTH_MASKED),
+            (BRACKETS, "sqlserver", "SELECT it's, ?"),
+            (BRACKETS, "sql-server", "SELECT it's, ?"),
+            // go-sqllexer matches names exactly.
+            (
+                r"SELECT * FROM t WHERE a = 'say \' hunter2' AND b = 5",
+                "MSSQL",
+                BOTH_MASKED,
+            ),
+        ] {
+            for obfuscation_mode in [
+                SqlObfuscationMode::ObfuscateOnly,
+                SqlObfuscationMode::ObfuscateAndNormalize,
+            ] {
+                let mut config = obfuscation_config::ObfuscationConfig::default();
+                config.sql.obfuscation_mode = obfuscation_mode;
+
+                let stats =
+                    obfuscate_resource_for_stats("sql", resource, Some(db_type), &config.sql);
+
+                let mut pb_span = test_utils::create_test_span(111, 222, 0, 1, true);
+                pb_span.r#type = "sql".to_owned();
+                pb_span.resource = resource.to_owned();
+                pb_span
+                    .meta
+                    .insert("db.type".to_owned(), db_type.to_owned());
+                obfuscate_pb_span(&mut pb_span, &config);
+
+                let mut v04_span = v04::SpanBytes {
+                    r#type: "sql".into(),
+                    resource: resource.into(),
+                    ..Default::default()
+                };
+                v04_span.meta.insert("db.type".into(), db_type.into());
+                obfuscate_v04_span(&mut v04_span, &config);
+
+                let mut v1_span = v1::SpanBytes {
+                    r#type: "sql".into(),
+                    resource: resource.into(),
+                    ..Default::default()
+                };
+                v1_span
+                    .attributes
+                    .insert("db.type".into(), v1::AttributeValue::String(db_type.into()));
+                obfuscate_v1_span(&mut v1_span, &config);
+
+                for (kind, got) in [
+                    ("stats", stats.as_deref()),
+                    ("pb", Some(pb_span.resource.as_str())),
+                    ("v0.4", Some(v04_span.resource.as_str())),
+                    ("v1", Some(v1_span.resource.as_str())),
+                ] {
+                    assert_eq!(
+                        got,
+                        Some(expected),
+                        "{kind}, {obfuscation_mode:?}, {db_type}: {resource}"
+                    );
+                }
+            }
+        }
+
+        // The default mode doesn't use them.
+        assert_eq!(
+            obfuscate_resource_for_stats(
+                "sql",
+                "SELECT [a] FROM t",
+                Some("sqlserver"),
+                &SqlConfig::default()
+            ),
+            obfuscate_stats("sql", "SELECT [a] FROM t"),
+        );
     }
 
     #[cfg_attr(miri, ignore = "obfuscates plain span strings; no unsafe in path")]

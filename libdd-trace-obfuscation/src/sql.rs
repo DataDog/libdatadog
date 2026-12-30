@@ -50,65 +50,6 @@ fn apply_replace_digits(ident: &str) -> String {
     result
 }
 
-/// Returns the index just past the closing `'` of a quoted string starting at `start`.
-fn find_quoted_string_end(bytes: &[u8], start: usize) -> Option<usize> {
-    if bytes.get(start) != Some(&b'\'') {
-        return None;
-    }
-    // First: try short close (no backslash escape) — standard SQL uses '' only
-    let short_end = {
-        let mut i = start + 1;
-        let mut result = None;
-        while i < bytes.len() {
-            if bytes[i] == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2; // '' escape
-                    continue;
-                } else {
-                    result = Some(i + 1);
-                    break;
-                }
-            }
-            i += 1;
-        }
-        result
-    };
-
-    // Use the short close if what follows is a SQL word boundary (not alphanumeric/underscore),
-    // meaning the string truly ends there. If followed by alphanumeric, the \' was likely
-    // an escape and the string continues — try greedy (with backslash escape).
-    let short_at_boundary = short_end.is_some_and(|end| {
-        !bytes
-            .get(end)
-            .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
-    });
-
-    if short_at_boundary {
-        return short_end;
-    }
-
-    // Greedy: use backslash escape to find a longer match
-    let mut i = start + 1;
-    let mut escaped = false;
-    while i < bytes.len() {
-        if escaped {
-            escaped = false;
-        } else if bytes[i] == b'\\' {
-            escaped = true;
-        } else if bytes[i] == b'\'' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                i += 1; // '' escape inside greedy scan
-            } else {
-                return Some(i + 1);
-            }
-        }
-        i += 1;
-    }
-
-    // Greedy found nothing; fall back to short_end (even if not at word boundary)
-    short_end
-}
-
 /// Find the end of a dollar-quoted string $tag$...$tag$ as the default (`Unspecified`) mode scans
 /// it. Returns (`inner_start`, `inner_end`, `outer_end`), or None when the opening or closing tag
 /// is missing, in which case the string runs to the end of the input.
@@ -207,6 +148,12 @@ struct Tokenizer<'a> {
     // True when the last emitted operator was a standalone = (assignment/comparison)
     // Used to detect value context for double-quoted strings
     last_was_assign: bool,
+    // The length of result before the first string with a quote right after a backslash. The query
+    // may come from a dialect that reads that quote the other way.
+    misreadable_from: Option<usize>,
+    // True when a string never closed, or a comment after `misreadable_from` held a quote. Either
+    // is a sign that we did misread one.
+    has_stray_quote: bool,
 }
 
 impl<'a> Tokenizer<'a> {
@@ -222,7 +169,15 @@ impl<'a> Tokenizer<'a> {
             pending_savepoint: false,
             pending_json_path: false,
             last_was_assign: false,
+            misreadable_from: None,
+            has_stray_quote: false,
         }
+    }
+
+    /// Drops the output after `len`, and moves a mark that pointed into it.
+    fn truncate_result(&mut self, len: usize) {
+        self.result.truncate(len);
+        self.misreadable_from = self.misreadable_from.map(|from| from.min(len));
     }
 
     fn peek(&self, offset: usize) -> Option<u8> {
@@ -312,6 +267,24 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// Moves past the comment that starts here. Returns false if none does.
+    fn skip_comment(&mut self) -> bool {
+        let start = self.pos;
+        match &self.bytes[start..] {
+            [b'-', b'-', ..] => self.skip_line_comment(),
+            // Only MySQL has these.
+            [b'#', ..] if matches!(self.dbms, DbmsKind::Mysql) => self.skip_line_comment(),
+            [b'/', b'*', ..] => {
+                self.pos += 2;
+                self.skip_block_comment();
+            }
+            _ => return false,
+        }
+        self.has_stray_quote |=
+            self.misreadable_from.is_some() && self.bytes[start..self.pos].contains(&b'\'');
+        true
+    }
+
     const fn skip_line_comment(&mut self) {
         while !self.at_end() && self.bytes[self.pos] != b'\n' {
             self.pos += 1;
@@ -331,15 +304,53 @@ impl<'a> Tokenizer<'a> {
         self.pos = self.bytes.len();
     }
 
-    /// Handle a single-quoted string: emit '?'
-    fn handle_single_quote(&mut self) {
-        let str_start = self.pos;
-        if let Some(end) = find_quoted_string_end(self.bytes, self.pos) {
-            self.pos = end;
-        } else {
-            // Unterminated string: consume to end of input, emit ?
-            self.pos = self.bytes.len();
+    /// Whether a backslash in the string that opens at `quote` escapes the next character.
+    ///
+    /// Like go-sqllexer, we go by the dialect. `PostgreSQL` reads one as an escape only in
+    /// `E'...'`.
+    fn has_backslash_escapes(&self, quote: usize) -> bool {
+        match self.dbms {
+            DbmsKind::Mssql | DbmsKind::Oracle | DbmsKind::Db2 => false,
+            DbmsKind::Postgresql => {
+                let mut before = self.s[..quote].chars().rev();
+                matches!(before.next(), Some('e' | 'E'))
+                    && !before
+                        .next()
+                        .is_some_and(|c| is_sqllexer_letter(c) || c.is_ascii_digit())
+            }
+            _ => true,
         }
+    }
+
+    /// Moves past the string that opens here, or to the end of the input when it never closes. A
+    /// doubled delimiter stands for one, as in `'it''s'`.
+    fn skip_string(&mut self) {
+        let delimiter = self.bytes[self.pos];
+        let has_escapes = self.has_backslash_escapes(self.pos);
+        let mut after_backslash = false;
+        self.pos += 1;
+        while let Some(b) = self.peek(0) {
+            self.pos += 1;
+            if b == delimiter {
+                if after_backslash {
+                    self.misreadable_from.get_or_insert(self.result.len());
+                }
+                if !(after_backslash && has_escapes) {
+                    if self.peek(0) != Some(delimiter) {
+                        return;
+                    }
+                    self.pos += 1;
+                }
+            }
+            after_backslash = b == b'\\' && !after_backslash;
+        }
+        self.has_stray_quote = true;
+    }
+
+    /// Handle a quoted string: emit '?'
+    fn handle_quoted_string(&mut self) {
+        let str_start = self.pos;
+        self.skip_string();
         self.emit_quoted_string(str_start);
     }
 
@@ -362,7 +373,10 @@ impl<'a> Tokenizer<'a> {
     fn handle_oracle_quoted_string(&mut self) {
         let start = self.pos;
         let quote = start + self.s[start..].find('\'').unwrap_or_default();
-        self.pos = find_oracle_quote_end(self.s, quote).unwrap_or(self.s.len());
+        self.pos = find_oracle_quote_end(self.s, quote).unwrap_or_else(|| {
+            self.has_stray_quote = true;
+            self.s.len()
+        });
         self.emit_quoted_string(start);
     }
 
@@ -388,7 +402,7 @@ impl<'a> Tokenizer<'a> {
     fn maybe_consume_alias_next(&mut self) -> bool {
         if let Some(before_len) = self.before_as_len.take() {
             // Truncate result to remove the ' AS' we emitted
-            self.result.truncate(before_len);
+            self.truncate_result(before_len);
             return true; // caller should skip emitting the token
         }
         false
@@ -440,7 +454,7 @@ impl<'a> Tokenizer<'a> {
             // Don't consume alias here - emit AS but remember where to truncate
             // Trim trailing space from result if any
             if self.last_char() == Some(b' ') {
-                self.result.pop();
+                self.truncate_result(self.result.len() - 1);
             }
             let before_len = self.result.len();
             self.space();
@@ -636,6 +650,7 @@ impl<'a> Tokenizer<'a> {
         else {
             // Unterminated: the string runs to the end of the input.
             self.pos = self.bytes.len();
+            self.has_stray_quote = true;
             if self.is_normalize_only() {
                 self.emit(&self.s[start..]);
             } else {
@@ -691,11 +706,9 @@ impl<'a> Tokenizer<'a> {
                     }
                 }
 
-                // Line comment: -- ... (also // like Go's old tokenizer)
-                b'-' if self.peek(1) == Some(b'-') => {
-                    self.pos += 2;
-                    self.skip_line_comment();
-                }
+                b'-' | b'/' | b'#' if self.skip_comment() => {}
+
+                // Line comment: // ...
                 b'/' if self.peek(1) == Some(b'/') => {
                     self.pos += 2;
                     self.skip_line_comment();
@@ -757,12 +770,6 @@ impl<'a> Tokenizer<'a> {
                     }
                 }
 
-                // Block comment: /* ... */
-                b'/' if self.peek(1) == Some(b'*') => {
-                    self.pos += 2;
-                    self.skip_block_comment();
-                }
-
                 // Semicolon
                 b';' => {
                     self.pos += 1;
@@ -811,16 +818,15 @@ impl<'a> Tokenizer<'a> {
                     self.pos += 1;
                     // Remove any trailing space before comma (input may have `token ,`)
                     if self.last_char() == Some(b' ') {
-                        self.result.pop();
+                        self.truncate_result(self.result.len() - 1);
                     }
                     self.result.push(',');
                     // Space after comma handled by next token's space() call
                 }
 
-                // Single-quoted string
-                b'\'' => {
-                    self.handle_single_quote();
-                }
+                // Quoted string. MySQL reads double quotes as strings too.
+                b'\'' => self.handle_quoted_string(),
+                b'"' if matches!(self.dbms, DbmsKind::Mysql) => self.handle_quoted_string(),
 
                 // Backtick identifier (MySQL-style, handle doubled backtick escaping)
                 b'`' => {
@@ -1066,11 +1072,7 @@ impl<'a> Tokenizer<'a> {
                 // Hex literal: X'...' or x'...'
                 b'X' | b'x' if self.peek(1) == Some(b'\'') => {
                     self.pos += 1; // skip 'X'/'x'
-                    if let Some(end) = find_quoted_string_end(self.bytes, self.pos) {
-                        self.pos = end;
-                    } else {
-                        self.pos += 1;
-                    }
+                    self.skip_string();
                     if self.maybe_consume_alias_next() {
                         continue;
                     }
@@ -1282,14 +1284,7 @@ impl<'a> Tokenizer<'a> {
                                     depth -= 1;
                                     self.pos += 1;
                                 }
-                                b'\'' => {
-                                    if let Some(end) = find_quoted_string_end(self.bytes, self.pos)
-                                    {
-                                        self.pos = end;
-                                    } else {
-                                        self.pos += 1;
-                                    }
-                                }
+                                b'\'' => self.skip_string(),
                                 _ => {
                                     self.pos += 1;
                                 }
@@ -1514,14 +1509,9 @@ impl<'a> Tokenizer<'a> {
                     }
                 }
 
-                // Minus: --, ->, ->>, or operator, or signed number
+                // Minus: ->, ->>, or operator, or signed number
                 b'-' => {
                     match self.peek(1) {
-                        Some(b'-') => {
-                            // Already handled above, but just in case
-                            self.pos += 2;
-                            self.skip_line_comment();
-                        }
                         Some(b'>') if self.peek(2) == Some(b'>') => {
                             // ->> operator
                             if self.maybe_consume_alias_next() {
@@ -1895,6 +1885,15 @@ impl<'a> Tokenizer<'a> {
                     self.pos += c.len_utf8();
                 }
             }
+        }
+        // If we misread a quote, what we took for the text between strings is really inside them.
+        if self.has_stray_quote
+            && !self.is_normalize_only()
+            && let Some(start) = self.misreadable_from
+        {
+            self.truncate_result(start);
+            self.before_as_len = None;
+            self.emit_placeholder();
         }
     }
 
@@ -5620,6 +5619,179 @@ mod tests {
             got_lower.as_deref(),
             Ok("SELECT * FROM t limit ?"),
             "lowercase limit should also be collapsed: {got_lower:?}"
+        );
+    }
+
+    const EVERY_DBMS: &[DbmsKind] = &[
+        DbmsKind::Generic,
+        DbmsKind::Mysql,
+        DbmsKind::Mssql,
+        DbmsKind::Postgresql,
+        DbmsKind::Oracle,
+    ];
+    /// Where a backslash escapes the next character of a string.
+    const ESCAPES: &[DbmsKind] = &[DbmsKind::Generic, DbmsKind::Mysql];
+    /// Where a backslash is an ordinary character of a string, except in `E'...'`.
+    const NO_ESCAPES: &[DbmsKind] = &[DbmsKind::Mssql, DbmsKind::Postgresql, DbmsKind::Oracle];
+
+    #[track_caller]
+    fn assert_sqllexer(
+        config: &SqlConfig,
+        obfuscation_mode: SqlObfuscationMode,
+        dialects: &[DbmsKind],
+        query: &str,
+        expected: &str,
+    ) {
+        let config = SqlConfig {
+            obfuscation_mode,
+            ..config.clone()
+        };
+        for &dbms in dialects {
+            assert_eq!(
+                obfuscate_sql(query, &config, dbms).as_deref(),
+                Ok(expected),
+                "query: {query:?}, mode: {obfuscation_mode:?}, dbms: {dbms:?}"
+            );
+        }
+    }
+
+    /// Checks `(query, dialects, output)` in both modes that obfuscate.
+    #[track_caller]
+    fn assert_sqllexer_masks(config: &SqlConfig, cases: &[(&str, &[DbmsKind], &str)]) {
+        for (query, dialects, expected) in cases {
+            for mode in [
+                SqlObfuscationMode::ObfuscateOnly,
+                SqlObfuscationMode::ObfuscateAndNormalize,
+            ] {
+                assert_sqllexer(config, mode, dialects, query, expected);
+            }
+        }
+    }
+
+    /// Checks `(query, dialects, output of ObfuscateOnly, output of ObfuscateAndNormalize)`.
+    #[track_caller]
+    fn assert_sqllexer_masks_by_mode(
+        config: &SqlConfig,
+        cases: &[(&str, &[DbmsKind], &str, &str)],
+    ) {
+        for (query, dialects, only, normalized) in cases {
+            let mode = SqlObfuscationMode::ObfuscateOnly;
+            assert_sqllexer(config, mode, dialects, query, only);
+            let mode = SqlObfuscationMode::ObfuscateAndNormalize;
+            assert_sqllexer(config, mode, dialects, query, normalized);
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_sqllexer_strings() {
+        assert_sqllexer_masks(
+            &SqlConfig::default(),
+            &[
+                (
+                    r"SELECT * FROM t WHERE a = 'say \' hunter2'",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'O\'Brien' AND b = 5",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ? AND b = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = E'O\'Brien' AND b = 5",
+                    &[DbmsKind::Postgresql],
+                    "SELECT * FROM t WHERE a = E ? AND b = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2'",
+                    NO_ESCAPES,
+                    "SELECT * FROM t WHERE a = ? AND b = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\'AND b = 'hunter2'",
+                    NO_ESCAPES,
+                    "SELECT * FROM t WHERE a = ? AND b = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a LIKE 'x' ESCAPE '\'",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE a LIKE ? ESCAPE ?",
+                ),
+                (
+                    "SELECT * FROM t WHERE a = \"hunter2\"",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                ("SELECT \"hunter2 FROM t", &[DbmsKind::Mysql], "SELECT ?"),
+                ("SELECT x'hunter2", EVERY_DBMS, "SELECT ?"),
+            ],
+        );
+        assert_sqllexer_masks_by_mode(
+            &SqlConfig::default(),
+            &[(
+                "SELECT * FROM t WHERE a IN (\"hunter2\", \"it's\")",
+                &[DbmsKind::Mysql],
+                "SELECT * FROM t WHERE a IN (?, ?)",
+                "SELECT * FROM t WHERE a IN ( ? )",
+            )],
+        );
+    }
+
+    /// When a query shows that we may have misread a quote after a backslash, everything from that
+    /// string on becomes one `?`.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_sqllexer_doubtful_backslash() {
+        assert_sqllexer_masks(
+            &SqlConfig::default(),
+            &[
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2'",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2 -- x'",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2 /* x'",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2 # x'",
+                    &[DbmsKind::Mysql],
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2' AND c = '$$'",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'O\'Brien' AND b = 'x'",
+                    NO_ESCAPES,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                (
+                    "SELECT * FROM t WHERE a = 'O\\'Brien' -- note\nAND b = 5",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ? AND b = ?",
+                ),
+                (r"SELECT {f('C:\'), 'hunter2'}", EVERY_DBMS, "SELECT ?"),
+                (r"SELECT {'a\'b'} é, 'x", EVERY_DBMS, "SELECT ?"),
+            ],
+        );
+        // It masks nothing, so there is nothing to hide.
+        assert_sqllexer(
+            &SqlConfig::default(),
+            SqlObfuscationMode::NormalizeOnly,
+            ESCAPES,
+            r"SELECT 'O\'Brien', b, 'x",
+            r"SELECT 'O\'Brien', b, 'x",
         );
     }
 }
