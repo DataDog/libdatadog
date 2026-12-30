@@ -358,7 +358,7 @@ impl std::fmt::Display for ShmNamespace {
             ShmNamespace::User(uid) => write!(f, "{uid}"),
             ShmNamespace::Thread(pid) => write!(f, "t{pid}"),
         }?;
-        write!(f, "-{}", crate::shm_path::endpoint_version_tag())
+        write!(f, "-{}", crate::endpoint_version::tag())
     }
 }
 
@@ -1699,7 +1699,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "pure shm namespace formatting; no unsafe in path")]
     #[test]
     fn shm_namespaces_carry_the_endpoint_version_tag() {
-        let tag = crate::shm_path::endpoint_version_tag();
+        let tag = crate::endpoint_version::tag();
         assert_eq!(ShmNamespace::User(1000).to_string(), format!("1000-{tag}"));
         assert_eq!(
             ShmNamespace::Thread(4242).to_string(),

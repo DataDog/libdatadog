@@ -245,7 +245,7 @@ static SHM_NAMESPACE: LazyLock<String> = LazyLock::new(|| {
     format!(
         "{}-{}",
         primary_sidecar_identifier(),
-        crate::shm_path::endpoint_version_tag()
+        crate::endpoint_version::tag()
     )
 });
 

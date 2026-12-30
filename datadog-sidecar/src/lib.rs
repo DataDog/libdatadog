@@ -20,6 +20,7 @@ pub mod config;
 #[cfg(unix)]
 pub mod crashtracker;
 mod dump;
+mod endpoint_version;
 pub mod entry;
 mod fd_limits;
 #[cfg(feature = "tracing")]
