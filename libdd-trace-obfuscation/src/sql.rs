@@ -83,6 +83,34 @@ fn is_sqllexer_letter(c: char) -> bool {
     c.is_ascii_alphabetic() || c == '_' || (!c.is_ascii() && c.is_alphabetic())
 }
 
+/// go-sqllexer's `isAlphaNumeric`: a character of a bind parameter or system variable.
+fn is_parameter_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// The words that go-sqllexer ends at a `.`, so that a literal can follow (`SELECT.5`). Sorted.
+#[rustfmt::skip]
+const SQLLEXER_KEYWORDS: &[&str] = &[
+    "ADD", "ALL", "ALTER", "ANALYZE", "AND", "ANY", "AS", "ASC", "ASSERTION", "BEGIN", "BETWEEN",
+    "BY", "CASE", "CHECK", "CLONE", "CLUSTER", "COLUMN", "COMMIT", "CONSTRAINT", "COPY", "CREATE",
+    "CUBE", "DATABASE", "DECLARE", "DEFAULT", "DELETE", "DESC", "DISTINCT", "DOMAIN", "DROP",
+    "ELSE", "END", "ESCAPE", "EXEC", "EXECUTE", "EXISTS", "EXPLAIN", "FALSE", "FOREIGN", "FROM",
+    "GRANT", "GROUP", "HAVING", "IF", "ILIKE", "IN", "INDEX", "INNER", "INSERT", "INTO", "IS",
+    "JOIN", "KEY", "LATERAL", "LEFT", "LIKE", "LIMIT", "LITERAL", "MERGE", "NOT", "NULL", "OF",
+    "OFFSET", "ON", "ONLY", "OR", "ORDER", "OUT", "OUTER", "PLPGSQL", "PRIMARY", "PROC",
+    "PROCEDURE", "RECURSIVE", "REPLACE", "RETURNING", "RETURNS", "REVOKE", "RIGHT", "ROLLBACK",
+    "ROLLUP", "ROWNUM", "SELECT", "SET", "SKIP", "SOME", "STRAIGHT_JOIN", "TABLE", "TEMPORARY",
+    "TOP", "TRIGGER", "TRUE", "TRUNCATE", "UNION", "UNIQUE", "UNLOGGED", "UPDATE", "USE", "USING",
+    "VACUUM", "VALUES", "VIEW", "WHERE", "WINDOW", "WITH",
+];
+
+fn is_sqllexer_keyword(word: &str) -> bool {
+    let word = word.bytes().map(|b| b.to_ascii_uppercase());
+    SQLLEXER_KEYWORDS
+        .binary_search_by(|keyword| keyword.bytes().cmp(word.clone()))
+        .is_ok()
+}
+
 /// A character of a dollar-quote tag in the go-sqllexer modes: an ASCII letter, digit or `_`, or
 /// any non-ASCII character, as `PostgreSQL` accepts. go-sqllexer v0.2.7 only takes non-ASCII
 /// letters and numbers (`isAlphaNumeric`), so it emits a string such as `$€$secret$€$` as sent;
@@ -627,15 +655,15 @@ impl<'a> Tokenizer<'a> {
         let start = self.pos;
         let rest = &self.s[start + 1..];
         let tag_end = start + 1 + rest.find(|c| !is_dollar_tag_char(c)).unwrap_or(rest.len());
-        if self.bytes.get(tag_end) != Some(&b'$') {
+        let starts_name = rest.starts_with(is_sqllexer_letter);
+        // SQL Server has names such as `$action`, and no dollar-quoted strings with a tag.
+        if self.bytes.get(tag_end) != Some(&b'$')
+            || (starts_name && matches!(self.dbms, DbmsKind::Mssql))
+        {
             // Not a dollar-quoted string, e.g. `$foo` or `$(`.
             self.pos += 1;
-            if rest.chars().next().is_some_and(is_sqllexer_letter) {
-                while !self.at_end()
-                    && (is_ident_char(self.bytes[self.pos]) || self.bytes[self.pos] == b'.')
-                {
-                    self.pos += 1;
-                }
+            if starts_name {
+                self.pos = self.identifier_end(self.pos);
                 self.emit_identifier(&self.s[start..self.pos]);
             } else {
                 self.before_as_len = None;
@@ -688,6 +716,67 @@ impl<'a> Tokenizer<'a> {
         self.result.push_str(body);
         self.result.push_str(DOLLAR_QUOTED_FUNC_TAG);
         self.last_was_assign = false;
+    }
+
+    /// The position of the `close` that ends the plain name starting at `start`: words of letters,
+    /// digits and `_`, joined by single spaces, dots or dashes and not starting with a digit. Such
+    /// a name holds nothing that go-sqllexer would mask or read as a quote.
+    fn plain_name_end(&self, start: usize, close: u8) -> Option<usize> {
+        let mut at_word_start = true;
+        for (i, c) in self.s[start..].char_indices() {
+            match c {
+                ' ' | '.' | '-' if !at_word_start => at_word_start = true,
+                '0'..='9' if !at_word_start => {}
+                c if is_sqllexer_letter(c) => at_word_start = false,
+                _ => {
+                    let end = start + i;
+                    return (!at_word_start && self.bytes[end] == close).then_some(end);
+                }
+            }
+        }
+        None
+    }
+
+    /// The end of the identifier that starts at `start`, as go-sqllexer reads it. A double quote in
+    /// it is an ordinary character, except that `."` opens a quoted part, where we stop.
+    ///
+    /// go-sqllexer also accepts `/`, `!` and `?`. We don't, because that would keep the `5` of
+    /// `a/5`.
+    fn identifier_end(&self, start: usize) -> usize {
+        let rest = &self.s[start..];
+        let mut after_dot = false;
+        for (i, c) in rest.char_indices() {
+            match c {
+                c if is_sqllexer_letter(c) => {}
+                '.' if is_sqllexer_keyword(&rest[..i]) => return start + i, // `SELECT.5`
+                '*' if after_dot => return start + i + 1,                   // `t.*`
+                // The `"` arm reads the quoted part.
+                '"' if after_dot
+                    && !matches!(self.dbms, DbmsKind::Mysql)
+                    && rest[i + 1..].contains('"') =>
+                {
+                    return start + i;
+                }
+                '.' | '$' | '#' | '@' | '"' | '0'..='9' => {}
+                _ => return start + i,
+            }
+            after_dot = c == '.';
+        }
+        self.s.len()
+    }
+
+    /// Whether a parameter such as `:name` starts here. Only Oracle has numbered ones (`:1`):
+    /// elsewhere, a number after a colon is a literal, as in `a[1:9]`.
+    fn at_colon_parameter(&self) -> bool {
+        let name = &self.s[self.pos + 1..];
+        name.starts_with(is_sqllexer_letter)
+            || (matches!(self.dbms, DbmsKind::Oracle) && name.starts_with(is_parameter_char))
+    }
+
+    /// The end of the parameter or variable name that starts at `start`. It has no dots or symbols.
+    fn parameter_end(&self, start: usize) -> usize {
+        let rest = &self.s[start..];
+        start + rest.find(|c| !is_parameter_char(c)).unwrap_or(rest.len())
     }
 
     #[allow(clippy::too_many_lines, reason = "FIXME: split this function")]
@@ -828,6 +917,19 @@ impl<'a> Tokenizer<'a> {
                 b'\'' => self.handle_quoted_string(),
                 b'"' if matches!(self.dbms, DbmsKind::Mysql) => self.handle_quoted_string(),
 
+                // go-sqllexer reads backticks as quotes only for MySQL. Elsewhere we still drop
+                // them around a plain name, and otherwise a backtick is an ordinary character:
+                // treating it as a quote could hide the start of a string.
+                b'`' if !matches!(self.dbms, DbmsKind::Mysql)
+                    && self
+                        .plain_name_end(self.pos + 1, b'`')
+                        .is_none_or(|end| self.bytes.get(end + 1) == Some(&b'`')) =>
+                {
+                    self.before_as_len = None;
+                    self.emit("`");
+                    self.pos += 1;
+                }
+
                 // Backtick identifier (MySQL-style, handle doubled backtick escaping)
                 b'`' => {
                     self.pos += 1;
@@ -887,8 +989,10 @@ impl<'a> Tokenizer<'a> {
                             self.pos += ch.len_utf8();
                         }
                     }
-                    let ident_owned = ident_buf;
-                    let ident = ident_owned.as_str();
+                    if self.config.replace_digits {
+                        ident_buf = apply_replace_digits(&ident_buf);
+                    }
+                    let ident = ident_buf.as_str();
                     if !self.at_end() {
                         self.pos += 1; // skip closing quote
                     }
@@ -919,9 +1023,7 @@ impl<'a> Tokenizer<'a> {
                         }
                     } else {
                         // For empty identifiers, keep quotes (empty ident without quotes = invalid
-                        // SQL) Go's replaceFilter never applies
-                        // replace_digits to DoubleQuotedString tokens (only
-                        // ID/TableName), so we never digit-replace quoted identifier content.
+                        // SQL)
                         let out = if ident.is_empty() {
                             format!("\"{ident}\"")
                         } else {
@@ -1001,26 +1103,12 @@ impl<'a> Tokenizer<'a> {
                 b'$' => {
                     let next = self.peek(1);
                     match next {
-                        // Positional param: $1, $2, $?, $09
+                        // Positional param: $1, $2, $?, $09. A fraction isn't part of it.
                         Some(b) if b.is_ascii_digit() || b == b'?' => {
                             let token_start = self.pos;
-                            self.pos += 1; // skip '$'
-                            // Go's scanPreparedStatement calls scanNumber which only scans
-                            // decimal digits (not all alphanumeric). Letters like 'C' in "$2C"
-                            // are NOT part of the positional param.
-                            while !self.at_end()
-                                && (self.bytes[self.pos].is_ascii_digit()
-                                    || self.bytes[self.pos] == b'?')
-                            {
+                            self.pos += 2;
+                            while b != b'?' && self.peek(0).is_some_and(|b| b.is_ascii_digit()) {
                                 self.pos += 1;
-                            }
-                            // Go's scanNumber follows the fraction path: a trailing '.' (and any
-                            // following digits) is consumed as part of the number, e.g. "$0." → "?"
-                            if !self.at_end() && self.bytes[self.pos] == b'.' {
-                                self.pos += 1; // consume '.'
-                                while !self.at_end() && self.bytes[self.pos].is_ascii_digit() {
-                                    self.pos += 1;
-                                }
                             }
                             if self.maybe_consume_alias_next() {
                                 continue;
@@ -1033,27 +1121,6 @@ impl<'a> Tokenizer<'a> {
                             } else {
                                 self.emit_placeholder();
                             }
-                        }
-                        // SQL Server identifier such as `$action` in a MERGE's OUTPUT clause,
-                        // as in Go: a `$` followed by a letter (Go's isLetter).
-                        _ if matches!(self.dbms, DbmsKind::Mssql)
-                            && self.s[self.pos + 1..].chars().next().is_some_and(|c| {
-                                c.is_alphabetic() || matches!(c, '_' | '@' | '#')
-                            }) =>
-                        {
-                            let start = self.pos;
-                            self.pos += 1; // skip '$'
-                            while !self.at_end()
-                                && (is_ident_char(self.bytes[self.pos])
-                                    || self.bytes[self.pos] == b'$')
-                            {
-                                self.pos += 1;
-                            }
-                            let token = &self.s[start..self.pos];
-                            if self.maybe_consume_alias_next() {
-                                continue;
-                            }
-                            self.emit(token);
                         }
                         // Anything else: a dollar-quoted string, a `$identifier` or a lone `$`.
                         _ => self.sqllexer_dollar(),
@@ -1151,15 +1218,9 @@ impl<'a> Tokenizer<'a> {
                     }
                 }
 
-                // Number starting with '.'
-                // Only treat .digit as a float literal if NOT preceded by an identifier char.
-                // When preceded by an identifier, '.2' is a qualifier (Go's scanIdentifier includes
-                // '.')
-                b'.' if self.peek(1).is_some_and(|b| b.is_ascii_digit())
-                    && !self
-                        .last_char()
-                        .is_some_and(|b| is_ident_char(b) || b == b'"' || b == b'`') =>
-                {
+                // Number starting with '.'. A name includes the dots after it, so none comes
+                // before.
+                b'.' if self.peek(1).is_some_and(|b| b.is_ascii_digit()) => {
                     let num_start = self.pos;
                     self.pos += 1; // skip '.'
                     // Go's scanNumber(seenDecimalPoint=true) doesn't loop back to fraction,
@@ -1177,60 +1238,20 @@ impl<'a> Tokenizer<'a> {
                 }
 
                 // Plain dot (qualifier separator)
-                // When preceded by an identifier and followed by digits, Go's scanIdentifier
-                // includes '.' in the identifier (see ContainsRune(".*$",...)).
-                // We need to handle ident.digit as a single identifier-like token.
                 b'.' => {
-                    let after_dot_is_digit = self.peek(1).is_some_and(|b| b.is_ascii_digit());
                     let preceded_by_ident = self
                         .last_char()
                         .is_some_and(|b| is_ident_char(b) || b == b'"' || b == b'`');
-                    if after_dot_is_digit && preceded_by_ident {
-                        // handled below
-                    } else if !after_dot_is_digit && !preceded_by_ident {
+                    if !preceded_by_ident {
                         // Standalone dot not after identifier: needs space (Go adds space before
                         // every token)
                         if self.maybe_consume_alias_next() {
                             continue;
                         }
                         self.space();
-                        self.result.push('.');
-                        self.pos += 1;
-                        continue;
                     }
-                    if after_dot_is_digit && preceded_by_ident {
-                        // Scan the rest of the identifier (including .digit parts) as one unit
-                        let start = self.pos; // start at '.'
-                        self.pos += 1; // skip '.'
-                        while !self.at_end()
-                            && (is_ident_char(self.bytes[self.pos]) || self.bytes[self.pos] == b'.')
-                        {
-                            if self.bytes[self.pos] == b'.' {
-                                if self
-                                    .peek(1)
-                                    .is_some_and(|b| b.is_ascii_digit() || is_ident_char(b))
-                                {
-                                    self.pos += 1;
-                                } else {
-                                    break;
-                                }
-                            } else {
-                                self.pos += 1;
-                            }
-                        }
-                        let suffix = &self.s[start..self.pos];
-                        // Apply replace_digits if configured, otherwise emit as-is
-                        let out = if self.config.replace_digits {
-                            apply_replace_digits(suffix)
-                        } else {
-                            suffix.to_string()
-                        };
-                        // Append directly to result (already have the identifier prefix)
-                        self.result.push_str(&out);
-                    } else {
-                        self.result.push('.');
-                        self.pos += 1;
-                    }
+                    self.result.push('.');
+                    self.pos += 1;
                 }
 
                 // Numeric literal
@@ -1308,28 +1329,16 @@ impl<'a> Tokenizer<'a> {
                     if self.peek(1) == Some(b'@') {
                         // @@global_var
                         let start = self.pos;
-                        self.pos += 2; // skip '@@'
-                        while !self.at_end() && is_ident_char(self.bytes[self.pos]) {
-                            self.pos += 1;
-                        }
+                        self.pos = self.parameter_end(start + 2);
                         let token = &self.s[start..self.pos];
                         if self.maybe_consume_alias_next() {
                             continue;
                         }
                         self.emit(token);
-                    } else if self.peek(1).is_some_and(|b| {
-                        b.is_ascii_alphanumeric()
-                            || b == b'_'
-                            || b == b'#'
-                            || b == b'$'
-                            || b == b'*'
-                    }) {
-                        // @name, @1, @#name, @$name, @*name — all valid Go ident chars (ASCII)
+                    } else if self.s[self.pos + 1..].starts_with(is_parameter_char) {
+                        // @name, @1
                         let start = self.pos;
-                        self.pos += 1; // skip '@'
-                        while !self.at_end() && is_ident_char(self.bytes[self.pos]) {
-                            self.pos += 1;
-                        }
+                        self.pos = self.parameter_end(start + 1);
                         let token = self.s[start..self.pos].to_string();
                         if self.maybe_consume_alias_next() {
                             continue;
@@ -1341,43 +1350,6 @@ impl<'a> Tokenizer<'a> {
                             self.emit_placeholder();
                         } else {
                             self.emit(&token);
-                        }
-                    } else if self.peek(1).is_some_and(|b| b > 127) {
-                        // @unicodeLetter — Go's isAlphaNumeric includes Unicode letters
-                        let next_char = self.s[self.pos + 1..].chars().next();
-                        if next_char.is_some_and(|c| c.is_alphabetic() || c == '_') {
-                            let start = self.pos;
-                            self.pos += 1; // skip '@'
-                            while !self.at_end() {
-                                if self.bytes[self.pos] == b'#' || self.bytes[self.pos] == b'@' {
-                                    self.pos += 1;
-                                    continue;
-                                }
-                                let rest = &self.s[self.pos..];
-                                match rest.chars().next() {
-                                    Some(c) if c.is_alphanumeric() || c == '_' => {
-                                        self.pos += c.len_utf8();
-                                    }
-                                    _ => break,
-                                }
-                            }
-                            let token = self.s[start..self.pos].to_string();
-                            if self.maybe_consume_alias_next() {
-                                continue;
-                            }
-                            if self.config.replace_digits {
-                                self.emit(&apply_replace_digits(&token));
-                            } else {
-                                self.emit(&token);
-                            }
-                        } else {
-                            if self.maybe_consume_alias_next() {
-                                continue;
-                            }
-                            self.space();
-                            self.result.push('@');
-                            self.pos += 1;
-                            self.result.push(' ');
                         }
                     } else if self.peek(1) == Some(b'>') {
                         // @> operator
@@ -1422,20 +1394,14 @@ impl<'a> Tokenizer<'a> {
                             self.pos += 2;
                             self.result.push(' ');
                         }
-                        Some(b)
-                            if b.is_ascii_alphanumeric() || b == b'_' || b == b'#' || b == b'@' =>
-                        {
-                            // :name bind parameter - keep as-is; '#' is valid in Go identifiers;
-                            // '@' is isLeadingLetter in Go
+                        // :name bind parameter - keep as-is
+                        Some(_) if self.at_colon_parameter() => {
                             let start = self.pos;
-                            self.pos += 1; // skip ':'
-                            // Go's scanBindVar loops while isLetter || isDigit || ch == '.'
-                            while !self.at_end()
-                                && (is_ident_char(self.bytes[self.pos])
-                                    || self.bytes[self.pos] == b'.')
-                            {
-                                self.pos += 1;
-                            }
+                            self.pos = if matches!(self.dbms, DbmsKind::Oracle) {
+                                self.parameter_end(start + 1)
+                            } else {
+                                self.identifier_end(start + 1)
+                            };
                             let token = &self.s[start..self.pos];
                             if self.maybe_consume_alias_next() {
                                 continue;
@@ -1445,54 +1411,6 @@ impl<'a> Tokenizer<'a> {
                             // the next token doesn't get its space suppressed by space()'s
                             // qualifier-separator logic (which checks last_char == '.').
                             if token.ends_with('.') {
-                                self.result.push(' ');
-                            }
-                        }
-                        Some(b) if b > 127 => {
-                            // Non-ASCII byte: check if it starts a Unicode letter.
-                            // Go's normalizer emits ':' and a following IDENT without a space
-                            // in bind-variable context. Treat ':unicodeword' as a single token.
-                            let next_char = self.s[self.pos + 1..].chars().next();
-                            if next_char.is_some_and(|c| c.is_alphabetic() || c == '_') {
-                                let start = self.pos;
-                                self.pos += 1; // skip ':'
-                                while !self.at_end() {
-                                    // '#' and '@' are valid Go identifier chars (isLetter includes
-                                    // them). '.' is also valid:
-                                    // Go's scanBindVar loops while isLetter || isDigit || ch == '.'
-                                    if self.bytes[self.pos] == b'#'
-                                        || self.bytes[self.pos] == b'@'
-                                        || self.bytes[self.pos] == b'.'
-                                    {
-                                        self.pos += 1;
-                                        continue;
-                                    }
-                                    let rest = &self.s[self.pos..];
-                                    match rest.chars().next() {
-                                        Some(c) if c.is_alphanumeric() || c == '_' => {
-                                            self.pos += c.len_utf8();
-                                        }
-                                        _ => break,
-                                    }
-                                }
-                                let token = &self.s[start..self.pos];
-                                if self.maybe_consume_alias_next() {
-                                    continue;
-                                }
-                                self.emit(token);
-                                // If the bind var ends with '.', push a trailing space so that
-                                // the next token doesn't get its space suppressed by space()'s
-                                // qualifier-separator logic (which checks last_char == '.').
-                                if token.ends_with('.') {
-                                    self.result.push(' ');
-                                }
-                            } else {
-                                if self.maybe_consume_alias_next() {
-                                    continue;
-                                }
-                                self.space();
-                                self.result.push(':');
-                                self.pos += 1;
                                 self.result.push(' ');
                             }
                         }
@@ -1846,25 +1764,9 @@ impl<'a> Tokenizer<'a> {
                 }
 
                 // Identifier or keyword
-                _ if is_ident_start(b) || b > 127 => {
+                _ if self.s[self.pos..].starts_with(is_sqllexer_letter) => {
                     let start = self.pos;
-                    // Go's scanIdentifier includes '.' and '$' in identifiers
-                    while !self.at_end() {
-                        let b = self.bytes[self.pos];
-                        if b > 127 {
-                            // Non-ASCII: check if this char is Unicode whitespace — if so, stop.
-                            // Go's scanIdentifier stops at unicode.IsSpace chars.
-                            let c = self.s[self.pos..].chars().next();
-                            if c.is_some_and(char::is_whitespace) {
-                                break;
-                            }
-                            self.pos += c.map_or(1, char::len_utf8);
-                        } else if is_ident_char(b) || b == b'.' {
-                            self.pos += 1;
-                        } else {
-                            break;
-                        }
-                    }
+                    self.pos = self.identifier_end(start);
                     let token = &self.s[start..self.pos];
                     self.emit_identifier(token);
                     // If identifier ends with '.', push space so next token is separated
@@ -2501,12 +2403,10 @@ mod tests {
             Ms,
             "SELECT $@x FROM t",
             &[
-                (OBFUSCATE_AND_NORMALIZE, Some("SELECT $@x FROM t")),
-                (NORMALIZE_ONLY, Some("SELECT $@x FROM t")),
-                (OBFUSCATE_AND_NORMALIZE_DQF, Some("SELECT $@x FROM t")),
-                (NORMALIZE_ONLY_DQF, Some("SELECT $@x FROM t")),
+                (OBFUSCATE_ONLY, Some("SELECT $ @x FROM t")),
+                (OBFUSCATE_ONLY_DQF, Some("SELECT $ @x FROM t")),
             ],
-            "`$@x` is one SQL Server identifier here, while go-sqllexer splits off the `$`",
+            "not dollar quoting: obfuscate_only puts a space between tokens",
         ),
         (
             Pg,
@@ -5629,6 +5529,27 @@ mod tests {
         DbmsKind::Postgresql,
         DbmsKind::Oracle,
     ];
+    const NOT_MYSQL: &[DbmsKind] = &[
+        DbmsKind::Generic,
+        DbmsKind::Mssql,
+        DbmsKind::Postgresql,
+        DbmsKind::Oracle,
+    ];
+    const NOT_MSSQL: &[DbmsKind] = &[
+        DbmsKind::Generic,
+        DbmsKind::Mysql,
+        DbmsKind::Postgresql,
+        DbmsKind::Oracle,
+    ];
+    const NOT_ORACLE: &[DbmsKind] = &[
+        DbmsKind::Generic,
+        DbmsKind::Mysql,
+        DbmsKind::Mssql,
+        DbmsKind::Postgresql,
+    ];
+    /// Where `[` is punctuation and `:1` is not a parameter.
+    const NOT_MSSQL_OR_ORACLE: &[DbmsKind] =
+        &[DbmsKind::Generic, DbmsKind::Mysql, DbmsKind::Postgresql];
     /// Where a backslash escapes the next character of a string.
     const ESCAPES: &[DbmsKind] = &[DbmsKind::Generic, DbmsKind::Mysql];
     /// Where a backslash is an ordinary character of a string, except in `E'...'`.
@@ -5792,6 +5713,107 @@ mod tests {
             ESCAPES,
             r"SELECT 'O\'Brien', b, 'x",
             r"SELECT 'O\'Brien', b, 'x",
+        );
+    }
+
+    /// The lookup is a binary search.
+    #[test]
+    fn test_sqllexer_keywords_are_sorted() {
+        assert!(super::SQLLEXER_KEYWORDS.is_sorted());
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_sqllexer_names() {
+        assert_sqllexer_masks(
+            &SqlConfig::default(),
+            &[
+                (
+                    "SELECT `col FROM t WHERE a = 'hunter2'",
+                    NOT_MYSQL,
+                    "SELECT ` col FROM t WHERE a = ?",
+                ),
+                ("SELECT `a b` FROM `t`", EVERY_DBMS, "SELECT a b FROM t"),
+                ("SELECT `2024` FROM t", NOT_MYSQL, "SELECT ` ? ` FROM t"),
+                (
+                    "SELECT [a\"b] FROM t WHERE n = 'hunter2'",
+                    NOT_MSSQL,
+                    "SELECT [ a\"b ] FROM t WHERE n = ?",
+                ),
+                (
+                    "SELECT a\"b FROM t WHERE n = 'hunter2'",
+                    EVERY_DBMS,
+                    "SELECT a\"b FROM t WHERE n = ?",
+                ),
+                (
+                    "SELECT price*1234, t.* FROM t",
+                    EVERY_DBMS,
+                    "SELECT price * ?, t.* FROM t",
+                ),
+                ("SELECT €1234", EVERY_DBMS, "SELECT € ?"),
+                ("SELECT.1234", EVERY_DBMS, "SELECT ?"),
+                ("SELECT.\"hunter2\"", &[DbmsKind::Mysql], "SELECT.?"),
+                ("SELECT t.5 FROM t", EVERY_DBMS, "SELECT t.5 FROM t"),
+                (
+                    "SELECT key.id, t.key FROM t",
+                    EVERY_DBMS,
+                    "SELECT key.id, t.key FROM t",
+                ),
+            ],
+        );
+        assert_sqllexer_masks_by_mode(
+            &SqlConfig {
+                replace_digits: true,
+                ..Default::default()
+            },
+            &[(
+                "SELECT \"t2\" FROM t",
+                NOT_MYSQL,
+                "SELECT \"t?\" FROM t",
+                "SELECT t? FROM t",
+            )],
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_sqllexer_parameters() {
+        assert_sqllexer_masks(
+            &SqlConfig::default(),
+            &[
+                (
+                    "SELECT @v*1234, @v.5, @@g*7",
+                    EVERY_DBMS,
+                    "SELECT @v * ?, @v ?, @@g * ?",
+                ),
+                (
+                    "SELECT a[1:1234] FROM t",
+                    NOT_MSSQL_OR_ORACLE,
+                    "SELECT a [ ? : ? ] FROM t",
+                ),
+                (
+                    "SELECT * FROM t WHERE a = :1",
+                    NOT_ORACLE,
+                    "SELECT * FROM t WHERE a = : ?",
+                ),
+                (
+                    "SELECT * FROM t WHERE a = :1 AND b = :name",
+                    &[DbmsKind::Oracle],
+                    "SELECT * FROM t WHERE a = :1 AND b = :name",
+                ),
+            ],
+        );
+        assert_sqllexer_masks_by_mode(
+            &SqlConfig::default(),
+            &[
+                ("SELECT $1.25", EVERY_DBMS, "SELECT $1 ?", "SELECT ? ?"),
+                (
+                    "SELECT $1?1234",
+                    EVERY_DBMS,
+                    "SELECT $1 ? ?",
+                    "SELECT ? ? ?",
+                ),
+            ],
         );
     }
 }
