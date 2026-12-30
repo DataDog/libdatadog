@@ -525,6 +525,23 @@ impl<'a> From<ThinStr<'a>> for ThinSlice<'a, u8> {
     }
 }
 
+#[cfg(any(kani, test))]
+impl<T: Copy> ThinSlice<'_, T> {
+    /// The representation invariant, checked by the Kani proofs and the tests. Not compiled into
+    /// normal builds. The elements start right after the length prefix, and `layout()` is exactly
+    /// the prefix and the elements, with alignment 1, so deallocating with it is correct. The bytes
+    /// of a `ThinStr` are also UTF-8: the proofs read back the `str` they came from.
+    pub(crate) fn is_valid(&self) -> bool {
+        let elements = self.as_slice();
+        let prefix_end = self.thin_ptr.size_ptr.as_ptr().wrapping_add(USIZE_WIDTH);
+        let layout = self.layout();
+        elements.as_ptr().cast::<u8>() == prefix_end.cast_const()
+            && Self::layout_for(elements) == Ok(layout)
+            && layout.size() == USIZE_WIDTH + core::mem::size_of_val(elements)
+            && layout.align() == 1
+    }
+}
+
 /// [`ConstString`] is used to create the storage needed for static strings
 /// that back [`ThinStr`]s.
 #[repr(C)]
@@ -601,6 +618,7 @@ mod tests {
                 // so we can safely turn it into `&mut [MaybeUninit<u8>]`.
                 let uninit = unsafe { &mut *obj.as_ptr() };
                 let thin_str = ThinStr::try_from_str_in(str, uninit).unwrap();
+                assert!(thin_str.inner.is_valid());
                 let actual = thin_str.deref();
                 assert_eq!(str, actual);
                 thin_str
@@ -625,6 +643,7 @@ mod tests {
         let obj = ThinStr::try_allocate_for("", alloc).unwrap();
         let uninit = unsafe { &mut *obj.as_ptr() };
         let thin_str = ThinStr::try_from_str_in("", uninit).unwrap();
+        assert!(thin_str.inner.is_valid());
 
         assert_eq!(thin_str.deref(), "");
         assert_eq!(thin_str.deref().len(), 0);
@@ -641,6 +660,7 @@ mod tests {
             let obj = ThinStr::try_allocate_for(s, alloc).unwrap();
             let uninit = unsafe { &mut *obj.as_ptr() };
             let thin_str = ThinStr::try_from_str_in(s, uninit).unwrap();
+            assert!(thin_str.inner.is_valid());
 
             assert_eq!(thin_str.deref(), s);
             assert_eq!(thin_str.deref().len(), 1);
@@ -674,6 +694,7 @@ mod tests {
             let obj = ThinStr::try_allocate_for(s, alloc).unwrap();
             let uninit = unsafe { &mut *obj.as_ptr() };
             let thin_str = ThinStr::try_from_str_in(s, uninit).unwrap();
+            assert!(thin_str.inner.is_valid());
 
             assert_eq!(thin_str.deref(), s);
             assert_eq!(thin_str.deref().len(), expected_len);
@@ -701,6 +722,7 @@ mod tests {
             let obj = ThinStr::try_allocate_for(s, alloc).unwrap();
             let uninit = unsafe { &mut *obj.as_ptr() };
             let thin_str = ThinStr::try_from_str_in(s, uninit).unwrap();
+            assert!(thin_str.inner.is_valid());
 
             assert_eq!(thin_str.deref(), s);
             assert_eq!(thin_str.deref().len(), s.len());
@@ -723,6 +745,8 @@ mod tests {
         let mut buffer = vec![std::mem::MaybeUninit::uninit(); required_size];
 
         let thin_str = ThinStr::try_from_str_in(test_string, &mut buffer).unwrap();
+
+        assert!(thin_str.inner.is_valid());
         assert_eq!(thin_str.deref(), test_string);
     }
 
@@ -752,6 +776,7 @@ mod tests {
             let obj = ThinStr::try_allocate_for(&test_string, alloc).unwrap();
             let uninit = unsafe { &mut *obj.as_ptr() };
             let thin_str = ThinStr::try_from_str_in(&test_string, uninit).unwrap();
+            assert!(thin_str.inner.is_valid());
 
             // Test borrowing properties
             let borrowed_str: &str = thin_str.borrow();
@@ -779,6 +804,7 @@ mod tests {
             let obj2 = ThinStr::try_allocate_for(&test_string, alloc).unwrap();
             let uninit2 = unsafe { &mut *obj2.as_ptr() };
             let thin_str2 = ThinStr::try_from_str_in(&test_string, uninit2).unwrap();
+            assert!(thin_str2.inner.is_valid());
 
             // Should be equal even though they're different allocations
             assert_eq!(thin_str, thin_str2);
@@ -800,10 +826,380 @@ mod tests {
         let obj = ThinStr::try_allocate_for(&large_string, alloc).unwrap();
         let uninit = unsafe { &mut *obj.as_ptr() };
         let thin_str = ThinStr::try_from_str_in(&large_string, uninit).unwrap();
+        assert!(thin_str.inner.is_valid());
 
         assert_eq!(thin_str.deref(), large_string);
         assert_eq!(thin_str.deref().len(), 10000);
 
         unsafe { alloc.deallocate(thin_str.inner.thin_ptr.size_ptr, thin_str.layout()) };
+    }
+}
+
+#[cfg(kani)]
+mod kani_proofs {
+    //! Kani proofs for `ThinSlice` and `ThinStr`, for slices of up to `ELEMENTS_CAPACITY` elements
+    //! and strings of up to two chars, with symbolic contents:
+    //! 1. `try_from_slice_in` and `from_slice_in_unchecked` build a valid thin slice (`is_valid()`)
+    //!    for any slice, in spare capacity at any offset of a buffer and of any length, that reads
+    //!    back exactly the slice and writes nothing outside its `layout()`; `try_from_slice_in`
+    //!    fails, writing nothing, exactly when the spare capacity is too small. The length prefix
+    //!    round-trips for any length.
+    //! 2. A `ThinStr` allocated for any string reads back exactly that string, survives the raw and
+    //!    `ThinSlice` round trips, and deallocates exactly the block it was allocated in.
+    //! 3. `==` and `Hash` agree with those of `[T]` and `str`, as `Borrow` requires. (`Debug`
+    //!    delegates to them too, but isn't proven: `core::fmt` is too slow for CBMC.)
+    //! 4. The static strings, and `ConstString::new` for any string of its length, are valid
+    //!    `ThinStr`s; `ConstString::new` panics for any other string.
+    //!
+    //! All the elements have alignment 1, so the fixed addresses CBMC gives the buffers don't limit
+    //! the cases: the offsets into them are symbolic, which also puts elements at odd addresses.
+
+    use super::*;
+    use crate::kani_allocators::OneBlockStub;
+    use crate::kani_helpers::{HashRecorder, any_utf8, unreachable_unless_panicked};
+    use core::mem::size_of;
+
+    /// Capacity of the input slices; each proof picks a symbolic length up to this, with symbolic
+    /// elements. Only the size arithmetic and the copies depend on the length, and three elements
+    /// put an element between the first and the last.
+    const ELEMENTS_CAPACITY: usize = 3;
+    /// The largest element type in the proofs, so that element and byte counts differ.
+    type WideElement = [u8; 2];
+    /// Room for the length prefix, the largest input, and one more byte, so that the spare capacity
+    /// can be a view at any offset that is too small, exactly large enough, or larger than needed.
+    const SPARE_CAPACITY: usize = USIZE_WIDTH + ELEMENTS_CAPACITY * size_of::<WideElement>() + 1;
+    // The slice proofs' `#[kani::unwind(16)]` must exceed the capacity: CBMC unrolls the byte
+    // comparisons.
+    const _: () = if SPARE_CAPACITY >= 16 {
+        panic!("raise the unwind bound of the slice proofs")
+    };
+
+    /// Capacity of the string buffers: room for two chars of up to 4 bytes each, so that strings
+    /// mix chars of every width.
+    const STR_CAPACITY: usize = 2 * 4;
+    /// The stub allocator over-allocates by up to this many bytes.
+    const MAX_EXTRA: usize = 2;
+    const STUB_CAPACITY: usize = USIZE_WIDTH + STR_CAPACITY + MAX_EXTRA;
+    // The string proofs' `#[kani::unwind(9)]` must exceed the string capacity, which is also the
+    // longest `ConstString` in the proofs.
+    const _: () = if STR_CAPACITY >= 9 {
+        panic!("raise the unwind bound of the string proofs")
+    };
+    /// Room for what `Hash` writes for the inputs above. The longest is the hash of
+    /// three `WideElement`s: a length prefix, then each element's own length prefix and its two
+    /// bytes.
+    const RECORDER_CAPACITY: usize = USIZE_WIDTH + ELEMENTS_CAPACITY * (USIZE_WIDTH + 2);
+    // The `HashRecorder` proofs' `#[kani::unwind(39)]` must exceed its capacity: CBMC unrolls the
+    // byte comparisons.
+    const _: () = if RECORDER_CAPACITY >= 39 {
+        panic!("raise the unwind bound of the `HashRecorder` proofs")
+    };
+
+    /// `bytes` as spare capacity for the constructors.
+    fn as_spare(bytes: &mut [u8]) -> &mut [MaybeUninit<u8>] {
+        // SAFETY: `MaybeUninit<u8>` has the layout of `u8`, and the constructors only write
+        // initialized bytes.
+        unsafe { &mut *(ptr::from_mut(bytes) as *mut [MaybeUninit<u8>]) }
+    }
+
+    /// Both constructors, from any slice into a view of spare capacity at any offset and of any
+    /// length; see the module docs.
+    fn check_from_slice_in<T: Copy + PartialEq + kani::Arbitrary>() {
+        let elements: [T; ELEMENTS_CAPACITY] = kani::any();
+        let len = kani::any_where(|len: &usize| *len <= ELEMENTS_CAPACITY);
+        let slice = &elements[..len];
+        let layout = Layout::from_size_align(USIZE_WIDTH + size_of_val(slice), 1).unwrap();
+        assert_eq!(ThinSlice::layout_for(slice), Ok(layout));
+
+        let mut spare_bytes: [u8; SPARE_CAPACITY] = kani::any();
+        let before = spare_bytes;
+        let start = kani::any_where(|start: &usize| *start <= SPARE_CAPACITY);
+        let end = kani::any_where(|end: &usize| start <= *end && *end <= SPARE_CAPACITY);
+        let fits = end - start >= layout.size();
+        let spare_start = spare_bytes.as_ptr().wrapping_add(start);
+        let spare = as_spare(&mut spare_bytes[start..end]);
+        let unchecked = fits && kani::any();
+        let result = if unchecked {
+            // SAFETY: the spare capacity fits the layout.
+            Ok(unsafe { ThinSlice::from_slice_in_unchecked(slice, spare) })
+        } else {
+            ThinSlice::try_from_slice_in(slice, spare)
+        };
+        match result {
+            Ok(thin) => {
+                assert!(fits);
+                assert!(thin.is_valid());
+                assert_eq!(thin.thin_ptr.size_ptr.as_ptr().cast_const(), spare_start);
+                assert_eq!(thin.len(), len);
+                assert_eq!(thin.is_empty(), len == 0);
+                assert!(*thin == *slice);
+                assert!(<ThinSlice<T> as Borrow<[T]>>::borrow(&thin) == slice);
+                let inline: &InlineSlice<T> = thin.borrow();
+                assert!(**inline == *slice);
+                assert_eq!(thin.layout(), layout);
+                // Nothing was written outside the layout.
+                let block_end = start + layout.size();
+                assert!(spare_bytes[..start] == before[..start]);
+                assert!(spare_bytes[block_end..] == before[block_end..]);
+                kani::cover!(unchecked, "from_slice_in_unchecked");
+                kani::cover!(!unchecked, "try_from_slice_in succeeds");
+                kani::cover!(len == 0, "empty slice");
+                kani::cover!(len == ELEMENTS_CAPACITY, "longest slice");
+                kani::cover!(end - start == layout.size(), "exact spare capacity");
+                kani::cover!(end > block_end, "spare capacity larger than needed");
+                kani::cover!(spare_start.addr() % 2 == 1, "at an odd address");
+            }
+            Err(_) => {
+                assert!(!fits);
+                assert!(spare_bytes == before);
+                kani::cover!(end - start == layout.size() - 1, "one byte too small");
+                kani::cover!(end == start, "no spare capacity");
+            }
+        }
+    }
+
+    /// The constructors for slices of bytes; see the module docs.
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn thin_slice_from_slice_in_round_trips_bytes() {
+        check_from_slice_in::<u8>();
+    }
+
+    /// The constructors for slices of two-byte elements; see the module docs.
+    #[kani::proof]
+    #[kani::unwind(16)]
+    fn thin_slice_from_slice_in_round_trips_wide_elements() {
+        check_from_slice_in::<WideElement>();
+    }
+
+    /// The length prefix round-trips for any length, up to `usize::MAX`, and `layout_for` doesn't
+    /// overflow: zero-sized elements make slices of any length that need only the prefix.
+    #[kani::proof]
+    fn thin_slice_from_slice_in_round_trips_any_zst_len() {
+        let len: usize = kani::any();
+        // SAFETY: any number of zero-sized elements fits at a dangling, aligned pointer.
+        let slice = unsafe { std::slice::from_raw_parts(NonNull::<()>::dangling().as_ptr(), len) };
+        let mut spare_bytes = [0; USIZE_WIDTH];
+        let thin = ThinSlice::try_from_slice_in(slice, as_spare(&mut spare_bytes)).unwrap();
+        assert!(thin.is_valid());
+        assert_eq!(thin.len(), len);
+        assert_eq!(thin.layout(), Layout::new::<[u8; USIZE_WIDTH]>());
+        kani::cover!(len > isize::MAX as usize, "longer than any slice of bytes");
+    }
+
+    /// Underlying allocator: at most one block, at the start of its buffer, with symbolic
+    /// over-allocation; any call may fail. `deallocate` asserts that it gets back exactly that
+    /// block, with a layout that fits it.
+    type Stub = OneBlockStub<STUB_CAPACITY, 0, MAX_EXTRA>;
+
+    /// A `ThinStr` allocated for any string with an allocator that may fail or over-allocate, and
+    /// written with either constructor, is valid, reads back exactly the string, survives
+    /// `into_raw`/`from_raw` and the round trip through `ThinSlice<u8>`, and its `layout()` is the
+    /// one it was allocated with, so deallocating with it returns exactly the block.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn thin_str_allocate_round_trips() {
+        let (buf, len) = any_utf8::<STR_CAPACITY>();
+        // SAFETY: `any_utf8` returns UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        let layout = ThinStr::layout_for(text).unwrap();
+        let stub = Stub::new();
+        'run: {
+            let Ok(block) = ThinStr::try_allocate_for(text, &stub) else {
+                kani::cover!(true, "allocation failed");
+                break 'run;
+            };
+            assert!(block.len() >= layout.size());
+            // SAFETY: the stub just handed out the block, and nothing else refers to it.
+            let spare = unsafe { &mut *block.as_ptr() };
+            let thin = if kani::any() {
+                kani::cover!(true, "try_from_str_in");
+                ThinStr::try_from_str_in(text, spare).unwrap()
+            } else {
+                kani::cover!(true, "from_str_in_unchecked");
+                // SAFETY: the block fits the layout.
+                unsafe { ThinStr::from_str_in_unchecked(text, spare) }
+            };
+            assert!(thin.inner.is_valid());
+            assert_eq!(&*thin, text);
+            assert_eq!(thin.layout(), layout);
+
+            let raw = thin.into_raw();
+            assert_eq!(raw.cast::<u8>(), block.cast::<u8>());
+            // SAFETY: `raw` comes from `into_raw`, and the block is still live.
+            let thin = unsafe { ThinStr::from_raw(raw) };
+            let bytes = ThinSlice::from(thin);
+            assert_eq!(bytes.as_slice(), text.as_bytes());
+            // SAFETY: the bytes come from a `ThinStr`.
+            let thin = unsafe { ThinStr::from_utf8_unchecked(bytes) };
+            assert_eq!(<ThinStr as Borrow<str>>::borrow(&thin), text);
+            let inline: &InlineString = thin.borrow();
+            assert_eq!(&**inline, text);
+            kani::cover!(len == STR_CAPACITY, "two 4-byte chars");
+            kani::cover!(len == 0, "empty string");
+            kani::cover!(block.len() > layout.size(), "over-allocated");
+
+            // SAFETY: the block was allocated by the stub, and `thin` is its last use.
+            unsafe { stub.deallocate(thin.into_raw().cast(), thin.layout()) };
+        }
+        assert!(!stub.is_live(), "block leaked");
+    }
+
+    /// The static strings are valid `ThinStr`s that read back their text, borrowing their
+    /// `ConstString` storage as an `InlineString` agrees, and `Default` is the empty string.
+    // The unwind bound exceeds the longest static, "local root span id" (18 bytes): CBMC unrolls
+    // the byte comparisons.
+    #[kani::proof]
+    #[kani::unwind(19)]
+    fn thin_str_statics_are_valid() {
+        let statics: [(ThinStr<'static>, &InlineString, &str); 7] = [
+            (ThinStr::new(), EMPTY_INLINE_STRING.borrow(), ""),
+            (
+                ThinStr::end_timestamp_ns(),
+                END_TIMESTAMP_NS.borrow(),
+                "end_timestamp_ns",
+            ),
+            (
+                ThinStr::local_root_span_id(),
+                LOCAL_ROOT_SPAN_ID.borrow(),
+                "local root span id",
+            ),
+            (
+                ThinStr::trace_endpoint(),
+                TRACE_ENDPOINT.borrow(),
+                "trace endpoint",
+            ),
+            (ThinStr::span_id(), SPAN_ID.borrow(), "span id"),
+            (ThinStr::thread_id(), THREAD_ID.borrow(), "thread id"),
+            (ThinStr::thread_name(), THREAD_NAME.borrow(), "thread name"),
+        ];
+        for (thin, inline, text) in statics {
+            assert!(thin.inner.is_valid());
+            assert_eq!(&*thin, text);
+            assert_eq!(&**inline, text);
+        }
+        assert_eq!(&*ThinStr::default(), "");
+    }
+
+    /// One of the `ConstString` lengths in the proofs: empty, one byte, 4 (a string of up to two
+    /// chars can have it with chars of every width: 4, 1 + 3, 2 + 2, 3 + 1), and `STR_CAPACITY`
+    /// (two 4-byte chars). `ConstString`'s length is a const generic, so it can't be symbolic.
+    fn any_const_string_len() -> usize {
+        match kani::any_where(|choice: &u8| *choice < 4) {
+            0 => 0,
+            1 => 1,
+            2 => 4,
+            _ => STR_CAPACITY,
+        }
+    }
+
+    /// `ConstString::<len>::new(text)`, for a `len` from `any_const_string_len`; if it returns, the
+    /// storage is a valid `ThinStr` that reads back `text`.
+    fn check_const_string_new(len: usize, text: &str) {
+        match len {
+            0 => check_const_string_new_of::<0>(text),
+            1 => check_const_string_new_of::<1>(text),
+            4 => check_const_string_new_of::<4>(text),
+            _ => check_const_string_new_of::<STR_CAPACITY>(text),
+        }
+    }
+
+    fn check_const_string_new_of<const N: usize>(text: &str) {
+        let storage = ConstString::<N>::new(text);
+        let thin = ThinStr {
+            inner: ThinSlice {
+                thin_ptr: storage.as_thin_ptr(),
+                _marker: PhantomData,
+            },
+        };
+        assert!(thin.inner.is_valid());
+        assert_eq!(&*thin, text);
+        let inline: &InlineString = storage.borrow();
+        assert_eq!(&**inline, text);
+    }
+
+    /// `ConstString::new` stores any string of its length as a valid `ThinStr`.
+    #[kani::proof]
+    #[kani::unwind(9)]
+    fn const_string_new_round_trips() {
+        let (buf, len) = any_utf8::<STR_CAPACITY>();
+        let storage_len = any_const_string_len();
+        kani::assume(len == storage_len);
+        // SAFETY: `any_utf8` returns UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        check_const_string_new(storage_len, text);
+        kani::cover!(len == 0, "empty string");
+        kani::cover!(
+            len == 4 && buf[0] < 0x80 && buf[1] >= 0x80,
+            "ASCII, then a 3-byte char"
+        );
+        kani::cover!(len == STR_CAPACITY, "two 4-byte chars");
+    }
+
+    /// `ConstString::new` panics for any string of another length.
+    #[kani::proof]
+    #[kani::should_panic]
+    #[kani::unwind(9)]
+    fn const_string_new_panics_on_other_lengths() {
+        let (buf, len) = any_utf8::<STR_CAPACITY>();
+        let storage_len = any_const_string_len();
+        kani::assume(len != storage_len);
+        // SAFETY: `any_utf8` returns UTF-8.
+        let text = unsafe { std::str::from_utf8_unchecked(&buf[..len]) };
+        kani::cover!(len < storage_len, "shorter than the storage");
+        kani::cover!(len > storage_len, "longer than the storage");
+        check_const_string_new(storage_len, text);
+        unreachable_unless_panicked();
+    }
+
+    /// Two thin slices of any slices: `==` and `Hash` agree with those of `[T]`.
+    fn check_eq_hash_agree<T>()
+    where
+        T: Copy + Eq + hash::Hash + kani::Arbitrary,
+    {
+        let any_slice = || {
+            let elements: [T; ELEMENTS_CAPACITY] = kani::any();
+            let len = kani::any_where(|len: &usize| *len <= ELEMENTS_CAPACITY);
+            (elements, len)
+        };
+        let (a_elements, a_len) = any_slice();
+        let (b_elements, b_len) = any_slice();
+        let (a_slice, b_slice) = (&a_elements[..a_len], &b_elements[..b_len]);
+        let mut a_bytes = [0; SPARE_CAPACITY];
+        let mut b_bytes = [0; SPARE_CAPACITY];
+        let a = ThinSlice::try_from_slice_in(a_slice, as_spare(&mut a_bytes)).unwrap();
+        let b = ThinSlice::try_from_slice_in(b_slice, as_spare(&mut b_bytes)).unwrap();
+        assert_eq!(a == b, a_slice == b_slice);
+        assert!(HashRecorder::<RECORDER_CAPACITY>::hash_of(&a) == HashRecorder::hash_of(a_slice));
+        kani::cover!(a == b && a_len > 0, "equal and not empty");
+        kani::cover!(a != b && a_len == b_len, "same length, different elements");
+    }
+
+    /// `==` and `Hash` of thin slices of bytes and of two-byte elements agree with those of `[T]`.
+    #[kani::proof]
+    #[kani::unwind(39)]
+    fn thin_slice_eq_hash_agree_with_slices() {
+        check_eq_hash_agree::<u8>();
+        check_eq_hash_agree::<WideElement>();
+    }
+
+    /// `==` and `Hash` of `ThinStr`s of any strings agree with those of `str`.
+    #[kani::proof]
+    #[kani::unwind(39)]
+    fn thin_str_eq_hash_agree_with_str() {
+        let (a_buf, a_len) = any_utf8::<STR_CAPACITY>();
+        let (b_buf, b_len) = any_utf8::<STR_CAPACITY>();
+        // SAFETY: `any_utf8` returns UTF-8.
+        let a_text = unsafe { std::str::from_utf8_unchecked(&a_buf[..a_len]) };
+        // SAFETY: as above.
+        let b_text = unsafe { std::str::from_utf8_unchecked(&b_buf[..b_len]) };
+        let mut a_bytes = [0; USIZE_WIDTH + STR_CAPACITY];
+        let mut b_bytes = [0; USIZE_WIDTH + STR_CAPACITY];
+        let a = ThinStr::try_from_str_in(a_text, as_spare(&mut a_bytes)).unwrap();
+        let b = ThinStr::try_from_str_in(b_text, as_spare(&mut b_bytes)).unwrap();
+        assert_eq!(a == b, a_text == b_text);
+        assert!(HashRecorder::<RECORDER_CAPACITY>::hash_of(&a) == HashRecorder::hash_of(a_text));
+        kani::cover!(a == b && a_len > 0, "equal and not empty");
+        kani::cover!(a != b && a_len == b_len, "same length, different chars");
     }
 }
