@@ -590,7 +590,11 @@ function main() {
 
   # 4. Run all repetitions across the CPU pool.
   if [[ "${PINNING_ENABLED}" == "true" ]]; then
-    message "Pinning benchmarks to CPUs ${FIRST_CPU}-$(( FIRST_CPU + POOL_CPUS - 1 )) (max ${POOL_CPUS} busy CPUs, RAYON_NUM_THREADS=1)"
+    if (( POOL_CPUS == MAX_CPUS - 1 )); then
+      message "Pinning benchmarks to CPUs ${FIRST_CPU}-$(( FIRST_CPU + POOL_CPUS - 1 )) (max ${POOL_CPUS} busy CPUs, scheduler on CPU ${LAST_CPU}, RAYON_NUM_THREADS=1)"
+    else
+      message "Pinning benchmarks to CPUs ${FIRST_CPU}-$(( FIRST_CPU + POOL_CPUS - 1 )) (max ${POOL_CPUS} busy CPUs, RAYON_NUM_THREADS=1)"
+    fi
   else
     local cpuset_info
     cpuset_info="$(cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null || cat /sys/fs/cgroup/cpuset/cpuset.effective_cpus 2>/dev/null || echo "unknown")"
@@ -610,6 +614,16 @@ function main() {
     crate_name="$(basename "${crate_dir}")"
     printf '%s:%s\t%s\t%s\n' "${crate_name}" "${target_name}" "${exe}" "${crate_dir}" >> "${binaries_tsv}"
   done < <(jq -r 'select(.reason == "compiler-artifact" and (.target.kind | index("bench")) and .executable != null) | "\(.target.name)\t\(.executable)\t\(.manifest_path)"' "${build_json}")
+
+  if [[ "${PINNING_ENABLED}" == "true" ]] && (( POOL_CPUS == MAX_CPUS - 1 )); then
+    # Pin this bash process (scheduler loop, worker wrappers, and result-copy helpers) to the
+    # reserved CPU (LAST_CPU) so it cannot wander onto measuring CPUs 24-46.
+    # Note on Linux affinity semantics: `taskset` sets the process CPU affinity mask
+    # (`sched_setaffinity`), NOT a cgroup cpuset ceiling. Subshells inherit LAST_CPU, while child
+    # bench binaries can and do call `taskset -c <slice>` to move outside the parent's affinity
+    # mask onto any CPU permitted by the container's cgroup cpuset (24-47).
+    taskset -pc "${LAST_CPU}" "${BASHPID:-$$}" > /dev/null
+  fi
 
   run_benchmark_repetitions "${bench_repetitions}" "${repetitions_root}" "${binaries_tsv}" "${criterion_args[@]}"
 
