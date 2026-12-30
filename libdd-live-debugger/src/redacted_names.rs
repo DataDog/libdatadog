@@ -187,14 +187,16 @@ pub fn is_redacted_name<I: AsRef<[u8]>>(name: I) -> bool {
         c == b'_' || c == b'-' || c == b'$' || c == b'@'
     }
     let name = name.as_ref();
-    if name.len() > *ASSUMED_SAFE_NAME_LEN {
-        return true; // short circuit for long names, assume them safe
-    }
-    let mut copy = smallvec::SmallVec::<[u8; 21]>::with_capacity(name.len());
+    let assumed_safe_name_len = *ASSUMED_SAFE_NAME_LEN;
+    let mut copy =
+        smallvec::SmallVec::<[u8; 21]>::with_capacity(name.len().min(assumed_safe_name_len));
     let mut i = 0;
     while i < name.len() {
         let mut c = name[i];
         if !invalid_char(c) {
+            if copy.len() == assumed_safe_name_len {
+                return false; // short circuit for long names, assume them safe
+            }
             if c.is_ascii_uppercase() {
                 c |= 0x20; // lowercase it
             }
@@ -235,6 +237,10 @@ fn test_redacted_name() {
     assert!(is_redacted_name("$XSRF"));
     assert!(!is_redacted_name("foo"));
     assert!(!is_redacted_name("@"));
+    assert!(!is_redacted_name(
+        "aVariableNameLongerThanEveryRedactedName"
+    ));
+    assert!(is_redacted_name("________________________password"));
 }
 
 #[test]
