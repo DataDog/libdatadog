@@ -15,8 +15,20 @@ function message() {
 CURRENT_PATH=$(pwd)
 readonly CURRENT_PATH="${CURRENT_PATH%/}"
 readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" &>/dev/null && pwd 2>/dev/null)"
-readonly PROJECT_DIR="${SCRIPT_DIR}/.."
+readonly PROJECT_DIR="$(cd -- "${SCRIPT_DIR}/.." &>/dev/null && pwd)"
 OUTPUT_DIR="${1:-}"
+
+# Standard WallTime benches write to CRITERION_HOME (default: <target>/criterion),
+# while custom measurements write to the sibling <base>/criterion-custom-measurements/.
+# Keep CRITERION_HOME absolute (since binaries run from each crate subdir) and ending
+# in /criterion so both trees always share $(dirname "$CRITERION_HOME") for copying and
+# per-repetition isolation.
+CRITERION_HOME="${CRITERION_HOME:-${CARGO_TARGET_DIR:-${PROJECT_DIR}/target}/criterion}"
+CRITERION_HOME="${CRITERION_HOME%/}"
+[[ "${CRITERION_HOME}" == /* ]] || CRITERION_HOME="${CURRENT_PATH}/${CRITERION_HOME}"
+[[ "${CRITERION_HOME}" == */criterion ]] || CRITERION_HOME="${CRITERION_HOME}/criterion"
+export CRITERION_HOME
+readonly criterion_parent="$(dirname "${CRITERION_HOME}")"
 
 pushd "${PROJECT_DIR}" > /dev/null
 
@@ -120,11 +132,16 @@ else
 
   criterion_args=(--warm-up-time 1 --measurement-time 5 --sample-size=200)
 
+  build_json="$(mktemp)"
+  trap 'rm -f "${build_json}"' EXIT
+
   # Compile and measure in separate invocations so no sccache server is alive while anything is
-  # timed. Safe only because cargo does not treat a RUSTC_WRAPPER change as a fingerprint change
-  # (checked on 1.87.0); if that stopped holding, the measuring run would rebuild the workspace.
+  # timed. Running the compiled bench binaries directly also avoids Cargo lockfile contention.
+  built=false
   if start_compiler_cache; then
-    if ! RUSTC_WRAPPER=sccache cargo bench "${package_args[@]}" "${feature_args[@]}" --no-run; then
+    if RUSTC_WRAPPER=sccache cargo bench "${package_args[@]}" "${feature_args[@]}" --no-run --message-format=json > "${build_json}"; then
+      built=true
+    else
       message "sccache: compilation via the wrapper failed; retrying without a compiler cache"
       record_cache_failure "SCCACHE SERVER FAILURE: compilation via the wrapper failed; the measuring run continues without a compiler cache"
     fi
@@ -140,22 +157,43 @@ else
     sccache --stop-server > /dev/null 2>&1 || :
   fi
 
-  cargo bench "${package_args[@]}" "${feature_args[@]}" -- "${criterion_args[@]}"
+  if [[ "${built}" != "true" ]]; then
+    cargo bench "${package_args[@]}" "${feature_args[@]}" --no-run --message-format=json > "${build_json}"
+  fi
+
+  # Execute each compiled bench binary directly from its crate cwd (single repetition).
+  while IFS=$'\t' read -r exe manifest_path; do
+    [[ -z "${exe}" ]] && continue
+    crate_dir="$(dirname "${manifest_path}")"
+    message "Executing $(basename "${exe}") in ${crate_dir}"
+    (
+      cd "${crate_dir}"
+      "${exe}" --bench "${criterion_args[@]}"
+    )
+  done < <(jq -r 'select(.reason == "compiler-artifact" and (.target.kind | index("bench")) and .executable != null) | "\(.executable)\t\(.manifest_path)"' "${build_json}")
+
+  rm -f "${build_json}"
 fi
 message "Finished running benchmarks"
 report_cache_failures
 
 # Copy the benchmark results to the output directory
-if [[ -n "${OUTPUT_DIR}" && -d "target" ]]; then
+if [[ -n "${OUTPUT_DIR}" ]]; then
   # Is this a relative path?
   if [[ "$OUTPUT_DIR" != /* ]]; then
     OUTPUT_DIR="${CURRENT_PATH}/${OUTPUT_DIR}"
   fi
-  message "Copying benchmark results to ${OUTPUT_DIR}"
-  pushd target > /dev/null
-  find criterion -type d -regex '.*/new$' | while read -r dir; do
-    mkdir -p "${OUTPUT_DIR}/${dir}"
-    cp -r "${dir}"/* "${OUTPUT_DIR}/${dir}"
-  done
-  popd > /dev/null
+  if [[ -d "${criterion_parent}" ]]; then
+    message "Copying benchmark results to ${OUTPUT_DIR}"
+    pushd "${criterion_parent}" > /dev/null
+    for root_dir in criterion criterion-custom-measurements; do
+      if [[ -d "${root_dir}" ]]; then
+        find "${root_dir}" -type d -regex '.*/new$' | while IFS= read -r dir; do
+          mkdir -p "${OUTPUT_DIR}/${dir}"
+          cp -r "${dir}"/* "${OUTPUT_DIR}/${dir}"
+        done
+      fi
+    done
+    popd > /dev/null
+  fi
 fi

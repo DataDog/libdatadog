@@ -7,7 +7,7 @@ variables:
 
   # To bump: run the manual build-benchmark-ci-images job on your branch, then
   # docker buildx imagetools inspect registry.ddbuild.io/ci/benchmarking-platform:<tag from the job trace>
-  BASE_CI_IMAGE: registry.ddbuild.io/ci/benchmarking-platform:libdatadog-157343208@sha256:73fe32845169597855eb51807933c36c93d2d473df99492fdd36ad5fba42f459
+  BASE_CI_IMAGE: registry.ddbuild.io/ci/benchmarking-platform:libdatadog-164279154@sha256:989db4ecb224a1ad7016ff2a9ef5834b0672e632ba48e50fbe303f357308a73f
 
 stages:
   - test
