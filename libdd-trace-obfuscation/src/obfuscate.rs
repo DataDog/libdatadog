@@ -2373,6 +2373,14 @@ mod json_query_tests {
             (r#"{"q":""}"#, FAILED),
             (r#"{"q":"-- hunter2"}"#, FAILED),
             (r#"{"q":"SELECT $a$ hunter2"}"#, FAILED),
+            (r#"{"q":"SELECT \"hunter2 FROM t"}"#, FAILED),
+            (r#"{"q":"SELECT 'hunter2"}"#, FAILED),
+            (r#"{"q":"SELECT /* hunter2"}"#, FAILED),
+            (r#"{"q":"SELECT * FROM t WHERE a = ‘hunter2’"}"#, FAILED),
+            (
+                r#"{"q":"SELECT 1_500_000, q'[it's secret]'"}"#,
+                r#"{"q":"SELECT ?"}"#,
+            ),
             (r#"{"q":{"a":"select 1"}}"#, r#"{"q":{"a":"?"}}"#),
             (
                 r#"{"q":["select 1",{"q":"select 2"}]}"#,
@@ -2424,6 +2432,37 @@ mod json_query_tests {
                 [r#"{"q":""}"#],
                 "input: {input}"
             );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sql_literals_are_masked_in_the_other_obfuscating_modes() {
+        let mut config = ObfuscationConfig {
+            mongodb: json_obfuscator(&[], &["q"]),
+            ..Default::default()
+        };
+        for obfuscation_mode in [
+            SqlObfuscationMode::ObfuscateOnly,
+            SqlObfuscationMode::ObfuscateAndNormalize,
+        ] {
+            config.sql.obfuscation_mode = obfuscation_mode;
+            for (input, expected) in [
+                (
+                    r#"{"q":"SELECT `col FROM t WHERE a = 'hunter2'"}"#,
+                    r#"{"q":"SELECT ` col FROM t WHERE a = ?"}"#,
+                ),
+                (
+                    r#"{"q":"SELECT * FROM t WHERE a = 'say \\' hunter2'"}"#,
+                    r#"{"q":"SELECT * FROM t WHERE a = ?"}"#,
+                ),
+            ] {
+                assert_eq!(
+                    obfuscate("mongodb", &[("mongodb.query", input)], &config),
+                    [expected],
+                    "{obfuscation_mode:?}: {input}"
+                );
+            }
         }
     }
 
