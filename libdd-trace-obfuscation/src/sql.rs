@@ -314,19 +314,35 @@ impl<'a> Tokenizer<'a> {
     /// Moves past the comment that starts here. Returns false if none does.
     fn skip_comment(&mut self) -> bool {
         let start = self.pos;
+        let mut is_closed = false;
         match &self.bytes[start..] {
             [b'-', b'-', ..] => self.skip_line_comment(),
             // Only MySQL has these.
             [b'#', ..] if matches!(self.dbms, DbmsKind::Mysql) => self.skip_line_comment(),
             [b'/', b'*', ..] => {
                 self.pos += 2;
-                self.skip_block_comment();
+                is_closed = self.skip_block_comment();
             }
             _ => return false,
         }
         self.comment_end = self.pos;
-        self.has_stray_quote |=
-            self.misreadable_from.is_some() && self.bytes[start..self.pos].contains(&b'\'');
+        if self.misreadable_from.is_some() {
+            let comment = &self.bytes[start..self.pos];
+            let delimiters: &[u8] = match self.dbms {
+                DbmsKind::Mysql => b"'\"",
+                _ => b"'",
+            };
+            // A closed comment with pairs of quotes, as in `/*key='value'*/`, hides no misread
+            // quote: some string outside it still never closes.
+            self.has_stray_quote |= delimiters.iter().any(|delimiter| {
+                let mut quotes = comment.iter().filter(|b| *b == delimiter);
+                if is_closed {
+                    quotes.count() % 2 == 1
+                } else {
+                    quotes.next().is_some()
+                }
+            });
+        }
         true
     }
 
@@ -336,17 +352,19 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
-    const fn skip_block_comment(&mut self) {
+    /// Returns false if the comment never closes.
+    const fn skip_block_comment(&mut self) -> bool {
         // We've already consumed '/*', now find '*/'
         while self.pos + 1 < self.bytes.len() {
             if self.bytes[self.pos] == b'*' && self.bytes[self.pos + 1] == b'/' {
                 self.pos += 2;
-                return;
+                return true;
             }
             self.pos += 1;
         }
         // Malformed - skip to end
         self.pos = self.bytes.len();
+        false
     }
 
     /// Whether a backslash in the string that opens at `quote` escapes the next character.
@@ -367,9 +385,32 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
+    /// Whether the string that opens at `quote` is the `'\'` of `ESCAPE '\'` or `ESCAPE N'\'`. The
+    /// clause takes a single character, so that string is complete in every dialect.
+    fn is_escape_clause(&self, quote: usize) -> bool {
+        let delimiter = self.bytes[quote];
+        let Some(rest) = self.s[quote + 1..].strip_prefix('\\') else {
+            return false;
+        };
+        let before = &self.s[..quote];
+        rest.starts_with(char::from(delimiter))
+            && !rest[1..].starts_with(|c| c == char::from(delimiter) || is_parameter_char(c))
+            && before
+                .strip_suffix(['N', 'n'])
+                .unwrap_or(before)
+                .trim_end()
+                .rsplit(|c| !is_parameter_char(c))
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("escape"))
+    }
+
     /// Moves past the string that opens here, or to the end of the input when it never closes. A
     /// doubled delimiter stands for one, as in `'it''s'`.
     fn skip_string(&mut self) {
+        if self.is_escape_clause(self.pos) {
+            self.pos += 3;
+            return;
+        }
         let delimiter = self.bytes[self.pos];
         let has_escapes = self.has_backslash_escapes(self.pos);
         let mut after_backslash = false;
@@ -5624,6 +5665,37 @@ mod tests {
                     ESCAPES,
                     "SELECT * FROM t WHERE a = ? AND b = ?",
                 ),
+                (
+                    "SELECT * FROM t WHERE a = \"C:\\\" AND b = \"x -- hunter2\"",
+                    &[DbmsKind::Mysql],
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                // A comment that closes only counts when it can hide the end of a string.
+                (
+                    r"SELECT * FROM t WHERE a = 'O\'Brien' AND b = 5 /*application='Blog'*/",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ? AND b = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'O\'Brien' AND b = 5 /*traceparent='00-ab',db='x'*/",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ? AND b = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2 /* x' AND c = 'y */ z'",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2 /* x */'",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a = 'C:\' AND b = 'hunter2 /* x' AND c = 'y",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = ?",
+                ),
                 (r"SELECT {f('C:\'), 'hunter2'}", EVERY_DBMS, "SELECT ?"),
                 (r"SELECT {'a\'b'} é, 'x", EVERY_DBMS, "SELECT ?"),
             ],
@@ -5635,6 +5707,47 @@ mod tests {
             ESCAPES,
             r"SELECT 'O\'Brien', b, 'x",
             r"SELECT 'O\'Brien', b, 'x",
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_sqllexer_escape_clause() {
+        assert_sqllexer_masks(
+            &SqlConfig::default(),
+            &[
+                (
+                    r"SELECT * FROM t WHERE a LIKE '%x%' ESCAPE '\' AND b = 'hunter2'",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE a LIKE ? ESCAPE ? AND b = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a LIKE '%x%' escape'\' ORDER BY b /*c='d'*/",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE a LIKE ? escape ? ORDER BY b",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a LIKE N'%x%' ESCAPE N'\' AND b = 'hunter2'",
+                    EVERY_DBMS,
+                    "SELECT * FROM t WHERE a LIKE N ? ESCAPE N ? AND b = ?",
+                ),
+                // Another word, a quote as the escape character, and a longer string.
+                (
+                    r"SELECT * FROM t WHERE a = unescape '\' AND b = 'hunter2'",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a = unescape ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a LIKE 'x' ESCAPE '\'' AND b = 5",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a LIKE ? ESCAPE ? AND b = ?",
+                ),
+                (
+                    r"SELECT * FROM t WHERE a LIKE 'x' ESCAPE '\'hunter2'",
+                    ESCAPES,
+                    "SELECT * FROM t WHERE a LIKE ? ESCAPE ?",
+                ),
+            ],
         );
     }
 
