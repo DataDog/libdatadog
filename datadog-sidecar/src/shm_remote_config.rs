@@ -271,18 +271,11 @@ fn store_shm(
     path: &RemoteConfigPath,
     file: Vec<u8>,
 ) -> anyhow::Result<NamedShmHandle> {
-    let name = format!("ddrc{}-{}", crate::shm_namespace(), version,);
-    // as much signal as possible to be collision free
-    let hashed_path = BASE64_URL_SAFE_NO_PAD.encode(Sha224::digest(path.to_string()));
-    #[cfg(target_os = "macos")]
-    let sliced_path = &hashed_path[..30usize.saturating_sub(name.len()).min(hashed_path.len())];
-    #[cfg(not(target_os = "macos"))]
-    let sliced_path = &hashed_path;
-    let name = format!("/{name}-{sliced_path}");
+    let name = stored_file_shm_name(version, path)?;
     let len = file.len();
     #[cfg(windows)]
     let len = len + 4;
-    let mut handle = NamedShmHandle::create(CString::new(name)?, len)?.map()?;
+    let mut handle = NamedShmHandle::create(name, len)?.map()?;
 
     #[allow(unused_mut)]
     let mut target_slice = handle.as_slice_mut();
@@ -293,6 +286,34 @@ fn store_shm(
     target_slice.copy_from_slice(file.as_slice());
 
     Ok(handle.into())
+}
+
+/// Builds the shared memory name of version `version` of the config file at `path`:
+/// `/ddrc<namespace>-<version>-<hash of path>`.
+#[cfg(not(target_os = "macos"))]
+fn stored_file_shm_name(version: u64, path: &RemoteConfigPath) -> anyhow::Result<CString> {
+    // as much signal as possible to be collision free
+    let hashed_path = BASE64_URL_SAFE_NO_PAD.encode(Sha224::digest(path.to_string()));
+    Ok(CString::new(format!(
+        "/ddrc{}-{version}-{hashed_path}",
+        crate::shm_namespace()
+    ))?)
+}
+
+/// Builds the shared memory name of version `version` of the config file at `path`:
+/// `/ddrc<namespace>-<hash of version and path>`, cut to the length macOS allows. The hash covers
+/// the version, as a decimal version of 20 digits would leave no room in the name for a hash of
+/// the path.
+#[cfg(target_os = "macos")]
+fn stored_file_shm_name(version: u64, path: &RemoteConfigPath) -> anyhow::Result<CString> {
+    let hash = Sha224::new()
+        .chain_update(version.to_ne_bytes())
+        .chain_update(path.to_string())
+        .finalize();
+    Ok(crate::shm_path::shm_path(
+        "ddrc",
+        &format!("-{}", BASE64_URL_SAFE_NO_PAD.encode(hash)),
+    ))
 }
 
 fn dynamic_instrumentation_is_enabled(apm_config: Option<bool>, info: &TargetInfo) -> bool {
@@ -1577,6 +1598,17 @@ mod tests {
             "the freed slot is the next one allocated"
         );
         assert!(evaluation_error_admitted(&second));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "pure shm name derivation; no unsafe in path")]
+    fn each_version_of_a_stored_file_gets_a_name_that_fits_macos_names() {
+        let path = RemoteConfigPath::parse("employee/LIVE_DEBUGGING/a-probe/config").unwrap();
+        let name = stored_file_shm_name(u64::MAX, &path).unwrap();
+        assert_ne!(name, stored_file_shm_name(u64::MAX - 1, &path).unwrap());
+        if cfg!(target_os = "macos") {
+            assert!(name.as_bytes().len() <= 31, "{name:?}");
+        }
     }
 
     /// Identical config files and limiter indices still refer to a new arena after restart.
