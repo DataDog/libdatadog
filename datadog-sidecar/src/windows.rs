@@ -101,14 +101,16 @@ pub fn setup_daemon_process(
     listener: SeqpacketListener,
     spawn_cfg: &mut SpawnWorker,
 ) -> io::Result<()> {
-    // Ensure unique process names - we spawn one sidecar per console session id (see
-    // setup/windows.rs for the reasoning)
+    // Ensure unique process names - we spawn one sidecar per console session id and endpoint
+    // version (see setup/windows.rs for the reasoning). The process name also names the spawn
+    // trampoline file, which sidecars spawned at the same time must not share.
     let raw = listener.into_raw_handle();
     let owned = unsafe { OwnedHandle::from_raw_handle(raw) };
     spawn_cfg
         .process_name(format!(
-            "datadog-ipc-helper-{}",
-            primary_sidecar_identifier()
+            "datadog-ipc-helper-{}-{}",
+            primary_sidecar_identifier(),
+            crate::endpoint_version::tag()
         ))
         .pass_handle(owned)
         .stdin(Stdio::Null);
