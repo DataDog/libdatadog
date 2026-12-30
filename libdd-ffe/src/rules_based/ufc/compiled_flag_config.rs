@@ -5,7 +5,9 @@ use std::{collections::HashMap, sync::Arc};
 
 use serde::Deserialize;
 
-use crate::rules_based::{Str, Timestamp, error::EvaluationError, sharder::PreSaltedSharder};
+use crate::rules_based::{
+    BenchBuildHasher, Str, Timestamp, error::EvaluationError, sharder::PreSaltedSharder,
+};
 
 use super::{
     AllocationWire, AssignmentValue, Environment, Feature, FlagWire, RuleWire, ShardRange,
@@ -34,7 +36,7 @@ pub(crate) struct CompiledFlagsConfig {
     /// Flags configuration.
     ///
     /// For flags that failed to parse or are disabled, we store the evaluation failure directly.
-    pub flags: HashMap<Str, Result<Flag, EvaluationError>>,
+    pub flags: HashMap<Str, Result<Flag, EvaluationError>, BenchBuildHasher>,
 }
 
 #[derive(Debug)]

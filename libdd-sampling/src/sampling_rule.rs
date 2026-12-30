@@ -1,6 +1,7 @@
 // Copyright 2025-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::BenchBuildHasher;
 use crate::constants::pattern::NO_RULE;
 use crate::glob_matcher::GlobMatcher;
 use crate::rate_sampler::RateSampler;
@@ -34,7 +35,7 @@ pub struct SamplingRule {
     pub(crate) name_matcher: Option<GlobMatcher>,
     pub(crate) service_matcher: Option<GlobMatcher>,
     pub(crate) resource_matcher: Option<GlobMatcher>,
-    pub(crate) tag_matchers: HashMap<String, GlobMatcher>,
+    pub(crate) tag_matchers: HashMap<String, GlobMatcher, BenchBuildHasher>,
 }
 
 impl SamplingRule {
@@ -72,7 +73,8 @@ impl SamplingRule {
 
         // Create matchers for tag values. `tags` is consumed here so no clone is needed.
         let tag_map = tags.unwrap_or_default();
-        let mut tag_matchers = HashMap::with_capacity(tag_map.len());
+        let mut tag_matchers =
+            HashMap::with_capacity_and_hasher(tag_map.len(), BenchBuildHasher::default());
         for (key, value) in tag_map {
             if let Some(matcher) = matcher_from_rule(&value) {
                 tag_matchers.insert(key, matcher);
@@ -131,7 +133,7 @@ impl SamplingRule {
     /// Checks if the span's attributes match all the tag matchers, also used by the span sampling
     /// rules
     pub(crate) fn tags_match(
-        tag_matchers: &HashMap<String, GlobMatcher>,
+        tag_matchers: &HashMap<String, GlobMatcher, BenchBuildHasher>,
         span: &impl SpanProperties,
     ) -> bool {
         // Check all tags using glob matchers

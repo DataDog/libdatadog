@@ -3586,6 +3586,7 @@ name = "libdd-sampling"
 version = "11.0.0"
 dependencies = [
  "criterion",
+ "foldhash 0.2.0",
  "libdd-trace-utils",
  "libdd-types",
  "lru",

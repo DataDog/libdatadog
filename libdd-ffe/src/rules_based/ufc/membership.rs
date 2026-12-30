@@ -1,9 +1,11 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use std::hash::{BuildHasher, RandomState};
+use std::hash::BuildHasher;
 
 use hashbrown::HashTable;
+
+use crate::rules_based::BenchBuildHasher;
 
 /// Lists shorter than this are scanned: building and probing a table does not pay off for them.
 const MIN_INDEXED_LEN: usize = 2;
@@ -19,7 +21,7 @@ const MIN_INDEXED_LEN: usize = 2;
 #[derive(Clone)]
 pub(crate) struct MembershipValues {
     values: Box<[Box<str>]>,
-    hasher: RandomState,
+    hasher: BenchBuildHasher,
     /// Positions into `values`, hashed by the string they refer to. `None` for short lists and
     /// for lists that do not fit `u32` positions; these lists are scanned.
     index: Option<HashTable<u32>>,
@@ -27,7 +29,7 @@ pub(crate) struct MembershipValues {
 
 impl MembershipValues {
     pub(crate) fn new(values: Box<[Box<str>]>) -> Self {
-        let hasher = RandomState::new();
+        let hasher = BenchBuildHasher::default();
         let index = (values.len() >= MIN_INDEXED_LEN)
             .then(|| build_index(&hasher, &values))
             .flatten();
@@ -68,7 +70,7 @@ fn at(values: &[Box<str>], position: u32) -> &str {
         .map_or("", AsRef::as_ref)
 }
 
-fn build_index(hasher: &RandomState, values: &[Box<str>]) -> Option<HashTable<u32>> {
+fn build_index(hasher: &BenchBuildHasher, values: &[Box<str>]) -> Option<HashTable<u32>> {
     let hash = |s: &str| hasher.hash_one(s);
     let mut index = HashTable::with_capacity(values.len());
     for (position, value) in values.iter().enumerate() {

@@ -23,6 +23,13 @@ pub const DEFAULT_MAX_ENTRIES: usize = 256;
 /// large keys due to misconfiguration or adversarial input.
 pub const DEFAULT_MAX_BYTES: usize = 256 * 256;
 
+#[cfg(not(feature = "bench-internals"))]
+type CacheBuildHasher = lru::DefaultHasher;
+/// Fixed-seed hasher used only under `bench-internals` so per-process random seeds do not shift
+/// LRU cache layouts across runs.
+#[cfg(feature = "bench-internals")]
+type CacheBuildHasher = foldhash::fast::FixedState;
+
 /// LRU cache bounded by both entry count and total tracked byte size.
 ///
 /// Byte accounting covers `key.as_ref().len() + size_of::<V>()`. Heap-allocated value contents
@@ -31,7 +38,7 @@ pub struct BoundedByteCache<K, V>
 where
     K: Hash + Eq + AsRef<[u8]>,
 {
-    inner: LruCache<K, V>,
+    inner: LruCache<K, V, CacheBuildHasher>,
     current_bytes: usize,
     max_bytes: usize,
 }
@@ -43,8 +50,12 @@ where
     /// `max_entries` of zero is treated as 1 (a cache with no slots is nonsensical).
     pub fn new(max_entries: usize, max_bytes: usize) -> Self {
         let entry_cap = NonZeroUsize::new(max_entries).unwrap_or(NonZeroUsize::MIN);
+        #[cfg(not(feature = "bench-internals"))]
+        let inner = LruCache::new(entry_cap);
+        #[cfg(feature = "bench-internals")]
+        let inner = LruCache::with_hasher(entry_cap, foldhash::fast::FixedState::with_seed(0));
         Self {
-            inner: LruCache::new(entry_cap),
+            inner,
             current_bytes: 0,
             max_bytes,
         }

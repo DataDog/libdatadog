@@ -8,6 +8,7 @@ use std::{
 
 use libdd_types::RwLockExt;
 
+use crate::BenchBuildHasher;
 use crate::rate_sampler::RateSampler;
 
 #[derive(Debug, serde::Deserialize)]
@@ -18,7 +19,7 @@ pub struct AgentRates<'a> {
 
 #[derive(Debug, Default, Clone)]
 pub struct ServicesSampler {
-    inner: Arc<RwLock<HashMap<String, RateSampler>>>,
+    inner: Arc<RwLock<HashMap<String, RateSampler, BenchBuildHasher>>>,
 }
 
 impl ServicesSampler {
@@ -27,7 +28,7 @@ impl ServicesSampler {
     }
 
     pub fn update_rates<I: IntoIterator<Item = (String, f64)>>(&self, rates: I) {
-        let new_rates: HashMap<_, _> = rates
+        let new_rates: HashMap<_, _, BenchBuildHasher> = rates
             .into_iter()
             .map(|(s, r)| (s, RateSampler::new(r)))
             .collect();

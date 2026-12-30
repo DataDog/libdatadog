@@ -42,6 +42,7 @@ required-features = ["v04_span"]
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 lru = { workspace = true, default-features = true }
+foldhash = { workspace = true, optional = true }
 libdd-types = { path = "../libdd-types", version = "1.0.0", default-features = false, features = ["std"] }
 libdd-trace-utils = { path = "../libdd-trace-utils", version = "17.0.0", default-features = false, optional = true }
 
@@ -49,7 +50,7 @@ libdd-trace-utils = { path = "../libdd-trace-utils", version = "17.0.0", default
 v04_span = ["dep:libdd-trace-utils"]
 # Exposes internal modules (e.g. `glob_matcher`) and deterministic hashers for benchmarks.
 # Not intended for downstream consumers; enable only when running benches in this crate.
-bench-internals = []
+bench-internals = ["dep:foldhash"]
 
 [dev-dependencies]
 criterion.workspace = true
