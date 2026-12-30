@@ -410,12 +410,9 @@ impl<'a> Tokenizer<'a> {
             None => '\'',
         };
         let body = chars.as_str();
-        let quote = body
-            .match_indices(closing)
-            .map(|(i, delimiter)| i + delimiter.len())
-            .find(|&i| body[i..].starts_with('\''));
-        self.pos = match quote {
-            Some(quote) => self.s.len() - body.len() + quote + 1,
+        let terminator = format!("{closing}'");
+        self.pos = match body.find(&terminator) {
+            Some(i) => self.s.len() - body.len() + i + terminator.len(),
             None if self.is_unspecified_obfuscate_mode() => {
                 return Err(SqlObfuscationError::UnterminatedString);
             }
@@ -1760,7 +1757,7 @@ impl<'a> Tokenizer<'a> {
                             // -.digit: Go ALWAYS treats this as a signed float number,
                             // regardless of the preceding token context.
                             self.pos += 2; // skip '-.'
-                            self.consume_number();
+                            self.consume_number_inner(true);
                             if self.maybe_consume_alias_next() {
                                 continue;
                             }
@@ -2883,6 +2880,7 @@ mod tests {
                 "-0b1010",
                 "-0o17",
                 "-1_000",
+                "-.5_0",
             ] {
                 assert_select(literal, "?", mode, DbmsKind::Generic);
             }
@@ -2894,6 +2892,8 @@ mod tests {
                 ("0o8", "? o8"),
                 ("1_users", "? _users"),
                 ("1_000_", "? _"),
+                ("-.0b1", "? b1"),
+                ("-.0x1F", "? x1F"),
             ] {
                 assert_select(literal, expected, mode, DbmsKind::Generic);
             }
