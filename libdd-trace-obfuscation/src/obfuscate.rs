@@ -1,7 +1,8 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use core::borrow::Borrow;
+use alloc::borrow::Cow;
+use core::{borrow::Borrow, convert::Infallible};
 
 use libdd_trace_model::{
     AttributeValue, AttributesMut, SpanMut, TraceChunkMut, TraceText, ValueArrayMut, ValueMapMut,
@@ -20,8 +21,9 @@ use libdd_trace_utils::span::{
 use crate::{
     credit_cards::{is_card_number, obfuscate_card_number},
     http::{obfuscate_url, obfuscate_url_string},
+    json::JsonObfuscator,
     memcached::{obfuscate_memcached, obfuscate_memcached_string},
-    obfuscation_config::{DbmsKind, ObfuscationConfig, SqlConfig},
+    obfuscation_config::{DbmsKind, ObfuscationConfig, SqlConfig, SqlObfuscationMode},
     redis::{
         obfuscate_redis, obfuscate_redis_remove_all_args, obfuscate_redis_string, quantize_redis,
         quantize_redis_string, remove_all_redis_args,
@@ -30,7 +32,10 @@ use crate::{
         apply_resource, is_hidden_tag, replace_chunk_tags, replace_span_tags,
         replace_span_tags_trait, replace_span_tags_v04, with_decimal,
     },
-    sql::obfuscate_sql_resource,
+    sql::{
+        SQL_OBFUSCATION_FAILURE_REPLACEMENT, SqlObfuscationError, obfuscate_sql,
+        obfuscate_sql_resource,
+    },
 };
 
 /// `TAG_REDIS_RAW_COMMAND` represents a redis raw command tag
@@ -168,23 +173,20 @@ pub fn obfuscate_pb_span(span: &mut pb::Span, config: &ObfuscationConfig) {
         "sql" | "cassandra" => {
             obfuscate_pb_sql_span(span, config);
         }
-        "elasticsearch" if config.elasticsearch.config().enabled => {
-            if let Some(elastic_query) = span.meta.get_mut(TAG_ELASTIC_BODY) {
-                let (res, _err) = config.elasticsearch.obfuscate(elastic_query);
-                *elastic_query = res;
-            }
-        }
-        "opensearch" if config.opensearch.config().enabled => {
-            if let Some(opensearch_query) = span.meta.get_mut(TAG_OPEN_SEARCH_BODY) {
-                let (res, _err) = config.opensearch.obfuscate(opensearch_query);
-                *opensearch_query = res;
+        "elasticsearch" | "opensearch" => {
+            for (key, obfuscator) in search_body_obfuscators(config) {
+                if let Some(body) = span.meta.get_mut(key)
+                    && let Some(new) = obfuscate_json_query(obfuscator, &config.sql, body)
+                {
+                    *body = new;
+                }
             }
         }
         "mongodb" if config.mongodb.config().enabled => {
-            if let Some(mongodb_query) = span.meta.get_mut(TAG_MONGO_DBQUERY) {
-                let (res, _err) = config.mongodb.obfuscate(mongodb_query);
-
-                *mongodb_query = res;
+            if let Some(query) = span.meta.get_mut(TAG_MONGO_DBQUERY)
+                && let Some(new) = obfuscate_json_query(&config.mongodb, &config.sql, query)
+            {
+                *query = new;
             }
         }
 
@@ -283,6 +285,54 @@ fn obfuscate_attribute_array(v: &mut pb::AttributeArray, config: &ObfuscationCon
     }
 }
 
+/// The body attributes of a search span with the obfuscator of each, leaving out disabled ones.
+///
+/// Like the Datadog Agent, both are obfuscated on `elasticsearch` and `opensearch` spans alike:
+/// some `OpenSearch` clients are instrumented as Elasticsearch ones, so the span type does not say
+/// which attribute was sent.
+fn search_body_obfuscators(
+    config: &ObfuscationConfig,
+) -> impl Iterator<Item = (&'static str, &JsonObfuscator)> {
+    [
+        (TAG_ELASTIC_BODY, &config.elasticsearch),
+        (TAG_OPEN_SEARCH_BODY, &config.opensearch),
+    ]
+    .into_iter()
+    .filter(|(_, obfuscator)| obfuscator.config().enabled)
+}
+
+/// Obfuscates a JSON query, and the values of its `transform_keys` as SQL. Returns `None` for an
+/// empty query.
+///
+/// As in the Datadog Agent, the SQL uses the config of SQL spans but not their `db.type`, and a
+/// value that cannot be obfuscated becomes [`SQL_OBFUSCATION_FAILURE_REPLACEMENT`].
+fn obfuscate_json_query(
+    obfuscator: &JsonObfuscator,
+    sql_config: &SqlConfig,
+    query: &str,
+) -> Option<String> {
+    if query.is_empty() {
+        return None;
+    }
+    let outcome = obfuscator.obfuscate_with(query, |sql| {
+        Ok::<_, Infallible>(match obfuscate_sql(sql, sql_config, DbmsKind::Generic) {
+            Ok(obfuscated) => Cow::Owned(obfuscated),
+            // Only the default mode of the Agent rejects a query with nothing in it.
+            #[allow(deprecated)]
+            Err(SqlObfuscationError::EmptyResult)
+                if sql_config.obfuscation_mode != SqlObfuscationMode::Unspecified =>
+            {
+                Cow::Borrowed("")
+            }
+            Err(err) => {
+                log::debug!("Failed to obfuscate a SQL value in a JSON query: {err}");
+                Cow::Borrowed(SQL_OBFUSCATION_FAILURE_REPLACEMENT)
+            }
+        })
+    });
+    Some(outcome.output)
+}
+
 /// Borrows the `&str` view of a [`SpanText`] value unambiguously.
 fn as_str<S: SpanText>(s: &S) -> &str {
     <S as Borrow<str>>::borrow(s)
@@ -365,19 +415,18 @@ pub fn obfuscate_v04_span<T: TraceData>(span: &mut v04::Span<T>, config: &Obfusc
         "sql" | "cassandra" => {
             obfuscate_v04_sql_span(span, config);
         }
-        "elasticsearch" if config.elasticsearch.config().enabled => {
-            if let Some(elastic_query) = span.meta.get_mut(TAG_ELASTIC_BODY) {
-                apply(elastic_query, |q| config.elasticsearch.obfuscate_opt(q));
-            }
-        }
-        "opensearch" if config.opensearch.config().enabled => {
-            if let Some(opensearch_query) = span.meta.get_mut(TAG_OPEN_SEARCH_BODY) {
-                apply(opensearch_query, |q| config.opensearch.obfuscate_opt(q));
+        "elasticsearch" | "opensearch" => {
+            for (key, obfuscator) in search_body_obfuscators(config) {
+                if let Some(body) = span.meta.get_mut(key) {
+                    apply(body, |q| obfuscate_json_query(obfuscator, &config.sql, q));
+                }
             }
         }
         "mongodb" if config.mongodb.config().enabled => {
             if let Some(mongodb_query) = span.meta.get_mut(TAG_MONGO_DBQUERY) {
-                apply(mongodb_query, |q| config.mongodb.obfuscate_opt(q));
+                apply(mongodb_query, |q| {
+                    obfuscate_json_query(&config.mongodb, &config.sql, q)
+                });
             }
         }
         _ => {}
@@ -555,18 +604,17 @@ pub fn obfuscate_span<S: SpanMut>(span: &mut S, config: &ObfuscationConfig) {
         "sql" | "cassandra" => {
             obfuscate_trait_sql_span(span, config);
         }
-        "elasticsearch" if config.elasticsearch.config().enabled => {
-            apply_string_attr(span, TAG_ELASTIC_BODY, |q| {
-                config.elasticsearch.obfuscate_opt(q)
-            });
-        }
-        "opensearch" if config.opensearch.config().enabled => {
-            apply_string_attr(span, TAG_OPEN_SEARCH_BODY, |q| {
-                config.opensearch.obfuscate_opt(q)
-            });
+        "elasticsearch" | "opensearch" => {
+            for (key, obfuscator) in search_body_obfuscators(config) {
+                apply_string_attr(span, key, |q| {
+                    obfuscate_json_query(obfuscator, &config.sql, q)
+                });
+            }
         }
         "mongodb" if config.mongodb.config().enabled => {
-            apply_string_attr(span, TAG_MONGO_DBQUERY, |q| config.mongodb.obfuscate_opt(q));
+            apply_string_attr(span, TAG_MONGO_DBQUERY, |q| {
+                obfuscate_json_query(&config.mongodb, &config.sql, q)
+            });
         }
         _ => {}
     }
@@ -2215,5 +2263,201 @@ mod v1_tests {
 
         let sql_names: Vec<_> = distinct_string_entry_names(Concept::DB_STATEMENT).collect();
         assert_eq!(sql_names, ["db.statement", "db.query.text"]);
+    }
+}
+
+#[cfg(test)]
+mod json_query_tests {
+    use super::{obfuscate_pb_span, obfuscate_v1_span, obfuscate_v04_span};
+    use crate::{
+        json::JsonObfuscator,
+        obfuscation_config::{
+            JsonObfuscatorConfig, ObfuscationConfig, SqlConfig, SqlObfuscationMode,
+        },
+    };
+    use libdd_tinybytes::BytesString;
+    use libdd_trace_model::Attributes;
+    use libdd_trace_protobuf::pb;
+    use libdd_trace_utils::span::{v1, v04};
+
+    const FAILED: &str = r#"{"q":"Datadog-agent failed to obfuscate SQL string. Enable agent debug logs for more info."}"#;
+
+    fn json_obfuscator(keep_keys: &[&str], transform_keys: &[&str]) -> JsonObfuscator {
+        JsonObfuscator::new(JsonObfuscatorConfig {
+            enabled: true,
+            keep_keys: keep_keys.iter().map(ToString::to_string).collect(),
+            transform_keys: transform_keys.iter().map(ToString::to_string).collect(),
+        })
+    }
+
+    /// Obfuscates the same span in each representation, checks that they agree, and returns the
+    /// values of `attrs` in order.
+    fn obfuscate(
+        span_type: &str,
+        attrs: &[(&str, &str)],
+        config: &ObfuscationConfig,
+    ) -> Vec<String> {
+        let bs = |s: &str| BytesString::from_string(s.to_owned());
+
+        let mut pb_span = pb::Span {
+            r#type: span_type.to_owned(),
+            ..Default::default()
+        };
+        let mut v04_span = v04::SpanBytes {
+            r#type: bs(span_type),
+            ..Default::default()
+        };
+        let mut v1_span = v1::SpanBytes {
+            r#type: bs(span_type),
+            ..Default::default()
+        };
+        for (key, value) in attrs {
+            pb_span.meta.insert((*key).to_owned(), (*value).to_owned());
+            v04_span.meta.insert(bs(key), bs(value));
+            v1_span
+                .attributes
+                .insert(bs(key), v1::AttributeValue::String(bs(value)));
+        }
+        obfuscate_pb_span(&mut pb_span, config);
+        obfuscate_v04_span(&mut v04_span, config);
+        obfuscate_v1_span(&mut v1_span, config);
+
+        attrs
+            .iter()
+            .map(|(key, value)| {
+                let pb_value = pb_span.meta[*key].clone();
+                let v04_value = v04_span.meta.get(*key).map(BytesString::as_str);
+                assert_eq!(v04_value, Some(pb_value.as_str()), "v04, {key}: {value}");
+                let v1_value = v1_span.attribute_str(key);
+                assert_eq!(v1_value, Some(pb_value.as_str()), "v1, {key}: {value}");
+                pb_value
+            })
+            .collect()
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sql_values_are_obfuscated_on_every_json_attribute() {
+        let input = r#"{"q":"select * from table where id = 2","n":"world","hi":"there"}"#;
+        let obfuscator = json_obfuscator(&["n"], &["q"]);
+        for (span_type, key) in [
+            ("mongodb", "mongodb.query"),
+            ("elasticsearch", "elasticsearch.body"),
+            ("opensearch", "opensearch.body"),
+        ] {
+            let mut config = ObfuscationConfig::default();
+            match span_type {
+                "mongodb" => config.mongodb = obfuscator.clone(),
+                "elasticsearch" => config.elasticsearch = obfuscator.clone(),
+                _ => config.opensearch = obfuscator.clone(),
+            }
+            assert_eq!(
+                obfuscate(span_type, &[(key, input)], &config),
+                [r#"{"q":"select * from table where id = ?","n":"world","hi":"?"}"#],
+                "{key}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sql_values_match_the_agent() {
+        let config = ObfuscationConfig {
+            mongodb: json_obfuscator(&["keep", "both"], &["q", "both"]),
+            ..Default::default()
+        };
+        for (input, expected) in [
+            (r#"{"q":42}"#, r#"{"q":"?"}"#),
+            (r#"{"q":true}"#, r#"{"q":"?"}"#),
+            (r#"{"q":null}"#, FAILED),
+            (r#"{"q":""}"#, FAILED),
+            (r#"{"q":"-- hunter2"}"#, FAILED),
+            (r#"{"q":"SELECT $a$ hunter2"}"#, FAILED),
+            (r#"{"q":{"a":"select 1"}}"#, r#"{"q":{"a":"?"}}"#),
+            (
+                r#"{"q":["select 1",{"q":"select 2"}]}"#,
+                r#"{"q":["?",{"q":"select ?"}]}"#,
+            ),
+            (r#"{"both":"select 1"}"#, r#"{"both":"select 1"}"#),
+            (
+                r#"{"keep":{"q":"select 1","both":"select 2","n":3},"n":3}"#,
+                r#"{"keep":{"q":"select ?","both":"select ?","n":3},"n":"?"}"#,
+            ),
+            (
+                r#"{"q":"SELECT * FROM t WHERE a = 'hunter2\ud800'"}"#,
+                r#"{"q":"SELECT * FROM t WHERE a = ?"}"#,
+            ),
+            (r#"{"q":"select 1"#, r#"{"q":..."#),
+        ] {
+            assert_eq!(
+                obfuscate("mongodb", &[("mongodb.query", input)], &config),
+                [expected],
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sql_values_use_the_sql_config_and_not_the_dbms() {
+        let mut config = ObfuscationConfig {
+            mongodb: json_obfuscator(&[], &["q"]),
+            sql: SqlConfig {
+                replace_digits: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let attrs = [
+            ("mongodb.query", r#"{"q":"select [a] from t2"}"#),
+            ("db.type", "mssql"),
+        ];
+        assert_eq!(
+            obfuscate("mongodb", &attrs, &config),
+            [r#"{"q":"select [ a ] from t?"}"#, "mssql"]
+        );
+
+        config.sql.obfuscation_mode = SqlObfuscationMode::ObfuscateOnly;
+        for input in [r#"{"q":null}"#, r#"{"q":"  "}"#] {
+            assert_eq!(
+                obfuscate("mongodb", &[("mongodb.query", input)], &config),
+                [r#"{"q":""}"#],
+                "input: {input}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn both_search_bodies_are_obfuscated_on_either_span_type() {
+        const SENT: &str = r#"{"a":"secret"}"#;
+        const OBFUSCATED: &str = r#"{"a":"?"}"#;
+        let elastic = ("elasticsearch.body", SENT);
+        let open = ("opensearch.body", SENT);
+
+        let default_config = ObfuscationConfig::default();
+        let elastic_disabled = ObfuscationConfig {
+            elasticsearch: JsonObfuscator::new(JsonObfuscatorConfig::disabled()),
+            ..Default::default()
+        };
+        let open_disabled = ObfuscationConfig {
+            opensearch: JsonObfuscator::new(JsonObfuscatorConfig::disabled()),
+            ..Default::default()
+        };
+
+        for span_type in ["elasticsearch", "opensearch"] {
+            let both = |config| obfuscate(span_type, &[elastic, open], config);
+            assert_eq!(both(&default_config), [OBFUSCATED, OBFUSCATED]);
+            assert_eq!(both(&elastic_disabled), [SENT, OBFUSCATED]);
+            assert_eq!(both(&open_disabled), [OBFUSCATED, SENT]);
+
+            for attr in [elastic, open] {
+                assert_eq!(
+                    obfuscate(span_type, &[attr], &default_config),
+                    [OBFUSCATED],
+                    "{span_type}: {attr:?}"
+                );
+            }
+        }
     }
 }
