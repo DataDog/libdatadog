@@ -1084,4 +1084,175 @@ mod tests {
             ],
         );
     }
+
+    /// A line of `sql_default_mode_go_parity.jsonl`.
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct GoParityCase {
+        input: String,
+        /// What the Agent returns for each key of `go_parity_configs`. `null` is an error. A key
+        /// is left out when the result is the same as for `default`.
+        go: std::collections::HashMap<String, Option<String>>,
+    }
+
+    /// `(key, configuration, dbms)` for each configuration the Agent was run with.
+    fn go_parity_configs() -> [(&'static str, SqlConfig, DbmsKind); 6] {
+        let default = SqlConfig::default;
+        [
+            ("default", default(), DbmsKind::Generic),
+            (
+                "dollar_quoted_func",
+                SqlConfig {
+                    dollar_quoted_func: true,
+                    ..default()
+                },
+                DbmsKind::Generic,
+            ),
+            (
+                "replace_digits",
+                SqlConfig {
+                    replace_digits: true,
+                    ..default()
+                },
+                DbmsKind::Generic,
+            ),
+            (
+                "keep_sql_alias",
+                SqlConfig {
+                    keep_sql_alias: true,
+                    ..default()
+                },
+                DbmsKind::Generic,
+            ),
+            ("mssql", default(), DbmsKind::Mssql),
+            ("postgresql", default(), DbmsKind::Postgresql),
+        ]
+    }
+
+    const NO_DBMS: &[&str] = &[
+        "default",
+        "dollar_quoted_func",
+        "replace_digits",
+        "keep_sql_alias",
+    ];
+    const ALL: &[&str] = &[
+        "default",
+        "dollar_quoted_func",
+        "replace_digits",
+        "keep_sql_alias",
+        "mssql",
+        "postgresql",
+    ];
+
+    // Why we differ from the Agent.
+    const LONE_HASH: &str = "a `#` that doesn't start a name would hide a quote after it";
+    const QUOTE_BEFORE_WORD: &str =
+        "a string that ends right before a word or a value shows that a backslash was misread";
+    const AMBIGUOUS: &str = "the wrong reading of a backslash would show a string";
+    const FUNC_BODY: &str = "a misread backslash would show a string in a `$func$` body";
+    const COMMENT_BEFORE_VALUE: &str = "a comment would show the value after it, or itself";
+    const EMPTY_HASH_COMMENT: &str =
+        "an empty `#` comment would drop the next line, which may hold a quote";
+    const QUOTED_BRACE: &str = "a `}` in a string would show the rest of the string";
+    const MINUS_DOT: &str = "`-.` would drop a quote after it; no valid SQL has it";
+    const ALPHABETIC: &str = "combining vowel signs are part of an identifier";
+    const ASCII_CASE: &str = "`ſ` is not a letter of a keyword; no valid SQL has it";
+    const DOLLAR_TAG: &str = "the closing tag is compared on whole characters, not on bytes";
+
+    /// Where we differ from the Agent on purpose: `(input, config keys, our output, reason)`.
+    #[rustfmt::skip]
+    #[allow(clippy::type_complexity)]
+    const GO_PARITY_EXCEPTIONS: &[(&str, &[&str], Option<&str>, &str)] = &[
+        ("select users.custom #- '{a,b}' from users", &["mssql"], Some("select users.custom # - ? from users"), LONE_HASH),
+        ("select users.custom #> '{a,b}' from users", &["mssql"], Some("select users.custom # > ? from users"), LONE_HASH),
+        ("select users.custom #>> '{a,b}' from users", &["mssql"], Some("select users.custom # > > ? from users"), LONE_HASH),
+        ("select users.custom #> ? from users", &["mssql"], Some("select users.custom # > ? from users"), LONE_HASH),
+        ("select users.custom #>> ? from users", &["mssql"], Some("select users.custom # > > ? from users"), LONE_HASH),
+        ("select users.custom #- ? from users", &["mssql"], Some("select users.custom # - ? from users"), LONE_HASH),
+        ("select * from files where path = 'C:\\' and token = 'hunter2' and REPLACE(code, '#', '') = 'abc'", &["mssql"], Some("select * from files where path = ? and token = ? and REPLACE ( code, ? ) = ?"), LONE_HASH),
+        ("SELECT #'hunter2'", &["mssql"], Some("SELECT # ?"), LONE_HASH),
+        ("a #> b", &["mssql"], Some("a # > b"), LONE_HASH),
+        ("a #>> b", &["mssql"], Some("a # > > b"), LONE_HASH),
+        ("a #- b", &["mssql"], Some("a # - b"), LONE_HASH),
+        ("SELECT a #\nFROM t", &["mssql"], Some("SELECT a # FROM t"), LONE_HASH),
+        ("SELECT 1 #\n, 'it\nhunter2' -- it's", &["mssql"], Some("SELECT ? #, ?"), LONE_HASH),
+        ("SELECT * FROM t WHERE a = 'it\\'s hunter2' -- it's", ALL, Some("SELECT * FROM t WHERE a = ?"), QUOTE_BEFORE_WORD),
+        ("SELECT * FROM t WHERE a = 'it\\'s hunter2' AND b = 'cut", ALL, None, QUOTE_BEFORE_WORD),
+        ("SELECT * FROM t WHERE a = 'C:\\' AND b = 'hunter2' -- it's", ALL, Some("SELECT * FROM t WHERE a = ? AND b = ?"), QUOTE_BEFORE_WORD),
+        ("SELECT * FROM t WHERE a = 'C:\\' AND b = '{\"k\": \"hunter2\"}' -- it's", ALL, Some("SELECT * FROM t WHERE a = ? AND b = ?"), QUOTE_BEFORE_WORD),
+        ("SELECT * FROM t WHERE a = 'C:\\' AND b = 'hunter2' AND c = 'cut", ALL, None, QUOTE_BEFORE_WORD),
+        ("SELECT * FROM t WHERE a = 'C:\\' AND b = 'hunter2 --' -- end", ALL, Some("SELECT * FROM t WHERE a = ? AND b = ?"), QUOTE_BEFORE_WORD),
+        ("SELECT * FROM t WHERE a = 'O\\'Brien'AND b = 1", ALL, None, QUOTE_BEFORE_WORD),
+        ("SELECT * FROM t WHERE a = 'C:\\' AND b = ' hunter2 --' -- end", ALL, None, AMBIGUOUS),
+        ("SELECT * FROM t WHERE a = 'C:\\' AND b = ' hunter2' -- it's", ALL, None, AMBIGUOUS),
+        ("DO $func$ BEGIN UPDATE t SET dir = 'C:\\' -- x', token = 'hunter2' -- y\nEND $func$", &["mssql"], None, AMBIGUOUS),
+        ("DO $func$ BEGIN UPDATE t SET dir = 'C:\\', token = 'hunter2', note = '--'; END $func$", &["dollar_quoted_func"], Some("DO $func$BEGIN UPDATE t SET dir = ? token = ? note = ? END$func$"), FUNC_BODY),
+        ("DO $func$ BEGIN UPDATE t SET dir = 'C:\\' -- x', token = 'hunter2' -- y\nEND $func$", &["dollar_quoted_func"], Some("DO ?"), FUNC_BODY),
+        ("UPDATE users SET password = /* rotated */ \"hunter2\" WHERE id = 1", ALL, Some("UPDATE users SET password = ? WHERE id = ?"), COMMENT_BEFORE_VALUE),
+        ("SAVEPOINT /* a */ \"hunter2\"", ALL, Some("SAVEPOINT ?"), COMMENT_BEFORE_VALUE),
+        ("SELECT a AS /* hunter2 */ b FROM t", &["keep_sql_alias"], Some("SELECT a AS b FROM t"), COMMENT_BEFORE_VALUE),
+        ("SELECT a #\nFROM t", NO_DBMS, Some("SELECT a FROM t"), EMPTY_HASH_COMMENT),
+        ("SELECT 1 #\n, 'it\nhunter2' -- it's", NO_DBMS, Some("SELECT ?, ?"), EMPTY_HASH_COMMENT),
+        ("INSERT INTO t VALUES ({'k': 'a}hunter2'}) -- it's", ALL, Some("INSERT INTO t VALUES ( ? )"), QUOTED_BRACE),
+        ("SELECT -.'hunter2'", ALL, Some("SELECT - . ?"), MINUS_DOT),
+        ("SELECT -.x", ALL, Some("SELECT - . x"), MINUS_DOT),
+        ("SELECT का FROM t", ALL, Some("SELECT का FROM t"), ALPHABETIC),
+        ("ſavepoint x", ALL, Some("ſavepoint x"), ASCII_CASE),
+        ("SELECT $a$ hunterĤaĤ x $a$", &["default", "dollar_quoted_func", "replace_digits", "keep_sql_alias", "postgresql"], Some("SELECT ?"), DOLLAR_TAG),
+    ];
+
+    /// Compares us with the Agent's `pkg/obfuscate` at datadog-agent commit 8c167577. The inputs
+    /// are the string constants of its SQL tests, and queries that cover each error and each
+    /// deliberate difference.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn matches_go() {
+        let cases: Vec<GoParityCase> =
+            include_str!("../../tests/data/sql_default_mode_go_parity.jsonl")
+                .lines()
+                .map(|line| {
+                    serde_json::from_str(line).unwrap_or_else(|err| panic!("{line}: {err}"))
+                })
+                .collect();
+        let configs = go_parity_configs();
+        let mut errors = Vec::new();
+        let mut exceptions_seen = 0;
+        for GoParityCase { input, go } in &cases {
+            for key in go.keys() {
+                if !ALL.contains(&key.as_str()) {
+                    errors.push(format!("{input:?}: unknown config {key:?}"));
+                }
+            }
+            for (key, config, dbms) in &configs {
+                let Some(go) = go.get(*key).or_else(|| go.get("default")) else {
+                    errors.push(format!("{input:?}: no result for {key:?}"));
+                    continue;
+                };
+                let exception = GO_PARITY_EXCEPTIONS
+                    .iter()
+                    .find(|(i, keys, _, _)| i == input && keys.contains(key));
+                let want = exception.map_or(go.as_deref(), |&(_, _, ours, _)| ours);
+                if exception.is_some() {
+                    exceptions_seen += 1;
+                    if want == go.as_deref() {
+                        errors.push(format!(
+                            "{input:?}: exception for {key:?} matches the Agent"
+                        ));
+                    }
+                }
+                let got = obfuscate_sql(input, config, *dbms);
+                if got.as_deref().ok() != want {
+                    errors.push(format!(
+                        "{key}: {input:?}\n  expected {want:?}\n  got      {got:?}"
+                    ));
+                }
+            }
+        }
+        let exceptions: usize = GO_PARITY_EXCEPTIONS
+            .iter()
+            .map(|(_, keys, _, _)| keys.len())
+            .sum();
+        assert_eq!(exceptions_seen, exceptions, "exceptions without a result");
+        assert!(errors.is_empty(), "{}", errors.join("\n"));
+    }
 }
