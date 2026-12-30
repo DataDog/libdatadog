@@ -55,7 +55,7 @@ const TAG_DB_QUERY_TEXT: &str = "db.query.text";
 const SQL_QUERY_ATTRIBUTES: [&str; 3] = [TAG_SQLQUERY, TAG_DB_STATEMENT, TAG_DB_QUERY_TEXT];
 /// `TAG_HTTPURL` represents an HTTP URL tag
 const TAG_HTTPURL: &str = "http.url";
-/// `TAG_DBMS` represents a DBMS tag
+/// `TAG_DBMS` represents a DBMS tag. It selects the SQL dialect in the go-sqllexer modes only.
 const TAG_DBMS: &str = "db.type";
 /// Obfuscate a resource name for client-side stats (Version 1).
 ///
@@ -69,6 +69,9 @@ const TAG_DBMS: &str = "db.type";
 /// A non-empty SQL resource always yields `Some`: on obfuscation failure that is
 /// [`crate::sql::SQL_NON_PARSABLE_REPLACEMENT`], never the resource as sent, so aggregation cannot
 /// fall back to unobfuscated SQL. An exactly empty resource is left untouched.
+///
+/// `dbms_hint` is the span's `db.type`. It does not affect the result in the default SQL mode (see
+/// [`obfuscate_sql_resource`]).
 #[must_use]
 pub fn obfuscate_resource_for_stats(
     span_type: &str,
@@ -797,6 +800,21 @@ mod sql_test_cases {
 
     const SINGLE_SPAN_TYPE_CASES: &[SqlSpanCase] = &[
         SqlSpanCase {
+            name: "bind_parameters_group_whatever_the_dbms_hint",
+            span_type: "sql",
+            resource: "SELECT * FROM t WHERE id IN (?, ?, ?)",
+            attrs: &[
+                ("db.type", "postgresql"),
+                ("sql.query", "SELECT * FROM t WHERE id IN (?, ?, ?)"),
+                ("db.statement", "INSERT INTO t (a, b) VALUES (?, ?), (?, ?)"),
+            ],
+            expected_resource: "SELECT * FROM t WHERE id IN ( ? )",
+            expected_attrs: &[
+                ("sql.query", Some("SELECT * FROM t WHERE id IN ( ? )")),
+                ("db.statement", Some("INSERT INTO t ( a, b ) VALUES ( ? )")),
+            ],
+        },
+        SqlSpanCase {
             name: "empty_resource_no_attrs",
             span_type: "sql",
             resource: "",
@@ -957,7 +975,7 @@ mod sql_test_cases {
                     ],
                     expected_resource: "SELECT * FROM users WHERE id = ?",
                     expected_attrs: &[
-                        ("sql.query", Some("select users.custom #> ? from users")),
+                        ("sql.query", Some("select users.custom")),
                         (
                             "db.statement",
                             Some("SELECT * FROM orders WHERE secret = ?"),
@@ -980,7 +998,7 @@ mod tests {
         sql_test_cases::{self, UNOBFUSCATABLE_SQL},
     };
     use crate::{
-        obfuscation_config::{self, SqlConfig},
+        obfuscation_config::{self, SqlConfig, SqlObfuscationMode},
         replacer,
         sql::SQL_NON_PARSABLE_REPLACEMENT,
     };
@@ -1033,6 +1051,35 @@ mod tests {
     #[test]
     fn test_obfuscate_resource_for_stats_empty_sql() {
         assert!(obfuscate_stats("sql", "").is_none());
+    }
+
+    /// Stats must get the same resource as the span, so the hint matters in the same modes.
+    #[cfg_attr(miri, ignore = "obfuscates plain pb span strings; no unsafe in path")]
+    #[test]
+    fn test_obfuscate_resource_for_stats_dbms_hint() {
+        let default = SqlConfig::default();
+        let obfuscate_only = SqlConfig {
+            obfuscation_mode: SqlObfuscationMode::ObfuscateOnly,
+            ..Default::default()
+        };
+        let json_operator = "SELECT doc #>> '{a,b}' FROM t";
+        for (config, resource, expected) in [
+            (&default, json_operator, "SELECT doc"),
+            (
+                &default,
+                "SELECT * FROM t WHERE id IN (?, ?, ?)",
+                "SELECT * FROM t WHERE id IN ( ? )",
+            ),
+            (&obfuscate_only, json_operator, "SELECT doc #>> ? FROM t"),
+        ] {
+            assert_eq!(
+                obfuscate_resource_for_stats("sql", resource, Some("postgresql"), config)
+                    .as_deref(),
+                Some(expected),
+                "resource: {resource:?}, mode: {:?}",
+                config.obfuscation_mode
+            );
+        }
     }
 
     /// A stats resource that cannot be obfuscated has to aggregate under the Agent's marker.

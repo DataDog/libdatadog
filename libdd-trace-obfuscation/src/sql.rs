@@ -2095,6 +2095,8 @@ pub enum SqlObfuscationError {
 
 /// Obfuscates a SQL string using a proper tokenizer.
 ///
+/// `dbms` selects the SQL dialect in every mode, including the default (`Unspecified`) one.
+///
 /// # Errors
 ///
 /// Returns [`SqlObfuscationError::EmptyResult`] when obfuscation leaves nothing behind, and another
@@ -2140,9 +2142,17 @@ fn obfuscate_sqllexer_mode(s: &str, config: &SqlConfig, dbms: DbmsKind) -> Strin
 /// (whitespace, a lone comment) is discarded instead of reaching the backend as sent. Callers that
 /// want to report the failure instead call [`obfuscate_sql`] directly.
 ///
+/// In the default (`Unspecified`) mode `dbms` is ignored, as the Agent ignores a span's `db.type`
+/// there: only its go-sqllexer modes use it. Call [`obfuscate_sql`] to apply a dialect in any mode.
+///
 /// Callers are expected to skip an exactly empty resource, which we leave untouched.
 #[must_use]
+#[allow(deprecated)]
 pub fn obfuscate_sql_resource(s: &str, config: &SqlConfig, dbms: DbmsKind) -> String {
+    let dbms = match config.obfuscation_mode {
+        SqlObfuscationMode::Unspecified => DbmsKind::Generic,
+        _ => dbms,
+    };
     obfuscate_sql(s, config, dbms).unwrap_or_else(|_| SQL_NON_PARSABLE_REPLACEMENT.to_owned())
 }
 
@@ -2633,6 +2643,148 @@ mod tests {
             ),
             super::SQL_NON_PARSABLE_REPLACEMENT
         );
+    }
+
+    /// A span's `db.type` must not change its resource in the default mode, as in the Agent.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_resource_ignores_dbms_in_default_mode() {
+        for (dbms, input, expected) in [
+            (
+                DbmsKind::Mssql,
+                "SELECT * FROM #temp WHERE id = 42",
+                "SELECT * FROM",
+            ),
+            (
+                DbmsKind::Mssql,
+                "SELECT *\nFROM #temp\nWHERE id = 1",
+                "SELECT * FROM WHERE id = ?",
+            ),
+            (
+                DbmsKind::Mssql,
+                "SELECT [my col] FROM [t] WHERE id = 42",
+                "SELECT [ my col ] FROM [ t ] WHERE id = ?",
+            ),
+            (
+                DbmsKind::Mssql,
+                "SELECT $action FROM t WHERE id = 42",
+                super::SQL_NON_PARSABLE_REPLACEMENT,
+            ),
+            (DbmsKind::Mssql, "SELECT $tag$secret$tag$", "SELECT ?"),
+            (
+                DbmsKind::Mssql,
+                "SELECT ARRAY['secret']",
+                "SELECT ARRAY [ ? ]",
+            ),
+            (DbmsKind::Mssql, "SELECT 1 # secret", "SELECT ?"),
+            (
+                DbmsKind::Postgresql,
+                "SELECT doc #>> '{a,b}' FROM t WHERE id = 42",
+                "SELECT doc",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT doc #> '{a,b}' FROM t",
+                "SELECT doc",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT doc #- '{a,b}' FROM t",
+                "SELECT doc",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT * FROM t WHERE d ? 'k' AND e = 42",
+                "SELECT * FROM t WHERE d ? AND e = ?",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT a FROM foo WHERE value<@name",
+                "SELECT a FROM foo WHERE value < @name",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT * FROM t WHERE id IN (?, ?, ?)",
+                "SELECT * FROM t WHERE id IN ( ? )",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "INSERT INTO t (a, b) VALUES (?, ?), (?, ?)",
+                "INSERT INTO t ( a, b ) VALUES ( ? )",
+            ),
+            (DbmsKind::Postgresql, "SELECT 1 # secret", "SELECT ?"),
+        ] {
+            for dbms in [dbms, DbmsKind::Generic] {
+                assert_eq!(
+                    super::obfuscate_sql_resource(input, &SqlConfig::default(), dbms),
+                    expected,
+                    "input: {input:?}, dbms: {dbms:?}"
+                );
+            }
+        }
+    }
+
+    /// Without the dialect, a quote in a bracketed name or after a `#` can swap the inside and the
+    /// outside of later strings. That leaves an unterminated string, which must be an error.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_ignored_dbms_does_not_leak() {
+        for (dbms, input) in [
+            (
+                DbmsKind::Mssql,
+                "SELECT [o'brien] FROM t WHERE x = 'secret'",
+            ),
+            (DbmsKind::Mssql, "SELECT [a\"b] FROM t WHERE y = \"secret\""),
+            (DbmsKind::Postgresql, "SELECT d #> '{a,\nsecret}' FROM t"),
+        ] {
+            assert_eq!(
+                super::obfuscate_sql_resource(input, &SqlConfig::default(), dbms),
+                super::SQL_NON_PARSABLE_REPLACEMENT,
+                "input: {input:?}, dbms: {dbms:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_oracle_quotes_apply_to_every_db_type() {
+        for dbms in [
+            DbmsKind::Mssql,
+            DbmsKind::Postgresql,
+            DbmsKind::Mysql,
+            DbmsKind::Oracle,
+            DbmsKind::Generic,
+        ] {
+            assert_eq!(
+                super::obfuscate_sql_resource(
+                    "SELECT q'[it's secret]' FROM t",
+                    &SqlConfig::default(),
+                    dbms
+                ),
+                "SELECT ? FROM t",
+                "dbms: {dbms:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_default_mode_hash_is_a_comment() {
+        for (input, expected) in [
+            ("SELECT data #>> '{a}' FROM t WHERE id = 42", "SELECT data"),
+            ("SELECT * FROM #tmp WHERE id = 1", "SELECT * FROM"),
+            ("SELECT a # b FROM t", "SELECT a"),
+            (
+                "SELECT * FROM t WHERE a <@5",
+                "SELECT * FROM t WHERE a < @5",
+            ),
+        ] {
+            assert_eq!(
+                obfuscate_sql_string(input).as_deref(),
+                Ok(expected),
+                "input: {input:?}"
+            );
+        }
     }
 
     /// Obfuscates `SELECT {literal}` and compares the result with `SELECT {expected}`.
