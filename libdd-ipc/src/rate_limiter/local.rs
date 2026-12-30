@@ -8,10 +8,10 @@ use std::time::Duration;
 /// the admission cost of that debt.
 ///
 /// The rate is supplied by the caller and is not part of the limiter state.
-/// A call whose admission cost is below the recorded cost has a raised rate.
-/// It drops the debt beyond its own burst, so that the raised rate applies
-/// without waiting for debt taken at a lower rate. Calls at an unchanged or
-/// lowered rate keep all outstanding debt.
+/// An `inc_at_rate` call whose admission cost is below the recorded cost has
+/// a raised rate. It drops the debt beyond its own burst, so that the raised
+/// rate applies without waiting for debt taken at a lower rate. All other
+/// calls keep all outstanding debt.
 #[repr(C)]
 #[derive(Default)]
 pub struct LocalLimiter {
@@ -103,6 +103,9 @@ impl LocalLimiter {
     }
 
     /// Try to consume one of `limit` admissions per `granularity`.
+    ///
+    /// The call keeps all outstanding debt, including debt left by calls with
+    /// a longer `granularity`.
     pub fn inc(&self, limit: u32, granularity: Duration) -> bool {
         duration_nanos(granularity)
             .and_then(|interval_ns| interval_admission(interval_ns, limit))
@@ -124,11 +127,15 @@ impl LocalLimiter {
     /// returns.
     ///
     /// Idle time clears debt, and the limiter accepts at most
-    /// `admission.burst` outstanding costs. A call at a raised rate reduces
-    /// outstanding debt beyond that capacity to the capacity. A `clock`
-    /// returning `None` admits nothing.
+    /// `admission.burst` outstanding costs. A call at a raised rate, whose
+    /// `admission` drops lower-rate debt, reduces outstanding debt beyond that
+    /// capacity to the capacity. A `clock` returning `None` admits nothing.
     fn admit(&self, admission: Admission, mut clock: impl FnMut() -> Option<u64>) -> bool {
-        let Admission { cost_ns, burst } = admission;
+        let Admission {
+            cost_ns,
+            burst,
+            drops_lower_rate_debt,
+        } = admission;
         let Some(capacity_ns) = burst.checked_mul(cost_ns) else {
             return false;
         };
@@ -138,7 +145,8 @@ impl LocalLimiter {
         // consistent ordering, debt that a concurrent admission adds at a
         // higher cost is either dropped by the update of the raised call, or
         // leaves that higher cost recorded for the next call.
-        let rate_raised = cost_ns < self.debt_cost_ns.load(Ordering::SeqCst);
+        let rate_raised =
+            drops_lower_rate_debt && cost_ns < self.debt_cost_ns.load(Ordering::SeqCst);
         if rate_raised {
             self.debt_cost_ns.fetch_min(cost_ns, Ordering::SeqCst);
         }
@@ -198,6 +206,9 @@ struct Admission {
     cost_ns: u64,
     /// The number of outstanding admission costs the limiter accepts.
     burst: u64,
+    /// The `bool` flag for whether a call at this price drops outstanding
+    /// debt that only a lower rate can have left.
+    drops_lower_rate_debt: bool,
 }
 
 /// Return the admission price for `limit` admissions per `interval_ns`.
@@ -205,6 +216,10 @@ struct Admission {
 /// Each admission costs `ceil(interval_ns / limit)` nanoseconds, and the burst is `limit`.
 /// The capacity is measured in rounded costs, rather than `interval_ns`, so rounding still
 /// permits the full initial burst.
+///
+/// Calls at this price keep all outstanding debt. Callers of one limiter can
+/// use different intervals, and a shorter interval must not cut the deadline
+/// that a longer one set.
 fn interval_admission(interval_ns: u64, limit: u32) -> Option<Admission> {
     if limit == 0 {
         return None;
@@ -213,6 +228,7 @@ fn interval_admission(interval_ns: u64, limit: u32) -> Option<Admission> {
     Some(Admission {
         cost_ns: interval_ns.div_ceil(burst),
         burst,
+        drops_lower_rate_debt: false,
     })
 }
 
@@ -220,7 +236,8 @@ fn interval_admission(interval_ns: u64, limit: u32) -> Option<Admission> {
 ///
 /// Each admission costs `ceil(1s / admissions_per_second)` nanoseconds. The burst is the
 /// rate's whole part, at least 1 and at most `u32::MAX`, the largest `limit` of `inc`.
-/// Rates whose cost does not fit in `u64` nanoseconds have no price.
+/// Rates whose cost does not fit in `u64` nanoseconds have no price. Calls at
+/// this price drop debt that only a lower rate can have left.
 fn rate_admission(admissions_per_second: f64) -> Option<Admission> {
     if !(admissions_per_second.is_finite() && admissions_per_second > 0.0) {
         return None;
@@ -238,6 +255,7 @@ fn rate_admission(admissions_per_second: f64) -> Option<Admission> {
     Some(Admission {
         cost_ns: cost_ns as u64,
         burst: burst as u64,
+        drops_lower_rate_debt: true,
     })
 }
 
@@ -265,6 +283,10 @@ mod tests {
 
     fn admit_at(limiter: &LocalLimiter, admission: Admission, now: u64) -> bool {
         limiter.admit(admission, || Some(now))
+    }
+
+    fn cost_and_burst(admission: Option<Admission>) -> Option<(u64, u64)> {
+        admission.map(|admission| (admission.cost_ns, admission.burst))
     }
 
     #[test]
@@ -345,6 +367,7 @@ mod tests {
             Some(Admission {
                 cost_ns: 2 * TIME_PER_SECOND,
                 burst: 1,
+                drops_lower_rate_debt: true,
             })
         );
         assert_eq!(
@@ -352,18 +375,23 @@ mod tests {
             Some(Admission {
                 cost_ns: 400_000_000,
                 burst: 2,
+                drops_lower_rate_debt: true,
             })
         );
-        assert_eq!(rate_admission(3.0), interval_admission(TIME_PER_SECOND, 3));
         assert_eq!(
-            rate_admission(5000.0),
-            interval_admission(TIME_PER_SECOND, 5000)
+            cost_and_burst(rate_admission(3.0)),
+            cost_and_burst(interval_admission(TIME_PER_SECOND, 3))
+        );
+        assert_eq!(
+            cost_and_burst(rate_admission(5000.0)),
+            cost_and_burst(interval_admission(TIME_PER_SECOND, 5000))
         );
         assert_eq!(
             rate_admission(1e12),
             Some(Admission {
                 cost_ns: 1,
                 burst: u64::from(u32::MAX),
+                drops_lower_rate_debt: true,
             })
         );
     }
@@ -477,6 +505,27 @@ mod tests {
             3 * TIME_PER_SECOND - 1
         ));
         assert!(admit_at(&limiter, once_per_second, 3 * TIME_PER_SECOND));
+    }
+
+    #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
+    #[test]
+    fn an_interval_call_with_a_shorter_interval_keeps_the_deadline_of_a_longer_one() {
+        let limiter = LocalLimiter::default();
+        let once_per_hour = interval_admission(3600 * TIME_PER_SECOND, 1).unwrap();
+        let once_per_minute = interval_admission(60 * TIME_PER_SECOND, 1).unwrap();
+        assert!(admit_at(&limiter, once_per_hour, 1000));
+
+        assert!(!admit_at(&limiter, once_per_minute, 1000 + TIME_PER_SECOND));
+        assert!(!admit_at(
+            &limiter,
+            once_per_minute,
+            1000 + 3600 * TIME_PER_SECOND - 1
+        ));
+        assert!(admit_at(
+            &limiter,
+            once_per_minute,
+            1000 + 3600 * TIME_PER_SECOND
+        ));
     }
 
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
