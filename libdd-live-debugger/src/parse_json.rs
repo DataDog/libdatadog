@@ -12,6 +12,7 @@ use crate::{
     SpanProbe, SpanProbeDecoration, SpanProbeTarget,
 };
 use serde::Deserialize;
+use serde_json::value::RawValue;
 use std::fmt::{Display, Formatter};
 
 /// Parses a Live Debugging configuration.
@@ -28,7 +29,10 @@ pub fn parse(json: &str) -> anyhow::Result<LiveDebuggingData> {
         Ok(identity) if identity.r#type != ContentType::ServiceConfiguration => {
             Ok(LiveDebuggingData::InvalidProbe(InvalidProbe {
                 id: identity.id,
-                version: identity.version.as_u64().unwrap_or(0),
+                version: identity
+                    .version
+                    .and_then(|version| serde_json::from_str::<u64>(version.get()).ok())
+                    .unwrap_or(0),
                 error: format!("{error:#}"),
             }))
         }
@@ -231,15 +235,16 @@ struct RawTopLevelItem {
 
 /// The fields which identify a probe, read from a definition which failed to parse.
 #[derive(Deserialize)]
-struct RawProbeIdentity {
+struct RawProbeIdentity<'a> {
     /// The probe type stated by the definition.
     r#type: ContentType,
     /// The probe id stated by the definition.
     id: String,
-    /// The version stated by the definition, kept as raw JSON so that a malformed version does
-    /// not prevent the probe from being identified.
-    #[serde(default)]
-    version: serde_json::Value,
+    /// The version stated by the definition, kept as unparsed JSON text so that a malformed
+    /// version does not prevent the probe from being identified. Decoding the version into a
+    /// JSON value would fail for a number out of range, such as `1e400`.
+    #[serde(default, borrow)]
+    version: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -1097,7 +1102,7 @@ mod tests {
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
     #[test]
     fn test_probe_with_malformed_version_is_invalid_probe_of_version_zero() {
-        for malformed_version in [r#""3""#, "-1", "3.5", "{}"] {
+        for malformed_version in [r#""3""#, "-1", "3.5", "{}", "1e400", "-1e400"] {
             let json =
                 line_probe_json(r#"["10"]"#, &format!(r#", "version": {malformed_version}"#));
             let LiveDebuggingData::InvalidProbe(InvalidProbe { id, version, error }) =
