@@ -116,7 +116,10 @@ fn bench_add(c: &mut Criterion) {
                     }
                     sketch
                 },
-                BatchSize::SmallInput,
+                // Each iteration inserts 4,096 points (~20 us) into a fresh sketch.
+                // `PerIteration` clones one sketch at a time instead of pre-allocating a copy
+                // for every iteration in the sample.
+                BatchSize::PerIteration,
             )
         });
 
@@ -137,7 +140,7 @@ fn bench_add(c: &mut Criterion) {
                         }
                         sketch
                     },
-                    BatchSize::SmallInput,
+                    BatchSize::PerIteration,
                 )
             },
         );
@@ -166,6 +169,11 @@ fn seeded_sketch(dist: &Distribution) -> DDSketch {
     sketch
 }
 
+/// Clone 16 sketches per batch so every sample has the same memory footprint.
+/// `BatchSize::SmallInput` clones one sketch per iteration, which grows large on later samples
+/// and spills out of CPU cache.
+const ENCODE_BATCH_SIZE: BatchSize = BatchSize::NumIterations(16);
+
 /// Benchmark protobuf serialization (`into_pb`, `encode_to_vec`) across distributions, which
 /// vary the populated bin-vector length.
 ///
@@ -178,11 +186,7 @@ fn bench_encode(c: &mut Criterion) {
         let sketch = seeded_sketch(dist);
 
         group.bench_with_input(BenchmarkId::new("into_pb", dist.name), &sketch, |b, s| {
-            b.iter_batched(
-                || s.clone(),
-                |s| black_box(s.into_pb()),
-                BatchSize::SmallInput,
-            )
+            b.iter_batched(|| s.clone(), |s| black_box(s.into_pb()), ENCODE_BATCH_SIZE)
         });
 
         group.bench_with_input(
@@ -192,7 +196,7 @@ fn bench_encode(c: &mut Criterion) {
                 b.iter_batched(
                     || s.clone(),
                     |s| black_box(s.encode_to_vec()),
-                    BatchSize::SmallInput,
+                    ENCODE_BATCH_SIZE,
                 )
             },
         );
