@@ -653,7 +653,7 @@ mod tests {
         ddog_debugger_diagnostics_create_unboxed, ddog_invalid_probe_diagnostics_create_unboxed,
     };
     use crate::data::{InvalidProbe, Probe};
-    use libdd_live_debugger::debugger_defs::ProbeStatus;
+    use libdd_live_debugger::debugger_defs::{DebuggerData, DebuggerPayload, ProbeStatus};
     use libdd_live_debugger::{LiveDebuggingData, parse_json};
     use std::borrow::Cow;
 
@@ -700,14 +700,12 @@ mod tests {
             error_diagnostics_exception(""),
             serde_json::json!({
                 "type": "METHOD_NOT_FOUND",
-                "message": "Method does not exist on the given class",
-                "stacktrace": null
+                "message": "Method does not exist on the given class"
             })
         );
     }
 
-    #[test]
-    fn test_invalid_probe_diagnostics_report_error_status() {
+    fn invalid_probe_diagnostics_json() -> Vec<u8> {
         let probe = libdd_live_debugger::InvalidProbe {
             id: "probe-id".to_string(),
             version: 2,
@@ -720,8 +718,13 @@ mod tests {
             Cow::Borrowed("runtime-id"),
             1,
         );
+        serde_json::to_vec(&payload).unwrap()
+    }
+
+    #[test]
+    fn test_invalid_probe_diagnostics_report_error_status() {
         assert_eq!(
-            serde_json::to_value(&payload).unwrap(),
+            serde_json::from_slice::<serde_json::Value>(&invalid_probe_diagnostics_json()).unwrap(),
             serde_json::json!({
                 "service": "service",
                 "ddsource": "dd_debugger",
@@ -735,12 +738,23 @@ mod tests {
                         "status": "ERROR",
                         "exception": {
                             "type": "INVALID_PROBE_DEFINITION",
-                            "message": "Missing where for Probe",
-                            "stacktrace": null
+                            "message": "Missing where for Probe"
                         }
                     }
                 }
             })
         );
+    }
+
+    #[test]
+    fn test_error_diagnostics_without_stacktrace_parse_back_into_a_debugger_payload() {
+        let json = invalid_probe_diagnostics_json();
+        let payload: DebuggerPayload = serde_json::from_slice(&json).unwrap();
+        let DebuggerData::Diagnostics(diagnostics) = payload.debugger else {
+            unreachable!();
+        };
+        let exception = diagnostics.exception.unwrap();
+        assert_eq!(exception.r#type, "INVALID_PROBE_DEFINITION");
+        assert_eq!(exception.stacktrace, None);
     }
 }
