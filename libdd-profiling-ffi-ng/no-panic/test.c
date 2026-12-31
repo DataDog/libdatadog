@@ -192,6 +192,57 @@ static ddog_prof_StackIndex intern_stack(const ddog_prof_StackTable *stacks,
   return index;
 }
 
+static ddog_prof_Str str_of(const char *s) { ddog_prof_Str out = { (const uint8_t *)s, strlen(s) }; return out; }
+
+static int str_is(ddog_prof_Str s, const char *want) {
+  return s.len == strlen(want) && memcmp(s.ptr, want, s.len) == 0;
+}
+
+/* A profile becomes a complete Datadog intake request: the library sends nothing itself. */
+static int request_tests(ddog_prof_Profile *profile) {
+  ddog_prof_Str e = str_of("");
+  ddog_prof_Tag tags[1] = {{ str_of("team"), str_of("profiling") }};
+  ddog_prof_Resource resource = { str_of("svc"), str_of("prod"), e, e, e, str_of("c"), e, e, e, e, 77, tags, 1 };
+  ddog_prof_Attachment attachment = { str_of("code-provenance.json"), { (const uint8_t *)"{}", 2 } };
+  ddog_prof_Period period = { str_of("wall-time"), str_of("nanoseconds"), 10000000 };
+  ddog_prof_DatadogOptions options = { str_of("lib"), str_of("1.0"), str_of("c"), e, e, e, &attachment, 1, &period };
+  ddog_prof_EncodeOptions zstd = { 0, DDOG_PROF_COMPRESSION_ZSTD };
+
+  ddog_prof_Request *request = (void *)1;
+  CHECK(ddog_prof_Profile_datadog_request(profile, 3000, &resource, &options, &zstd, &request));
+  ddog_prof_Str method, path, name, value;
+  ddog_prof_Bytes body;
+  size_t headers = 0;
+  CHECK(ddog_prof_Request_method(request, &method));
+  CHECK(ddog_prof_Request_path(request, &path));
+  assert(str_is(method, "POST") && str_is(path, "/profiling/v1/input"));
+  CHECK(ddog_prof_Request_header_count(request, &headers));
+  int saw_origin = 0;
+  for (size_t i = 0; i < headers; i++) {
+    CHECK(ddog_prof_Request_header(request, i, &name, &value));
+    if (str_is(name, "DD-EVP-ORIGIN")) saw_origin = str_is(value, "lib");
+  }
+  assert(saw_origin);
+  EXPECT(ddog_prof_Request_header(request, headers, &name, &value), DDOG_PROF_STATUS_NOT_FOUND);
+  assert(name.ptr == NULL && name.len == 0);
+  CHECK(ddog_prof_Request_body(request, &body));
+  assert(body.len > 0);
+  ddog_prof_Request_drop(request);
+  ddog_prof_Request_drop(NULL);
+
+  /* Bad arguments fail and leave *out null. */
+  ddog_prof_EncodeOptions unknown = { 0, 99 }, tiny = { 8, DDOG_PROF_COMPRESSION_NONE };
+  request = (void *)1;
+  EXPECT(ddog_prof_Profile_datadog_request(profile, 3000, &resource, &options, &unknown, &request),
+         DDOG_PROF_STATUS_INVALID_INPUT);
+  assert(request == NULL);
+  EXPECT(ddog_prof_Profile_encode_pprof(profile, 3000, NULL, &tiny, &request), DDOG_PROF_STATUS_FULL);
+  assert(request == NULL);
+  EXPECT(ddog_prof_Profile_datadog_request(NULL, 3000, &resource, &options, NULL, &request),
+         DDOG_PROF_STATUS_INVALID_INPUT);
+  return 0;
+}
+
 /* A profile owns five tables, and a sample carries only a stack index. */
 static int profile_tests(int kind) {
   ddog_prof_StringTable *strings = NULL;
@@ -332,6 +383,7 @@ static int profile_tests(int kind) {
   CHECK(ddog_prof_Profile_add_sample(profile, &sample));
   CHECK(ddog_prof_Profile_prepare_fork(profile));
   CHECK(ddog_prof_Profile_after_fork_parent(profile));
+  if (request_tests(profile)) return 1;
   ddog_prof_Profile_drop(profile);
   return 0;
 }
