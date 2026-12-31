@@ -6,7 +6,7 @@ use crate::catch_panic;
 use crate::error::{HttpClientError, HttpClientErrorCode};
 use crate::gen_error;
 use crate::request::{
-    HttpHeader, HttpMethod, HttpRequest, bytes_arg, headers_arg, merge_headers, parts_arg, str_arg,
+    HttpHeader, HttpMethod, HttpRequest, bytes_arg, headers_arg, parts_arg, str_arg,
 };
 use crate::response::HttpResponse;
 use libdd_http_client::{
@@ -18,15 +18,17 @@ use libdd_types_ffi::{CharSlice, Slice};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Duration;
-use url::Url;
 
-/// Read by [`crate::ddog_http_client_new`] and not retained. `base_url` and `timeout_ms` are
-/// required; for every other field, zero or empty selects the default.
+/// Read by [`crate::ddog_http_client_new`] and not retained. `timeout_ms` is required, and so is
+/// `base_url` unless `unix_socket_path` is set; for every other field, zero or empty selects the
+/// default.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct HttpClientConfig<'a> {
     /// Relative request URLs are appended to it, e.g. `http://localhost:8126`. The host is ignored
-    /// when `unix_socket_path` is set.
+    /// when `unix_socket_path` is set: `base_url` may then be empty, and one that is not `http(s)`
+    /// with a host (e.g. `unix:///var/run/datadog/apm.socket`) is replaced by `http://localhost`.
+    /// An `https` base URL cannot be combined with `unix_socket_path`.
     pub base_url: CharSlice<'a>,
     /// Default timeout of a request.
     pub timeout_ms: u64,
@@ -56,8 +58,6 @@ pub struct HttpClientConfig<'a> {
 pub struct HttpClient {
     inner: InnerClient,
     runtime: Arc<ForkSafeRuntime>,
-    base: String,
-    default_headers: Vec<(String, String)>,
 }
 
 impl HttpClient {
@@ -72,25 +72,22 @@ impl HttpClient {
             return Err(gen_error!(HttpClientErrorCode::InvalidArgument));
         }
         let base_url = str_arg(config.base_url)?;
-        if base_url.is_empty() || config.timeout_ms == 0 {
+        let unix_socket_path = str_arg(config.unix_socket_path)?;
+        // A Unix socket client needs no base URL: the inner client then uses `http://localhost`.
+        if (base_url.is_empty() && unix_socket_path.is_empty()) || config.timeout_ms == 0 {
             return Err(gen_error!(HttpClientErrorCode::InvalidConfig));
         }
-        let base = normalize_base_url(base_url)?;
-        let default_headers = headers_arg(config.default_headers)?;
-        let unix_socket_path = str_arg(config.unix_socket_path)?;
         let proxy_url = str_arg(config.proxy_url)?;
         let no_proxy = str_arg(config.no_proxy)?;
-        if !proxy_url.is_empty() && !unix_socket_path.is_empty() {
-            return Err(gen_error!(HttpClientErrorCode::InvalidConfig));
-        }
 
         // The inner client requires a base URL but routes on the request URL.
         let mut builder = InnerClient::builder()
-            .base_url(base.clone())
+            .base_url(base_url.to_owned())
             .timeout(Duration::from_millis(config.timeout_ms))
             // HTTP errors are returned as responses.
             .treat_http_errors_as_errors(false)
-            .periodic(config.periodic);
+            .periodic(config.periodic)
+            .default_headers(headers_arg(config.default_headers)?);
         if config.max_retries > 0 {
             let mut retry = RetryConfig::new().max_retries(config.max_retries);
             if config.retry_initial_delay_ms > 0 {
@@ -99,12 +96,7 @@ impl HttpClient {
             builder = builder.retry(retry);
         }
         if !proxy_url.is_empty() {
-            let entries = no_proxy
-                .split(',')
-                .map(str::trim)
-                .filter(|entry| !entry.is_empty())
-                .map(str::to_owned);
-            builder = builder.proxy(ProxyConfig::all(proxy_url).with_no_proxy(entries));
+            builder = builder.proxy(ProxyConfig::all(proxy_url).with_no_proxy_list(no_proxy));
         }
         if !unix_socket_path.is_empty() {
             #[cfg(unix)]
@@ -126,25 +118,17 @@ impl HttpClient {
             Arc::from_raw(runtime)
         };
 
-        Ok(Self {
-            inner,
-            runtime,
-            base,
-            default_headers,
-        })
+        Ok(Self { inner, runtime })
     }
 
     fn build_request(
         &self,
         request: &HttpRequest<'_>,
     ) -> Result<InnerRequest, Option<Box<HttpClientError>>> {
-        let url = full_url(&self.base, str_arg(request.url)?)?;
-        let headers = merge_headers(&self.default_headers, headers_arg(request.headers)?);
+        let url = str_arg(request.url)?.to_owned();
+        let headers = headers_arg(request.headers)?;
         let body = bytes_arg(request.body)?;
         let parts = parts_arg(request.multipart)?;
-        if !body.is_empty() && !parts.is_empty() {
-            return Err(gen_error!(HttpClientErrorCode::InvalidArgument));
-        }
 
         let mut inner = InnerRequest::new(inner_method(request.method), url).with_headers(headers);
         if !body.is_empty() {
@@ -210,43 +194,6 @@ fn inner_method(method: HttpMethod) -> InnerMethod {
         HttpMethod::Patch => InnerMethod::Patch,
         HttpMethod::Options => InnerMethod::Options,
     }
-}
-
-fn full_url(base: &str, url: &str) -> Result<String, Option<Box<HttpClientError>>> {
-    let is_https = |s| has_prefix_ignore_case(s, "https://");
-    if is_https(url) || has_prefix_ignore_case(url, "http://") {
-        // The reqwest backend cannot send a scheme other than its base URL's, so every backend
-        // gets the same restriction.
-        if is_https(url) == is_https(base) {
-            Ok(url.to_owned())
-        } else {
-            Err(gen_error!(HttpClientErrorCode::InvalidArgument))
-        }
-    } else if url.starts_with('/') && !url.starts_with("//") {
-        Ok(format!("{base}{url}"))
-    } else {
-        Err(gen_error!(HttpClientErrorCode::InvalidArgument))
-    }
-}
-
-fn has_prefix_ignore_case(s: &str, prefix: &str) -> bool {
-    s.get(..prefix.len())
-        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
-}
-
-/// Reduces `base_url` to `scheme://authority[/path]`.
-fn normalize_base_url(base_url: &str) -> Result<String, Option<Box<HttpClientError>>> {
-    let parsed =
-        Url::parse(base_url).map_err(|_| gen_error!(HttpClientErrorCode::InvalidConfig))?;
-    if !matches!(parsed.scheme(), "http" | "https") || parsed.host().is_none() {
-        return Err(gen_error!(HttpClientErrorCode::InvalidConfig));
-    }
-    Ok(format!(
-        "{}://{}{}",
-        parsed.scheme(),
-        parsed.authority(),
-        parsed.path().trim_end_matches('/')
-    ))
 }
 
 /// Creates a client and writes it to `*out`. Returns `NULL` on success, and the caller then owns
@@ -438,6 +385,27 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_config_without_a_base_url_is_accepted() {
+        let mut config = config(CharSlice::default(), 1_000);
+        config.unix_socket_path = CharSlice::from("/tmp/agent.sock");
+        let runtime = runtime();
+        assert!(unsafe { HttpClient::from_config(&config, Arc::as_ptr(&runtime)) }.is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_socket_config_with_an_https_base_url_is_rejected() {
+        let mut config = config(CharSlice::from("https://agent"), 1_000);
+        config.unix_socket_path = CharSlice::from("/tmp/agent.sock");
+        let runtime = runtime();
+        assert_eq!(
+            code(unsafe { HttpClient::from_config(&config, Arc::as_ptr(&runtime)) }),
+            HttpClientErrorCode::InvalidConfig
+        );
+    }
+
     #[test]
     fn a_config_without_a_base_url_is_rejected() {
         assert_eq!(rejected("", 1_000), HttpClientErrorCode::InvalidConfig);
@@ -545,69 +513,5 @@ mod tests {
             HttpClientErrorCode::InvalidArgument
         );
         assert!(out.is_none());
-    }
-
-    #[test]
-    fn base_urls_are_reduced_to_scheme_authority_and_path() {
-        for (input, expected) in [
-            ("http://localhost:8126", "http://localhost:8126"),
-            ("http://localhost:8126/", "http://localhost:8126"),
-            ("https://example.com/prefix/", "https://example.com/prefix"),
-            ("http://localhost?a=1#frag", "http://localhost"),
-        ] {
-            assert_eq!(
-                normalize_base_url(input).expect("a valid base url"),
-                expected
-            );
-        }
-    }
-
-    #[test]
-    fn absolute_urls_are_used_as_they_are() {
-        for (base, url) in [
-            ("http://base", "http://other:1/x?a=1"),
-            ("http://base", "HTTP://Other/x"),
-            ("https://base", "HTTPS://Other/x"),
-        ] {
-            assert_eq!(full_url(base, url).expect("an absolute url"), url);
-        }
-    }
-
-    #[test]
-    fn an_absolute_url_with_another_scheme_than_the_base_is_an_invalid_argument() {
-        for (base, url) in [
-            ("http://base", "https://other/x"),
-            ("https://base", "http://other/x"),
-        ] {
-            assert_eq!(
-                code(full_url(base, url)),
-                HttpClientErrorCode::InvalidArgument,
-                "{base} {url}"
-            );
-        }
-    }
-
-    #[test]
-    fn paths_are_appended_to_the_base_url() {
-        assert_eq!(
-            full_url("http://base:1", "/v0.4/traces?a=1").expect("a path"),
-            "http://base:1/v0.4/traces?a=1"
-        );
-        let base = normalize_base_url("http://base/prefix/").expect("a valid base url");
-        assert_eq!(
-            full_url(&base, "/p").expect("a path"),
-            "http://base/prefix/p"
-        );
-    }
-
-    #[test]
-    fn a_url_that_is_neither_absolute_nor_a_path_is_an_invalid_argument() {
-        for url in ["v0.4/traces", "", "ftp://base/x", "//base/x"] {
-            assert_eq!(
-                code(full_url("http://base", url)),
-                HttpClientErrorCode::InvalidArgument,
-                "{url:?}"
-            );
-        }
     }
 }

@@ -114,66 +114,15 @@ pub(crate) fn parts_arg(
         .collect()
 }
 
-/// Request headers replace the defaults of the same name (case-insensitive).
-pub(crate) fn merge_headers(
-    defaults: &[(String, String)],
-    request: Vec<(String, String)>,
-) -> Vec<(String, String)> {
-    let mut merged: Vec<(String, String)> = defaults
-        .iter()
-        .filter(|(name, _)| {
-            !request
-                .iter()
-                .any(|(request_name, _)| request_name.eq_ignore_ascii_case(name))
-        })
-        .cloned()
-        .collect();
-    merged.extend(request);
-    merged
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::ptr::null;
 
-    fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
-        items
-            .iter()
-            .map(|(name, value)| (name.to_string(), value.to_string()))
-            .collect()
-    }
-
     fn code<T: std::fmt::Debug>(
         result: Result<T, Option<Box<HttpClientError>>>,
     ) -> HttpClientErrorCode {
         result.expect_err("an error").expect("a boxed error").code
-    }
-
-    #[test]
-    fn request_headers_replace_the_defaults_of_the_same_name_case_insensitively() {
-        let defaults = pairs(&[("X-Override", "default"), ("X-Keep", "default")]);
-        let request = pairs(&[("x-override", "request"), ("X-Extra", "1")]);
-
-        assert_eq!(
-            merge_headers(&defaults, request),
-            pairs(&[
-                ("X-Keep", "default"),
-                ("x-override", "request"),
-                ("X-Extra", "1")
-            ])
-        );
-    }
-
-    #[test]
-    fn a_repeated_request_header_is_kept_as_many_times_as_given() {
-        let defaults = pairs(&[("X-A", "default")]);
-        let request = pairs(&[("x-a", "1"), ("X-A", "2")]);
-
-        assert_eq!(
-            merge_headers(&defaults, request),
-            pairs(&[("x-a", "1"), ("X-A", "2")])
-        );
     }
 
     #[test]

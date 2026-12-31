@@ -3155,6 +3155,7 @@ dependencies = [
  "thiserror 2.0.17",
  "tokio",
  "tokio-rustls",
+ "url",
 ]
 
 [[package]]
@@ -3169,7 +3170,6 @@ dependencies = [
  "tempfile",
  "tokio-util",
  "tracing",
- "url",
 ]
 
 [[package]]

@@ -50,6 +50,7 @@ fips = [
 [dependencies]
 bytes = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, default-features = true }
+url = { workspace = true, features = ["std"] }
 fastrand = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "time"] }
 reqwest = { workspace = true, optional = true }

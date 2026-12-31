@@ -35,7 +35,6 @@ libdd-http-client = { version = "2.0.0", path = "../libdd-http-client", default-
 libdd-shared-runtime = { version = "9.0.0", path = "../libdd-shared-runtime", default-features = false }
 tokio-util.workspace = true
 tracing.workspace = true
-url = { workspace = true, features = ["std"] }
 
 [dev-dependencies]
 httpmock.workspace = true
