@@ -38,7 +38,7 @@ pub struct ddog_prof_Profile {
 
 impl ddog_prof_Profile {
     /// The profile, for the encoders.
-    #[cfg(feature = "pprof")]
+    #[cfg(any(feature = "pprof", feature = "otel"))]
     pub(crate) const fn profile(
         &self,
     ) -> &Profile<Strings, Functions, Mappings, Locations, Stacks> {

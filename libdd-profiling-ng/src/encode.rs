@@ -1,13 +1,14 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! Lowering a [`Profile`](crate::profile::Profile) to pprof.
+//! Lowering a [`Profile`](crate::profile::Profile) to pprof or OTLP.
 //!
-//! The encoder emits only the strings, functions,
+//! Which encoder runs is the caller's choice at runtime, and a caller may run
+//! both on the same profile. Each emits only the strings, functions,
 //! mappings, locations and stacks its samples use, renumbered densely, so
 //! long-lived tables do not bloat any one profile.
 //!
-//! The profile never merges samples. The encoder groups them as its format
+//! The profile never merges samples. Each encoder groups them as its format
 //! needs, on the thread that encodes, with fallible allocation throughout.
 //!
 //! Errors are [`Error`]s: [`Error::Full`] when the output would exceed
@@ -20,6 +21,9 @@ use crate::collections::index_set::IndexSet;
 use crate::error::Error;
 use core::hash::Hash;
 
+#[cfg(feature = "otel")]
+pub mod otlp;
+#[cfg(feature = "pprof")]
 pub mod pprof;
 mod proto;
 #[cfg(test)]
@@ -46,7 +50,7 @@ pub struct EncodeOptions {
 }
 
 impl EncodeOptions {
-    /// 20 MiB.
+    /// 20 MiB: the OTLP default.
     pub const DEFAULT_MAX_BYTES: usize = 20 << 20;
 }
 
@@ -58,7 +62,8 @@ impl Default for EncodeOptions {
     }
 }
 
-/// What produced the profile: known fields, sent as Datadog tags. Empty
+/// What produced the profile: known fields, mapped to each format's names
+/// (Datadog tags for pprof, semantic-convention attributes for OTLP). Empty
 /// strings and a zero process id are omitted.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Resource<'a> {
@@ -78,10 +83,18 @@ pub struct Resource<'a> {
     pub runtime_name: &'a str,
     /// The language runtime's version.
     pub runtime_version: &'a str,
+    /// OTLP only (`process.runtime.description`): a longer description of
+    /// the runtime, such as its full version string.
+    pub runtime_description: &'a str,
     /// The profiler's version.
     pub profiler_version: &'a str,
     /// The container the process runs in, if known.
     pub container_id: &'a str,
+    /// OTLP only (`datadog.container.cgroup_inode`, an int): the inode of the
+    /// process's cgroup, for when the container id cannot be read (cgroup v2
+    /// with a private cgroup namespace). A collector uses it, with
+    /// `process.pid`, to find the container. 0 is none.
+    pub cgroup_inode: u64,
     /// The process id; 0 for none.
     pub process_id: u32,
     /// Further tags, passed through as-is.
@@ -89,19 +102,27 @@ pub struct Resource<'a> {
 }
 
 impl<'a> Resource<'a> {
-    /// The known fields as (Datadog tag, value).
-    pub(crate) const fn fields(&self) -> [(&'static str, &'a str); 10] {
+    /// The known fields as (Datadog tag, OTLP attribute, value).
+    pub(crate) const fn fields(&self) -> [(&'static str, &'static str, &'a str); 10] {
         [
-            ("service", self.service),
-            ("env", self.env),
-            ("version", self.version),
-            ("host", self.host_name),
-            ("runtime-id", self.runtime_id),
-            ("language", self.language),
-            ("runtime", self.runtime_name),
-            ("runtime_version", self.runtime_version),
-            ("profiler_version", self.profiler_version),
-            ("container_id", self.container_id),
+            ("service", "service.name", self.service),
+            ("env", "deployment.environment.name", self.env),
+            ("version", "service.version", self.version),
+            ("host", "host.name", self.host_name),
+            ("runtime-id", "service.instance.id", self.runtime_id),
+            ("language", "telemetry.sdk.language", self.language),
+            ("runtime", "process.runtime.name", self.runtime_name),
+            (
+                "runtime_version",
+                "process.runtime.version",
+                self.runtime_version,
+            ),
+            (
+                "profiler_version",
+                "telemetry.sdk.version",
+                self.profiler_version,
+            ),
+            ("container_id", "container.id", self.container_id),
         ]
     }
 }
@@ -162,6 +183,12 @@ impl<T: Eq + Hash> Numbering<T> {
         self.index(value)?.checked_add(1).ok_or(Error::Full)
     }
 
+    /// The value with `index`.
+    #[cfg_attr(not(feature = "otel"), allow(dead_code, reason = "OTLP only"))]
+    pub fn get(&self, index: usize) -> Option<&T> {
+        self.seen.get_index(index)
+    }
+
     /// The values in index order.
     pub fn iter(&self) -> impl ExactSizeIterator<Item = &T> + '_ {
         self.seen.iter()
@@ -169,6 +196,7 @@ impl<T: Eq + Hash> Numbering<T> {
 }
 
 /// Widens a `usize` index to a protobuf `u64`.
+#[cfg(feature = "pprof")]
 pub(crate) fn wide(index: usize) -> Result<u64, Error> {
     u64::try_from(index).map_err(|_| Error::Full)
 }
