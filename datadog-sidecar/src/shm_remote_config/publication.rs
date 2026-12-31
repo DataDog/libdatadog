@@ -474,8 +474,10 @@ mod tests {
             BASE64_URL_SAFE_NO_PAD.encode(path.as_str())
         );
         let file = Arc::new(StoredShmFile {
-            handle: Mutex::new(Some(handle)),
-            limiter: Mutex::default(),
+            contents: Mutex::new(StoredContents {
+                handle: Some(handle),
+                limiter: LiveDebuggingLimiter::default(),
+            }),
             refcount: FileRefcountData::new(1, path.clone()),
         });
         let weak = Arc::downgrade(&file);
