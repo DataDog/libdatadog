@@ -43,6 +43,9 @@ fn build_connector(config: &HttpClientConfig) -> Result<Connector, HttpClientErr
         validate(proxy.all_proxy())?;
         validate(proxy.http_proxy())?;
         validate(proxy.https_proxy())?;
+        if proxy.no_proxy_matches_all() {
+            return Ok(Connector::default());
+        }
 
         let mut matcher = Matcher::builder();
         if let Some(url) = proxy.all_proxy() {
