@@ -204,18 +204,6 @@ impl CrashType {
         )
     }
 
-    /// Returns the expected signal number for this crash type (Unix only).
-    #[cfg(unix)]
-    pub const fn signal_number(self) -> i32 {
-        match self {
-            Self::NullDeref | Self::KillSigSegv | Self::RaiseSigSegv => 11, // SIGSEGV
-            Self::KillSigAbrt | Self::RaiseSigAbrt | Self::AssertFail => 6, // SIGABRT
-            Self::KillSigIll | Self::RaiseSigIll => 4,                      // SIGILL
-            Self::KillSigBus | Self::RaiseSigBus => 7,                      // SIGBUS
-            Self::UnhandledException => 0,                                  // no signal
-        }
-    }
-
     /// Returns the human-readable signal name for this crash type.
     pub const fn signal_name(self) -> &'static str {
         match self {
@@ -274,12 +262,6 @@ mod tests {
     fn test_crash_type_signal_info() {
         assert_eq!(CrashType::NullDeref.signal_name(), "SIGSEGV");
         assert_eq!(CrashType::KillSigAbrt.signal_name(), "SIGABRT");
-
-        #[cfg(unix)]
-        {
-            assert_eq!(CrashType::NullDeref.signal_number(), 11);
-            assert_eq!(CrashType::KillSigAbrt.signal_number(), 6);
-        }
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure enum/parse logic")]

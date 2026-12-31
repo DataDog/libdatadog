@@ -9,13 +9,14 @@
 // I had.
 use crate::modes::behavior::Behavior;
 use crate::modes::behavior::{
-    atom_to_clone, file_append_msg, file_content_equals, fileat_content_equals, remove_permissive,
-    removeat_permissive, set_atomic, trigger_sigpipe,
+    file_content_equals, fileat_content_equals, handler_append_msg, remove_permissive,
+    removeat_permissive, set_handler_path, trigger_sigpipe,
 };
 
 use libc;
 use libdd_crashtracker::CrashtrackerConfiguration;
-use std::path::{Path, PathBuf};
+use std::ffi::CString;
+use std::path::Path;
 use std::sync::atomic::AtomicPtr;
 
 pub struct Test;
@@ -51,22 +52,19 @@ impl Behavior for Test {
 }
 
 extern "C" fn sigpipe_handler(_: libc::c_int) {
-    // Open and write 'O' to the output file
-    let ofile = match atom_to_clone(&OUTPUT_FILE) {
-        Ok(f) => f,
-        _ => return,
-    };
-    file_append_msg(&ofile, "O").ok();
+    // Append 'O' to the output file without allocating (see `handler_append_msg`): a second
+    // delivery leaves "OO", which the content check rejects.
+    handler_append_msg(&OUTPUT_FILE, b"O");
 }
 
-static OUTPUT_FILE: AtomicPtr<PathBuf> = AtomicPtr::new(std::ptr::null_mut());
+static OUTPUT_FILE: AtomicPtr<CString> = AtomicPtr::new(std::ptr::null_mut());
 
 fn inner(output_dir: &Path, filename: &str) -> anyhow::Result<()> {
     // We're going to cause a SIGPIPE and check
 
     // Set the output file so the handler can pick up on it
-    set_atomic(&OUTPUT_FILE, output_dir.join(filename));
-    let ofile = atom_to_clone(&OUTPUT_FILE)?;
+    let ofile = output_dir.join(filename);
+    set_handler_path(&OUTPUT_FILE, &ofile)?;
 
     trigger_sigpipe()?;
 
@@ -84,7 +82,7 @@ fn inner(output_dir: &Path, filename: &str) -> anyhow::Result<()> {
     removeat_permissive(output_dir, "INVALID");
 
     // OK, we're done.  Return the output file name
-    set_atomic(&OUTPUT_FILE, output_dir.join("INVALID"));
+    set_handler_path(&OUTPUT_FILE, &output_dir.join("INVALID"))?;
     Ok(())
 }
 
@@ -113,7 +111,7 @@ pub fn setup(output_dir: &Path) -> anyhow::Result<()> {
 
     // Switch the output file to INVALID, so if the handler runs, we will see that it was run
     // erroneously
-    set_atomic(&OUTPUT_FILE, output_dir.join("INVALID"));
+    set_handler_path(&OUTPUT_FILE, &output_dir.join("INVALID"))?;
 
     Ok(())
 }

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 pub mod artifacts;
+pub mod child_guard;
+pub mod http;
 pub mod modes;
 pub mod test_runner;
 pub mod test_types;
@@ -47,23 +49,32 @@ pub fn compute_artifact_path(c: &ArtifactsBuild) -> anyhow::Result<PathBuf> {
         BuildProfile::PanicAbort => "panic-abort",
     });
 
-    match c.artifact_type {
-        ArtifactType::ExecutablePackage | ArtifactType::Bin => artifact_path.push(&c.name),
-        ArtifactType::CDylib => {
-            let name = "lib".to_owned()
-                + c.lib_name_override
-                    .as_deref()
-                    .unwrap_or(&c.name.replace('-', "_"))
-                + "."
-                + shared_lib_extension(
-                    c.triple_target
-                        .as_deref()
-                        .unwrap_or(current_platform::CURRENT_PLATFORM),
-                )?;
-            artifact_path.push(name);
-        }
-    };
+    artifact_path.push(artifact_file_name(c));
     Ok(artifact_path)
+}
+
+/// File name cargo gives the artifact. Artifacts are always built for the
+/// platform the tests run on (`cargo_build_batch` never passes `--target`), so
+/// the naming follows the compile-time target of this crate: e.g. `.exe` for
+/// Windows binaries, `lib*.so` / `lib*.dylib` / `*.dll` for cdylibs.
+fn artifact_file_name(c: &ArtifactsBuild) -> String {
+    match c.artifact_type {
+        ArtifactType::ExecutablePackage | ArtifactType::Bin => {
+            format!("{}{}", c.name, env::consts::EXE_SUFFIX)
+        }
+        ArtifactType::CDylib => {
+            let lib_name = match c.lib_name_override.as_deref() {
+                Some(name) => name.to_owned(),
+                None => c.name.replace('-', "_"),
+            };
+            format!(
+                "{}{}{}",
+                env::consts::DLL_PREFIX,
+                lib_name,
+                env::consts::DLL_SUFFIX
+            )
+        }
+    }
 }
 
 /// This crate implements an abstraction over compilation with cargo with the purpose
@@ -105,7 +116,6 @@ pub struct ArtifactsBuild {
     pub lib_name_override: Option<String>,
     pub artifact_type: ArtifactType,
     pub build_profile: BuildProfile,
-    pub triple_target: Option<String>,
 }
 
 /// Runs a single `cargo build` that builds every artifact in `crates` under
@@ -219,26 +229,6 @@ pub fn rebuild_artifacts<'b>(
         .collect()
 }
 
-fn shared_lib_extension(triple_target: &str) -> anyhow::Result<&'static str> {
-    let (_arch, rest) = triple_target
-        .split_once('-')
-        .ok_or_else(|| anyhow::anyhow!("malformed triple target {}", triple_target))?;
-    Ok(
-        if rest.starts_with("unknown-linux") || rest.starts_with("alpine-linux") {
-            "so"
-        } else if rest.starts_with("pc-windows") {
-            "dll"
-        } else if rest.starts_with("apple-darwin") {
-            "dylib"
-        } else {
-            return Err(anyhow::anyhow!(
-                "unrecognized triple-target {}",
-                triple_target
-            ));
-        },
-    )
-}
-
 #[macro_export]
 macro_rules! timeit {
     ($op_name:literal, $op:block) => {{
@@ -251,4 +241,50 @@ macro_rules! timeit {
         );
         res
     }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg_attr(miri, ignore = "pure string formatting")]
+    #[test]
+    fn artifact_file_name_bin_uses_host_exe_suffix() {
+        let bin = ArtifactsBuild {
+            name: "crashtracker_bin_test".to_owned(),
+            artifact_type: ArtifactType::Bin,
+            ..Default::default()
+        };
+        let expected = if cfg!(windows) {
+            "crashtracker_bin_test.exe"
+        } else {
+            "crashtracker_bin_test"
+        };
+        assert_eq!(artifact_file_name(&bin), expected);
+    }
+
+    #[cfg_attr(miri, ignore = "pure string formatting")]
+    #[test]
+    fn artifact_file_name_cdylib_uses_host_library_naming() {
+        let cdylib = ArtifactsBuild {
+            name: "libdd-profiling-ffi".to_owned(),
+            lib_name_override: Some("datadog_profiling_ffi".to_owned()),
+            artifact_type: ArtifactType::CDylib,
+            ..Default::default()
+        };
+        let no_override = ArtifactsBuild {
+            name: "my-crate".to_owned(),
+            artifact_type: ArtifactType::CDylib,
+            ..Default::default()
+        };
+        let (with_override, without_override) = if cfg!(target_os = "macos") {
+            ("libdatadog_profiling_ffi.dylib", "libmy_crate.dylib")
+        } else if cfg!(windows) {
+            ("datadog_profiling_ffi.dll", "my_crate.dll")
+        } else {
+            ("libdatadog_profiling_ffi.so", "libmy_crate.so")
+        };
+        assert_eq!(artifact_file_name(&cdylib), with_override);
+        assert_eq!(artifact_file_name(&no_override), without_override);
+    }
 }

@@ -77,6 +77,16 @@ pub fn set_handler_path(atom: &AtomicPtr<CString>, path: &Path) -> Result<()> {
 /// these tests fork to generate the very signal being handled, so an allocating handler can
 /// interrupt the lock holder and re-enter that lock
 pub fn handler_write_msg(atom: &AtomicPtr<CString>, contents: &[u8]) {
+    handler_open_and_write(atom, contents, libc::O_TRUNC);
+}
+
+/// Like [`handler_write_msg`], but appends instead of truncating, so a handler that runs twice
+/// leaves its message twice (callers that expect exactly one delivery can detect a second one).
+pub fn handler_append_msg(atom: &AtomicPtr<CString>, contents: &[u8]) {
+    handler_open_and_write(atom, contents, libc::O_APPEND);
+}
+
+fn handler_open_and_write(atom: &AtomicPtr<CString>, contents: &[u8], mode: libc::c_int) {
     let path = atom.load(Ordering::SeqCst);
     if path.is_null() {
         return;
@@ -87,7 +97,7 @@ pub fn handler_write_msg(atom: &AtomicPtr<CString>, contents: &[u8]) {
     unsafe {
         let fd = libc::open(
             (*path).as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC,
+            libc::O_WRONLY | libc::O_CREAT | mode,
             0o644,
         );
         if fd >= 0 {
@@ -137,15 +147,10 @@ pub fn atom_to_clone<T: Clone>(atom: &AtomicPtr<T>) -> Result<T> {
     }
 }
 
+/// Publishes `value` through `atom` for a signal handler to read. Like [`set_handler_path`], the
+/// previous value is leaked rather than freed, since a late signal may still be reading it.
 pub fn set_atomic<T>(atom: &AtomicPtr<T>, value: T) {
-    let box_ptr = Box::into_raw(Box::new(value));
-    let old = atom.swap(box_ptr, Ordering::SeqCst);
-    if !old.is_null() {
-        unsafe {
-            // Drop the previous value safely
-            let _ = Box::from_raw(old);
-        }
-    }
+    atom.store(Box::into_raw(Box::new(value)), Ordering::SeqCst);
 }
 
 pub fn removeat_permissive(dir: &Path, filename: &str) {
@@ -297,5 +302,32 @@ mod tests {
             Ok(Err(e)) => panic!("{}", e),
             Err(_) => panic!("Thread panicked during SIGPIPE test"),
         }
+    }
+
+    /// A SIGPIPE during crashtracker init makes the handler write "O" to `INVALID`; `post` must
+    /// report that before running its own SIGPIPE round.
+    fn assert_post_rejects_stray_sigpipe(mode: &str) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("INVALID"), "O").unwrap();
+
+        let err = get_behavior(mode)
+            .post(dir.path())
+            .expect_err("post must fail when INVALID was written");
+        assert!(
+            err.to_string().contains("INVALID"),
+            "{mode}: unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sigpipe_post_rejects_sigpipe_written_to_invalid() {
+        assert_post_rejects_stray_sigpipe("sigpipe");
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn sigpipe_sigstack_post_rejects_sigpipe_written_to_invalid() {
+        assert_post_rejects_stray_sigpipe("sigpipe_sigstack");
     }
 }

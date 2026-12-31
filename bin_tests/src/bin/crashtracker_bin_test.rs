@@ -35,12 +35,18 @@ mod unix {
         unsafe {
             #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
             {
-                std::arch::asm!("mov eax, [0]", options(nostack));
+                std::arch::asm!("mov eax, [0]", out("eax") _, options(nostack));
             }
 
             #[cfg(target_arch = "aarch64")]
             {
-                std::arch::asm!("mov x0, #0", "ldr x1, [x0]", options(nostack));
+                std::arch::asm!(
+                    "mov x0, #0",
+                    "ldr x1, [x0]",
+                    out("x0") _,
+                    out("x1") _,
+                    options(nostack)
+                );
             }
             anyhow::bail!("Failed to cause segmentation fault")
         }
@@ -63,13 +69,14 @@ mod unix {
             && env::var_os("LD_PRELOAD").is_none()
             && let Some(so_path) = option_env!("PRELOAD_LOGGER_SO")
         {
-            let status = process::Command::new(&raw_args[0])
+            // exec (not spawn + exit) so the caller sees the real termination signal: a
+            // detector abort (SIGABRT) must stay distinguishable from the expected crash.
+            use std::os::unix::process::CommandExt;
+            let err = process::Command::new(&raw_args[0])
                 .args(&raw_args[1..])
                 .env("LD_PRELOAD", so_path)
-                .status()
-                .context("failed to re-exec with LD_PRELOAD")?;
-            let code = status.code().unwrap_or(1);
-            process::exit(code);
+                .exec();
+            return Err(err).context("failed to re-exec with LD_PRELOAD");
         }
 
         let stderr_filename = format!("{output_dir}/out.stderr");

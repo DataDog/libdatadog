@@ -178,7 +178,6 @@ criterion = { version = "0.5.1", default-features = true }
 crossbeam-channel = { version = "0.5.15", default-features = false }
 crossbeam-queue = { version = "0.3.11", default-features = false }
 crossbeam-utils = { version = "0.8.21", default-features = false }
-current_platform = { version = "0.2.0", default-features = false }
 cxx = { version = "1.0", default-features = false }
 cxx-build = { version = "1.0", default-features = false }
 derive_more = { version = "2.0.0", default-features = false }

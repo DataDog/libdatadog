@@ -1,11 +1,24 @@
 // Copyright 2025-Present Datadog, Inc.
 // SPDX-License-Identifier: Apache-2.0
 
-#[cfg(unix)]
+use std::env;
+use std::path::PathBuf;
+use std::process::Command;
+
 fn main() {
-    use std::env;
-    use std::path::PathBuf;
-    use std::process::Command;
+    // Printing any rerun-if-changed disables cargo's default "rerun on any package file change",
+    // so list every input explicitly, on every target.
+    println!("cargo:rerun-if-changed=build.rs");
+    println!("cargo:rerun-if-changed=preload/preload.c");
+    println!("cargo:rerun-if-changed=src/c/trigger_assert.c");
+
+    // A build script is compiled for the host, so `#[cfg]` here would test the host; read the
+    // target from cargo instead. The C compiler and archiver are still the host's `cc`/`ar`.
+    let target_family = env::var("CARGO_CFG_TARGET_FAMILY").unwrap_or_default();
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if !target_family.split(',').any(|family| family == "unix") {
+        return;
+    }
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
     let src = PathBuf::from("preload/preload.c");
@@ -26,8 +39,7 @@ fn main() {
     println!("cargo:rustc-env=PRELOAD_LOGGER_SO={}", so_path.display());
 
     // --- trigger_assert static library (Linux only) ---
-    #[cfg(target_os = "linux")]
-    {
+    if target_os == "linux" {
         let assert_src = PathBuf::from("src/c/trigger_assert.c");
         let assert_obj = out_dir.join("trigger_assert.o");
         let assert_lib = out_dir.join("libtrigger_assert.a");
@@ -56,9 +68,5 @@ fn main() {
 
         println!("cargo:rustc-link-search=native={}", out_dir.display());
         println!("cargo:rustc-link-lib=static=trigger_assert");
-        println!("cargo:rerun-if-changed=src/c/trigger_assert.c");
     }
 }
-
-#[cfg(not(unix))]
-fn main() {}

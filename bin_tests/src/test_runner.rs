@@ -10,7 +10,7 @@ use crate::{
     artifacts::StandardArtifacts,
     fetch_built_artifacts,
     test_types::{CrashType, TestMode},
-    validation::{PayloadValidator, read_and_parse_crash_payload, validate_std_outputs},
+    validation::{read_and_parse_crash_payload, validate_std_outputs},
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -35,8 +35,6 @@ pub struct CrashTestConfig<'a> {
     pub crash_type: CrashType,
     /// Additional environment variables to set
     pub env_vars: Vec<(&'a str, &'a str)>,
-    /// Custom artifacts to use (if None, uses standard crashtracker artifacts)
-    pub custom_artifacts: Option<Vec<ArtifactsBuild>>,
 }
 
 impl<'a> CrashTestConfig<'a> {
@@ -47,7 +45,6 @@ impl<'a> CrashTestConfig<'a> {
             mode,
             crash_type,
             env_vars: vec![],
-            custom_artifacts: None,
         }
     }
 
@@ -65,12 +62,6 @@ impl<'a> CrashTestConfig<'a> {
     /// Adds an environment variable to the test configuration.
     pub fn with_env(mut self, key: &'a str, value: &'a str) -> Self {
         self.env_vars.push((key, value));
-        self
-    }
-
-    /// Sets custom artifacts for the test.
-    pub fn with_artifacts(mut self, artifacts: Vec<ArtifactsBuild>) -> Self {
-        self.custom_artifacts = Some(artifacts);
         self
     }
 }
@@ -177,7 +168,6 @@ where
 ///     name: "test_crashtracker_receiver".to_owned(),
 ///     build_profile: BuildProfile::Release,
 ///     artifact_type: ArtifactType::Bin,
-///     triple_target: None,
 ///     ..Default::default()
 /// };
 ///
@@ -185,7 +175,6 @@ where
 ///     name: "crashing_test_app".to_owned(),
 ///     build_profile: BuildProfile::Debug,
 ///     artifact_type: ArtifactType::Bin,
-///     triple_target: None,
 ///     ..Default::default()
 /// };
 ///
@@ -244,8 +233,9 @@ where
 }
 
 /// Minimal runner for scenarios where the process may not emit a crash report
-/// (preload allocation detector). It just runs the binary and waits.
-pub fn run_crash_no_op(config: &CrashTestConfig) -> Result<()> {
+/// (preload allocation detector). It just runs the binary, waits, and returns its exit status
+/// without validating it: the caller decides what a crash (or an abort) means for its scenario.
+pub fn run_crash_no_op(config: &CrashTestConfig) -> Result<process::ExitStatus> {
     let artifacts = StandardArtifacts::new(config.profile);
     let artifacts_map = fetch_built_artifacts(&artifacts.as_slice())?;
     let fixtures = TestFixtures::new()?;
@@ -262,9 +252,7 @@ pub fn run_crash_no_op(config: &CrashTestConfig) -> Result<()> {
     }
 
     let mut child = cmd.spawn().context("Failed to spawn test process")?;
-    let _ = child.wait();
-
-    Ok(())
+    child.wait().context("Failed to wait for test process")
 }
 
 /// Validates the process exit status matches expectations for the crash type.
@@ -282,83 +270,6 @@ fn assert_exit_status(exit_status: process::ExitStatus, crash_type: CrashType) -
     );
 
     Ok(())
-}
-
-/// A builder for creating standardized payload validators.
-pub struct ValidatorBuilder {
-    validate_counters: bool,
-    validate_siginfo: bool,
-    validate_telemetry: bool,
-    custom_validators: Vec<ValidatorFn>,
-}
-
-impl ValidatorBuilder {
-    pub fn new() -> Self {
-        Self {
-            validate_counters: true,
-            validate_siginfo: true,
-            validate_telemetry: true,
-            custom_validators: vec![],
-        }
-    }
-
-    /// Skip standard counter validation.
-    pub fn skip_counters(mut self) -> Self {
-        self.validate_counters = false;
-        self
-    }
-
-    /// Skip siginfo validation.
-    pub fn skip_siginfo(mut self) -> Self {
-        self.validate_siginfo = false;
-        self
-    }
-
-    /// Skip telemetry validation.
-    pub fn skip_telemetry(mut self) -> Self {
-        self.validate_telemetry = false;
-        self
-    }
-
-    /// Add a custom validator function.
-    pub fn with_custom<F>(mut self, validator: F) -> Self
-    where
-        F: Fn(&Value, &TestFixtures) -> Result<()> + 'static,
-    {
-        self.custom_validators.push(Box::new(validator));
-        self
-    }
-
-    /// Build the validator function.
-    pub fn build(self) -> impl Fn(&Value, &TestFixtures) -> Result<()> {
-        move |payload: &Value, fixtures: &TestFixtures| {
-            if self.validate_counters {
-                PayloadValidator::new(payload)
-                    .validate_counters()
-                    .context("Standard counter validation failed")?;
-            }
-
-            // Note: siginfo validation would need access to crash_type
-            // We'll handle this in the higher-level runner
-
-            for validator in &self.custom_validators {
-                validator(payload, fixtures)?;
-            }
-
-            if self.validate_telemetry {
-                // Telemetry validation would also need crash_type
-                // We'll handle this in the higher-level runner
-            }
-
-            Ok(())
-        }
-    }
-}
-
-impl Default for ValidatorBuilder {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 #[cfg(test)]
