@@ -36,11 +36,14 @@ Enable `cdn,https` to fetch managed or custom CDN configuration on an existing
 Tokio runtime using ring. For FIPS builds, disable default features and select
 `cdn,fips` instead; initialize the FIPS crypto provider before constructing the
 fetcher, as required by `libdd-networking`. `cdn` itself does not select a TLS
-provider and enables the shared connector's `HTTP_PROXY`, `HTTPS_PROXY`, and
-`NO_PROXY` support. Implement `ConfigurationSink` to publish accepted
-configuration; return `ApplyError` if publication fails so the ETag stays at the
-last accepted version. `failed` and `confirmed` report stale and recovered
-delivery without deleting the last good configuration.
+provider. Set `CdnConfig.proxy` to route requests through a proxy. Implement
+`ConfigurationSink` to publish accepted configuration; return `ApplyError` if
+publication fails so the ETag stays at the last accepted version. `failed` and
+`confirmed` report stale and recovered delivery without deleting the last good
+configuration. `failed` receives a `FetchFailure`, such as `HttpStatus(503)`,
+`TimedOut` or `MalformedJson`, that an SDK can log or report in telemetry. The
+crate logs through `tracing`; the fetcher logs only the first failure of each
+category at warn level.
 
 ```rust,ignore
 use libdd_ffe::cdn::{CdnConfig, CdnEndpoint, CdnFetcher};
@@ -53,6 +56,7 @@ let config = CdnConfig {
     language: "php".into(),
     version: tracer_version,
     service: Some(tracer_service),
+    proxy: Default::default(),
 };
 let mut fetcher = CdnFetcher::new(config, configuration_sink)?;
 fetcher.run(cancellation_token).await;
@@ -241,3 +245,93 @@ and bincode round-trip maximum-depth errors on a 64 KiB thread stack.
 The `dependent-flags` benchmark includes 127- and 255-edge success and terminal-failure
 chains. It reports latency plus allocation requests and total bytes requested per
 evaluation, excluding configuration compilation and benchmark bookkeeping.
+
+## Portable protobuf rules
+
+Enable the optional `protobuf` feature and pass the encoded protobuf
+`FlagsConfiguration` message bytes to
+`UniversalFlagConfig::from_protobuf()`, then use
+`Configuration::from_server_response()` and the existing evaluation APIs.
+Decoding does not start a source, thread, writer, or network request. Language
+SDKs own the versioned ConfigurationWire envelope and retrieval metadata.
+The `protobuf` feature enables `serde_json/float_roundtrip` so finite numeric
+values and condition comparands retain their exact `f64` bits through ingestion.
+Cargo feature unification also enables that parser for other `serde_json` uses
+in the same build, including the JSON configuration path.
+
+The ingestion adapter preserves variation types (including exact 64-bit integers
+and JSON null), explicit split reasons, serial IDs, exposure eligibility, split
+features with valid values and destinations, activation timestamps, and the
+full-evaluation-data privacy flag. Missing, non-finite, or otherwise malformed
+split features are omitted. Unspecified or unknown split reasons produce `UNKNOWN`.
+Malformed protobuf and invalid top-level timestamps reject the response with
+structured, input-free errors. An invalid or unsupported flag remains a
+flag-scoped configuration error without discarding valid siblings.
+
+This initial adapter covers the existing JSON evaluator's numeric, regex,
+membership, presence, version, and dependent-flag operations, bounded AND/OR
+expressions, time ranges, and targeting-key MD5 sharding. It rejects hashed
+comparisons, string-contains/prefix/suffix comparisons, nested attribute paths, explicit
+targeting-key conditions, the JSON evaluator's reserved `id` attribute, and
+attribute-based sharding. An unsupported leaf condition retained after boolean
+lowering rejects its flag rather than becoming a non-match. Constant short-circuits
+can omit unreachable operands or rules; boolean-structure and dependency-preservation
+checks still apply during lowering. This is not full browser evaluator parity.
+
+For emitted time groups, time-range partitions become allocation `startAt`/`endAt`
+bounds, which this evaluator checks before targeting, as for JSON configurations. The browser
+evaluator checks targeting and, for a matching subject, MD5 partition keys before
+split time ranges. Outside its time window, an allocation therefore skips its
+targeting and MD5 partition here: a missing prerequisite or targeting key in that
+allocation is not reported, and a later allocation can be selected.
+
+Condition expansion is bounded to 64 levels, 4096 visits per flag, 128 disjunctive
+rules per expression, and 4096 retained conditions per flag (counting an empty
+rule as one). Expansion uses
+condition references rather than copying leaf values, and consecutive splits
+with the same time window share their targeting rules. Exceeding a flag limit
+invalidates that flag. A response-wide accounting budget also bounds condition
+visits, copied data (including referenced strings and repeated membership values),
+and emitted rule and shard objects. Its allowance is fixed at 128 MiB of accounted
+work, independent of input size: protobuf deduplicates strings and conditions, so
+valid small responses can expand to much larger JSON configurations. This allows
+more work for small inputs and doubles the previous maximum allowance. The budget
+bounds expansion work and copied data; it is
+not a peak-memory bound, and transient ingestion memory can be several times the
+budget. Protobuf decoding runs before the budget applies, so callers should cap the
+response size. Exhausting this budget rejects the entire
+response with `ProtobufConfigurationError::ResourceLimit`, independent of flag
+iteration order. These are ingestion safety limits, not evaluation limits.
+Unknown feature levels and unknown condition/partition variants also invalidate
+only their flag. Flags that the adapter rejects are logged at debug level with
+their flag key and a cause (`Unsupported`, `Malformed`, or `Limit`), never with
+input values. Flags that pass the adapter can still fail in the shared condition
+compiler; for example, an invalid regex logs a warning there without the flag
+key. Either kind of per-flag rejection returns `FlagConfigurationInvalid` when
+the flag is evaluated.
+
+MD5 shard counts and bounds must fit `u32`; invalid values reject the containing
+flag. Partition ranges use the protobuf half-open comparison: empty or inverted
+ranges never match, representable shard bounds past `total_shards` cover the
+remaining buckets, a time start after year 9999 is never reached, and a time end
+after year 9999 is open. A selected MD5 dimension with both bounds absent imposes
+no constraint and needs no targeting key. When reached, nonempty MD5 constraints
+with either bound present require a targeting key, including bounded full-range
+shards. For an MD5 partition on the targeting key, the browser evaluator requires
+the key even when both bounds are absent. Unbounded and bounded full-range encodings
+therefore differ here for subjects without a targeting key; these adapter rules do not
+establish which encoding the backend uses for a 100% split.
+
+`get_flags_configuration()`/`to_json()` output from protobuf ingestion contains
+libdd-ffe JSON extensions: `saltIncludesSeparator`, `endAtExclusive`, and
+`protobufReason`. The JSON parser honors them from any input, and it ignores
+backend split `reason` fields. Use a reader
+that supports those extensions; older JSON readers can silently change evaluation
+or metadata. This output is not a transport format for older readers. Language
+SDKs should keep the original protobuf in the portable ConfigurationWire envelope.
+
+The schema is copied from `packages/core/proto/ufc.proto` in
+[openfeature-js-client](https://github.com/DataDog/openfeature-js-client) at commit
+`d8377f3757dd99e35fe8fdf963b901c8481b8099`.
+Regenerate the checked-in Prost types with
+`cargo check -p libdd-ffe --no-default-features --features generate-protobuf`.

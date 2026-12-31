@@ -59,6 +59,7 @@ data-pipeline:
       'libdd-data-pipeline/**/*',
       'libdd-data-pipeline-ffi/**/*',
       'libdd-trace-semantics/**/*',
+      'libdd-trace-semantics-ffi/**/*',
     ]
 
 crashtracker:

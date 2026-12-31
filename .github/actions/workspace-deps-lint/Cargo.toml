@@ -7,7 +7,6 @@ version = "0.1.0"
 edition = "2024"
 rust-version.workspace = true
 description = "Lints how workspace members declare their dependencies"
-homepage = "https://github.com/DataDog/libdatadog/tree/main/.github/actions/workspace-deps-lint"
 repository = "https://github.com/DataDog/libdatadog/tree/main/.github/actions/workspace-deps-lint"
 publish = false
 

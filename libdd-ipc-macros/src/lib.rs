@@ -409,6 +409,10 @@ fn gen_handler_trait(
             /// Storage for the connection to read from.
             fn connection(&self) -> &libdd_ipc::ipc_server::OwnedServerConn;
 
+            /// Called with the receive error that ends the connection, before the serve loop
+            /// returns, for the server to report it.
+            fn on_receive_error(&self, _error: &::std::io::Error) {}
+
             #(#handler_methods)*
         }
     }
@@ -525,6 +529,7 @@ fn gen_serve_fn(
                     }
                     Err(e) => {
                         ::tracing::trace!("IPC serve: recv (connection closed?): {e}");
+                        handler.on_receive_error(&e);
                         break;
                     }
                 };

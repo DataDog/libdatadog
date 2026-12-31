@@ -124,7 +124,7 @@ async fn async_main() {
 
     let req = build_request(&app, &host, &payload);
 
-    let mut config = Config::from_env();
+    let mut config = Config::default();
     config.direct_submission_enabled = true;
     config.debug_enabled = true;
     let api_key = std::env::var("DD_API_KEY").unwrap();

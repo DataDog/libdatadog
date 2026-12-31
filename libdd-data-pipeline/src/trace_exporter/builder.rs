@@ -86,6 +86,7 @@ pub struct TraceExporterBuilder<R: SharedRuntime> {
     // Stats specific fields
     /// A Some value enables stats-computation, None if it is disabled
     stats_bucket_size: Option<Duration>,
+    peer_tags_aggregation: bool,
     peer_tags: Vec<String>,
     additional_metric_tag_keys: Vec<String>,
     stats_cardinality_limits: Option<CardinalityLimitConfig>,
@@ -165,6 +166,7 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             client_computed_stats: false,
             client_computed_top_level: false,
             stats_bucket_size: None,
+            peer_tags_aggregation: true,
             peer_tags: Vec::new(),
             additional_metric_tag_keys: Vec::new(),
             stats_cardinality_limits: None,
@@ -365,8 +367,22 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
         self
     }
 
-    /// Seed the peer tags used for peer tags aggregation in stats computation (requires stats
+    /// Enable or disable peer tags aggregation in the stats computed by this exporter (default
+    /// `true`). When disabled, those stats have no peer tags, including the ones from
+    /// `set_peer_tags` and the Agent's `/info`. Stats computed by the Agent itself are not
+    /// affected.
+    pub fn set_peer_tags_aggregation(&mut self, enabled: bool) -> &mut Self {
+        self.peer_tags_aggregation = enabled;
+        self
+    }
+
+    /// Add peer tag keys for peer tags aggregation in stats computation (requires stats
     /// computation to be enabled).
+    ///
+    /// When exporting through a Datadog Agent, this list is not used (`/info` is the sole source
+    /// of peer tags). In agentless and OTLP metrics modes, these keys are added to the default
+    /// peer tags from the trace semantics registry, so this list cannot be used to restrict peer
+    /// tags; use [`Self::set_peer_tags_aggregation`] to disable peer tags.
     pub fn set_peer_tags(&mut self, peer_tags: Vec<String>) -> &mut Self {
         self.peer_tags = peer_tags;
         self
@@ -958,7 +974,10 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
                 bucket_size,
                 web_time::SystemTime::now(),
                 span_kinds,
-                self.peer_tags.clone(),
+                libdd_data_pipeline_core::merged_default_peer_tags(
+                    &self.peer_tags,
+                    self.peer_tags_aggregation,
+                ),
                 self.stats_cardinality_limits,
                 self.additional_metric_tag_keys.clone(),
                 #[cfg(feature = "stats-obfuscation")]
@@ -1041,7 +1060,10 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             let concentrator = Arc::new(Mutex::new(
                 create_agentless_concentrator(
                     bucket_size,
-                    self.peer_tags.clone(),
+                    libdd_data_pipeline_core::merged_default_peer_tags(
+                        &self.peer_tags,
+                        self.peer_tags_aggregation,
+                    ),
                     self.stats_cardinality_limits,
                     self.additional_metric_tag_keys.clone(),
                 )
@@ -1133,6 +1155,7 @@ impl<R: SharedRuntime> TraceExporterBuilder<R> {
             common_stats_tags: vec![libdatadog_version],
             client_side_stats: StatsComputationConfig {
                 status: ArcSwap::new(stats.into()),
+                peer_tags_aggregation: self.peer_tags_aggregation,
                 stats_cardinality_limits: self.stats_cardinality_limits,
                 additional_metric_tag_keys: self.additional_metric_tag_keys,
                 #[cfg(feature = "stats-obfuscation")]

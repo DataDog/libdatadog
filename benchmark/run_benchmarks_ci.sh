@@ -5,6 +5,26 @@
 
 set -eu
 
+# Bare-metal runners (`m5.metal`, 48 physical CPUs, SMT off) reserve CPUs 0-23 for OS/GitLab
+# and allocate CPUs 24-47 (24 CPUs) to benchmarks, matching the 24-CPU pod quota.
+readonly FIRST_CPU=24
+readonly LAST_CPU=47
+readonly CPU_RANGE="${FIRST_CPU}-${LAST_CPU}"
+readonly MAX_CPUS=$(( LAST_CPU - FIRST_CPU + 1 ))
+
+CLEANUP_PATHS=()
+CLEANUP_PIDS=()
+
+function cleanup_on_exit() {
+  local pid path
+  for pid in "${CLEANUP_PIDS[@]+"${CLEANUP_PIDS[@]}"}"; do
+    [[ -n "${pid}" ]] && kill "${pid}" 2>/dev/null || :
+  done
+  for path in "${CLEANUP_PATHS[@]+"${CLEANUP_PATHS[@]}"}"; do
+    rm -rf "${path}"
+  done
+}
+
 function message() {
   local message=$1 verbose=${2:-"true"}
   if [[ "${verbose}" == "true" ]]; then
@@ -12,31 +32,10 @@ function message() {
   fi
 }
 
-CURRENT_PATH=$(pwd)
-readonly CURRENT_PATH="${CURRENT_PATH%/}"
-readonly SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" &>/dev/null && pwd 2>/dev/null)"
-readonly PROJECT_DIR="${SCRIPT_DIR}/.."
-OUTPUT_DIR="${1:-}"
-
-pushd "${PROJECT_DIR}" > /dev/null
-
-readonly CACHE_FAILURES_LOG="${CI_PROJECT_DIR:-${TMPDIR:-/tmp}}/.cache-failures.log"
-record_cache_failure() {
-  echo "$*" >&2
-  echo "$*" >> "${CACHE_FAILURES_LOG}" 2>/dev/null || :
-}
-report_cache_failures() {
-  if [[ -e "${CACHE_FAILURES_LOG}" ]]; then
-    echo "" >&2
-    echo "CACHE FAILED:" >&2
-    cat "${CACHE_FAILURES_LOG}" >&2
-  fi
-}
-
 # The single source of truth for which crate-specific features each crate's benchmarks need.
 # When scoping a run we must pass only the features for the selected crates (cargo errors on
 # --features for a crate that isn't part of the selection).
-bench_features_for_crate() {
+function bench_features_for_crate() {
   case "$1" in
     libdd-crashtracker) echo "libdd-crashtracker/benchmarking" ;;
     libdd-sampling) echo "libdd-sampling/v04_span libdd-sampling/bench-internals" ;;
@@ -45,60 +44,398 @@ bench_features_for_crate() {
   esac
 }
 
-# Run benchmarks.
-message "Running benchmarks"
+# Needed for correctly isolating multithreaded benchmarks.
+# Giving an N-thread binary its own slice of N CPUs lets the OS scheduler place one
+# runnable thread per core. Fewer CPUs causes oversubscription (threads wait on one
+# another, making results less deterministic).
+# Matches code-verified max active threads during measurement:
+# - libdd-profiling:main (`profiles_dictionary`): 16 scoped worker threads
+# - *:trace_buffer: 8 senders + 1 coordinator + 1 ForkSafeRuntime Tokio worker = 10 threads
+# - libdd-ipc:ipc: 1 main client + 1 spawned current_thread Tokio server = 2 threads
+# - all other targets: 1 thread (Criterion's rayon pool is capped via RAYON_NUM_THREADS=1)
+function bench_cpu_width() {
+  case "$1:$2" in
+    libdd-profiling:main) echo 16 ;;
+    *:trace_buffer) echo 10 ;;
+    libdd-ipc:ipc) echo 2 ;;
+    *) echo 1 ;;
+  esac
+}
 
-# Crate metadata for THIS checkout. The candidate and baseline checkouts can have different members
-# (e.g. a PR that adds a new benchmarked crate), so BENCH_PACKAGES is resolved against whichever
-# checkout we're running in.
-metadata="$(cargo metadata --no-deps --format-version 1)"
+# Relative longest-processing-time-first priority for known long-running binaries (higher starts earlier at t = 0).
+# This helps pack benchmarks onto CPU sets so short ones backfill freed cores and the run finishes faster.
+# Ties break by descending compiled binary size so discovery never executes `--list`.
+function bench_priority() {
+  case "$1:$2" in
+    libdd-trace-utils:vec_map_bench) echo 50 ;;
+    libdd-trace-obfuscation:trace_obfuscation) echo 40 ;;
+    libdd-ddsketch:ddsketch_bench) echo 35 ;;
+    libdd-sampling:sampling_bench) echo 30 ;;
+    libdd-profiling-heap-allocator:sampler_overhead) echo 25 ;;
+    libdd-sampling:glob_matcher_bench) echo 20 ;;
+    libdd-ffe-test-suite:ffe-eval | libdd-trace-utils:main) echo 15 ;;
+    *) echo 10 ;;
+  esac
+}
 
-# BENCH_PACKAGES (optional, space-separated crate names) scopes the run to specific crates -- set by
-# the GitLab benchmarks job so a PR only benchmarks the crates it impacts. When empty (e.g. a local
-# run) default to every crate that declares a benchmark target, which is equivalent to --workspace.
-if [[ -z "${BENCH_PACKAGES:-}" ]]; then
-  BENCH_PACKAGES="$(jq -r '.packages[] | select(any(.targets[]?; .kind[]? == "bench")) | .name' <<< "$metadata" | tr '\n' ' ')"
-fi
-
-# Build the package and feature arguments from a single code path so the feature set always comes
-# from bench_features_for_crate (no separate hardcoded list to drift out of sync). Skip any crate not
-# present in this checkout, so `cargo bench -p <crate>` can't fail on the baseline for a crate the PR
-# only just added (the baseline simply has no counterpart to compare against, which is correct).
-members="$(jq -r '.packages[].name' <<< "$metadata")"
-package_args=()
-features=()
-for crate in ${BENCH_PACKAGES}; do
-  if ! grep -qxF "${crate}" <<< "$members"; then
-    message "Skipping '${crate}': not a member of this checkout"
-    continue
-  fi
-  package_args+=(-p "${crate}")
-  for feature in $(bench_features_for_crate "${crate}"); do
-    features+=("${feature}")
+# Pin only on Linux hosts where every CPU in 24-47 is usable via `taskset` (test each CPU
+# instead of `nproc >= 48` or only the endpoints, because a 24-CPU K8s pod pinned to CPUs
+# 24-47 reports nproc=24 and a fragmented cpuset like 24-31,40-47 must fall back cleanly).
+function can_pin_cpus() {
+  [[ "$(uname -s)" == "Linux" ]] || return 1
+  command -v taskset > /dev/null 2>&1 || return 1
+  local cpu="${FIRST_CPU}"
+  while (( cpu <= LAST_CPU )); do
+    taskset -c "${cpu}" true > /dev/null 2>&1 || return 1
+    cpu=$(( cpu + 1 ))
   done
-done
-
-# Start the shared compiler cache. Still best-effort either way: a compiler
-# cache is an optimisation, and no cache problem may ever fail a benchmark job.
-start_compiler_cache() {
-  if ! command -v sccache > /dev/null 2>&1; then
-    message "sccache not present in this image; building without a compiler cache"
-    return 1
-  fi
-  local startup_output
-  if ! startup_output="$(sccache --start-server 2>&1)"; then
-    message "sccache: server startup failed; building without a compiler cache"
-    message "sccache: --start-server reported: ${startup_output:-<no output>}"
-    dump_compiler_cache_diagnostics
-    record_cache_failure "SCCACHE SERVER FAILURE: server startup failed; building without a compiler cache — $(grep -m1 '^sccache: error:' <<< "${startup_output:-}" || echo "no error line captured")"
-    return 1
-  fi
   return 0
+}
+
+# Convert dynamically allocated 0-based pool slot indices into a comma-separated
+# `taskset -c` CPU list anchored at `FIRST_CPU` (e.g. "0 1 4" -> "24,25,28").
+function format_cpu_spec() {
+  local spec="" slot
+  for slot in $1; do
+    spec="${spec:+${spec},}$(( FIRST_CPU + slot ))"
+  done
+  echo "${spec}"
+}
+
+# Different binaries run the same repetition number in parallel, so each process writes
+# into its own temp folder to avoid racing on Criterion's shared `report/index.html`.
+# Once a process finishes, copy its `*/new` scenario folders into the shared
+# `${repetitions_root}/repetition-${repetition}/` folder (failing if two binaries collide).
+function collect_run_results() {
+  local item_rep_dir=$1 repetitions_root=$2 repetition=$3
+  local dest_rep_dir="${repetitions_root}/repetition-${repetition}"
+  local tree dir rel target_dir
+
+  for tree in criterion criterion-custom-measurements; do
+    [[ -d "${item_rep_dir}/${tree}" ]] || continue
+    while IFS= read -r dir; do
+      rel="${dir#${item_rep_dir}/}"
+      target_dir="${dest_rep_dir}/${rel}"
+      if [[ -d "${target_dir}" ]]; then
+        message "ERROR: duplicate benchmark scenario directory '${rel}' in repetition ${repetition}" >&2
+        return 1
+      fi
+      mkdir -p "${target_dir}" && cp -r "${dir}/." "${target_dir}" || return 1
+    done < <(find "${item_rep_dir}/${tree}" -type d -name new)
+  done
+
+  rm -rf "${item_rep_dir}"
+  return 0
+}
+
+# Run `repetitions` processes for every compiled bench binary listed in `<binaries_tsv>`
+# (a temp file built in `main()` from `cargo bench --no-run --message-format=json`, with one
+# `<crate>:<target>\t<exe>\t<crate_dir>` line per bench binary) across a dynamic CPU pool.
+# Reads: PINNING_ENABLED ("true"/"false"), POOL_CPUS (default: MAX_CPUS).
+function run_benchmark_repetitions() {
+  local repetitions=$1 repetitions_root=$2 binaries_tsv=$3
+  shift 3
+  local criterion_args=("$@")
+
+  local pool_cpus="${POOL_CPUS:-${MAX_CPUS}}"
+
+  # Sort binaries widest-first, then longest processing time first without executing `--list`.
+  local sorted_tsv
+  sorted_tsv="$(mktemp)"
+  CLEANUP_PATHS+=("${sorted_tsv}")
+
+  local bench_id exe crate_dir crate_name target_name width priority size_bytes
+  while IFS=$'\t' read -r bench_id exe crate_dir; do
+    [[ -z "${exe}" ]] && continue
+    crate_name="${bench_id%%:*}"
+    target_name="${bench_id#*:}"
+    width="$(bench_cpu_width "${crate_name}" "${target_name}")"
+    priority="$(bench_priority "${crate_name}" "${target_name}")"
+    size_bytes="$(stat -c%s "${exe}" 2>/dev/null || stat -f%z "${exe}" 2>/dev/null || echo 0)"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${width}" "${priority}" "${size_bytes}" "${bench_id}" "${exe}" "${crate_dir}" >> "${sorted_tsv}"
+  done < "${binaries_tsv}"
+
+  if [[ ! -s "${sorted_tsv}" ]]; then
+    return 0
+  fi
+
+  # Expand sorted binaries into contiguous `(binary, repetition 1..M)` work items so all M
+  # repetitions of the widest/longest binary launch first at t = 0.
+  local item_bench_ids=() item_exes=() item_crate_dirs=() item_widths=() item_reps=()
+  local eff_width rep
+  while IFS=$'\t' read -r width priority size_bytes bench_id exe crate_dir; do
+    eff_width="${width}"
+    (( eff_width > pool_cpus )) && eff_width="${pool_cpus}"
+    rep=1
+    while (( rep <= repetitions )); do
+      item_bench_ids+=("${bench_id}")
+      item_exes+=("${exe}")
+      item_crate_dirs+=("${crate_dir}")
+      item_widths+=("${eff_width}")
+      item_reps+=("${rep}")
+      rep=$(( rep + 1 ))
+    done
+  done < <(sort -t$'\t' -k1,1nr -k2,2nr -k3,3nr "${sorted_tsv}")
+
+  local total_items="${#item_bench_ids[@]}"
+  if (( total_items == 0 )); then
+    return 0
+  fi
+
+  local work_root
+  work_root="$(mktemp -d)"
+  CLEANUP_PATHS+=("${work_root}")
+
+  # CPU slot pool: slot_free[i] = 1 (free) or 0 (busy) for 0 <= i < pool_cpus.
+  local slot_free=() i
+  i=0
+  while (( i < pool_cpus )); do
+    slot_free+=("1")
+    i=$(( i + 1 ))
+  done
+  local free_slots="${pool_cpus}"
+
+  # Active job arrays indexed by job_idx (0..total_items-1).
+  local item_state=() item_pids=() item_reserved_slots=() item_cpu_labels=() item_rc_files=() item_logs=() item_homes=() item_starts=()
+  i=0
+  while (( i < total_items )); do
+    item_state+=("queued")
+    item_pids+=("")
+    item_reserved_slots+=("")
+    item_cpu_labels+=("")
+    item_rc_files+=("")
+    item_logs+=("")
+    item_homes+=("")
+    item_starts+=("0")
+    i=$(( i + 1 ))
+  done
+
+  local active_count=0 queued_count="${total_items}" exit_code=0 stop_dispatch="false"
+
+  while (( active_count > 0 )) || { (( queued_count > 0 )) && [[ "${stop_dispatch}" != "true" ]]; }; do
+    # 1. Dispatch ready queued items (widest-first, then longest-processing-time-first order;
+    # scan allows narrow items to backfill free CPUs while a wide item waits).
+    if [[ "${stop_dispatch}" != "true" ]] && (( queued_count > 0 && free_slots > 0 )); then
+      i=0
+      while (( i < total_items && free_slots > 0 )); do
+        if [[ "${item_state[$i]}" != "queued" ]]; then
+          i=$(( i + 1 ))
+          continue
+        fi
+
+        local need="${item_widths[$i]}"
+        if (( free_slots < need )); then
+          i=$(( i + 1 ))
+          continue
+        fi
+
+        # Allocate `need` CPUs for taskset (preferring a contiguous slice).
+        local taskset_slots=""
+        local run_start=-1 run_len=0 s=0
+        while (( s < pool_cpus )); do
+          if (( slot_free[$s] == 1 )); then
+            (( run_len == 0 )) && run_start="${s}"
+            run_len=$(( run_len + 1 ))
+            if (( run_len == need )); then
+              break
+            fi
+          else
+            run_start=-1
+            run_len=0
+          fi
+          s=$(( s + 1 ))
+        done
+
+        if (( run_len == need )); then
+          local k=0
+          while (( k < need )); do
+            local idx=$(( run_start + k ))
+            slot_free[$idx]=0
+            taskset_slots="${taskset_slots:+${taskset_slots} }${idx}"
+            k=$(( k + 1 ))
+          done
+        else
+          # Fallback when fragmented: pick the lowest `need` free slots.
+          local picked=0 s=0
+          while (( s < pool_cpus && picked < need )); do
+            if (( slot_free[$s] == 1 )); then
+              slot_free[$s]=0
+              taskset_slots="${taskset_slots:+${taskset_slots} }${s}"
+              picked=$(( picked + 1 ))
+            fi
+            s=$(( s + 1 ))
+          done
+        fi
+        local reserved_slots="${taskset_slots}"
+        free_slots=$(( free_slots - need ))
+
+        local cpu_spec="" cpu_label=""
+        local cmd=("${item_exes[$i]}" --bench "${criterion_args[@]+"${criterion_args[@]}"}")
+        if [[ "${PINNING_ENABLED:-false}" == "true" ]]; then
+          cpu_spec="$(format_cpu_spec "${taskset_slots}")"
+          cpu_label="cpus ${cpu_spec}"
+          cmd=(taskset -c "${cpu_spec}" "${cmd[@]}")
+        else
+          cpu_label="unpinned x${need}"
+        fi
+
+        local item_rep_dir="${work_root}/item-${i}/repetition-${item_reps[$i]}"
+        local item_home="${item_rep_dir}/criterion"
+        local item_log="${work_root}/item-${i}.log"
+        local rc_file="${work_root}/item-${i}.rc"
+        mkdir -p "${item_home}"
+
+        local crate_wd="${item_crate_dirs[$i]}"
+        # Atomic `.rc` sentinel carries the exit code without needing bash 4.3+ `wait -n`;
+        # the reaper falls back to `kill -0` if a worker dies before writing it (e.g. failed `cd` or full `/tmp`).
+        # Forward TERM/INT directly to the bench child so cleanup leaves zero orphans.
+        (
+          export CRITERION_HOME="${item_home}"
+          export RAYON_NUM_THREADS=1
+          cd "${crate_wd}"
+          child_pid=""
+          forward_signal() {
+            if [[ -n "${child_pid}" ]]; then
+              kill "${child_pid}" 2>/dev/null || :
+            fi
+            exit 143
+          }
+          trap forward_signal TERM INT
+          "${cmd[@]}" &
+          child_pid=$!
+          rc=0
+          wait "${child_pid}" || rc=$?
+          printf '%s\n' "${rc}" > "${rc_file}.tmp"
+          mv "${rc_file}.tmp" "${rc_file}"
+          exit "${rc}"
+        ) > "${item_log}" 2>&1 &
+        local worker_pid=$!
+
+        item_state[$i]="running"
+        item_pids[$i]="${worker_pid}"
+        item_reserved_slots[$i]="${reserved_slots}"
+        item_cpu_labels[$i]="${cpu_label}"
+        item_rc_files[$i]="${rc_file}"
+        item_logs[$i]="${item_log}"
+        item_homes[$i]="${item_rep_dir}"
+        item_starts[$i]="$(date +%s)"
+        CLEANUP_PIDS+=("${worker_pid}")
+        active_count=$(( active_count + 1 ))
+        queued_count=$(( queued_count - 1 ))
+
+        message "[${cpu_label}] started ${item_bench_ids[$i]} rep ${item_reps[$i]}/${repetitions}"
+        i=$(( i + 1 ))
+      done
+    fi
+
+    # 2. Reap any finished workers via their atomic `.rc` sentinel files (or `kill -0` fallback
+    # if a worker died before writing `.rc`).
+    local reaped="false"
+    i=0
+    while (( i < total_items )); do
+      if [[ "${item_state[$i]}" == "running" ]] && { [[ -f "${item_rc_files[$i]}" ]] || ! kill -0 "${item_pids[$i]}" 2>/dev/null; }; then
+        reaped="true"
+        local child_rc=0
+        if wait "${item_pids[$i]}"; then
+          child_rc=0
+        else
+          child_rc=$?
+        fi
+
+        local now_ts elapsed_s
+        now_ts="$(date +%s)"
+        elapsed_s=$(( now_ts - item_starts[$i] ))
+
+        # Free all slots reserved by this item.
+        local s
+        for s in ${item_reserved_slots[$i]}; do
+          slot_free[$s]=1
+          free_slots=$(( free_slots + 1 ))
+        done
+
+        # Prune reaped PID from CLEANUP_PIDS so cleanup_on_exit never signals recycled PIDs.
+        local new_cleanup_pids=() p
+        for p in "${CLEANUP_PIDS[@]+"${CLEANUP_PIDS[@]}"}"; do
+          if [[ "${p}" != "${item_pids[$i]}" ]]; then
+            new_cleanup_pids+=("${p}")
+          fi
+        done
+        CLEANUP_PIDS=("${new_cleanup_pids[@]+"${new_cleanup_pids[@]}"}")
+
+        item_state[$i]="done"
+        active_count=$(( active_count - 1 ))
+
+        if (( child_rc != 0 )); then
+          message "ERROR: [${item_cpu_labels[$i]}] repetition ${item_reps[$i]} of ${item_bench_ids[$i]} failed with exit code ${child_rc} (${elapsed_s}s)" >&2
+          if [[ -s "${item_logs[$i]}" ]]; then
+            cat "${item_logs[$i]}" >&2
+          fi
+          (( exit_code == 0 )) && exit_code="${child_rc}"
+          stop_dispatch="true"
+        else
+          if ! collect_run_results "${item_homes[$i]}" "${repetitions_root}" "${item_reps[$i]}"; then
+            (( exit_code == 0 )) && exit_code=1
+            stop_dispatch="true"
+          else
+            message "[${item_cpu_labels[$i]}] finished ${item_bench_ids[$i]} rep ${item_reps[$i]}/${repetitions} (${elapsed_s}s)"
+            if [[ -s "${item_logs[$i]}" ]]; then
+              cat "${item_logs[$i]}"
+            fi
+          fi
+        fi
+        rm -f "${item_logs[$i]}" "${item_rc_files[$i]}"
+      fi
+      i=$(( i + 1 ))
+    done
+
+    if [[ "${reaped}" != "true" ]] && (( active_count > 0 )); then
+      sleep 0.2
+    fi
+  done
+
+  return "${exit_code}"
+}
+
+function copy_repetition_results() {
+  local repetitions_root=$1 output_dir=$2
+  [[ -d "${repetitions_root}" ]] || return 0
+
+  message "Copying benchmark results to ${output_dir}"
+  pushd "${repetitions_root}" > /dev/null
+  local repetition_dir root_dir dir
+  for repetition_dir in repetition-*; do
+    [[ -d "${repetition_dir}" ]] || continue
+    for root_dir in "${repetition_dir}/criterion" "${repetition_dir}/criterion-custom-measurements"; do
+      [[ -d "${root_dir}" ]] || continue
+      while IFS= read -r dir; do
+        mkdir -p "${output_dir}/${dir}"
+        cp -r "${dir}/." "${output_dir}/${dir}"
+      done < <(find "${root_dir}" -type d -regex '.*/new$')
+    done
+  done
+  popd > /dev/null
+}
+
+# sccache is only a speedup, so a cache failure must never fail the job. Print each
+# failure now and keep it in a file, so report_sccache_failures can list them all at the
+# end of the job log instead of leaving a silent fallback to uncached builds.
+function record_sccache_failure() {
+  echo "$*" >&2
+  echo "$*" >> "${SCCACHE_FAILURES_LOG}" 2>/dev/null || :
+}
+
+function report_sccache_failures() {
+  if [[ -e "${SCCACHE_FAILURES_LOG}" ]]; then
+    echo "" >&2
+    echo "CACHE FAILED:" >&2
+    cat "${SCCACHE_FAILURES_LOG}" >&2
+  fi
 }
 
 # $SCCACHE_ERROR_LOG is not in artifacts:paths; echo it into the job log.
 # AWS_* names only -- one of them is a secret.
-dump_compiler_cache_diagnostics() {
+function dump_sccache_diagnostics() {
   message "sccache: AWS_* variables present: $(env | sed -n 's/^\(AWS_[A-Z_]*\)=.*/\1/p' | sort | tr '\n' ' ')"
   message "sccache: SCCACHE_* config: $(env | grep '^SCCACHE_' | sort | tr '\n' ' ')"
   if [[ -s "${SCCACHE_ERROR_LOG:-/nonexistent}" ]]; then
@@ -109,53 +446,201 @@ dump_compiler_cache_diagnostics() {
   fi
 }
 
-if (( ${#package_args[@]} == 0 )); then
-  message "No benchmarkable crates present in this checkout; nothing to run."
-else
-  feature_args=()
+# Start the shared compiler cache. Still best-effort either way: a compiler
+# cache is an optimisation, and no cache problem may ever fail a benchmark job.
+function start_sccache() {
+  if ! command -v sccache > /dev/null 2>&1; then
+    message "sccache not present in this image; building without a compiler cache"
+    return 1
+  fi
+  local startup_output
+  if ! startup_output="$(sccache --start-server 2>&1)"; then
+    message "sccache: server startup failed; building without a compiler cache"
+    message "sccache: --start-server reported: ${startup_output:-<no output>}"
+    dump_sccache_diagnostics
+    record_sccache_failure "SCCACHE SERVER FAILURE: server startup failed; building without a compiler cache — $(grep -m1 '^sccache: error:' <<< "${startup_output:-}" || echo "no error line captured")"
+    return 1
+  fi
+  return 0
+}
+
+function main() {
+  # 1. Validate inputs, resolve paths, and detect CPU pinning.
+  local current_path script_dir project_dir output_dir criterion_parent repetitions_root
+  current_path="$(pwd)"
+  current_path="${current_path%/}"
+  script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" &>/dev/null && pwd 2>/dev/null)"
+  project_dir="$(cd -- "${script_dir}/.." &>/dev/null && pwd)"
+  output_dir="${1:-}"
+
+  local bench_repetitions="${BENCH_REPETITIONS:-5}"
+  if ! [[ "${bench_repetitions}" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: BENCH_REPETITIONS must be a positive integer, got '${bench_repetitions}'" >&2
+    return 2
+  fi
+
+  local host_cpus
+  host_cpus="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)"
+  # On pinned hosts, use all 24 socket-1 CPUs (or 23 in a 24-CPU container so 1 core stays free
+  # for this scheduler loop). When pinning is unavailable, fall back to serial unpinned runs
+  # (the pre-pinning behavior) so unpinned benches do not contend on OS scheduling.
+  PINNING_ENABLED="false"
+  POOL_CPUS=1
+  if can_pin_cpus; then
+    PINNING_ENABLED="true"
+    if (( host_cpus <= MAX_CPUS )) && (( MAX_CPUS > 1 )); then
+      POOL_CPUS=$(( MAX_CPUS - 1 ))
+    else
+      POOL_CPUS="${MAX_CPUS}"
+    fi
+  fi
+
+  # Standard WallTime benches write to CRITERION_HOME (default: <target>/criterion),
+  # while custom measurements write to the sibling <base>/criterion-custom-measurements/.
+  # Keep CRITERION_HOME absolute (since binaries run from each crate subdir) and ending
+  # in /criterion so both trees always share $(dirname "$CRITERION_HOME") for copying and
+  # per-repetition isolation.
+  CRITERION_HOME="${CRITERION_HOME:-${CARGO_TARGET_DIR:-${project_dir}/target}/criterion}"
+  CRITERION_HOME="${CRITERION_HOME%/}"
+  [[ "${CRITERION_HOME}" == /* ]] || CRITERION_HOME="${current_path}/${CRITERION_HOME}"
+  [[ "${CRITERION_HOME}" == */criterion ]] || CRITERION_HOME="${CRITERION_HOME}/criterion"
+  criterion_parent="$(dirname "${CRITERION_HOME}")"
+  repetitions_root="${criterion_parent}/criterion-repetitions"
+
+  SCCACHE_FAILURES_LOG="${CI_PROJECT_DIR:-${TMPDIR:-/tmp}}/.cache-failures.log"
+  trap cleanup_on_exit EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  pushd "${project_dir}" > /dev/null
+  rm -rf "${repetitions_root}"
+
+  message "Running benchmarks (BENCH_REPETITIONS=${bench_repetitions}, POOL_CPUS=${POOL_CPUS})"
+
+  # 2. Select benchmarkable crates and features for this checkout.
+  # Candidate and baseline checkouts can have different members (e.g. a PR adding a new crate),
+  # so BENCH_PACKAGES resolves against this checkout.
+  local metadata members
+  metadata="$(cargo metadata --no-deps --format-version 1)"
+  if [[ -z "${BENCH_PACKAGES:-}" ]]; then
+    BENCH_PACKAGES="$(jq -r '.packages[] | select(any(.targets[]?; .kind[]? == "bench")) | .name' <<< "${metadata}" | tr '\n' ' ')"
+  fi
+
+  members="$(jq -r '.packages[].name' <<< "${metadata}")"
+  local package_args=() features=() crate feature
+  # BENCH_PACKAGES comes from the PR checkout. If the PR adds a crate, the baseline checkout
+  # does not have it, and `cargo bench -p <crate>` would fail the whole baseline run.
+  for crate in ${BENCH_PACKAGES}; do
+    if ! grep -qxF "${crate}" <<< "${members}"; then
+      message "Skipping '${crate}': not a member of this checkout"
+      continue
+    fi
+    package_args+=(-p "${crate}")
+    for feature in $(bench_features_for_crate "${crate}"); do
+      features+=("${feature}")
+    done
+  done
+
+  if (( ${#package_args[@]} == 0 )); then
+    message "No benchmarkable crates present in this checkout; nothing to run."
+    report_sccache_failures
+    popd > /dev/null
+    return 0
+  fi
+
+  local feature_args=()
   if (( ${#features[@]} > 0 )); then
     feature_args=(--features "$(IFS=,; echo "${features[*]}")")
   fi
   message "Benchmarking crates:${package_args[*]}"
 
-  criterion_args=(--warm-up-time 1 --measurement-time 5 --sample-size=200)
+  # Lower sample size to 50 with M = 5 repetitions (5 * 50 = 250 merged samples for statistical power).
+  # Benchmark groups that call group.sample_size()/measurement_time()/warm_up_time()
+  # override these flags, so not every bench gets 5 x 50 merged samples.
+  local criterion_args=(--warm-up-time 1 --measurement-time 5 --sample-size=50)
 
-  # Compile and measure in separate invocations so no sccache server is alive while anything is
-  # timed. Safe only because cargo does not treat a RUSTC_WRAPPER change as a fingerprint change
-  # (checked on 1.87.0); if that stopped holding, the measuring run would rebuild the workspace.
-  if start_compiler_cache; then
-    if ! RUSTC_WRAPPER=sccache cargo bench "${package_args[@]}" "${feature_args[@]}" --no-run; then
+  local build_json
+  build_json="$(mktemp)"
+  CLEANUP_PATHS+=("${build_json}")
+
+  # 3. Compile all bench binaries once before any timing runs (sccache stops before measuring,
+  # and running compiled binaries directly avoids Cargo's exclusive target/.cargo-lock).
+  local built="false"
+  if start_sccache; then
+    if RUSTC_WRAPPER=sccache cargo bench "${package_args[@]}" "${feature_args[@]}" --no-run --message-format=json > "${build_json}"; then
+      built="true"
+    else
       message "sccache: compilation via the wrapper failed; retrying without a compiler cache"
-      record_cache_failure "SCCACHE SERVER FAILURE: compilation via the wrapper failed; the measuring run continues without a compiler cache"
+      record_sccache_failure "SCCACHE SERVER FAILURE: compilation via the wrapper failed; the measuring run continues without a compiler cache"
     fi
-    # Storage IO errors during the build (e.g. S3 hiccup) only show up in these
-    # counters; surface them loudly instead of letting them read as cache misses.
     sccache --show-stats || :
+    local sccache_stats sccache_io_errors sccache_io_detail
     sccache_stats="$(sccache --show-stats --stats-format json 2>/dev/null || echo '{}')"
     sccache_io_errors="$(jq -r '[.stats.cache_write_errors, .stats.cache_read_errors, .stats.cache_timeouts] | add // 0' <<< "${sccache_stats}")"
     if (( sccache_io_errors > 0 )); then
       sccache_io_detail="$(jq -r '"cache write errors=\(.stats.cache_write_errors), cache read errors=\(.stats.cache_read_errors), cache timeouts=\(.stats.cache_timeouts)"' <<< "${sccache_stats}")"
-      record_cache_failure "SCCACHE SERVER FAILURE: ${sccache_io_errors} cache storage IO errors during this job — ${sccache_io_detail}"
+      record_sccache_failure "SCCACHE SERVER FAILURE: ${sccache_io_errors} cache storage IO errors during this job — ${sccache_io_detail}"
     fi
     sccache --stop-server > /dev/null 2>&1 || :
   fi
 
-  cargo bench "${package_args[@]}" "${feature_args[@]}" -- "${criterion_args[@]}"
-fi
-message "Finished running benchmarks"
-report_cache_failures
-
-# Copy the benchmark results to the output directory
-if [[ -n "${OUTPUT_DIR}" && -d "target" ]]; then
-  # Is this a relative path?
-  if [[ "$OUTPUT_DIR" != /* ]]; then
-    OUTPUT_DIR="${CURRENT_PATH}/${OUTPUT_DIR}"
+  if [[ "${built}" != "true" ]]; then
+    cargo bench "${package_args[@]}" "${feature_args[@]}" --no-run --message-format=json > "${build_json}"
   fi
-  message "Copying benchmark results to ${OUTPUT_DIR}"
-  pushd target > /dev/null
-  find criterion -type d -regex '.*/new$' | while read -r dir; do
-    mkdir -p "${OUTPUT_DIR}/${dir}"
-    cp -r "${dir}"/* "${OUTPUT_DIR}/${dir}"
-  done
+
+  # 4. Run all repetitions across the CPU pool.
+  if [[ "${PINNING_ENABLED}" == "true" ]]; then
+    if (( POOL_CPUS == MAX_CPUS - 1 )); then
+      message "Pinning benchmarks to CPUs ${FIRST_CPU}-$(( FIRST_CPU + POOL_CPUS - 1 )) (max ${POOL_CPUS} busy CPUs, scheduler on CPU ${LAST_CPU}, RAYON_NUM_THREADS=1)"
+    else
+      message "Pinning benchmarks to CPUs ${FIRST_CPU}-$(( FIRST_CPU + POOL_CPUS - 1 )) (max ${POOL_CPUS} busy CPUs, RAYON_NUM_THREADS=1)"
+    fi
+  else
+    local cpuset_info
+    cpuset_info="$(cat /sys/fs/cgroup/cpuset.cpus.effective 2>/dev/null || cat /sys/fs/cgroup/cpuset/cpuset.effective_cpus 2>/dev/null || echo "unknown")"
+    message "CPU pinning (${CPU_RANGE}) unavailable (nproc=${host_cpus}, cpuset=${cpuset_info}); falling back to serial unpinned execution (pre-pinning behavior, RAYON_NUM_THREADS=1)"
+  fi
+
+  mkdir -p "${repetitions_root}"
+  # Build the list of compiled bench binaries reported by cargo's JSON output.
+  local binaries_tsv
+  binaries_tsv="$(mktemp)"
+  CLEANUP_PATHS+=("${binaries_tsv}")
+
+  local target_name exe manifest_path crate_dir crate_name
+  while IFS=$'\t' read -r target_name exe manifest_path; do
+    [[ -z "${exe}" ]] && continue
+    crate_dir="$(dirname "${manifest_path}")"
+    crate_name="$(basename "${crate_dir}")"
+    printf '%s:%s\t%s\t%s\n' "${crate_name}" "${target_name}" "${exe}" "${crate_dir}" >> "${binaries_tsv}"
+  done < <(jq -r 'select(.reason == "compiler-artifact" and (.target.kind | index("bench")) and .executable != null) | "\(.target.name)\t\(.executable)\t\(.manifest_path)"' "${build_json}")
+
+  if [[ "${PINNING_ENABLED}" == "true" ]] && (( POOL_CPUS == MAX_CPUS - 1 )); then
+    # Pin this bash process (scheduler loop, worker wrappers, and result-copy helpers) to the
+    # reserved CPU (LAST_CPU) so it cannot wander onto measuring CPUs 24-46.
+    # Note on Linux affinity semantics: `taskset` sets the process CPU affinity mask
+    # (`sched_setaffinity`), NOT a cgroup cpuset ceiling. Subshells inherit LAST_CPU, while child
+    # bench binaries can and do call `taskset -c <slice>` to move outside the parent's affinity
+    # mask onto any CPU permitted by the container's cgroup cpuset (24-47).
+    taskset -pc "${LAST_CPU}" "${BASHPID:-$$}" > /dev/null
+  fi
+
+  run_benchmark_repetitions "${bench_repetitions}" "${repetitions_root}" "${binaries_tsv}" "${criterion_args[@]}"
+
+  # 5. Report any cache issues and copy results to output_dir.
+  message "Finished running benchmarks"
+  report_sccache_failures
+
+  if [[ -n "${output_dir}" ]]; then
+    if [[ "${output_dir}" != /* ]]; then
+      output_dir="${current_path}/${output_dir}"
+    fi
+    copy_repetition_results "${repetitions_root}" "${output_dir}"
+  fi
+
   popd > /dev/null
+}
+
+if [[ "${BASH_SOURCE[0]:-}" == "${0}" ]]; then
+  main "$@"
 fi

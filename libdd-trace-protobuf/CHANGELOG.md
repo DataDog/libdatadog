@@ -2,6 +2,22 @@
 
 
 
+## [5.2.0](https://github.com/datadog/libdatadog/compare/libdd-trace-protobuf-v5.1.1..libdd-trace-protobuf-v5.2.0) - 2026-12-15
+
+### Added
+
+- Add read-only span and trace chunk traits ([#2654](https://github.com/datadog/libdatadog/issues/2654)) - ([ac6320b](https://github.com/datadog/libdatadog/commit/ac6320b454a17435dbc83924064beba115e8f4c9))
+
+### Changed
+
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+### Fixed
+
+- Match the agent's V1 normalizer ([#2934](https://github.com/datadog/libdatadog/issues/2934)) - ([483deb8](https://github.com/datadog/libdatadog/commit/483deb870dfb935d10f7e16af52ebf354b00b327))
+
+
+
 ## [5.1.1](https://github.com/datadog/libdatadog/compare/libdd-trace-protobuf-v5.1.0..libdd-trace-protobuf-v5.1.1) - 2026-10-23
 
 ### Changed

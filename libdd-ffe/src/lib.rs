@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 mod flag_type;
+mod privacy;
 
 #[cfg(feature = "remote-config")]
 mod remote_config;
@@ -18,12 +19,5 @@ pub use flag_type::{ExpectedFlagType, FlagType};
 #[cfg(feature = "cdn")]
 pub mod cdn;
 
-#[cfg(all(
-    test,
-    any(
-        feature = "cdn",
-        feature = "exposure-events",
-        feature = "flagevaluation-evp"
-    )
-))]
+#[cfg(test)]
 mod test_logging;

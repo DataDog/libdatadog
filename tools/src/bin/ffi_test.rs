@@ -118,6 +118,7 @@ const FFI_FEATURES: &[&str] = &[
     "ffe",
     "http-client",
     "otel-thread-ctx",
+    "trace-semantics",
 ];
 
 fn skip_examples() -> &'static HashMap<&'static str, &'static str> {

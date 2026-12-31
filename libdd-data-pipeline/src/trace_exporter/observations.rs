@@ -18,6 +18,7 @@ use libdd_capabilities::{HttpClientCapability, LogWriterCapability, MaybeSend, S
 use libdd_shared_runtime::SharedRuntime;
 use libdd_trace_utils::span::TraceData;
 use libdd_trace_utils::span::span_pool::PooledChunks;
+use libdd_trace_utils::span::v1::span_pool::PooledTraceChunks;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 
@@ -124,6 +125,29 @@ impl<
             .block_on(observe(
                 self.send_trace_chunks_cancellable(trace_chunks, cancellation_token),
             ))
+            .unwrap_or_else(|e| (Err(e.into()), TraceExporterObservations::default()))
+    }
+
+    /// V1-native counterpart of [`Self::send_trace_chunks_observed`]: sends native V1 chunks
+    /// through [`Self::send_trace_chunks_v1`]'s pipeline and returns the measurements gathered
+    /// along the way, with the same guarantees.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn send_trace_chunks_observed_v1<T: TraceData>(
+        &self,
+        trace_chunks: PooledTraceChunks<'_, T>,
+        cancellation_token: Option<&CancellationToken>,
+    ) -> (
+        Result<AgentResponse, TraceExporterError>,
+        TraceExporterObservations,
+    )
+    where
+        R: BlockingRuntime,
+    {
+        self.shared_runtime
+            .block_on(observe(self.send_trace_chunks_cancellable_v1(
+                trace_chunks,
+                cancellation_token,
+            )))
             .unwrap_or_else(|e| (Err(e.into()), TraceExporterObservations::default()))
     }
 }

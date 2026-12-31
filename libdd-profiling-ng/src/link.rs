@@ -9,9 +9,9 @@
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct Link {
-    /// The trace ID in big-enddian format.
+    /// The trace ID in big-endian format.
     pub trace_id: [u8; 16],
-    /// The span ID in big-enddian format.
+    /// The span ID in big-endian format.
     pub span_id: [u8; 8],
 }
 

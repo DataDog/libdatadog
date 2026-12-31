@@ -30,6 +30,7 @@ build-benchmark-ci-images:
 # both candidate and baseline for its assigned crates on the same runner (so the comparison stays
 # noise-controlled), then benchmarks_combine merges the shards' results into a single PR comment.
 benchmarks:
+  stage: benchmarks
   parallel: 3
   tags: ["runner:apm-k8s-tweaked-metal"]
   needs:
@@ -255,6 +256,7 @@ benchmarks:
 # own results to S3 / the Benchmarking API with correct per-run metadata; this job only assembles the
 # combined comment (pr-commenter uses --on-duplicate=replace, so exactly one job may comment).
 benchmarks_combine:
+  stage: benchmarks
   tags: ["arch:amd64"]
   needs:
     - job: benchmarks

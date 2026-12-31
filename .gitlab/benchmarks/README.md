@@ -39,7 +39,7 @@ On `main`, the full workspace runs and the baseline is the previous release tag.
 3. Verify it runs locally:
 
    ```bash
-   cargo bench -p <crate> -- --warm-up-time 1 --measurement-time 5 --sample-size=200
+   cargo bench -p <crate> -- --warm-up-time 1 --measurement-time 5 --sample-size=50
    ```
 
 4. If the crate is expensive to benchmark, give it a weight in `crate_weight` in
@@ -63,11 +63,16 @@ shard balance.
 
 # Running locally
 
-Single benchmark, the way CI runs it:
+Single benchmark, the way CI runs each repetition (CI runs 5 pinned repetitions in parallel for 250 merged samples):
 
 ```bash
-cargo bench -p <crate> -- --warm-up-time 1 --measurement-time 5 --sample-size=200
+cargo bench -p <crate> -- --warm-up-time 1 --measurement-time 5 --sample-size=50
 ```
+
+`benchmark/run_benchmarks_ci.sh` packs all `(binary, repetition)` work items across a dynamic pool of pinned socket-1 CPUs (`24-46` on 24-CPU CI pods, leaving CPU `47` for the scheduler script, or `24-47` on hosts with more than 24 CPUs) using each binary's `bench_cpu_width` (`16` for `libdd-profiling:main`, `10` for `trace_buffer`, `2` for `libdd-ipc:ipc`, `1` for all other targets) and `RAYON_NUM_THREADS=1` so Criterion's post-measurement analysis pool stays bounded. When CPU pinning is unavailable (e.g. macOS or smaller hosts), it falls back to serial unpinned execution.
+
+- `BENCH_REPETITIONS`: positive integer number of repetitions to run per benchmark binary (default: `5`).
+- Any new benchmark target that spawns threads (`std::thread`, multi-threaded Tokio runtime, or `rayon`) must be registered in `bench_cpu_width` in `benchmark/run_benchmarks_ci.sh`.
 
 The full pipeline (candidate branch against `main`, both checkouts, conversion, comparison) in the
 CI image:

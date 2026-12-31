@@ -2,6 +2,19 @@
 
 
 
+## [1.2.1](https://github.com/datadog/libdatadog/compare/libdd-ddsketch-v1.2.0..libdd-ddsketch-v1.2.1) - 2026-12-15
+
+### Added
+
+- More group with less samples, and agents.md doc to make future benches rationally thought ([#2900](https://github.com/datadog/libdatadog/issues/2900)) - ([31af5b8](https://github.com/datadog/libdatadog/commit/31af5b861893a64eebf6b991a1a2c553b5fb8930))
+
+### Changed
+
+- Optimize v0.4 msgpack decoding and SpanConcentrator hot paths ([#2942](https://github.com/datadog/libdatadog/issues/2942)) - ([9cee53a](https://github.com/datadog/libdatadog/commit/9cee53a542d788707e3ac409a0084a0d88dc247f))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+
+
 ## [1.2.0](https://github.com/datadog/libdatadog/compare/libdd-ddsketch-v1.1.4..libdd-ddsketch-v1.2.0) - 2026-11-23
 
 ### Added

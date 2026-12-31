@@ -1,6 +1,6 @@
 [package]
 name = "libdd-ddsketch"
-version = "1.2.0"
+version = "1.2.1"
 description = "Minimal implementation of Datadog's DDSketch"
 repository = "https://github.com/DataDog/libdatadog/tree/main/libdd-ddsketch"
 edition.workspace = true

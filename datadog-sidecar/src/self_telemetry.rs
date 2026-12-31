@@ -40,6 +40,7 @@ struct MetricData<'a> {
     trace_api_bytes: ContextKey,
     trace_chunks_sent: ContextKey,
     trace_chunks_dropped: ContextKey,
+    trace_payloads_rejected: ContextKey,
     flagevaluation_evaluations_dropped: ContextKey,
     flagevaluation_evaluations_degraded: ContextKey,
     flagevaluation_payload_splits: ContextKey,
@@ -158,6 +159,13 @@ impl MetricData<'_> {
             futures.push(self.send(
                 self.trace_chunks_dropped,
                 trace_metrics.chunks_dropped as f64,
+                vec![tag!("src_library", "libdatadog")],
+            ));
+        }
+        if trace_metrics.payloads_rejected > 0 {
+            futures.push(self.send(
+                self.trace_payloads_rejected,
+                trace_metrics.payloads_rejected as f64,
                 vec![tag!("src_library", "libdatadog")],
             ));
         }
@@ -354,6 +362,13 @@ impl SelfTelemetry {
                 MetricType::Count,
                 true,
                 MetricNamespace::Tracers,
+            ),
+            trace_payloads_rejected: worker.register_metric_context(
+                "server.trace_payloads_rejected".to_string(),
+                vec![],
+                MetricType::Count,
+                true,
+                MetricNamespace::Sidecar,
             ),
             flagevaluation_evaluations_dropped: worker.register_metric_context(
                 FLAG_EVALUATION_DROPPED_EVALUATIONS_METRIC.to_string(),

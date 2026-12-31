@@ -255,6 +255,42 @@ impl<'a> PayloadValidator<'a> {
         Ok(self)
     }
 
+    /// Validates that `/proc/self/maps` is present in the `files` section and contains
+    /// at least one mapping entry.
+    pub fn validate_proc_self_maps(self) -> Result<Self> {
+        let files = self
+            .payload
+            .get("files")
+            .context("Crash payload should contain a 'files' section")?;
+
+        let maps = files
+            .get("/proc/self/maps")
+            .context("files section should contain '/proc/self/maps'")?;
+
+        let lines = maps
+            .as_array()
+            .context("/proc/self/maps should be a JSON array of lines")?;
+
+        anyhow::ensure!(
+            !lines.is_empty(),
+            "/proc/self/maps should contain at least one mapping line"
+        );
+
+        // Sanity-check that at least one line looks like a mapping (contains a
+        // hex address range like "7f...–7f..." or at minimum a '-' separator).
+        let has_mapping = lines.iter().any(|line| {
+            line.as_str()
+                .is_some_and(|s| s.contains('-') && s.len() > 10)
+        });
+        anyhow::ensure!(
+            has_mapping,
+            "/proc/self/maps lines don't look like memory mappings: {:?}",
+            &lines[..lines.len().min(3)]
+        );
+
+        Ok(self)
+    }
+
     /// Returns the underlying payload reference.
     pub fn payload(&self) -> &'a Value {
         self.payload

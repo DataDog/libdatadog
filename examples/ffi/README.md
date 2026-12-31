@@ -58,6 +58,7 @@ The build command creates executables in the `examples/ffi/build` folder:
 ./examples/ffi/build/telemetry
 ./examples/ffi/build/profiles
 ./examples/ffi/build/trace_exporter
+./examples/ffi/build/trace_semantics
 # ... etc
 ```
 

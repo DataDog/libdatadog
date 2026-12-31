@@ -15,6 +15,7 @@ use libdd_dogstatsd_client::DogStatsDActionOwned;
 use libdd_ipc::SeqpacketConn;
 use libdd_ipc::codec::DecodeError;
 use libdd_ipc::platform::{FileBackedHandle, ShmHandle};
+use libdd_ipc::rate_limiter::LocalLimiter;
 use libdd_live_debugger::debugger_defs::DebuggerPayload;
 use libdd_live_debugger::sender::DebuggerType;
 use libdd_telemetry::metrics::MetricContext;
@@ -26,7 +27,11 @@ use std::{
     io,
     time::{Duration, Instant},
 };
-use tracing::warn;
+use tracing::{debug, warn};
+
+/// While no sidecar accepts, every request of every worker reconnects: each transport warns at
+/// most once a minute, the rest at debug level.
+const RECONNECT_WARNING_INTERVAL: Duration = Duration::from_secs(60);
 
 /// `SidecarTransport` wraps a [`SidecarSender`] with transparent reconnection support.
 ///
@@ -43,7 +48,13 @@ pub struct SidecarTransport {
     pub reconnect_fn: Option<Box<dyn Fn() -> Option<Box<SidecarTransport>>>>,
     /// Backpressure limits, applied to every new connection as well.
     backpressure: Option<(usize, u64)>,
+    reconnect_warning: LocalLimiter,
 }
+
+/// The write timeout of a client transport: SDKs set it, thread-mode workers get it.
+pub const CLIENT_WRITE_TIMEOUT: Duration = Duration::from_millis(100);
+/// The read timeout of a client transport, so that no call waits for good for its reply.
+pub const CLIENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl SidecarTransport {
     /// Returns the PID of the remote peer (the sidecar/daemon process).
@@ -96,9 +107,12 @@ impl SidecarTransport {
             return false;
         }
         RECONNECT_IN_PROGRESS.with(|in_progress| in_progress.set(true));
-        warn!(
-            "The sidecar transport is closed. Reconnecting... This generally indicates a problem with the sidecar, most likely a crash. Check the logs / core dump locations and possibly report a bug."
-        );
+        const RECONNECTING: &str = "The sidecar transport is closed. Reconnecting... The sidecar crashed, or handed its clients over to a fresh one as it ran out of descriptors: check its logs, and the core dump locations for a crash.";
+        if self.reconnect_warning.inc(1, RECONNECT_WARNING_INTERVAL) {
+            warn!("{RECONNECTING}");
+        } else {
+            debug!("{RECONNECTING}");
+        }
         let new = factory();
         RECONNECT_IN_PROGRESS.with(|in_progress| in_progress.set(false));
         let Some(new) = new else {
@@ -202,6 +216,7 @@ impl From<SeqpacketConn> for SidecarTransport {
             inner: SidecarSender::new(SidecarInterfaceChannel::new(conn)),
             reconnect_fn: None,
             backpressure: None,
+            reconnect_warning: LocalLimiter::default(),
         }
     }
 }
@@ -732,6 +747,51 @@ mod tests {
             .try_send_raw(vec![42], &[])
             .unwrap();
         assert_eq!(receive_packet(&peer), [42]);
+    }
+
+    /// While no sidecar accepts, every request reconnects, and fails: warned about once a minute.
+    #[test]
+    #[cfg(all(feature = "tracing", target_os = "linux"))]
+    #[cfg_attr(miri, ignore)]
+    fn failed_reconnects_are_warned_about_once_a_minute() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for LogBuffer {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let output = LogBuffer::default();
+        let writer = output.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            let (conn, _peer) = SeqpacketConn::socketpair().unwrap();
+            let mut transport = SidecarTransport::from(conn);
+            transport.inner.channel.0.mark_closed();
+            for _ in 0..100 {
+                assert!(!transport.reconnect(|| None));
+            }
+        });
+        let output = String::from_utf8(output.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(
+            output.matches("The sidecar transport is closed").count(),
+            1,
+            "{output}"
+        );
     }
 
     fn assert_evp_configs(peer: &SeqpacketConn, expected: &[EvpTransportConfigWithIdentity]) {

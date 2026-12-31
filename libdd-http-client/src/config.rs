@@ -7,6 +7,111 @@ use std::time::Duration;
 
 use crate::retry::RetryConfig;
 
+/// Proxy configuration for an [`crate::HttpClient`].
+///
+/// Proxy URLs use the `http://` or `https://` scheme and may embed basic auth
+/// credentials (`http://user:pass@proxy:8080`), so Debug redacts them.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct ProxyConfig {
+    /// Proxy URL applied to every destination.
+    all: Option<String>,
+    /// Proxy URL applied to `http` destinations only.
+    http: Option<String>,
+    /// Proxy URL applied to `https` destinations only.
+    https: Option<String>,
+    /// Entries (domains, IPs, CIDRs, `*`) that bypass the proxy, mirroring the
+    /// `NO_PROXY` syntax.
+    no_proxy: Vec<String>,
+}
+
+impl std::fmt::Debug for ProxyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redact = |url: &Option<String>| url.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("ProxyConfig")
+            .field("all", &redact(&self.all))
+            .field("http", &redact(&self.http))
+            .field("https", &redact(&self.https))
+            .field("no_proxy", &self.no_proxy)
+            .finish()
+    }
+}
+
+impl ProxyConfig {
+    /// Route every destination through the proxy at `url`.
+    pub fn all(url: impl Into<String>) -> Self {
+        Self::default().with_all(url)
+    }
+
+    /// Route `http` destinations through the proxy at `url`.
+    pub fn http(url: impl Into<String>) -> Self {
+        Self::default().with_http(url)
+    }
+
+    /// Route `https` destinations through the proxy at `url`.
+    pub fn https(url: impl Into<String>) -> Self {
+        Self::default().with_https(url)
+    }
+
+    /// Route every destination without a scheme-specific proxy through the
+    /// proxy at `url`.
+    pub fn with_all(mut self, url: impl Into<String>) -> Self {
+        self.all = Some(url.into());
+        self
+    }
+
+    /// Route `http` destinations through the proxy at `url`, taking precedence
+    /// over [`Self::with_all`].
+    pub fn with_http(mut self, url: impl Into<String>) -> Self {
+        self.http = Some(url.into());
+        self
+    }
+
+    /// Route `https` destinations through the proxy at `url`, taking precedence
+    /// over [`Self::with_all`].
+    pub fn with_https(mut self, url: impl Into<String>) -> Self {
+        self.https = Some(url.into());
+        self
+    }
+
+    /// Add entries that bypass the proxy (same syntax as `NO_PROXY`).
+    pub fn with_no_proxy(mut self, entries: impl IntoIterator<Item = String>) -> Self {
+        self.no_proxy.extend(entries);
+        self
+    }
+
+    /// Whether any proxy destination is configured (a lone `no_proxy` list
+    /// with no proxy URL has nothing to bypass and counts as empty).
+    pub fn is_empty(&self) -> bool {
+        self.all.is_none() && self.http.is_none() && self.https.is_none()
+    }
+
+    /// The proxy URL for every destination, if set.
+    pub fn all_proxy(&self) -> Option<&str> {
+        self.all.as_deref()
+    }
+
+    /// The proxy URL for `http` destinations, if set.
+    pub fn http_proxy(&self) -> Option<&str> {
+        self.http.as_deref()
+    }
+
+    /// The proxy URL for `https` destinations, if set.
+    pub fn https_proxy(&self) -> Option<&str> {
+        self.https.as_deref()
+    }
+
+    /// The entries bypassing the proxy.
+    pub fn no_proxy(&self) -> &[String] {
+        &self.no_proxy
+    }
+
+    /// The `no_proxy` entries as a comma-separated list.
+    #[cfg(any(feature = "reqwest-backend", feature = "hyper-proxy"))]
+    pub(crate) fn no_proxy_joined(&self) -> String {
+        self.no_proxy.join(",")
+    }
+}
+
 /// Transport configuration for the HTTP backend.
 ///
 /// This is a construction-time concern — once the `reqwest::Client` is built,
@@ -48,6 +153,8 @@ pub struct HttpClientConfig {
     /// [`HttpClientBuilder::periodic`].
     periodic: bool,
     follow_redirects: bool,
+    /// Proxy configuration; none by default.
+    proxy: ProxyConfig,
 }
 
 impl HttpClientConfig {
@@ -61,6 +168,7 @@ impl HttpClientConfig {
             retry: None,
             periodic: false,
             follow_redirects: false,
+            proxy: ProxyConfig::default(),
         }
     }
 
@@ -93,6 +201,11 @@ impl HttpClientConfig {
     pub fn follow_redirects(&self) -> bool {
         self.follow_redirects
     }
+
+    /// The proxy configuration for this client.
+    pub fn proxy(&self) -> &ProxyConfig {
+        &self.proxy
+    }
 }
 
 /// Builder for [`crate::HttpClient`].
@@ -107,6 +220,7 @@ pub struct HttpClientBuilder {
     transport: TransportConfig,
     periodic: bool,
     follow_redirects: bool,
+    proxy: ProxyConfig,
 }
 
 impl Default for HttpClientBuilder {
@@ -119,6 +233,7 @@ impl Default for HttpClientBuilder {
             transport: Default::default(),
             periodic: false,
             follow_redirects: false,
+            proxy: ProxyConfig::default(),
         }
     }
 }
@@ -210,6 +325,15 @@ impl HttpClientBuilder {
         self
     }
 
+    /// Route connections through the given proxy configuration.
+    ///
+    /// On the hyper backend, building a client with a non-empty [`ProxyConfig`]
+    /// requires the `hyper-proxy` feature.
+    pub fn proxy(mut self, config: ProxyConfig) -> Self {
+        self.proxy = config;
+        self
+    }
+
     /// Build the [`crate::HttpClient`].
     ///
     /// Returns [`crate::HttpClientError::InvalidConfig`] if required fields
@@ -228,6 +352,7 @@ impl HttpClientBuilder {
             retry: self.retry,
             periodic: self.periodic,
             follow_redirects: self.follow_redirects,
+            proxy: self.proxy,
         };
         crate::HttpClient::from_config_and_transport(config, self.transport)
     }
@@ -239,6 +364,32 @@ mod tests {
 
     fn ensure_crypto_provider() {
         let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure debug formatting check")]
+    #[test]
+    fn debug_redacts_proxy_urls() {
+        let proxy = ProxyConfig::all("http://user:secret-all@proxy:3128")
+            .with_http("http://user:secret-http@proxy:3128")
+            .with_https("http://user:secret-https@proxy:3128")
+            .with_no_proxy(["localhost".to_owned()]);
+        let builder = HttpClientBuilder::new()
+            .base_url("http://localhost:8126".to_owned())
+            .timeout(Duration::from_secs(3))
+            .proxy(proxy.clone());
+        let debugs = [
+            format!("{proxy:?}"),
+            format!("{builder:?}"),
+            #[cfg(any(feature = "reqwest-backend", feature = "hyper-proxy"))]
+            {
+                ensure_crypto_provider();
+                format!("{:?}", builder.build().unwrap())
+            },
+        ];
+        for debug in debugs {
+            assert!(!debug.contains("secret"), "{debug}");
+            assert!(debug.contains("localhost"), "{debug}");
+        }
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure config getter logic")]

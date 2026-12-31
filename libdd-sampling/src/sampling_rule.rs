@@ -125,15 +125,24 @@ impl SamplingRule {
             }
         }
 
+        Self::tags_match(&self.tag_matchers, span)
+    }
+
+    /// Checks if the span's attributes match all the tag matchers, also used by the span sampling
+    /// rules
+    pub(crate) fn tags_match(
+        tag_matchers: &HashMap<String, GlobMatcher>,
+        span: &impl SpanProperties,
+    ) -> bool {
         // Check all tags using glob matchers
-        for (key, matcher) in &self.tag_matchers {
+        for (key, matcher) in tag_matchers {
             let rule_tag_key_str = key.as_str();
 
             // Special handling for rules defined with "http.status_code" or
             // "http.response.status_code"
             if rule_tag_key_str == HTTP_STATUS_CODE || rule_tag_key_str == HTTP_RESPONSE_STATUS_CODE
             {
-                match self.match_http_status_code_rule(matcher, span) {
+                match Self::match_http_status_code_rule(matcher, span) {
                     Some(true) => continue,             // Status code matched
                     Some(false) | None => return false, // Status code didn't match or wasn't found
                 }
@@ -143,7 +152,7 @@ impl SamplingRule {
                 let direct_match = span
                     .attributes()
                     .find(|attr| attr.key() == rule_tag_key_str)
-                    .and_then(|attr| self.match_attribute_value(attr.value(), matcher));
+                    .and_then(|attr| Self::match_attribute_value(attr.value(), matcher));
 
                 if direct_match.unwrap_or(false) {
                     continue;
@@ -158,8 +167,7 @@ impl SamplingRule {
                         if let Some(alternate_key) = span.get_alternate_key(attr.key())
                             && alternate_key == rule_tag_key_str
                         {
-                            return self
-                                .match_attribute_value(attr.value(), matcher)
+                            return Self::match_attribute_value(attr.value(), matcher)
                                 .unwrap_or(false);
                         }
                         false
@@ -184,18 +192,17 @@ impl SamplingRule {
     /// attributes. Returns Some(true) if status code found and matches, Some(false) if found
     /// but not matched, None if not found.
     fn match_http_status_code_rule(
-        &self,
         matcher: &GlobMatcher,
         span: &impl SpanProperties,
     ) -> Option<bool> {
         span.status_code().and_then(|status_code| {
             let status_value = ValueI64(i64::from(status_code));
-            self.match_attribute_value(&status_value, matcher)
+            Self::match_attribute_value(&status_value, matcher)
         })
     }
 
     // Helper method to match attribute values considering different value types
-    fn match_attribute_value(&self, value: &impl ValueLike, matcher: &GlobMatcher) -> Option<bool> {
+    fn match_attribute_value(value: &impl ValueLike, matcher: &GlobMatcher) -> Option<bool> {
         // Floating point values are handled with special rules
         if let Some(float_val) = value.as_float() {
             // A float is treated as an integer iff it has no fractional part *and* it is

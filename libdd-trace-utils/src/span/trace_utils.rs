@@ -14,9 +14,10 @@ use std::collections::HashMap;
 /// Span metric the mini agent must set for the backend to recognize top level span
 const TOP_LEVEL_KEY: &str = "_top_level";
 /// Span metric the tracer sets to denote a top level span
+#[cfg(test)]
 const TRACER_TOP_LEVEL_KEY: &str = "_dd.top_level";
+#[cfg(test)]
 const MEASURED_KEY: &str = "_dd.measured";
-const PARTIAL_VERSION_KEY: &str = "_dd.partial_version";
 
 /// Key declaring whether a Datadog SDK exported a trace over OTLP (`"true"`) or natively
 /// (`"false"`). An absent key means the producer predates the marker.
@@ -134,17 +135,17 @@ pub fn get_root_span_index<S: libdd_trace_model::Span>(trace: &[S]) -> anyhow::R
     })
 }
 
-/// Return true if the span has a top level key set
+/// Return true if the span has a top level key set.
+///
+/// Uses the trace semantics registry (`_dd.top_level` before `_top_level`, first readable integer
+/// wins).
 pub fn has_top_level<T: TraceData>(span: &Span<T>) -> bool {
-    span.metrics
-        .get(TRACER_TOP_LEVEL_KEY)
-        .is_some_and(|v| *v == 1.0)
-        || span.metrics.get(TOP_LEVEL_KEY).is_some_and(|v| *v == 1.0)
+    crate::span::is_top_level(span)
 }
 
 /// Returns true if a span should be measured (i.e., it should get trace metrics calculated).
 pub fn is_measured<T: TraceData>(span: &Span<T>) -> bool {
-    span.metrics.get(MEASURED_KEY).is_some_and(|v| *v == 1.0)
+    crate::span::is_measured(span)
 }
 
 /// Returns true if the span is a partial snapshot.
@@ -153,9 +154,7 @@ pub fn is_measured<T: TraceData>(span: &Span<T>) -> bool {
 /// integer. The metric usually increases each time a new version of the same span is sent by
 /// the tracer
 pub fn is_partial_snapshot<T: TraceData>(span: &Span<T>) -> bool {
-    span.metrics
-        .get(PARTIAL_VERSION_KEY)
-        .is_some_and(|v| *v >= 0.0)
+    crate::span::is_partial_snapshot(span)
 }
 
 pub struct DroppedP0Stats {
@@ -243,6 +242,34 @@ where
     }
 }
 
+/// Like [`drop_chunks`], but strict: every chunk whose sampling priority is `<= 0` is dropped,
+/// even if it contains an error span or single-span / analyzed-span sampled spans. Chunks with
+/// no priority or a positive priority are kept.
+pub fn drop_chunks_strict<T>(traces: &mut PooledChunks<T>) -> DroppedP0Stats
+where
+    T: TraceData,
+{
+    let mut dropped_p0_traces = 0;
+    let mut dropped_p0_spans = 0;
+
+    traces.retain_mut(|chunk| {
+        let chunk_priority = chunk
+            .iter()
+            .find_map(|s| s.metrics.get(SAMPLING_PRIORITY_KEY));
+        if chunk_priority.is_none_or(|p| *p > 0.0) {
+            return true;
+        }
+        dropped_p0_traces += 1;
+        dropped_p0_spans += chunk.len();
+        false
+    });
+
+    DroppedP0Stats {
+        dropped_p0_traces,
+        dropped_p0_spans,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -309,6 +336,14 @@ mod tests {
         let not_top_level_span = create_test_span(123, 1234, 12, 1, false);
         assert!(has_top_level(&top_level_span));
         assert!(!has_top_level(&not_top_level_span));
+
+        let mut conflicting = create_test_span(123, 1234, 12, 1, true);
+        conflicting.metrics.insert(TRACER_TOP_LEVEL_KEY.into(), 0.0);
+        assert!(!has_top_level(&conflicting));
+
+        let mut fractional = create_test_span(123, 1234, 12, 1, true);
+        fractional.metrics.insert(TRACER_TOP_LEVEL_KEY.into(), 1.5);
+        assert!(has_top_level(&fractional));
     }
 
     #[test]
@@ -492,6 +527,49 @@ mod tests {
                 assert!(traces.is_empty(), "failed at item {i}");
             } else {
                 assert_eq!(traces[0].len(), expected_count, "failed at item {i}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_drop_chunks_strict() {
+        let span = |priority: Option<f64>, error: i32| SpanBytes {
+            span_id: 1,
+            error,
+            metrics: priority
+                .map(|p| vec![(SAMPLING_PRIORITY_KEY.into(), p)])
+                .unwrap_or_default()
+                .into(),
+            ..Default::default()
+        };
+        let single_span = SpanBytes {
+            span_id: 2,
+            metrics: vec![(SAMPLING_SINGLE_SPAN_MECHANISM.into(), 8.0)].into(),
+            ..Default::default()
+        };
+        let cases = vec![
+            // (chunk, kept by non-strict, kept by strict)
+            (vec![span(Some(1.0), 0)], 1, 1),
+            (vec![span(None, 0)], 1, 1),
+            (vec![span(Some(0.0), 0)], 0, 0),
+            (vec![span(Some(-1.0), 1)], 1, 0),
+            (vec![span(Some(0.0), 0), single_span], 1, 0),
+        ];
+        for (i, (chunk, lenient, strict)) in cases.into_iter().enumerate() {
+            let n = chunk.len();
+            let mut traces = PooledChunks::unpooled(vec![chunk.clone()]);
+            drop_chunks(&mut traces);
+            assert_eq!(
+                traces.iter().map(|c| c.len()).sum::<usize>() > 0,
+                lenient == 1,
+                "{i}"
+            );
+            let mut traces = PooledChunks::unpooled(vec![chunk]);
+            let stats = drop_chunks_strict(&mut traces);
+            assert_eq!(traces.len(), strict, "case {i}");
+            if strict == 0 {
+                assert_eq!(stats.dropped_p0_traces, 1);
+                assert_eq!(stats.dropped_p0_spans, n);
             }
         }
     }

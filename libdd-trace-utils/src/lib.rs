@@ -28,6 +28,7 @@ pub mod trace_utils;
 pub mod tracer_header_tags;
 pub mod tracer_metadata;
 pub mod tracer_payload;
+mod v1_downgrade_attrs;
 
 pub mod span;
 

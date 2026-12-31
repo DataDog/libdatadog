@@ -60,6 +60,16 @@ impl NativeCapabilities {
             file: NativeFileCapability,
         }
     }
+
+    /// A bundle whose HTTP client is `http` instead of the default one.
+    pub fn with_http(http: NativeHttpClient) -> Self {
+        Self {
+            http,
+            sleep: NativeSleepCapability,
+            env: NativeEnvCapability,
+            file: NativeFileCapability,
+        }
+    }
 }
 
 impl HttpClientCapability for NativeCapabilities {

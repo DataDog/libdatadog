@@ -39,7 +39,10 @@ fn fixture_root() -> PathBuf {
 #[test]
 #[cfg_attr(miri, ignore)] // this test is too slow on miri
 fn evaluates_canonical_json_fixtures() {
-    let _ = env_logger::builder().is_test(true).try_init();
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_test_writer()
+        .try_init();
 
     let root = fixture_root();
     let config_path = root.join("ufc-config.json");
@@ -218,6 +221,8 @@ fn reason_from_assignment(reason: AssignmentReason) -> &'static str {
         AssignmentReason::Split => "SPLIT",
         AssignmentReason::Default => "DEFAULT",
         AssignmentReason::Static => "STATIC",
+        AssignmentReason::Unknown => "UNKNOWN",
+        other => panic!("unexpected assignment reason: {other:?}"),
     }
 }
 

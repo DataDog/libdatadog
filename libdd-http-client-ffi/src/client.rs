@@ -11,7 +11,7 @@ use crate::request::{
 use crate::response::HttpResponse;
 use libdd_http_client::{
     HttpClient as InnerClient, HttpClientError as UpstreamError, HttpMethod as InnerMethod,
-    HttpRequest as InnerRequest, RetryConfig,
+    HttpRequest as InnerRequest, ProxyConfig, RetryConfig,
 };
 use libdd_shared_runtime::{BlockingRuntime, ForkSafeRuntime};
 use libdd_types_ffi::{CharSlice, Slice};
@@ -40,6 +40,16 @@ pub struct HttpClientConfig<'a> {
     pub max_retries: u32,
     /// Delay before the first retry.
     pub retry_initial_delay_ms: u64,
+    /// Route every request through this proxy, e.g. `http://user:pass@proxy:8080` (`http` or
+    /// `https` scheme with a host; credentials allowed). Empty connects directly. The environment
+    /// is never consulted: a host that wants `HTTP(S)_PROXY` must read it and pass it here.
+    /// Cannot be combined with `unix_socket_path`. A URL the transport cannot route through is
+    /// rejected with `InvalidConfig`.
+    pub proxy_url: CharSlice<'a>,
+    /// Comma-separated destinations that bypass `proxy_url`, in `NO_PROXY` syntax (domains, IPs,
+    /// CIDRs, or `*`), e.g. `localhost,127.0.0.1,.internal.corp`. Ignored when `proxy_url` is
+    /// empty.
+    pub no_proxy: CharSlice<'a>,
 }
 
 #[derive(Debug)]
@@ -68,6 +78,11 @@ impl HttpClient {
         let base = normalize_base_url(base_url)?;
         let default_headers = headers_arg(config.default_headers)?;
         let unix_socket_path = str_arg(config.unix_socket_path)?;
+        let proxy_url = str_arg(config.proxy_url)?;
+        let no_proxy = str_arg(config.no_proxy)?;
+        if !proxy_url.is_empty() && !unix_socket_path.is_empty() {
+            return Err(gen_error!(HttpClientErrorCode::InvalidConfig));
+        }
 
         // The inner client requires a base URL but routes on the request URL.
         let mut builder = InnerClient::builder()
@@ -82,6 +97,14 @@ impl HttpClient {
                 retry = retry.initial_delay(Duration::from_millis(config.retry_initial_delay_ms));
             }
             builder = builder.retry(retry);
+        }
+        if !proxy_url.is_empty() {
+            let entries = no_proxy
+                .split(',')
+                .map(str::trim)
+                .filter(|entry| !entry.is_empty())
+                .map(str::to_owned);
+            builder = builder.proxy(ProxyConfig::all(proxy_url).with_no_proxy(entries));
         }
         if !unix_socket_path.is_empty() {
             #[cfg(unix)]
@@ -341,6 +364,8 @@ mod tests {
             periodic: false,
             max_retries: 0,
             retry_initial_delay_ms: 0,
+            proxy_url: CharSlice::default(),
+            no_proxy: CharSlice::default(),
         }
     }
 
@@ -383,6 +408,34 @@ mod tests {
         ] {
             assert_eq!(outer_method(inner_method(method)), method);
         }
+    }
+
+    fn with_proxy(proxy_url: &str) -> HttpClientErrorCode {
+        let mut config = config(CharSlice::from("http://localhost"), 1_000);
+        config.proxy_url = CharSlice::from(proxy_url);
+        let runtime = runtime();
+        code(unsafe { HttpClient::from_config(&config, Arc::as_ptr(&runtime)) })
+    }
+
+    #[cfg(feature = "hyper-proxy")]
+    #[test]
+    fn a_proxy_url_the_transport_cannot_route_through_is_rejected() {
+        for url in ["http://user@proxy:8080", "socks5://proxy:1080", "not a url"] {
+            assert_eq!(with_proxy(url), HttpClientErrorCode::InvalidConfig, "{url}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_proxy_with_a_unix_socket_is_rejected() {
+        let mut config = config(CharSlice::from("http://localhost"), 1_000);
+        config.proxy_url = CharSlice::from("http://proxy:8080");
+        config.unix_socket_path = CharSlice::from("/tmp/agent.sock");
+        let runtime = runtime();
+        assert_eq!(
+            code(unsafe { HttpClient::from_config(&config, Arc::as_ptr(&runtime)) }),
+            HttpClientErrorCode::InvalidConfig
+        );
     }
 
     #[test]
@@ -470,6 +523,28 @@ mod tests {
     #[test]
     fn dropping_a_null_client_is_a_no_op() {
         unsafe { ddog_http_client_drop(None) };
+    }
+
+    #[test]
+    fn send_rejects_a_null_client() {
+        let request = HttpRequest {
+            method: HttpMethod::Get,
+            url: CharSlice::from("/x"),
+            headers: Slice::default(),
+            body: libdd_types_ffi::slice::ByteSlice::default(),
+            multipart: Slice::default(),
+            timeout_ms: 0,
+        };
+        let mut out: Option<Box<HttpResponse>> = None;
+        let out_ptr = NonNull::from(&mut out).cast();
+
+        let error = unsafe { ddog_http_client_send(None, Some(&request), None, Some(out_ptr)) };
+
+        assert_eq!(
+            error.expect("an error").code,
+            HttpClientErrorCode::InvalidArgument
+        );
+        assert!(out.is_none());
     }
 
     #[test]

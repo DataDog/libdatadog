@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Build-time code generation: checks `mappings.json` and generates the registry's Rust code (the
-//! `Concept` enum and its lookup tables), which `src/lib.rs` includes.
+//! `Concept` type and its lookup tables), which `src/lib.rs` includes.
 //!
 //! Shared by `build.rs` and the `codegen` integration test, so the validation rules are tested
 //! without going through a build. It only depends on `serde`, `serde_json`, `quote` and
@@ -143,8 +143,10 @@ pub struct Registry {
 pub struct Concept {
     /// The canonical name, e.g. `http.method`
     pub name: String,
-    /// The Rust enum variant, e.g. `HttpMethod`
+    /// The Rust name of the private enum variant, e.g. `HttpMethod`
     pub variant: String,
+    /// The Rust name of the `Concept` constant, e.g. `HTTP_METHOD`
+    pub constant: String,
     pub entries: Vec<Entry>,
 }
 
@@ -184,8 +186,9 @@ pub fn parse(json: &str) -> Result<Registry, Error> {
         return Err(invalid("there are no concepts"));
     }
 
-    // Variant name -> concept name, to report collisions.
+    // Variant and constant name -> concept name, to report collisions.
     let mut variants = HashMap::new();
+    let mut constants = HashMap::new();
     let concepts = raw
         .concepts
         .0
@@ -196,6 +199,12 @@ pub fn parse(json: &str) -> Result<Registry, Error> {
                 return Err(invalid(format!(
                     "concepts `{other}` and `{}` both map to the Rust name `{}`",
                     concept.name, concept.variant
+                )));
+            }
+            if let Some(other) = constants.insert(concept.constant.clone(), concept.name.clone()) {
+                return Err(invalid(format!(
+                    "concepts `{other}` and `{}` both map to the Rust name `{}`",
+                    concept.name, concept.constant
                 )));
             }
             Ok(concept)
@@ -221,6 +230,7 @@ impl RawConcept {
             return Err(invalid(format!("concept `{name}` has no fallbacks")));
         }
         let variant = variant_name(&name)?;
+        let constant = constant_name(&name);
         let entries = self
             .fallbacks
             .into_iter()
@@ -229,6 +239,7 @@ impl RawConcept {
         Ok(Concept {
             name,
             variant,
+            constant,
             entries,
         })
     }
@@ -319,6 +330,18 @@ pub fn variant_name(concept: &str) -> Result<String, Error> {
     Ok(variant)
 }
 
+/// The Rust constant name of a concept: the `SCREAMING_SNAKE_CASE` of its `.`, `_` and `-`
+/// separated parts, e.g. `peer.aws.s3.bucket` -> `PEER_AWS_S3_BUCKET` and `_dd.top_level` ->
+/// `DD_TOP_LEVEL`. Only call it on names that [`variant_name`] accepts.
+pub fn constant_name(concept: &str) -> String {
+    let parts: Vec<String> = concept
+        .split(['.', '_', '-'])
+        .filter(|part| !part.is_empty())
+        .map(str::to_ascii_uppercase)
+        .collect();
+    parts.join("_")
+}
+
 impl Registry {
     /// Writes the Rust source included by `src/lib.rs`.
     pub fn generate(&self) -> String {
@@ -334,6 +357,11 @@ impl Registry {
             .iter()
             .map(|c| format_ident!("{}", c.variant))
             .collect();
+        let constants: Vec<_> = self
+            .concepts
+            .iter()
+            .map(|c| format_ident!("{}", c.constant))
+            .collect();
         let names: Vec<_> = self.concepts.iter().map(|c| c.name.as_str()).collect();
         let docs = names.iter().map(|name| format!("`{name}`"));
         let entries = self.concepts.iter().map(|c| {
@@ -341,25 +369,40 @@ impl Registry {
             quote! { &[#(#entries),*] }
         });
         let count = Literal::usize_unsuffixed(self.concepts.len());
+        let mut peer_tag_keys: Vec<&str> = self
+            .concepts
+            .iter()
+            .filter(|c| c.name == "_dd.base_service" || c.name.starts_with("peer."))
+            .flat_map(|c| c.entries.iter().map(|e| e.name.as_str()))
+            .collect();
+        peer_tag_keys.sort_unstable();
+        peer_tag_keys.dedup();
+        let peer_tag_count = Literal::usize_unsuffixed(peer_tag_keys.len());
         let version = &self.version;
         let content_hash = &self.content_hash;
 
         quote! {
             /// A semantic concept, such as the HTTP method, that one or more attributes can hold.
             ///
-            /// Generated from `mappings.json`. New concepts may be added in any release.
+            /// Generated from `mappings.json`. Concepts are opaque: they have no stable numeric value
+            /// or order, and new concepts may be added in any release.
+            #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+            pub struct Concept(ConceptId);
+
             #[non_exhaustive]
-            #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-            pub enum Concept {
-                #(#[doc = #docs] #variants,)*
+            #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+            enum ConceptId {
+                #(#variants,)*
             }
 
             impl Concept {
+                #(#[doc = #docs] pub const #constants: Self = Self(ConceptId::#variants);)*
+
                 /// The canonical name of the concept, e.g. `http.method`.
                 #[must_use]
                 pub const fn name(self) -> &'static str {
-                    match self {
-                        #(Self::#variants => #names,)*
+                    match self.0 {
+                        #(ConceptId::#variants => #names,)*
                     }
                 }
 
@@ -367,17 +410,25 @@ impl Registry {
                 #[must_use]
                 #[allow(clippy::match_same_arms)]
                 pub const fn entries(self) -> &'static [Entry] {
-                    match self {
-                        #(Self::#variants => #entries,)*
+                    match self.0 {
+                        #(ConceptId::#variants => #entries,)*
                     }
                 }
             }
 
-            static CONCEPTS: [Concept; #count] = [#(Concept::#variants),*];
+            impl core::fmt::Debug for Concept {
+                fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+                    f.debug_tuple("Concept").field(&self.name()).finish()
+                }
+            }
+
+            static CONCEPTS: [Concept; #count] = [#(Concept::#constants),*];
+
+            static DEFAULT_PEER_TAG_KEYS: [&str; #peer_tag_count] = [#(#peer_tag_keys),*];
 
             fn concept_by_name(name: &str) -> Option<Concept> {
                 match name {
-                    #(#names => Some(Concept::#variants),)*
+                    #(#names => Some(Concept::#constants),)*
                     _ => None,
                 }
             }

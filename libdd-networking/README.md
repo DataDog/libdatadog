@@ -28,7 +28,7 @@ depend on this crate.
 - `https` (default): Enable HTTPS support with rustls and ring as the crypto provider; implies `http-client`
 - `fips`: Use FIPS-compliant cryptographic provider (Unix only)
 - `http-client`: Enable the hyper-based HTTP client
-- `hyper-proxy`: Honor `HTTP(S)_PROXY`/`NO_PROXY` environment variables for the hyper connector
+- `hyper-proxy`: Proxy support for the hyper connector (`Connector::with_proxy`)
 - `reqwest`: Enable reqwest client builder helpers and the dump server
 - `tls-core`: TLS plumbing without a crypto provider; use `https` or `fips` to select one
 - `tls-distrust`: Expose the compromised-key distrust verifier without the connector TLS stack

@@ -8,6 +8,59 @@ use crate::{HttpClientError, HttpRequest, HttpResponse};
 use http_body_util::BodyExt;
 use libdd_networking::connector::Connector;
 use libdd_networking::http_common::{self, Body};
+use libdd_types::multipart::{MultipartFormData, MultipartPart};
+use std::task::Poll;
+
+/// Build the connector for a client: direct unless a proxy is configured.
+fn build_connector(config: &HttpClientConfig) -> Result<Connector, HttpClientError> {
+    let proxy = config.proxy();
+    if proxy.is_empty() {
+        return Ok(Connector::default());
+    }
+
+    #[cfg(not(feature = "hyper-proxy"))]
+    {
+        Err(HttpClientError::InvalidConfig(
+            "proxy configuration requires the `hyper-proxy` feature on libdd-http-client"
+                .to_owned(),
+        ))
+    }
+
+    #[cfg(feature = "hyper-proxy")]
+    {
+        use libdd_networking::connector::{Matcher, proxy_url_routable};
+
+        // The error never echoes the URL, which may carry credentials.
+        let validate = |url: Option<&str>| -> Result<(), HttpClientError> {
+            let Some(url) = url else { return Ok(()) };
+            if !proxy_url_routable(url) {
+                return Err(HttpClientError::InvalidConfig(
+                    "invalid proxy URL: the transport cannot route through it".to_owned(),
+                ));
+            }
+            Ok(())
+        };
+        validate(proxy.all_proxy())?;
+        validate(proxy.http_proxy())?;
+        validate(proxy.https_proxy())?;
+
+        let mut matcher = Matcher::builder();
+        if let Some(url) = proxy.all_proxy() {
+            matcher = matcher.all(url.to_owned());
+        }
+        if let Some(url) = proxy.http_proxy() {
+            matcher = matcher.http(url.to_owned());
+        }
+        if let Some(url) = proxy.https_proxy() {
+            matcher = matcher.https(url.to_owned());
+        }
+        let no_proxy = proxy.no_proxy_joined();
+        if !no_proxy.is_empty() {
+            matcher = matcher.no(no_proxy);
+        }
+        Ok(Connector::with_proxy(matcher.build()))
+    }
+}
 
 pub(crate) struct HyperBackend {
     client: http_common::GenericHttpClient<Connector>,
@@ -86,14 +139,17 @@ fn build_body(request: &mut HttpRequest) -> Result<(Body, Option<String>), HttpC
     }
 
     if !request.multipart_parts.is_empty() {
-        let parts: Vec<libdd_types::multipart::MultipartPart> =
-            std::mem::take(&mut request.multipart_parts)
-                .into_iter()
-                .map(convert_multipart_part)
-                .collect();
-        let form = libdd_types::multipart::MultipartFormData::encode(parts);
+        let parts: Vec<MultipartPart> = std::mem::take(&mut request.multipart_parts)
+            .into_iter()
+            .map(convert_multipart_part)
+            .collect();
+        let form = MultipartFormData::encode(parts);
         let ct = form.content_type();
-        Ok((Body::from_bytes(form.into_body().into()), Some(ct)))
+        let length = form.content_length();
+        Ok((
+            Body::boxed(ChunkedBody::new(form.into_chunks(), length)),
+            Some(ct),
+        ))
     } else if !request.body.is_empty() {
         let body = std::mem::take(&mut request.body);
         Ok((Body::from_bytes(body), None))
@@ -102,10 +158,50 @@ fn build_body(request: &mut HttpRequest) -> Result<(Body, Option<String>), HttpC
     }
 }
 
-fn convert_multipart_part(
-    p: crate::request::MultipartPart,
-) -> libdd_types::multipart::MultipartPart {
-    let mut part = libdd_types::multipart::MultipartPart::new(p.name, p.data.to_vec());
+/// A body sent as one frame per chunk, without merging them. Its exact length is reported so
+/// hyper sends `Content-Length` instead of chunked encoding.
+struct ChunkedBody {
+    chunks: std::vec::IntoIter<bytes::Bytes>,
+    remaining: u64,
+}
+
+impl ChunkedBody {
+    fn new(chunks: Vec<bytes::Bytes>, length: usize) -> Self {
+        Self {
+            chunks: chunks.into_iter(),
+            remaining: u64::try_from(length).unwrap_or(u64::MAX),
+        }
+    }
+}
+
+impl hyper::body::Body for ChunkedBody {
+    type Data = bytes::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        let next = self.chunks.next();
+        if let Some(chunk) = &next {
+            self.remaining = self
+                .remaining
+                .saturating_sub(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+        }
+        std::task::Poll::Ready(next.map(|chunk| Ok(hyper::body::Frame::data(chunk))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.chunks.len() == 0
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        hyper::body::SizeHint::with_exact(self.remaining)
+    }
+}
+
+fn convert_multipart_part(p: crate::request::MultipartPart) -> MultipartPart {
+    let mut part = MultipartPart::new(p.name, p.data);
     if let Some(f) = p.filename {
         part = part.filename(f);
     }
@@ -179,7 +275,7 @@ impl super::Backend for HyperBackend {
         }
 
         Ok(Self {
-            client: builder.build(Connector::default()),
+            client: builder.build(build_connector(client_config)?),
             transport,
             base_url_is_https: is_https_url(client_config.base_url()),
         })

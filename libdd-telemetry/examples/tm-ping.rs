@@ -53,7 +53,7 @@ fn build_request<'a>(
 }
 
 pub async fn push_telemetry(telemetry: &Telemetry<'_>) -> anyhow::Result<()> {
-    let config = Config::from_env();
+    let config = Config::with_default_agent();
     let timeout = Duration::from_millis(
         config
             .endpoint()

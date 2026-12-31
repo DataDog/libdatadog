@@ -1,57 +1,83 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared debug-log capture for tests. `log::set_logger` can only succeed once
-//! per process, so every test that inspects logs must use this logger.
+//! Shared debug-event capture for tests. The global `tracing` subscriber can
+//! only be set once per process, so every test that inspects events must use
+//! this subscriber.
 
 use std::sync::{Mutex, Once};
 use std::thread::ThreadId;
+use tracing::field::{Field, Visit};
+use tracing::span::{Attributes, Id, Record};
+use tracing::{Event, Level, Metadata};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub(crate) struct CapturedLog {
-    pub(crate) level: log::Level,
+    pub(crate) level: Level,
     pub(crate) message: String,
 }
 
-struct CapturingLogger {
-    records: Mutex<Vec<(ThreadId, CapturedLog)>>,
-}
+#[derive(Default)]
+struct MessageVisitor(String);
 
-impl log::Log for CapturingLogger {
-    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
-        metadata.level() <= log::Level::Debug
-    }
-
-    fn log(&self, record: &log::Record<'_>) {
-        if self.enabled(record.metadata()) {
-            self.records.lock().unwrap().push((
-                std::thread::current().id(),
-                CapturedLog {
-                    level: record.level(),
-                    message: record.args().to_string(),
-                },
-            ));
+impl Visit for MessageVisitor {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            value.clone_into(&mut self.0);
         }
     }
 
-    fn flush(&self) {}
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
 }
 
-static TEST_LOGGER: CapturingLogger = CapturingLogger {
-    records: Mutex::new(Vec::new()),
-};
-static INIT_LOGGER: Once = Once::new();
+static RECORDS: Mutex<Vec<(ThreadId, CapturedLog)>> = Mutex::new(Vec::new());
+
+struct CapturingSubscriber;
+
+impl tracing::Subscriber for CapturingSubscriber {
+    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
+        *metadata.level() <= Level::DEBUG
+    }
+
+    fn new_span(&self, _span: &Attributes<'_>) -> Id {
+        Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &Id, _values: &Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &Id, _follows: &Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        let mut message = MessageVisitor::default();
+        event.record(&mut message);
+        RECORDS.lock().unwrap().push((
+            std::thread::current().id(),
+            CapturedLog {
+                level: *event.metadata().level(),
+                message: message.0,
+            },
+        ));
+    }
+
+    fn enter(&self, _span: &Id) {}
+
+    fn exit(&self, _span: &Id) {}
+}
+
+static INIT_SUBSCRIBER: Once = Once::new();
 
 /// Starts capturing for the current thread. Records are kept per thread so
-/// tests running in parallel do not see or clear each other's logs.
+/// tests running in parallel do not see or clear each other's events.
 pub(crate) fn start_log_capture() {
-    INIT_LOGGER.call_once(|| {
-        let _ = log::set_logger(&TEST_LOGGER);
-        log::set_max_level(log::LevelFilter::Debug);
+    INIT_SUBSCRIBER.call_once(|| {
+        let _ = tracing::subscriber::set_global_default(CapturingSubscriber);
     });
     let current = std::thread::current().id();
-    TEST_LOGGER
-        .records
+    RECORDS
         .lock()
         .unwrap()
         .retain(|(thread, _)| *thread != current);
@@ -59,8 +85,7 @@ pub(crate) fn start_log_capture() {
 
 pub(crate) fn captured_logs() -> Vec<CapturedLog> {
     let current = std::thread::current().id();
-    TEST_LOGGER
-        .records
+    RECORDS
         .lock()
         .unwrap()
         .iter()

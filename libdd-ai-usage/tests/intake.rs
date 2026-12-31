@@ -84,8 +84,8 @@ fn a_take_is_rates_sketches_and_a_fresh_second() {
         .unwrap();
     // 200 tokens over 10 s.
     assert_eq!(input.value, 20.0);
-    assert!(input.tags.contains(&"host.name:pod-a".to_string()));
-    assert!(input.tags.contains(&"process.pid:42".to_string()));
+    assert!(input.tags.iter().any(|t| t == "host.name:pod-a"));
+    assert!(input.tags.iter().any(|t| t == "process.pid:42"));
     assert!(input.tags.windows(2).all(|w| w[0] <= w[1]));
     // A distribution's companions are rates too, and its samples one sketch.
     let count = taken

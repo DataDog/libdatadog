@@ -35,6 +35,10 @@ int main(void) {
   TRY(ddog_telemetry_builder_with_str_application_env(builder, env));
 
   TRY(ddog_telemetry_builder_with_bool_config_telemetry_debug_logging_enabled(builder, true));
+  TRY(ddog_telemetry_builder_with_heartbeat_interval_ms(builder, 30000));
+  TRY(ddog_telemetry_builder_with_extended_heartbeat_interval_ms(builder, 0)); // 0 = default
+  TRY(ddog_telemetry_builder_with_endpoints_message_limit(builder, 0)); // 0 = default
+  TRY(ddog_telemetry_builder_with_direct_submission_enabled(builder, false));
 
   // Write telemetry to a file so the output can be checked below.
   TRY(ddog_telemetry_builder_with_endpoint_config_endpoint(

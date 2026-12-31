@@ -2,6 +2,26 @@
 
 
 
+## [14.0.0](https://github.com/datadog/libdatadog/compare/libdd-trace-stats-v13.0.0..libdd-trace-stats-v14.0.0) - 2026-12-15
+
+### Added
+
+- Feature gate libdd-networking dep ([#2958](https://github.com/datadog/libdatadog/issues/2958)) - ([b7173a3](https://github.com/datadog/libdatadog/commit/b7173a354d2f6030f2976bb613f830b2353cd0ba))
+- Support additional tag dimensions in CSS ([#2764](https://github.com/datadog/libdatadog/issues/2764)) - ([8b9062b](https://github.com/datadog/libdatadog/commit/8b9062b57e4839070e60889cf3e1cc0a5ba009ea))
+- Add read-only span and trace chunk traits ([#2654](https://github.com/datadog/libdatadog/issues/2654)) - ([ac6320b](https://github.com/datadog/libdatadog/commit/ac6320b454a17435dbc83924064beba115e8f4c9))
+- Make Concept an opaque type ([#3111](https://github.com/datadog/libdatadog/issues/3111)) - ([9fc7455](https://github.com/datadog/libdatadog/commit/9fc7455e3ded2386294797018241d5106a8436b4))
+- Use the trace semantics registry for stats keys and eligibility ([#2956](https://github.com/datadog/libdatadog/issues/2956)) - ([8275420](https://github.com/datadog/libdatadog/commit/8275420dbdb41ca9ea07bd0b3b644a4f7e75f596))
+
+### Changed
+
+- Remove if-let chain clippy lint skip for core owned crates ([#2759](https://github.com/datadog/libdatadog/issues/2759)) - ([b6ec984](https://github.com/datadog/libdatadog/commit/b6ec984212da57d8ec957e80865a9b386e3bcc2a))
+- Extract libdd-networking ([#2770](https://github.com/datadog/libdatadog/issues/2770)) - ([b5a4992](https://github.com/datadog/libdatadog/commit/b5a49924a1d8abaf2837753f46f85bc1791bd23b))
+- Optimize v0.4 msgpack decoding and SpanConcentrator hot paths ([#2942](https://github.com/datadog/libdatadog/issues/2942)) - ([9cee53a](https://github.com/datadog/libdatadog/commit/9cee53a542d788707e3ac409a0084a0d88dc247f))
+- Rename libdd-common to libdd-types ([#2930](https://github.com/datadog/libdatadog/issues/2930)) - ([293742f](https://github.com/datadog/libdatadog/commit/293742f96c434424b2c20ddce16a1993293da7a0))
+- Skip safe-path tests under miri ([#2941](https://github.com/datadog/libdatadog/issues/2941)) - ([6872d4a](https://github.com/datadog/libdatadog/commit/6872d4adcbca36eb12af6b86e77020ae50896c1c))
+
+
+
 ## [13.0.0](https://github.com/datadog/libdatadog/compare/libdd-trace-stats-v12.0.0..libdd-trace-stats-v13.0.0) - 2026-10-28
 
 ### Changed

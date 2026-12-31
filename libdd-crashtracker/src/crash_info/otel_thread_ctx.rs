@@ -29,10 +29,13 @@ pub struct OtelThreadContext {
 }
 
 /// A single key-value attribute from the OTel thread context record.
+///
+/// The key is resolved from the process context's
+/// `threadlocal.attribute_key_map` during `CrashInfoBuilder::build()`. If
+/// the process context is unavailable, the key is the numeric index as a
+/// string (e.g. `"0"`, `"1"`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct OtelAttribute {
-    /// Key index into the string table (0 = `local_root_span_id`).
-    pub key_index: u8,
-    /// The attribute value as a UTF-8 string.
+    pub key: String,
     pub value: String,
 }

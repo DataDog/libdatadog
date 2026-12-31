@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 # Validates Cargo.toml metadata for publishable crates:
-# - Checks that description, and repository are present
+# - Checks that description and repository are present
 # - Checks that dependencies on libdd-* crates include both path and version
 
 set -euo pipefail

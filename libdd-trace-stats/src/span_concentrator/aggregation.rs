@@ -175,7 +175,7 @@ const VALID_HTTP_STATUS_CODES: Range<i64> = 100..600;
 /// it deletes an invalid `http.status_code` meta string, so the Agent can fall through to the OTel
 /// name where this returns 0.
 fn get_http_status_code(span: &impl Span) -> u32 {
-    lookup_i64(span, Concept::HttpStatusCode)
+    lookup_i64(span, Concept::HTTP_STATUS_CODE)
         .filter(|v| VALID_HTTP_STATUS_CODES.contains(v))
         .and_then(|v| u32::try_from(v).ok())
         .unwrap_or_default()
@@ -188,7 +188,7 @@ fn get_http_status_code(span: &impl Span) -> u32 {
 /// number or a status name; an unparseable string or an integer outside the `u8` range yields
 /// `None` without falling through.
 fn get_grpc_status_code(span: &impl Span) -> Option<u8> {
-    match lookup_value(span, Concept::RpcGrpcStatusCode)? {
+    match lookup_value(span, Concept::RPC_GRPC_STATUS_CODE)? {
         LookupValue::String(s) => grpc_status_str_to_int_value(s),
         LookupValue::Int(i) => u8::try_from(i).ok(),
         LookupValue::Float(f) => {
@@ -298,21 +298,21 @@ impl<'a> BorrowedAggregationKey<'a> {
                 })
                 .collect()
         } else if (span_kind.is_empty() || span_kind.eq_ignore_ascii_case("internal"))
-            && let Some(base_service) = lookup_str(span, Concept::DdBaseService)
+            && let Some(base_service) = lookup_str(span, Concept::DD_BASE_SERVICE)
         {
             // Internal spans with a base service override use only _dd.base_service as peer tag
-            vec![(Concept::DdBaseService.name(), base_service)]
+            vec![(Concept::DD_BASE_SERVICE.name(), base_service)]
         } else {
             vec![]
         };
 
-        let http_method = lookup_str(span, Concept::HttpMethod).unwrap_or_default();
+        let http_method = lookup_str(span, Concept::HTTP_METHOD).unwrap_or_default();
 
         let http_endpoint = span
             .attribute_str("http.endpoint")
             .filter(|value| !value.is_empty())
             .map(Cow::Borrowed)
-            .or_else(|| lookup_str(span, Concept::HttpRoute))
+            .or_else(|| lookup_str(span, Concept::HTTP_ROUTE))
             .unwrap_or_default();
 
         let status_code = get_http_status_code(span);

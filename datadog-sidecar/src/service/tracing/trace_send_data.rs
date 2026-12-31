@@ -14,6 +14,8 @@ pub(crate) struct TraceSendData {
     pub send_data: Vec<SendData>,
     pub send_data_size: usize,
     pub force_flush: Option<oneshot::Sender<Option<Sender<()>>>>,
+    /// The room `send_data` takes until it was sent.
+    pub permits: Vec<super::trace_flusher::PayloadPermit>,
 }
 
 impl TraceSendData {

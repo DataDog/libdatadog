@@ -39,7 +39,7 @@ pub unsafe extern "C" fn ddog_crasht_CrashInfoBuilder_drop(builder: *mut Handle<
         // Technically, this function has been designed so if it's double-dropped
         // then it's okay, but it's not something that should be relied on.
         if !builder.is_null() {
-            drop((*builder).take())
+            drop((*builder).try_take())
         }
     }
 }
@@ -486,7 +486,9 @@ pub unsafe extern "C" fn ddog_crasht_CrashInfoBuilder_upload_ping_to_endpoint(
     unsafe {
         wrap_with_void_ffi_result!({
             let crash_ping = builder.to_inner_mut()?.build_crash_ping()?;
-            crash_ping.upload_to_endpoint(&endpoint.cloned())?
+            let endpoint = endpoint
+                .ok_or_else(|| anyhow::anyhow!("no endpoint provided to upload the crash ping"))?;
+            crash_ping.upload_to_endpoint(endpoint)?
         })
     }
 }
