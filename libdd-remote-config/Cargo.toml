@@ -87,6 +87,7 @@ hyper-util = { workspace = true, features = [
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 getrandom = { workspace = true, features = ["js"] }
+getrandom_0_3 = { workspace = true, features = ["wasm_js"] }
 # Enable `tuf`'s `SystemRandom` implementation in JavaScript runtimes.
 tuf = { workspace = true, optional = true, features = ["wasm32_unknown_unknown_js"] }
 

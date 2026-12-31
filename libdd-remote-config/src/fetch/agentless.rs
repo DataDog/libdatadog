@@ -1137,7 +1137,7 @@ fn compute_backoff(consecutive_failures: u32) -> Option<Duration> {
 /// Random duration in `[min_secs, max_secs]`
 fn jitter_secs(min_secs: u64, max_secs: u64) -> Duration {
     use rand::Rng;
-    Duration::from_secs(rand::thread_rng().gen_range(min_secs..=max_secs))
+    Duration::from_secs(rand::rng().random_range(min_secs..=max_secs))
 }
 
 /// unix timestamp in milliseconds. Clamp to zero if the timestamp would

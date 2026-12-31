@@ -8,7 +8,7 @@ use libdd_trace_utils::span::v04::VecMap;
 use libdd_trace_utils::span::{
     RootSpanChunk, SpanWithTraceId, trace_utils::compute_top_level_span, v04::SpanSlice,
 };
-use rand::{Rng, thread_rng};
+use rand::{Rng, rng};
 use std::borrow::Cow;
 
 /// Adds `span` to the concentrator as its own single-span chunk.
@@ -33,7 +33,7 @@ fn get_span_kinds() -> Vec<String> {
 
 /// Return a random timestamp within the corresponding bucket (now - offset)
 fn get_timestamp_in_bucket(aligned_now: u64, bucket_size: u64, offset: u64) -> u64 {
-    aligned_now - bucket_size * offset + thread_rng().gen_range(0..BUCKET_SIZE)
+    aligned_now - bucket_size * offset + rng().random_range(0..BUCKET_SIZE)
 }
 
 /// Create a test span with given attributes

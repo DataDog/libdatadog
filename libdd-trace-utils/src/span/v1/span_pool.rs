@@ -30,7 +30,7 @@ fn drop_policy() -> bool {
         // https://xkcd.com/221/
         static RNG: RefCell<rand::rngs::SmallRng> = RefCell::new(rand::rngs::SmallRng::seed_from_u64(4));
     }
-    RNG.with_borrow_mut(|r| r.gen_bool(PCT_RETURNED_DROPPED))
+    RNG.with_borrow_mut(|r| r.random_bool(PCT_RETURNED_DROPPED))
 }
 
 /// Max items per recycled batch. Larger batches are split so no thread hoards a big batch in its

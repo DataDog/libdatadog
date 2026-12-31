@@ -217,7 +217,7 @@ pub enum AnonymousFileHandle {
 mod linux {
     use anyhow::Context;
     use rand::Rng;
-    use rand::distributions::Alphanumeric;
+    use rand::distr::Alphanumeric;
     use std::io::Write;
 
     /// Create a memfd file storing the tracer metadata. This function also attempts to publish the
@@ -228,7 +228,7 @@ mod linux {
         #[cfg(feature = "process-context-writer")]
         let _ = crate::otel_process_ctx::publish(&data.to_otel_process_ctx());
 
-        let uid: String = rand::thread_rng()
+        let uid: String = rand::rng()
             .sample_iter(&Alphanumeric)
             .take(8)
             .map(char::from)
