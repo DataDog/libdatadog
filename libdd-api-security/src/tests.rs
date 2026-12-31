@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::{
-    Field, MAX_ARRAY_NODES, MAX_CONTAINER_DEPTH, MAX_RECORD_NODES, ScalarType, Schema,
-    SchemaOptions, SchemaSeed, insert_variant,
+    Field, MAX_ARRAY_NODES, MAX_CONTAINER_DEPTH, MAX_RECORD_NODES, ScalarType, Schema, SchemaError,
+    SchemaOptions, SchemaSeed, extract_schema_from_json, insert_variant,
 };
 use alloc::borrow::Cow;
 use serde::de::value::{
@@ -515,6 +515,78 @@ fn object_truncation_metadata_prevents_incorrect_deduplication() {
 }
 
 #[test]
+fn json_text_produces_the_expected_schema() {
+    let input = r#"{"active":true,"items":[1,2]}"#;
+    let expected = object_schema(vec![
+        Field {
+            name: String::from("active").into(),
+            schema: Schema::Scalar(ScalarType::Boolean),
+        },
+        Field {
+            name: String::from("items").into(),
+            schema: array_schema(vec![Schema::Scalar(ScalarType::Integer)], 2),
+        },
+    ]);
+    let result = extract_schema_from_json(input, SchemaOptions::new());
+    assert!(
+        matches!(&result, Ok(schema) if schema == &expected),
+        "result: {result:?}"
+    );
+}
+
+#[test]
+fn extract_schema_from_json_applies_options() {
+    let options = SchemaOptions::new()
+        .with_numbers_as_float(true)
+        .with_array_length_limit(Some(2));
+    let result = extract_schema_from_json("[1, 2.5, 3]", options);
+    assert!(
+        matches!(
+            &result,
+            Ok(schema) if schema == &array_schema(vec![Schema::Scalar(ScalarType::Float)], 2)
+        ),
+        "result: {result:?}"
+    );
+}
+
+#[test]
+fn json_null_is_a_successful_schema() {
+    assert!(matches!(
+        extract_schema_from_json("null", SchemaOptions::new()),
+        Ok(Schema::Scalar(ScalarType::Null))
+    ));
+}
+
+#[test]
+fn malformed_json_preserves_the_error_location() {
+    let result = extract_schema_from_json("{\n  \"id\": }\n", SchemaOptions::new());
+    assert!(
+        matches!(
+            &result,
+            Err(SchemaError::InvalidJson(error))
+                if error.is_syntax() && error.line() == 2 && error.column() == 9
+        ),
+        "result: {result:?}"
+    );
+}
+
+#[test]
+fn json_text_rejects_trailing_data() {
+    for input in ["true false", r#"{"id":1}{"id":2}"#, "[] trailing"] {
+        assert!(
+            extract_schema_from_json(input, SchemaOptions::new()).is_err(),
+            "input: {input}"
+        );
+    }
+}
+
+#[test]
+fn malformed_json_beyond_the_array_selection_limit_is_rejected() {
+    let input = "[0,0,0,0,0,0,0,0,0,0,invalid]";
+    assert!(extract_schema_from_json(input, SchemaOptions::new()).is_err());
+}
+
+#[test]
 fn scalar_wire_schemas_use_numeric_type_codes() {
     for (kind, expected) in [
         (ScalarType::Unknown, "[0]"),
@@ -880,5 +952,38 @@ fn arbitrary_precision_mode_distinguishes_json_numbers_from_real_keys() {
             .deserialize(ArbitraryPrecisionNumber("42"))
             .unwrap(),
         Schema::Scalar(ScalarType::Float)
+    );
+}
+
+#[test]
+fn sorted_and_unsorted_record_inputs_produce_identical_schemas() {
+    let sorted = r#"{"a":1,"b":true,"c":"x"}"#;
+    let reversed = r#"{"c":"x","b":true,"a":1}"#;
+    let with_dup = r#"{"a":1,"b":true,"a":"ignored","c":"x"}"#;
+    let s1 = extract_schema_from_json(sorted, SchemaOptions::new());
+    let s2 = extract_schema_from_json(reversed, SchemaOptions::new());
+    let s3 = extract_schema_from_json(with_dup, SchemaOptions::new());
+    assert!(matches!((&s1, &s2, &s3), (Ok(a), Ok(b), Ok(c)) if a == b && b == c));
+}
+
+#[test]
+fn literal_arbitrary_precision_token_key_stays_an_object() {
+    let input = r#"{"$serde_json::private::Number":"1.5"}"#;
+    let result = extract_schema_from_json(input, SchemaOptions::new());
+    assert!(
+        matches!(
+            &result,
+            Ok(Schema::Object { fields, truncated: false })
+                if fields.len() == 1
+                    && fields[0].name == "$serde_json::private::Number"
+                    && fields[0].schema == Schema::Scalar(ScalarType::String)
+        ),
+        "result: {result:?}"
+    );
+
+    let deep = format!("{}{input}{}", "[".repeat(17), "]".repeat(17));
+    assert_eq!(
+        extract_schema_from_json(&deep, SchemaOptions::new()).ok(),
+        Some(nest_array_schemas(object_schema(vec![]), 17))
     );
 }

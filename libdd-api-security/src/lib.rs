@@ -152,13 +152,62 @@ impl SchemaOptions {
     }
 }
 
-/// Errors from schema serialization.
+/// Errors from JSON schema extraction and serialization.
 #[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum SchemaError {
+    /// Invalid JSON syntax, unsupported number, or trailing data.
+    #[error("invalid JSON input: {0}")]
+    InvalidJson(#[source] serde_json::Error),
     /// Failed to serialize the extracted schema.
     #[error("could not serialize schema: {0}")]
     Serialization(#[source] serde_json::Error),
+}
+
+/// Stream JSON text directly into a [`Schema`], borrowing unescaped keys.
+///
+/// Unlike calling [`extract_schema`] on a `serde_json::Deserializer` directly,
+/// this helper rejects trailing tokens after the root value and enables
+/// [`SchemaSeed::with_serde_json_arbitrary_precision`] so downstream
+/// `serde_json/arbitrary_precision` feature unification does not change results.
+///
+/// # Errors
+///
+/// Returns [`SchemaError::InvalidJson`] if input is invalid JSON or has trailing data.
+pub fn extract_schema_from_json(
+    input: &str,
+    options: SchemaOptions,
+) -> Result<Schema<'_>, SchemaError> {
+    let mut deserializer = serde_json::Deserializer::from_str(input);
+    let schema = SchemaSeed::new(options)
+        .with_serde_json_arbitrary_precision(true)
+        .deserialize(&mut deserializer)
+        .map_err(SchemaError::InvalidJson)?;
+    deserializer.end().map_err(SchemaError::InvalidJson)?;
+    Ok(schema)
+}
+
+/// Parse JSON text and return its schema as compact JSON.
+///
+/// Applies [`SchemaOptions`] before deduplication and enforces the same
+/// trailing-data and `arbitrary_precision` handling as [`extract_schema_from_json`].
+///
+/// # Errors
+///
+/// Returns [`SchemaError`] on invalid JSON or serialization failure.
+///
+/// # Examples
+///
+/// ```
+/// use libdd_api_security::{SchemaOptions, extract_schema_json};
+/// assert_eq!(
+///     extract_schema_json(r#"["a", "b"]"#, SchemaOptions::new())?,
+///     r#"[[[8]],{"len":2}]"#
+/// );
+/// # Ok::<(), libdd_api_security::SchemaError>(())
+/// ```
+pub fn extract_schema_json(input: &str, options: SchemaOptions) -> Result<String, SchemaError> {
+    extract_schema_from_json(input, options)?.to_json()
 }
 
 pub(crate) fn insert_variant<'a>(variants: &mut Vec<Schema<'a>>, value: Schema<'a>) {
