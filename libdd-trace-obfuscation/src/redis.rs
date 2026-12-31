@@ -248,11 +248,12 @@ fn obfuscate_redis_cmd<'a>(str: &mut String, cmd: &'a str, mut args: Vec<&'a str
             //   numfields field value [field value ...] ...]
             args = obfuscate_redis_phset(args, uppercase_cmd == b"PHMSET");
         }
-        b"APPEND" | b"GETSET" | b"LPOS" | b"GEORADIUSBYMEMBER" | b"GEORADIUSBYMEMBER_RO"
-        | b"PUBLISH" | b"SETNX" | b"SISMEMBER" | b"SPUBLISH" | b"ZRANK"
+        b"APPEND" | b"DELIFEQ" | b"GETSET" | b"LPOS" | b"GEORADIUSBYMEMBER"
+        | b"GEORADIUSBYMEMBER_RO" | b"PUBLISH" | b"SETNX" | b"SISMEMBER" | b"SPUBLISH" | b"ZRANK"
         | b"ZREVRANK" | b"ZSCORE" => {
             // Obfuscate 2nd argument:
             // • APPEND key value
+            // • DELIFEQ key value
             // • GETSET key value
             // • LPOS key element [RANK rank] [COUNT num-matches] [MAXLEN len]
             // • GEORADIUSBYMEMBER key member radius m|km|ft|mi [WITHCOORD] [WITHDIST] [WITHHASH]
