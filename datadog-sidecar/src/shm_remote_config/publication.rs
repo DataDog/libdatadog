@@ -476,7 +476,7 @@ mod tests {
         let file = Arc::new(StoredShmFile {
             contents: Mutex::new(StoredContents {
                 handle: Some(handle),
-                limiter: LiveDebuggingLimiter::default(),
+                limiter: None,
             }),
             refcount: FileRefcountData::new(1, path.clone()),
         });

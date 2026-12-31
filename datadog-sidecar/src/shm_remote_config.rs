@@ -3,7 +3,7 @@
 
 mod live_debugging_limiter;
 pub(crate) mod publication;
-use live_debugging_limiter::LiveDebuggingLimiter;
+use live_debugging_limiter::LiveDebuggingLimiters;
 pub use publication::CdnRegistration;
 use publication::{PublicationStore, publish_directory};
 
@@ -194,6 +194,7 @@ struct ConfigFileStorage<N: NotifyTarget + 'static> {
     #[allow(clippy::type_complexity)]
     on_dead: Arc<Mutex<Option<Box<dyn Fn() + Sync + Send>>>>,
     publications: PublicationStore,
+    live_debugging_limiters: LiveDebuggingLimiters,
     _phantom: PhantomData<N>,
 }
 
@@ -204,11 +205,11 @@ struct StoredShmFile {
 }
 
 /// A config version stored in shared memory.
-#[derive(Default)]
 struct StoredContents {
     handle: Option<NamedShmHandle>, // just an option to use the handle under lock
-    /// The rate limiter slot of a live debugging config, without a slot for other products.
-    limiter: LiveDebuggingLimiter,
+    /// The rate limiter slot of a live debugging config, absent for other products and while no
+    /// slot could be allocated.
+    limiter: Option<Arc<ShmLimiter<()>>>,
 }
 
 impl StoredShmFile {
@@ -221,7 +222,7 @@ impl StoredShmFile {
         let shm_path = unsafe { contents.handle.as_ref().unwrap().get_path() };
         directory.extend_from_slice(shm_path);
         directory.push(b':');
-        if let Some(limiter) = contents.limiter.slot() {
+        if let Some(limiter) = &contents.limiter {
             directory.extend_from_slice(limiter.index().to_string().as_bytes());
         } else {
             directory.push(b'0');
@@ -263,6 +264,33 @@ impl<N: NotifyTarget + 'static> ConfigFileStorage<N> {
         }
         allocated
     }
+
+    /// Store a version of the config at `path` in shared memory, with a rate limiter slot for a
+    /// live debugging config.
+    fn store_contents(
+        &self,
+        version: u64,
+        path: &Arc<RemoteConfigPath>,
+        contents: Vec<u8>,
+    ) -> anyhow::Result<StoredContents> {
+        let is_live_debugging = path.product() == RemoteConfigProduct::LiveDebugging;
+        let snapshot_rate = is_live_debugging
+            .then(|| live_debugging_limiter::snapshot_rate(path, &contents))
+            .flatten();
+        let handle = store_shm(version, path, contents)?;
+        let limiter = if is_live_debugging {
+            self.live_debugging_limiters
+                .slot_for_version(path, snapshot_rate, |consequence| {
+                    self.alloc_live_debugging_limiter(path, consequence)
+                })
+        } else {
+            None
+        };
+        Ok(StoredContents {
+            handle: Some(handle),
+            limiter,
+        })
+    }
 }
 
 impl<N: NotifyTarget + 'static> FileStorage for ConfigFileStorage<N> {
@@ -274,12 +302,10 @@ impl<N: NotifyTarget + 'static> FileStorage for ConfigFileStorage<N> {
         path: Arc<RemoteConfigPath>,
         file: Vec<u8>,
     ) -> anyhow::Result<Arc<StoredShmFile>> {
-        let stored = Arc::new(StoredShmFile {
-            contents: Mutex::default(),
+        Ok(Arc::new(StoredShmFile {
+            contents: Mutex::new(self.store_contents(version, &path, file)?),
             refcount: FileRefcountData::new(version, path),
-        });
-        self.update(&stored, version, file)?;
-        Ok(stored)
+        }))
     }
 
     fn update(
@@ -288,19 +314,8 @@ impl<N: NotifyTarget + 'static> FileStorage for ConfigFileStorage<N> {
         version: u64,
         contents: Vec<u8>,
     ) -> anyhow::Result<()> {
-        let path = &file.refcount.path;
-        let is_live_debugging = path.product() == RemoteConfigProduct::LiveDebugging;
-        let snapshot_rate = is_live_debugging
-            .then(|| live_debugging_limiter::snapshot_rate(path, &contents))
-            .flatten();
-        let handle = store_shm(version, path, contents)?;
-        let mut stored = file.contents.lock_or_panic();
-        stored.handle = Some(handle);
-        if is_live_debugging {
-            stored.limiter.apply_version(snapshot_rate, |consequence| {
-                self.alloc_live_debugging_limiter(path, consequence)
-            });
-        }
+        let stored = self.store_contents(version, &file.refcount.path, contents)?;
+        *file.contents.lock_or_panic() = stored;
         Ok(())
     }
 }
@@ -549,6 +564,7 @@ impl<N: NotifyTarget + 'static> ShmRemoteConfigs<N> {
             targets: Arc::new(Mutex::new(Default::default())),
             on_dead: Arc::new(Mutex::new(Some(on_dead))),
             publications,
+            live_debugging_limiters: LiveDebuggingLimiters::default(),
             _phantom: Default::default(),
         };
         let fetcher =
@@ -1589,7 +1605,7 @@ mod tests {
         file.contents
             .lock_or_panic()
             .limiter
-            .slot()
+            .as_ref()
             .unwrap()
             .index()
     }
@@ -1620,6 +1636,32 @@ mod tests {
         assert_ne!(raised_rate_slot, lower_rate_slot);
         assert_eq!(slot_index(&file), raised_rate_slot);
         drop(file);
+        arena.lock_or_panic().unlink();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_stored_live_debugging_config_version_shares_the_limiter_slot_unless_it_raises_the_rate() {
+        let arena = limiter_arena("rc-store");
+        let shm = storage_with_limiter_arena(arena.clone());
+        let storage = &shm.0.storage.storage;
+        let path = live_debugging_path("rate-store");
+
+        let first = storage
+            .store(1, path.clone(), live_debugging_config(0.02))
+            .unwrap();
+        let unchanged = storage
+            .store(2, path.clone(), live_debugging_config(0.02))
+            .unwrap();
+        let lowered = storage
+            .store(3, path.clone(), live_debugging_config(0.01))
+            .unwrap();
+        let raised = storage.store(4, path, live_debugging_config(0.02)).unwrap();
+
+        assert_eq!(slot_index(&unchanged), slot_index(&first));
+        assert_eq!(slot_index(&lowered), slot_index(&first));
+        assert_ne!(slot_index(&raised), slot_index(&first));
+        drop((first, unchanged, lowered, raised));
         arena.lock_or_panic().unlink();
     }
 
@@ -1674,7 +1716,7 @@ mod tests {
             )
             .unwrap();
 
-        assert!(file.contents.lock_or_panic().limiter.slot().is_none());
+        assert!(file.contents.lock_or_panic().limiter.is_none());
         drop(file);
         replacing_arena.lock_or_panic().unlink();
     }

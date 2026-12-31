@@ -1,46 +1,52 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-//! The rate limiter slot of a live debugging config file across its versions.
+//! The rate limiter slots that the versions of each live debugging config share.
 
 use libdd_ipc::rate_limiter::ShmLimiter;
 use libdd_live_debugger::LiveDebuggingData;
 use libdd_remote_config::{RemoteConfigContent, RemoteConfigPath};
+use libdd_types::MutexExt;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
 use tracing::warn;
 
-/// The consequence of a failed slot allocation for a config file that has no slot.
+/// The consequence of a failed slot allocation for a config that has no slot.
 const NO_SLOT_CONSEQUENCE: &str = "not rate limited (will retry on the next update)";
 
 /// The consequence of a failed slot allocation for a version that raises the snapshot rate.
 const RAISED_RATE_CONSEQUENCE: &str =
     "the raised snapshot rate waits for the debt of the lower rate (will retry on the next update)";
 
-/// The rate limiter slot of a live debugging config file, with the lowest snapshot rate at
-/// which tracers used the slot.
+/// The rate limiter slots of live debugging configs, by config path.
 ///
 /// A slot keeps all debt, and the debt left at a low rate lasts up to the cost of one admission
-/// at that rate. A version that raises the snapshot rate therefore gets a new slot, so that the
-/// raised rate applies without waiting for that debt. Tracers that still apply an older version
-/// use the old slot until they apply the update. Other versions keep the slot and its debt.
-#[derive(Default)]
-pub(super) struct LiveDebuggingLimiter {
-    /// The allocated slot, absent while no slot could be allocated.
-    slot: Option<ShmLimiter<()>>,
-    /// The lowest snapshot rate, in snapshots per second, of the versions that used `slot`,
+/// at that rate. A version that raises the snapshot rate above the lowest rate of its config's
+/// slot therefore gets a new slot, so that the raised rate applies without waiting for that debt.
+/// Other versions share the slot of the latest version and its debt. Tracers that still apply an
+/// older version use the slot of that version until they apply the update.
+#[derive(Clone, Default)]
+pub(super) struct LiveDebuggingLimiters {
+    /// The slot of the latest version of each config.
+    latest: Arc<Mutex<HashMap<Arc<RemoteConfigPath>, LatestSlot>>>,
+}
+
+/// The slot of the latest version of a live debugging config.
+struct LatestSlot {
+    /// The slot, which is allocated while a stored version uses it.
+    slot: Weak<ShmLimiter<()>>,
+    /// The lowest snapshot rate, in snapshots per second, of the versions that used the slot,
     /// absent while no such version had a snapshot rate.
     lowest_snapshot_rate: Option<f64>,
 }
 
-impl LiveDebuggingLimiter {
-    /// Return the allocated slot.
-    pub(super) fn slot(&self) -> Option<&ShmLimiter<()>> {
-        self.slot.as_ref()
-    }
-
-    /// Apply a config version whose snapshot rate is `snapshot_rate`.
+impl LiveDebuggingLimiters {
+    /// Return the slot for a version of the config at `path` whose snapshot rate is
+    /// `snapshot_rate`, or `None` when no slot can be allocated.
     ///
-    /// A file without a slot gets a slot. A version whose rate is above the lowest rate of the
-    /// slot gets a new slot, and keeps the slot when no slot can be allocated.
+    /// The version shares the slot of the latest version of the config. It gets a new slot when
+    /// no stored version uses a slot, or when its rate is above the lowest rate of the slot and a
+    /// slot can be allocated.
     ///
     /// # Arguments
     ///
@@ -48,26 +54,46 @@ impl LiveDebuggingLimiter {
     ///   that does not parse.
     /// * `allocate` - Allocates a slot, and receives the consequence to report when no slot is
     ///   available.
-    pub(super) fn apply_version(
-        &mut self,
+    pub(super) fn slot_for_version(
+        &self,
+        path: &Arc<RemoteConfigPath>,
         snapshot_rate: Option<f64>,
         allocate: impl FnOnce(&'static str) -> Option<ShmLimiter<()>>,
-    ) {
-        let raised = snapshot_rate
-            .zip(self.lowest_snapshot_rate)
-            .is_some_and(|(rate, lowest_rate)| rate > lowest_rate);
-        if self.slot.is_none() {
-            self.slot = allocate(NO_SLOT_CONSEQUENCE);
-            self.lowest_snapshot_rate = snapshot_rate;
-        } else if raised {
-            if let Some(slot) = allocate(RAISED_RATE_CONSEQUENCE) {
-                self.slot = Some(slot);
-                self.lowest_snapshot_rate = snapshot_rate;
+    ) -> Option<Arc<ShmLimiter<()>>> {
+        let mut latest = self.latest.lock_or_panic();
+        latest.retain(|_, latest_slot| latest_slot.slot.strong_count() > 0);
+        let current = latest.get(path).and_then(|latest_slot| {
+            Some((
+                latest_slot.slot.upgrade()?,
+                latest_slot.lowest_snapshot_rate,
+            ))
+        });
+        let (slot, lowest_snapshot_rate) = match current {
+            Some((slot, lowest_rate)) if !raises(snapshot_rate, lowest_rate) => {
+                (slot, snapshot_rate.or(lowest_rate))
             }
-        } else if snapshot_rate.is_some() {
-            self.lowest_snapshot_rate = snapshot_rate;
-        }
+            Some((slot, lowest_rate)) => match allocate(RAISED_RATE_CONSEQUENCE) {
+                Some(new_slot) => (Arc::new(new_slot), snapshot_rate),
+                None => (slot, lowest_rate),
+            },
+            None => (Arc::new(allocate(NO_SLOT_CONSEQUENCE)?), snapshot_rate),
+        };
+        latest.insert(
+            path.clone(),
+            LatestSlot {
+                slot: Arc::downgrade(&slot),
+                lowest_snapshot_rate,
+            },
+        );
+        Some(slot)
     }
+}
+
+/// Return whether `snapshot_rate` is above `lowest_rate`, when both are known.
+fn raises(snapshot_rate: Option<f64>, lowest_rate: Option<f64>) -> bool {
+    snapshot_rate
+        .zip(lowest_rate)
+        .is_some_and(|(rate, lowest_rate)| rate > lowest_rate)
 }
 
 /// Return the snapshot rate of the live debugging config `contents` stored at `path`.
@@ -87,25 +113,42 @@ pub(super) fn snapshot_rate(path: &RemoteConfigPath, contents: &[u8]) -> Option<
 
 #[cfg(test)]
 mod tests {
-    use super::{LiveDebuggingLimiter, snapshot_rate};
+    use super::{LiveDebuggingLimiters, snapshot_rate};
     use libdd_ipc::rate_limiter::{ShmLimiter, ShmLimiterMemory};
     use libdd_remote_config::RemoteConfigPath;
     use std::ffi::CString;
+    use std::sync::Arc;
 
     struct Arena {
         memory: ShmLimiterMemory<()>,
+        limiters: LiveDebuggingLimiters,
+        path: Arc<RemoteConfigPath>,
     }
 
     impl Arena {
         fn create(name: &str) -> Self {
-            let path = CString::new(format!("/ddlimiters-{name}-{}", std::process::id())).unwrap();
+            let arena_path =
+                CString::new(format!("/ddlimiters-{name}-{}", std::process::id())).unwrap();
             Arena {
-                memory: ShmLimiterMemory::create(path).unwrap(),
+                memory: ShmLimiterMemory::create(arena_path).unwrap(),
+                limiters: LiveDebuggingLimiters::default(),
+                path: Arc::new(
+                    RemoteConfigPath::parse("employee/LIVE_DEBUGGING/slots/config").unwrap(),
+                ),
             }
         }
 
-        fn apply(&mut self, limiter: &mut LiveDebuggingLimiter, snapshot_rate: f64) {
-            limiter.apply_version(Some(snapshot_rate), |_| self.memory.alloc());
+        fn slot(&mut self, snapshot_rate: Option<f64>) -> Option<Arc<ShmLimiter<()>>> {
+            self.limiters
+                .slot_for_version(&self.path, snapshot_rate, |_| self.memory.alloc())
+        }
+
+        fn slot_without_free_slots(
+            &self,
+            snapshot_rate: Option<f64>,
+        ) -> Option<Arc<ShmLimiter<()>>> {
+            self.limiters
+                .slot_for_version(&self.path, snapshot_rate, |_| None)
         }
     }
 
@@ -115,98 +158,84 @@ mod tests {
         }
     }
 
-    fn slot_index(limiter: &LiveDebuggingLimiter) -> u32 {
-        limiter.slot().map(ShmLimiter::index).unwrap()
-    }
-
-    fn no_slot_available(_consequence: &'static str) -> Option<ShmLimiter<()>> {
-        None
-    }
-
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_raised_snapshot_rate_gets_a_new_slot_that_admits_its_first_hit() {
         let mut arena = Arena::create("ld-raise");
-        let mut limiter = LiveDebuggingLimiter::default();
-        arena.apply(&mut limiter, 0.01);
-        let lower_rate_slot = slot_index(&limiter);
-        assert!(limiter.slot().unwrap().inc_at_rate(0.01));
+        let lower_rate_slot = arena.slot(Some(0.01)).unwrap();
+        assert!(lower_rate_slot.inc_at_rate(0.01));
 
-        arena.apply(&mut limiter, 0.02);
+        let raised_rate_slot = arena.slot(Some(0.02)).unwrap();
 
-        assert_ne!(slot_index(&limiter), lower_rate_slot);
-        assert!(limiter.slot().unwrap().inc_at_rate(0.02));
+        assert!(!Arc::ptr_eq(&raised_rate_slot, &lower_rate_slot));
+        assert!(raised_rate_slot.inc_at_rate(0.02));
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn a_lowered_or_unchanged_snapshot_rate_keeps_the_slot() {
+    fn a_lowered_or_unchanged_snapshot_rate_shares_the_slot() {
         let mut arena = Arena::create("ld-lower");
-        let mut limiter = LiveDebuggingLimiter::default();
-        arena.apply(&mut limiter, 0.02);
-        let slot = slot_index(&limiter);
+        let slot = arena.slot(Some(0.02)).unwrap();
 
-        arena.apply(&mut limiter, 0.01);
-        assert_eq!(slot_index(&limiter), slot);
-        arena.apply(&mut limiter, 0.01);
-        assert_eq!(slot_index(&limiter), slot);
+        assert!(Arc::ptr_eq(&arena.slot(Some(0.01)).unwrap(), &slot));
+        assert!(Arc::ptr_eq(&arena.slot(Some(0.01)).unwrap(), &slot));
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_rate_above_the_lowest_rate_of_the_slot_gets_a_new_slot() {
         let mut arena = Arena::create("ld-lowest");
-        let mut limiter = LiveDebuggingLimiter::default();
-        arena.apply(&mut limiter, 0.02);
-        arena.apply(&mut limiter, 0.01);
-        let slot = slot_index(&limiter);
+        let first_slot = arena.slot(Some(0.02)).unwrap();
+        let lowered_slot = arena.slot(Some(0.01)).unwrap();
 
-        arena.apply(&mut limiter, 0.015);
+        let raised_slot = arena.slot(Some(0.015)).unwrap();
 
-        assert_ne!(slot_index(&limiter), slot);
+        assert!(Arc::ptr_eq(&lowered_slot, &first_slot));
+        assert!(!Arc::ptr_eq(&raised_slot, &first_slot));
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn a_version_without_a_snapshot_rate_keeps_the_slot_and_its_lowest_rate() {
+    fn a_version_without_a_snapshot_rate_shares_the_slot_and_keeps_its_lowest_rate() {
         let mut arena = Arena::create("ld-norate");
-        let mut limiter = LiveDebuggingLimiter::default();
-        arena.apply(&mut limiter, 0.01);
-        let slot = slot_index(&limiter);
+        let slot = arena.slot(Some(0.01)).unwrap();
 
-        limiter.apply_version(None, |_| arena.memory.alloc());
-        assert_eq!(slot_index(&limiter), slot);
+        let rateless_slot = arena.slot(None).unwrap();
+        let raised_slot = arena.slot(Some(0.02)).unwrap();
 
-        arena.apply(&mut limiter, 0.02);
-        assert_ne!(slot_index(&limiter), slot);
+        assert!(Arc::ptr_eq(&rateless_slot, &slot));
+        assert!(!Arc::ptr_eq(&raised_slot, &slot));
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn a_raise_without_an_available_slot_keeps_the_slot_until_a_later_version_gets_one() {
+    fn a_raise_without_an_available_slot_shares_the_slot_until_a_later_version_gets_one() {
         let mut arena = Arena::create("ld-full");
-        let mut limiter = LiveDebuggingLimiter::default();
-        arena.apply(&mut limiter, 0.01);
-        let slot = slot_index(&limiter);
+        let slot = arena.slot(Some(0.01)).unwrap();
 
-        limiter.apply_version(Some(0.02), no_slot_available);
-        assert_eq!(slot_index(&limiter), slot);
+        let unallocated_raise_slot = arena.slot_without_free_slots(Some(0.02)).unwrap();
+        let later_raise_slot = arena.slot(Some(0.02)).unwrap();
 
-        arena.apply(&mut limiter, 0.02);
-        assert_ne!(slot_index(&limiter), slot);
+        assert!(Arc::ptr_eq(&unallocated_raise_slot, &slot));
+        assert!(!Arc::ptr_eq(&later_raise_slot, &slot));
     }
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn a_file_without_a_slot_gets_one_with_its_next_version() {
+    fn a_config_without_a_slot_gets_one_with_its_next_version() {
         let mut arena = Arena::create("ld-retry");
-        let mut limiter = LiveDebuggingLimiter::default();
-        limiter.apply_version(Some(1.0), no_slot_available);
-        assert!(limiter.slot().is_none());
+        assert!(arena.slot_without_free_slots(Some(1.0)).is_none());
 
-        arena.apply(&mut limiter, 1.0);
+        assert!(arena.slot(Some(1.0)).is_some());
+    }
 
-        assert!(limiter.slot().is_some());
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_config_whose_stored_versions_are_all_dropped_gets_a_new_slot() {
+        let mut arena = Arena::create("ld-dropped");
+        drop(arena.slot(Some(1.0)));
+
+        assert!(arena.slot_without_free_slots(Some(0.5)).is_none());
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
