@@ -32,6 +32,7 @@ pub enum TestMode {
     SignalFilterSkipAndChain,
     SignalFilterHandledReturn,
     SignalFilterReentrant,
+    ExternalHandler,
 }
 
 impl TestMode {
@@ -65,6 +66,7 @@ impl TestMode {
             Self::SignalFilterSkipAndChain => "signal_filter_skip_and_chain",
             Self::SignalFilterHandledReturn => "signal_filter_handled_return",
             Self::SignalFilterReentrant => "signal_filter_reentrant",
+            Self::ExternalHandler => "external_handler",
         }
     }
 
@@ -140,6 +142,7 @@ impl std::str::FromStr for TestMode {
             "signal_filter_skip_and_chain" => Ok(Self::SignalFilterSkipAndChain),
             "signal_filter_handled_return" => Ok(Self::SignalFilterHandledReturn),
             "signal_filter_reentrant" => Ok(Self::SignalFilterReentrant),
+            "external_handler" => Ok(Self::ExternalHandler),
             _ => Err(format!("Unknown test mode: {}", s)),
         }
     }

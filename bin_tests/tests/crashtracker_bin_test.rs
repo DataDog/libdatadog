@@ -1226,6 +1226,45 @@ fn test_crash_ping_timing_and_content() {
     );
 }
 
+/// Tests that an external caller can use `report_signal_crash` from their own
+/// signal handler.
+///
+/// The behavior (test_027_external_handler.rs) replaces libdatadog's SIGSEGV
+/// handler with a custom one that calls `report_signal_crash`, then restores
+/// SIG_DFL so the process terminates normally.
+#[test]
+#[cfg_attr(miri, ignore)]
+fn test_crash_tracking_bin_external_handler() {
+    let config = CrashTestConfig::new(
+        BuildProfile::Release,
+        TestMode::ExternalHandler,
+        CrashType::NullDeref,
+    );
+    let artifacts = StandardArtifacts::new(config.profile);
+    let artifacts_map = fetch_built_artifacts(&artifacts.as_slice()).unwrap();
+
+    let validator: ValidatorFn = Box::new(|payload, fixtures| {
+        PayloadValidator::new(payload).validate_counters()?;
+
+        let sig_info = &payload["sig_info"];
+        assert_siginfo_message(sig_info, "null_deref");
+
+        let error = &payload["error"];
+        // The message should contain our custom message from the external handler
+        let message = error["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("external handler"),
+            "Error message should contain 'external handler', got: {message}"
+        );
+
+        validate_telemetry(&fixtures.crash_telemetry_path, "null_deref")?;
+
+        Ok(())
+    });
+
+    run_crash_test_with_artifacts(&config, &artifacts_map, &artifacts, validator).unwrap();
+}
+
 #[test]
 #[cfg_attr(miri, ignore)]
 fn test_crash_tracking_errors_intake_upload() {
