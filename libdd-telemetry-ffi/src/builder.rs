@@ -505,7 +505,9 @@ pub unsafe extern "C" fn ddog_telemetry_builder_with_endpoint_named_property(
     let property = try_c!(property.try_to_utf8());
 
     match property {
-        "config . endpoint" => set_builder_endpoint(
+        // Earlier releases matched only the spaced form; keep accepting it for
+        // callers that depend on it.
+        "config.endpoint" | "config . endpoint" => set_builder_endpoint(
             telemetry_builder,
             TelemetryEndpoint {
                 url,
@@ -592,6 +594,52 @@ mod tests {
             b.config.endpoints_message_limit,
             config::Config::default().endpoints_message_limit
         );
+    }
+
+    #[test]
+    fn endpoint_named_property_sets_config_endpoint() {
+        let url = "http://example.org:1234";
+        let api_key = "key";
+
+        let mut typed = builder();
+        assert!(matches!(
+            unsafe {
+                ddog_telemetry_builder_with_endpoint_config_endpoint(
+                    &mut typed,
+                    ffi::CharSlice::from(url),
+                    ffi::CharSlice::from(api_key),
+                    0,
+                    ffi::CharSlice::empty(),
+                    false,
+                )
+            },
+            MaybeError::None
+        ));
+        let expected = typed.config.endpoint().unwrap().url().to_string();
+
+        for property in ["config.endpoint", "config . endpoint"] {
+            let mut named = builder();
+            named.config = config::Config::with_default_agent();
+            assert!(matches!(
+                unsafe {
+                    ddog_telemetry_builder_with_endpoint_named_property(
+                        &mut named,
+                        ffi::CharSlice::from(property),
+                        ffi::CharSlice::from(url),
+                        ffi::CharSlice::from(api_key),
+                        0,
+                        ffi::CharSlice::empty(),
+                        false,
+                    )
+                },
+                MaybeError::None
+            ));
+            assert_eq!(
+                named.config.endpoint().unwrap().url().to_string(),
+                expected,
+                "{property}"
+            );
+        }
     }
 
     #[test]
