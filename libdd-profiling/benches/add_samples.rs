@@ -291,7 +291,10 @@ pub fn bench_add_sample_vs_add2(c: &mut Criterion) {
                     )
                 },
                 |profile| black_box(profile.serialize_into_compressed_pprof(None, None)).unwrap(),
-                BatchSize::SmallInput,
+                // A 1,000-sample profile is large and takes milliseconds to compress.
+                // `PerIteration` clones one profile at a time instead of pre-allocating many
+                // copies for a whole sample.
+                BatchSize::PerIteration,
             )
         },
     );

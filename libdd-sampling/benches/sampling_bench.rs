@@ -5,7 +5,9 @@ use std::alloc::System;
 use std::hint::black_box;
 
 use criterion::{Criterion, criterion_group, criterion_main};
-use libdd_sampling::{DatadogSampler, SamplingRule, v04_span::V04SamplingData};
+use libdd_sampling::{
+    DatadogSampler, SamplingRule, rate_limiter::Clock, v04_span::V04SamplingData,
+};
 use libdd_trace_utils::span::{SliceData, v04::Span};
 use std::borrow::Cow;
 use tools::bench_utils::{
@@ -40,131 +42,117 @@ fn make_span(
     }
 }
 
+fn make_sampler(rules: Vec<SamplingRule>) -> DatadogSampler {
+    // Use a frozen mock clock so `Instant::now()`, 10 ms token refills, and 1 s window resets
+    // do not fire during timing. After warmup drains the initial 100 tokens, every iteration
+    // hits the steady-state rate-limited path.
+    DatadogSampler::new_with_clock(rules, 100, Clock::mock())
+}
+
 fn make_configs() -> Vec<BenchConfig> {
     vec![
         // 1. Root span, no rules — falls back to agent/default sampling
         BenchConfig {
             name: "root_span_no_rules",
-            sampler: DatadogSampler::new(vec![], 100),
+            sampler: make_sampler(vec![]),
             is_parent_sampled: None,
             span: make_span("http.request", "my-service", "GET /api/v1/users"),
         },
         // 2. Parent sampled — short-circuits before any rule evaluation
         BenchConfig {
             name: "parent_sampled_short_circuit",
-            sampler: DatadogSampler::new(
-                vec![SamplingRule::new(
-                    1.0,
-                    Some("my-service".into()),
-                    Some("http.*".into()),
-                    None,
-                    None,
-                    None,
-                )],
-                100,
-            ),
+            sampler: make_sampler(vec![SamplingRule::new(
+                1.0,
+                Some("my-service".into()),
+                Some("http.*".into()),
+                None,
+                None,
+                None,
+            )]),
             is_parent_sampled: Some(true),
             span: make_span("http.request", "my-service", "GET /api/v1/users"),
         },
         // 3. Matching service rule
         BenchConfig {
             name: "service_rule_matching",
-            sampler: DatadogSampler::new(
-                vec![SamplingRule::new(
-                    1.0,
-                    Some("my-service".into()),
-                    None,
-                    None,
-                    None,
-                    None,
-                )],
-                100,
-            ),
+            sampler: make_sampler(vec![SamplingRule::new(
+                1.0,
+                Some("my-service".into()),
+                None,
+                None,
+                None,
+                None,
+            )]),
             is_parent_sampled: None,
             span: make_span("http.request", "my-service", "GET /api/v1/users"),
         },
         // 4. Non-matching service rule — falls through to default
         BenchConfig {
             name: "service_rule_not_matching",
-            sampler: DatadogSampler::new(
-                vec![SamplingRule::new(
-                    1.0,
-                    Some("other-service".into()),
-                    None,
-                    None,
-                    None,
-                    None,
-                )],
-                100,
-            ),
+            sampler: make_sampler(vec![SamplingRule::new(
+                1.0,
+                Some("other-service".into()),
+                None,
+                None,
+                None,
+                None,
+            )]),
             is_parent_sampled: None,
             span: make_span("http.request", "my-service", "GET /api/v1/users"),
         },
         // 5. Name pattern rule — matching
         BenchConfig {
             name: "name_pattern_rule_matching",
-            sampler: DatadogSampler::new(
-                vec![SamplingRule::new(
-                    1.0,
-                    None,
-                    Some("http.*".into()),
-                    None,
-                    None,
-                    None,
-                )],
-                100,
-            ),
+            sampler: make_sampler(vec![SamplingRule::new(
+                1.0,
+                None,
+                Some("http.*".into()),
+                None,
+                None,
+                None,
+            )]),
             is_parent_sampled: None,
             span: make_span("http.request", "my-service", "GET /api/v1/users"),
         },
         // 6. Name pattern rule — not matching
         BenchConfig {
             name: "name_pattern_rule_not_matching",
-            sampler: DatadogSampler::new(
-                vec![SamplingRule::new(
-                    1.0,
-                    None,
-                    Some("http.*".into()),
-                    None,
-                    None,
-                    None,
-                )],
-                100,
-            ),
+            sampler: make_sampler(vec![SamplingRule::new(
+                1.0,
+                None,
+                Some("http.*".into()),
+                None,
+                None,
+                None,
+            )]),
             is_parent_sampled: None,
             span: make_span("grpc.request", "my-service", "GetUser"),
         },
         // 7. Resource pattern rule — matching
         BenchConfig {
             name: "resource_pattern_rule_matching",
-            sampler: DatadogSampler::new(
-                vec![SamplingRule::new(
-                    1.0,
-                    None,
-                    None,
-                    Some("/api/*".into()),
-                    None,
-                    None,
-                )],
-                100,
-            ),
+            sampler: make_sampler(vec![SamplingRule::new(
+                1.0,
+                None,
+                None,
+                Some("/api/*".into()),
+                None,
+                None,
+            )]),
             is_parent_sampled: None,
             span: make_span("http.request", "my-service", "/api/users"),
         },
         // 8. Resource pattern rule — not matching
         BenchConfig {
             name: "resource_pattern_rule_not_matching",
-            sampler: DatadogSampler::new(
-                vec![SamplingRule::new(
-                    1.0,
-                    None,
-                    None,
-                    Some("/api/*".into()),
-                    None,
-                    None,
-                )],
-                100,
-            ),
+            sampler: make_sampler(vec![SamplingRule::new(
+                1.0,
+                None,
+                None,
+                Some("/api/*".into()),
+                None,
+                None,
+            )]),
             is_parent_sampled: None,
             span: make_span("http.request", "my-service", "/health"),
         },
@@ -175,20 +163,17 @@ fn make_configs() -> Vec<BenchConfig> {
                 .insert(Cow::Borrowed("environment"), Cow::Borrowed("production"));
             BenchConfig {
                 name: "tag_rule_matching",
-                sampler: DatadogSampler::new(
-                    vec![SamplingRule::new(
-                        1.0,
-                        None,
-                        None,
-                        None,
-                        Some(std::collections::HashMap::from([(
-                            "environment".to_string(),
-                            "production".to_string(),
-                        )])),
-                        None,
-                    )],
-                    100,
-                ),
+                sampler: make_sampler(vec![SamplingRule::new(
+                    1.0,
+                    None,
+                    None,
+                    None,
+                    Some(std::collections::HashMap::from([(
+                        "environment".to_string(),
+                        "production".to_string(),
+                    )])),
+                    None,
+                )]),
                 is_parent_sampled: None,
                 span,
             }
@@ -200,20 +185,17 @@ fn make_configs() -> Vec<BenchConfig> {
                 .insert(Cow::Borrowed("environment"), Cow::Borrowed("staging"));
             BenchConfig {
                 name: "tag_rule_not_matching",
-                sampler: DatadogSampler::new(
-                    vec![SamplingRule::new(
-                        1.0,
-                        None,
-                        None,
-                        None,
-                        Some(std::collections::HashMap::from([(
-                            "environment".to_string(),
-                            "production".to_string(),
-                        )])),
-                        None,
-                    )],
-                    100,
-                ),
+                sampler: make_sampler(vec![SamplingRule::new(
+                    1.0,
+                    None,
+                    None,
+                    None,
+                    Some(std::collections::HashMap::from([(
+                        "environment".to_string(),
+                        "production".to_string(),
+                    )])),
+                    None,
+                )]),
                 is_parent_sampled: None,
                 span,
             }
@@ -229,20 +211,17 @@ fn make_configs() -> Vec<BenchConfig> {
                 .insert(Cow::Borrowed("http.route"), Cow::Borrowed("/api/v1/users"));
             BenchConfig {
                 name: "complex_rule_matching",
-                sampler: DatadogSampler::new(
-                    vec![SamplingRule::new(
-                        0.5,
-                        Some("api-service".into()),
-                        Some("http.*".into()),
-                        Some("/api/v1/*".into()),
-                        Some(std::collections::HashMap::from([(
-                            "environment".to_string(),
-                            "production".to_string(),
-                        )])),
-                        None,
-                    )],
-                    100,
-                ),
+                sampler: make_sampler(vec![SamplingRule::new(
+                    0.5,
+                    Some("api-service".into()),
+                    Some("http.*".into()),
+                    Some("/api/v1/*".into()),
+                    Some(std::collections::HashMap::from([(
+                        "environment".to_string(),
+                        "production".to_string(),
+                    )])),
+                    None,
+                )]),
                 is_parent_sampled: None,
                 span,
             }
@@ -258,20 +237,17 @@ fn make_configs() -> Vec<BenchConfig> {
                 .insert(Cow::Borrowed("http.route"), Cow::Borrowed("/health"));
             BenchConfig {
                 name: "complex_rule_partial_match",
-                sampler: DatadogSampler::new(
-                    vec![SamplingRule::new(
-                        0.5,
-                        Some("api-service".into()),
-                        Some("http.*".into()),
-                        Some("/api/v1/*".into()),
-                        Some(std::collections::HashMap::from([(
-                            "environment".to_string(),
-                            "production".to_string(),
-                        )])),
-                        None,
-                    )],
-                    100,
-                ),
+                sampler: make_sampler(vec![SamplingRule::new(
+                    0.5,
+                    Some("api-service".into()),
+                    Some("http.*".into()),
+                    Some("/api/v1/*".into()),
+                    Some(std::collections::HashMap::from([(
+                        "environment".to_string(),
+                        "production".to_string(),
+                    )])),
+                    None,
+                )]),
                 is_parent_sampled: None,
                 span,
             }
@@ -279,28 +255,22 @@ fn make_configs() -> Vec<BenchConfig> {
         // 13. Multiple rules — first one matches
         BenchConfig {
             name: "multiple_rules_first_match",
-            sampler: DatadogSampler::new(
-                vec![
-                    SamplingRule::new(0.1, Some("api-service".into()), None, None, None, None),
-                    SamplingRule::new(0.5, Some("web-service".into()), None, None, None, None),
-                    SamplingRule::new(1.0, None, None, None, None, None),
-                ],
-                100,
-            ),
+            sampler: make_sampler(vec![
+                SamplingRule::new(0.1, Some("api-service".into()), None, None, None, None),
+                SamplingRule::new(0.5, Some("web-service".into()), None, None, None, None),
+                SamplingRule::new(1.0, None, None, None, None, None),
+            ]),
             is_parent_sampled: None,
             span: make_span("test-operation", "api-service", "test"),
         },
         // 14. Multiple rules — last one matches (all prior rules evaluated)
         BenchConfig {
             name: "multiple_rules_last_match",
-            sampler: DatadogSampler::new(
-                vec![
-                    SamplingRule::new(0.1, Some("api-service".into()), None, None, None, None),
-                    SamplingRule::new(0.5, Some("web-service".into()), None, None, None, None),
-                    SamplingRule::new(1.0, None, None, None, None, None),
-                ],
-                100,
-            ),
+            sampler: make_sampler(vec![
+                SamplingRule::new(0.1, Some("api-service".into()), None, None, None, None),
+                SamplingRule::new(0.5, Some("web-service".into()), None, None, None, None),
+                SamplingRule::new(1.0, None, None, None, None, None),
+            ]),
             is_parent_sampled: None,
             span: make_span("grpc.request", "other-service", "GetUser"),
         },
@@ -312,20 +282,17 @@ fn make_configs() -> Vec<BenchConfig> {
             }
             BenchConfig {
                 name: "many_attributes_tag_rule",
-                sampler: DatadogSampler::new(
-                    vec![SamplingRule::new(
-                        1.0,
-                        None,
-                        None,
-                        None,
-                        Some(std::collections::HashMap::from([(
-                            "key10".to_string(),
-                            "value10".to_string(),
-                        )])),
-                        None,
-                    )],
-                    100,
-                ),
+                sampler: make_sampler(vec![SamplingRule::new(
+                    1.0,
+                    None,
+                    None,
+                    None,
+                    Some(std::collections::HashMap::from([(
+                        "key10".to_string(),
+                        "value10".to_string(),
+                    )])),
+                    None,
+                )]),
                 is_parent_sampled: None,
                 span,
             }
@@ -333,17 +300,14 @@ fn make_configs() -> Vec<BenchConfig> {
         // 16. Parent not sampled — short-circuits before rule evaluation
         BenchConfig {
             name: "parent_not_sampled_short_circuit",
-            sampler: DatadogSampler::new(
-                vec![SamplingRule::new(
-                    1.0,
-                    Some("my-service".into()),
-                    Some("http.*".into()),
-                    None,
-                    None,
-                    None,
-                )],
-                100,
-            ),
+            sampler: make_sampler(vec![SamplingRule::new(
+                1.0,
+                Some("my-service".into()),
+                Some("http.*".into()),
+                None,
+                None,
+                None,
+            )]),
             is_parent_sampled: Some(false),
             span: make_span("http.request", "my-service", "GET /api/v1/users"),
         },
@@ -351,17 +315,14 @@ fn make_configs() -> Vec<BenchConfig> {
         // Unicode fallback path (case-insensitive Unicode lowercasing).
         BenchConfig {
             name: "unicode_uppercase_service_rule",
-            sampler: DatadogSampler::new(
-                vec![SamplingRule::new(
-                    1.0,
-                    Some("caf\u{00e9}-*".into()),
-                    None,
-                    None,
-                    None,
-                    None,
-                )],
-                100,
-            ),
+            sampler: make_sampler(vec![SamplingRule::new(
+                1.0,
+                Some("caf\u{00e9}-*".into()),
+                None,
+                None,
+                None,
+                None,
+            )]),
             is_parent_sampled: None,
             // "CAFÉ-PAYMENT" — uppercase including Unicode 'É' (U+00C9), must match "café-*".
             span: make_span("http.request", "CAF\u{00c9}-PAYMENT", "GET /api/v1/users"),
@@ -412,9 +373,14 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 }
 
 fn criterion_benchmark_allocs(c: &mut Criterion<AllocatedBytesMeasurement<System>>) {
+    // Only scenarios that allocate in steady state (Unicode lowercasing) are benchmarked here;
+    // zero-allocation ASCII paths are verified in `tests/no_alloc.rs`.
     let configs = make_configs();
 
-    for config in &configs {
+    for config in configs
+        .iter()
+        .filter(|config| config.name == "unicode_uppercase_service_rule")
+    {
         c.bench_function(
             &format!("datadog_sample_span/{}/allocated_bytes", config.name),
             |b| {

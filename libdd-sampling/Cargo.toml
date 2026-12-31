@@ -19,7 +19,7 @@ bench = false
 name = "sampling_bench"
 harness = false
 path = "benches/sampling_bench.rs"
-required-features = ["v04_span"]
+required-features = ["v04_span", "bench-internals"]
 
 [[bench]]
 name = "span_sampler_bench"
@@ -33,18 +33,24 @@ harness = false
 path = "benches/glob_matcher_bench.rs"
 required-features = ["bench-internals"]
 
+[[test]]
+name = "no_alloc"
+path = "tests/no_alloc.rs"
+required-features = ["v04_span"]
+
 [dependencies]
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
 lru = { workspace = true, default-features = true }
+foldhash = { workspace = true, optional = true }
 libdd-types = { path = "../libdd-types", version = "1.0.0", default-features = false, features = ["std"] }
 libdd-trace-utils = { path = "../libdd-trace-utils", version = "17.0.0", default-features = false, optional = true }
 
 [features]
 v04_span = ["dep:libdd-trace-utils"]
-# Exposes internal modules (e.g. `glob_matcher`) for benchmarks. Not intended for downstream
-# consumers — enable only when running benches in this crate.
-bench-internals = []
+# Exposes internal modules (e.g. `glob_matcher`) and deterministic hashers for benchmarks.
+# Not intended for downstream consumers; enable only when running benches in this crate.
+bench-internals = ["dep:foldhash"]
 
 [dev-dependencies]
 criterion.workspace = true

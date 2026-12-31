@@ -106,7 +106,10 @@ fn bench_insert(c: &mut Criterion) {
                     }
                     map
                 },
-                BatchSize::SmallInput,
+                // Use a fixed batch size (matching `bench_dedup`) instead of
+                // `BatchSize::SmallInput`. `SmallInput` clones one map per iteration in the
+                // sample, so early samples fit in L1 cache while later samples spill into L3/RAM.
+                rebuild_input_batch_size(n),
             )
         });
     }

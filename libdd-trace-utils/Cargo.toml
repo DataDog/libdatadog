@@ -20,6 +20,26 @@ harness = false
 path = "benches/main.rs"
 
 [[bench]]
+name = "deserialization"
+harness = false
+path = "benches/deserialization.rs"
+
+[[bench]]
+name = "deserialization_v05"
+harness = false
+path = "benches/deserialization_v05.rs"
+
+[[bench]]
+name = "span_pool"
+harness = false
+path = "benches/span_pool.rs"
+
+[[bench]]
+name = "span_pool_v1"
+harness = false
+path = "benches/span_pool_v1.rs"
+
+[[bench]]
 name = "vec_map_bench"
 harness = false
 path = "benches/vec_map_bench.rs"

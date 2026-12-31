@@ -4,6 +4,7 @@
 //! Single span sampling, configured with `DD_SPAN_SAMPLING_RULES`: keeps some spans of a trace
 //! whose sampling decision is to drop it.
 
+use crate::BenchBuildHasher;
 use crate::dd_constants::{
     SPAN_SAMPLING_MAX_PER_SECOND_TAG_KEY, SPAN_SAMPLING_MECHANISM_TAG_KEY,
     SPAN_SAMPLING_RULE_RATE_TAG_KEY,
@@ -151,7 +152,7 @@ struct SpanSamplingRule {
     service_matcher: Option<GlobMatcher>,
     name_matcher: Option<GlobMatcher>,
     resource_matcher: Option<GlobMatcher>,
-    tag_matchers: HashMap<String, GlobMatcher>,
+    tag_matchers: HashMap<String, GlobMatcher, BenchBuildHasher>,
     sample_rate: f64,
     rate_sampler: RateSampler,
     max_per_second: Option<f64>,

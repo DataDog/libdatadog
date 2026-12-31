@@ -74,9 +74,12 @@ fn insert_dictionary_strings_concurrently(strings: &[Vec<String>]) -> ProfilesDi
 
 pub fn bench_profile_string_inserts(c: &mut Criterion) {
     let mut group = c.benchmark_group("profiles_dictionary/profile_string_inserts");
+    // Multi-threaded dictionary inserts take tens of ms per iteration at 16 threads.
+    // 25 samples over 5 s keeps wall time bounded while collecting enough samples
+    // for statistical power.
     group.warm_up_time(Duration::from_secs(1));
     group.measurement_time(Duration::from_secs(5));
-    group.sample_size(10);
+    group.sample_size(25);
 
     for thread_count in THREAD_COUNTS {
         // Precompute input outside the measured closure so the benchmark measures

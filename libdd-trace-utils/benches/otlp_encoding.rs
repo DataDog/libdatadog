@@ -82,11 +82,13 @@ pub fn otlp_encoding_benches(c: &mut Criterion) {
     let (spans, _) = msgpack_decoder::v04::from_slice(bytes.as_slice()).expect("decode fixture");
 
     // 1) native spans -> prost OTLP IR (the mapper).
+    // Each 1,000-span trace is hundreds of KB and takes hundreds of microseconds.
+    // `PerIteration` clones one trace at a time instead of pre-allocating many copies for a sample.
     c.bench_function(&format!("otlp/map_to_prost/{id}"), |b| {
         b.iter_batched(
             || spans.clone(),
             |s| black_box(map_traces_to_otlp(black_box(&s), &info, false)),
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         )
     });
 
@@ -111,7 +113,7 @@ pub fn otlp_encoding_benches(c: &mut Criterion) {
                 let req = map_traces_to_otlp(&s, &info, false);
                 black_box(encode_otlp_protobuf(&req))
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         )
     });
 
@@ -123,7 +125,7 @@ pub fn otlp_encoding_benches(c: &mut Criterion) {
                 let req = map_traces_to_otlp(&s, &info, false);
                 black_box(encode_otlp_json(&req).expect("json"))
             },
-            BatchSize::SmallInput,
+            BatchSize::PerIteration,
         )
     });
 }

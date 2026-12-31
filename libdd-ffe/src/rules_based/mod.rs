@@ -29,3 +29,11 @@ pub use ufc::{
 };
 
 pub use crate::{ExpectedFlagType, FlagType};
+
+#[cfg(not(feature = "bench-internals"))]
+pub(crate) type BenchBuildHasher = std::collections::hash_map::RandomState;
+/// Fixed-seed default hasher used only under `bench-internals` so per-process random seeds do
+/// not shift `HashMap`/`HashSet` layouts across runs.
+#[cfg(feature = "bench-internals")]
+pub(crate) type BenchBuildHasher =
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;

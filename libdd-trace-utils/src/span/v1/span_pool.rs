@@ -3,7 +3,10 @@
 
 use super::{Span, TraceChunk};
 use crate::span::TraceData;
+#[cfg(not(feature = "bench-internals"))]
 use rand::{Rng as _, SeedableRng as _};
+#[cfg(feature = "bench-internals")]
+use std::cell::Cell;
 use std::cell::RefCell;
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
@@ -24,6 +27,7 @@ use thread_local::ThreadLocal;
 ///
 /// Dropping a fixed pct of what's returned ensures that we eventually free memory if usage
 /// spikes, and then goes down.
+#[cfg(not(feature = "bench-internals"))]
 fn drop_policy() -> bool {
     const PCT_RETURNED_DROPPED: f64 = 0.1;
     thread_local! {
@@ -31,6 +35,19 @@ fn drop_policy() -> bool {
         static RNG: RefCell<rand::rngs::SmallRng> = RefCell::new(rand::rngs::SmallRng::seed_from_u64(4));
     }
     RNG.with_borrow_mut(|r| r.gen_bool(PCT_RETURNED_DROPPED))
+}
+
+/// Deterministic 1-in-10 drop policy used only under `bench-internals` so short allocation
+/// benchmarks do not fluctuate from RNG coin-flip variance.
+#[cfg(feature = "bench-internals")]
+fn drop_policy() -> bool {
+    const DROP_EVERY_N_BATCHES: u8 = 10;
+    thread_local! {
+        static COUNTER: Cell<u8> = const { Cell::new(0) };
+    }
+    let next = (COUNTER.get() + 1) % DROP_EVERY_N_BATCHES;
+    COUNTER.set(next);
+    next == 0
 }
 
 /// Max items per recycled batch. Larger batches are split so no thread hoards a big batch in its
@@ -443,6 +460,13 @@ mod tests {
         assert!(pooled.is_empty());
         drop(pooled);
         assert!(!pool.is_empty(), "dropped chunks should feed back the pool");
+    }
+
+    #[cfg(feature = "bench-internals")]
+    #[test]
+    fn drop_policy_drops_exact_ten_percent() {
+        let dropped = (0..100).filter(|_| drop_policy()).count();
+        assert_eq!(dropped, 10);
     }
 
     #[test]

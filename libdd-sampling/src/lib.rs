@@ -25,6 +25,14 @@
 )]
 
 pub(crate) mod agent_service_sampler;
+
+#[cfg(not(feature = "bench-internals"))]
+pub(crate) type BenchBuildHasher = std::collections::hash_map::RandomState;
+/// Fixed-seed default hasher used only under `bench-internals` so per-process random seeds do
+/// not shift `HashMap` layouts across runs.
+#[cfg(feature = "bench-internals")]
+pub(crate) type BenchBuildHasher =
+    std::hash::BuildHasherDefault<std::collections::hash_map::DefaultHasher>;
 pub(crate) mod bounded_byte_cache;
 pub(crate) mod constants;
 pub(crate) mod datadog_sampler;
@@ -35,7 +43,11 @@ pub(crate) mod glob_matcher;
 #[cfg(feature = "bench-internals")]
 #[doc(hidden)]
 pub mod glob_matcher;
+#[cfg(not(feature = "bench-internals"))]
 pub(crate) mod rate_limiter;
+#[cfg(feature = "bench-internals")]
+#[doc(hidden)]
+pub mod rate_limiter;
 pub(crate) mod rate_sampler;
 pub(crate) mod rules_sampler;
 pub(crate) mod sampling_rule;

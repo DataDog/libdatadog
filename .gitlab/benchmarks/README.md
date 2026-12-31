@@ -48,6 +48,19 @@ On `main`, the full workspace runs and the baseline is the previous release tag.
 A benchmark that does not exist on the baseline is skipped on the baseline side; it appears in the
 comparison from the first run that contains it on both sides.
 
+# Criterion sampling
+
+- **`SamplingMode::Auto` (default):** Criterion picks `Linear` (`d, 2d, ..., N*d` iterations per
+  sample) for fast benchmarks and switches to `Flat` (constant `k` iterations per sample) when
+  `Linear` would overshoot `measurement_time`.
+- **Measured time vs wall time:** Criterion plans iteration counts from *measured* time and always
+  runs at least `sample_size` samples (at least 1 iteration each). Benchmarks with heavy unmeasured
+  work per iteration (setup, flushes, or waits outside a custom timer) can run much longer than
+  `measurement_time` unless they override `measurement_time` or `sample_size`.
+- **`BatchSize::SmallInput`:** clones one input copy per iteration in the sample. For medium or
+  large inputs under `Linear` mode, use `BatchSize::PerIteration` or `BatchSize::NumIterations(k)`
+  so late samples do not spill out of CPU cache.
+
 # How to update a benchmark
 
 Edit the criterion code and open a PR. The PR's benchmark run compares the new code against the

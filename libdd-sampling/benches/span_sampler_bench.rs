@@ -127,7 +127,12 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 }
 
 fn criterion_benchmark_allocs(c: &mut Criterion<AllocatedBytesMeasurement<System>>) {
-    for config in &make_configs() {
+    // Only scenarios that allocate in steady state (Unicode lowercasing) are benchmarked here;
+    // zero-allocation ASCII paths are verified in `tests/no_alloc.rs`.
+    for config in make_configs()
+        .iter()
+        .filter(|config| config.name == "unicode_service_rule")
+    {
         c.bench_function(
             &format!("span_sampler_sample/{}/allocated_bytes", config.name),
             |b| b.iter(|| sample_span(config)),

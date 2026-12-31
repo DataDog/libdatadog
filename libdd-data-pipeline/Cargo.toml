@@ -98,6 +98,9 @@ h2.workspace = true
 hyper = { workspace = true, features = ["server", "http1"] }
 zstd.workspace = true
 
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc.workspace = true
+
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 zrip = { workspace = true, features = ["alloc"] }
 

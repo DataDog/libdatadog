@@ -19,14 +19,19 @@
 
 use std::alloc::System;
 
-use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group};
+use criterion::{BenchmarkId, Criterion, Throughput, black_box, criterion_group, criterion_main};
 use libdd_tinybytes::BytesString;
 use libdd_trace_utils::msgpack_decoder;
 use libdd_trace_utils::span::SharedDictBytes;
 use libdd_trace_utils::span::v04::SpanBytes;
 use libdd_trace_utils::span::v05::{self, from_v04_span};
 use libdd_trace_utils::span::vec_map::VecMap;
-use tools::bench_utils::{AllocatedBytesMeasurement, memory_allocated_criterion};
+use tools::bench_utils::{
+    AllocatedBytesMeasurement, ReportingAllocator, memory_allocated_criterion,
+};
+
+#[global_allocator]
+static GLOBAL: ReportingAllocator<System> = ReportingAllocator::new(System);
 
 /// Number of meta tags per span. Picked to resemble a typical instrumented span (service/runtime
 /// metadata, a couple of resource attributes, thread info, etc.).
@@ -169,7 +174,6 @@ fn build_v05_payload(num_traces: usize, spans_per_trace: usize, unique_per_span:
 fn bench_v05_matrix<M: criterion::measurement::Measurement>(
     c: &mut Criterion<M>,
     group_name: &str,
-    sample_size: usize,
 ) {
     // A representative chunked payload: 20 traces (the upper-bound trace count for a tracer flush)
     // with a varying number of spans each. Span counts stay realistic for a single flush while
@@ -178,8 +182,6 @@ fn bench_v05_matrix<M: criterion::measurement::Measurement>(
     let span_counts = [10, 100, 500];
 
     let mut group = c.benchmark_group(group_name);
-
-    group.sample_size(sample_size);
 
     for &spans_per_trace in &span_counts {
         for (sharing_label, unique_per_span) in [("high_sharing", false), ("low_sharing", true)] {
@@ -210,18 +212,20 @@ fn bench_v05_matrix<M: criterion::measurement::Measurement>(
 }
 
 fn deserialize_msgpack_v05(c: &mut Criterion) {
-    bench_v05_matrix(c, "msgpack_decoder::v05", 100);
+    bench_v05_matrix(c, "msgpack_decoder::v05");
 }
 
 /// Allocation-measured counterpart. The dictionary-dedup path clones a `Bytes` slice for every
 /// string slot, so the amount allocated per decode is the metric most directly affected by the
 /// sharing ratio.
 fn deserialize_msgpack_v05_allocs(c: &mut Criterion<AllocatedBytesMeasurement<System>>) {
-    bench_v05_matrix(c, "msgpack_decoder::v05 (allocs)", 10);
+    bench_v05_matrix(c, "msgpack_decoder::v05 (allocs)");
 }
 
 criterion_group!(deserialize_v05_benches, deserialize_msgpack_v05);
 // Not `criterion_group!`: its `config =` would be overridden by the command-line flags.
-pub fn deserialize_v05_alloc_benches() {
-    deserialize_msgpack_v05_allocs(&mut memory_allocated_criterion(&super::GLOBAL));
+fn deserialize_v05_alloc_benches() {
+    deserialize_msgpack_v05_allocs(&mut memory_allocated_criterion(&GLOBAL));
 }
+
+criterion_main!(deserialize_v05_benches, deserialize_v05_alloc_benches);

@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crate::rules_based::{
-    Configuration, EvaluationContext, ExpectedFlagType, Str, Timestamp,
+    BenchBuildHasher, Configuration, EvaluationContext, ExpectedFlagType, Str, Timestamp,
     error::EvaluationError,
     timestamp::OptOutTimestamp,
     ufc::{
@@ -227,16 +227,16 @@ impl Configuration {
             now,
             exclusion,
             max_dependency_depth: None,
-            active: HashSet::new(),
+            active: HashSet::with_hasher(BenchBuildHasher::default()),
             provenance: Vec::new(),
-            memo: HashMap::new(),
+            memo: HashMap::with_hasher(BenchBuildHasher::default()),
             evaluations: Vec::new(),
         };
         let evaluated = session.evaluate_flag(flag_key, expected_type, 0);
         if let Ok(root) = &evaluated {
             let mut pending = vec![root.provenance];
-            let mut visited = HashSet::new();
-            let mut exposed = HashSet::new();
+            let mut visited = HashSet::with_hasher(BenchBuildHasher::default());
+            let mut exposed = HashSet::with_hasher(BenchBuildHasher::default());
             while let Some(index) = pending.pop() {
                 if visited.insert(index) {
                     let (key, children) = &session.provenance[index];
@@ -304,10 +304,10 @@ struct EvaluationSession<'a> {
     now: Timestamp,
     exclusion: ExperimentationExclusion,
     max_dependency_depth: Option<u16>,
-    active: HashSet<Str>,
+    active: HashSet<Str, BenchBuildHasher>,
     // Arena of selected-path edges; memo entries share indices, never transitive sets.
     provenance: Vec<(Str, Vec<usize>)>,
-    memo: HashMap<Str, EvaluatedFlag>,
+    memo: HashMap<Str, EvaluatedFlag, BenchBuildHasher>,
     evaluations: Vec<EvaluationRecord>,
 }
 

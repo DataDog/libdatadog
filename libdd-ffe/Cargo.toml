@@ -84,3 +84,5 @@ pyo3 = ["dep:pyo3"]
 protobuf = ["dep:prost", "dep:prost-types", "serde_json/float_roundtrip"]
 generate-protobuf = ["protobuf", "dep:prost-build", "dep:protoc-bin-vendored"]
 remote-config = ["dep:libdd-remote-config"]
+# Opt-in switch for crate-internal microbenchmarks (deterministic HashMap/HashSet seeds).
+bench-internals = []

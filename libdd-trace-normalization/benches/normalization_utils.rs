@@ -156,7 +156,10 @@ fn normalize_v1_span_bench(c: &mut Criterion) {
             b.iter_batched_ref(
                 || span.clone(),
                 |s| black_box(normalizer_v1::normalize_span(black_box(s), "python")),
-                BatchSize::SmallInput,
+                // Use a fixed batch size instead of `BatchSize::SmallInput`. `SmallInput` clones
+                // one span per iteration in the sample, so early samples fit in L1 cache while
+                // later samples spill into L3/RAM.
+                BatchSize::NumIterations(32),
             )
         },
     );

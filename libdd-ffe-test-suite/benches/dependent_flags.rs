@@ -6,41 +6,7 @@ use libdd_ffe::rules_based::{
     Configuration, EvaluationContext, ExpectedFlagType, UniversalFlagConfig,
 };
 use serde_json::json;
-use std::{
-    alloc::{GlobalAlloc, Layout, System},
-    hint::black_box,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
-};
-
-struct CountingAllocator;
-static COUNTING: AtomicBool = AtomicBool::new(false);
-static ALLOCATIONS: AtomicUsize = AtomicUsize::new(0);
-static BYTES: AtomicUsize = AtomicUsize::new(0);
-
-// This standalone benchmark counts allocation requests during one evaluation,
-// excluding fixture compilation and Criterion's own bookkeeping.
-unsafe impl GlobalAlloc for CountingAllocator {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(layout.size(), Ordering::Relaxed);
-        }
-        unsafe { System.alloc(layout) }
-    }
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        if COUNTING.load(Ordering::Relaxed) {
-            ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
-            BYTES.fetch_add(size, Ordering::Relaxed);
-        }
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: CountingAllocator = CountingAllocator;
+use std::hint::black_box;
 
 fn bench_dependencies(c: &mut Criterion) {
     let parent = json!({"key":"parent","enabled":true,"variationType":"BOOLEAN",
@@ -124,21 +90,10 @@ fn bench_dependencies(c: &mut Criterion) {
             assert_eq!(warmup.result.is_err(), failure);
             assert_eq!(warmup.evaluations.len(), edges);
             drop(warmup);
-            ALLOCATIONS.store(0, Ordering::Relaxed);
-            BYTES.store(0, Ordering::Relaxed);
-            COUNTING.store(true, Ordering::Relaxed);
-            let trace = evaluate();
-            COUNTING.store(false, Ordering::Relaxed);
             let name = format!(
                 "dependent_flags/chain_{edges}_{}",
                 if failure { "failure" } else { "success" }
             );
-            eprintln!(
-                "{name}: {} allocation requests, {} bytes requested per evaluation",
-                ALLOCATIONS.load(Ordering::Relaxed),
-                BYTES.load(Ordering::Relaxed)
-            );
-            drop(trace);
             c.bench_function(&name, |b| b.iter(|| black_box(evaluate())));
         }
     }

@@ -20,7 +20,7 @@ path = "benches/dependent_flags.rs"
 protobuf = ["libdd-ffe/protobuf"]
 
 [dev-dependencies]
-libdd-ffe = { path = "../libdd-ffe", features = ["flagevaluation-evp"] }
+libdd-ffe = { path = "../libdd-ffe", features = ["flagevaluation-evp", "bench-internals"] }
 chrono = { workspace = true, features = ["now", "serde"] }
 criterion = { workspace = true, features = ["html_reports"] }
 # Only builder().is_test().try_init() used; colored timestamps/regex filter syntax not needed.
