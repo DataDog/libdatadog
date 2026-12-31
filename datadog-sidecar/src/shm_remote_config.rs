@@ -1530,6 +1530,36 @@ mod tests {
         }
     }
 
+    /// Creates config storage whose live debugging configs take rate limiter slots from `arena`.
+    fn storage_with_limiter_arena(
+        arena: Arc<Mutex<ShmLimiterMemory<()>>>,
+    ) -> ShmRemoteConfigs<NotifyDummy> {
+        let invariants = ConfigInvariants {
+            language: "php".to_string(),
+            tracer_version: "test".to_string(),
+            // The file scheme disables background fetching for these storage tests.
+            endpoint: libdd_types::Endpoint::from_slice(&format!(
+                "file:///rc-limiter-slots-{}",
+                std::process::id()
+            )),
+            agentless: None,
+        };
+        ShmRemoteConfigs::new(
+            invariants,
+            Box::new(|| {}),
+            Duration::from_secs(60),
+            Some(arena),
+        )
+    }
+
+    fn live_debugging_config(snapshots_per_second: f64) -> Vec<u8> {
+        format!(
+            r#"{{"id": "rate-limited", "type": "SERVICE_CONFIGURATION",
+                 "sampling": {{"snapshotsPerSecond": {snapshots_per_second}}}}}"#
+        )
+        .into_bytes()
+    }
+
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_live_debugging_config_update_that_raises_the_snapshot_rate_gets_a_new_limiter_slot() {
@@ -1538,45 +1568,52 @@ mod tests {
         let arena = Arc::new(Mutex::new(
             ShmLimiterMemory::<()>::create(arena_path).unwrap(),
         ));
-        let invariants = ConfigInvariants {
-            language: "php".to_string(),
-            tracer_version: "test".to_string(),
-            // The file scheme disables background fetching for this storage test.
-            endpoint: libdd_types::Endpoint::from_slice(&format!(
-                "file:///rc-rate-raise-{}",
-                std::process::id()
-            )),
-            agentless: None,
-        };
-        let shm = ShmRemoteConfigs::<NotifyDummy>::new(
-            invariants,
-            Box::new(|| {}),
-            Duration::from_secs(60),
-            Some(arena.clone()),
-        );
+        let shm = storage_with_limiter_arena(arena.clone());
         let storage = &shm.0.storage.storage;
         let path =
             Arc::new(RemoteConfigPath::parse("employee/LIVE_DEBUGGING/rate-raise/config").unwrap());
-        let config = |rate: f64| {
-            format!(
-                r#"{{"id": "rate-raise", "type": "SERVICE_CONFIGURATION",
-                     "sampling": {{"snapshotsPerSecond": {rate}}}}}"#
-            )
-            .into_bytes()
-        };
         let slot_index =
             |file: &StoredShmFile| file.limiter.lock_or_panic().slot().unwrap().index();
 
-        let file = storage.store(1, path, config(0.01)).unwrap();
+        let file = storage.store(1, path, live_debugging_config(0.01)).unwrap();
         let lower_rate_slot = slot_index(&file);
-        storage.update(&file, 2, config(0.02)).unwrap();
+        storage
+            .update(&file, 2, live_debugging_config(0.02))
+            .unwrap();
         let raised_rate_slot = slot_index(&file);
-        storage.update(&file, 3, config(0.01)).unwrap();
+        storage
+            .update(&file, 3, live_debugging_config(0.01))
+            .unwrap();
 
         assert_ne!(raised_rate_slot, lower_rate_slot);
         assert_eq!(slot_index(&file), raised_rate_slot);
         drop(file);
         arena.lock_or_panic().unlink();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_live_debugging_config_is_stored_without_a_limiter_slot_when_the_arena_has_none() {
+        let arena_path =
+            CString::new(format!("/ddlimiters-rc-none-{}", std::process::id())).unwrap();
+        let retired_arena = Arc::new(Mutex::new(
+            ShmLimiterMemory::<()>::create(arena_path.clone()).unwrap(),
+        ));
+        let replacing_arena = ShmLimiterMemory::<()>::create(arena_path).unwrap();
+        let shm = storage_with_limiter_arena(retired_arena);
+        let path =
+            Arc::new(RemoteConfigPath::parse("employee/LIVE_DEBUGGING/rate-none/config").unwrap());
+
+        let file = shm
+            .0
+            .storage
+            .storage
+            .store(1, path, live_debugging_config(1.0))
+            .unwrap();
+
+        assert!(file.limiter.lock_or_panic().slot().is_none());
+        drop(file);
+        replacing_arena.unlink();
     }
 
     /// Identical config files and limiter indices still refer to a new arena after restart.
