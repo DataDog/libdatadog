@@ -7,7 +7,8 @@ use libdd_regex::Regex;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
-use std::sync::LazyLock;
+
+use once_cell::race::OnceBox;
 
 const UUID_SOURCE: &str =
     r"[0-9a-f]{8}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{4}[-_][0-9a-f]{12}";
@@ -17,25 +18,37 @@ const PCF_UUID_SOURCE: &str = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-
 const CONTAINER_SOURCE: &str = r"[0-9a-f]{64}";
 const TASK_SOURCE: &str = r"[0-9a-f]{32}-\d+";
 
-pub(crate) static LINE_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    #[allow(clippy::unwrap_used)]
-    Regex::new(r"^\d+:[^:]*:(.+)$").unwrap()
-});
+// `OnceBox`es, not `LazyLock`s: they are compiled the first time an agent request carries the
+// entity headers, which a `fork()` can land in, and a `LazyLock` would leave the child blocked on
+// them.
+static LINE_REGEX: OnceBox<Regex> = OnceBox::new();
+static CONTAINER_REGEX: OnceBox<Regex> = OnceBox::new();
 
-pub(crate) static CONTAINER_REGEX: LazyLock<Regex> = LazyLock::new(|| {
-    #[allow(clippy::unwrap_used)]
-    Regex::new(&format!(
-        r"({UUID_SOURCE}|{PCF_UUID_SOURCE}|{CONTAINER_SOURCE}|{TASK_SOURCE})(?:\.scope(?:/[^/ \t]+)?)? *$"
-    ))
-    .unwrap()
-});
+fn line_regex() -> &'static Regex {
+    LINE_REGEX.get_or_init(|| {
+        #[allow(clippy::unwrap_used)]
+        Box::new(Regex::new(r"^\d+:[^:]*:(.+)$").unwrap())
+    })
+}
+
+pub(crate) fn container_regex() -> &'static Regex {
+    CONTAINER_REGEX.get_or_init(|| {
+        #[allow(clippy::unwrap_used)]
+        Box::new(
+            Regex::new(&format!(
+                r"({UUID_SOURCE}|{PCF_UUID_SOURCE}|{CONTAINER_SOURCE}|{TASK_SOURCE})(?:\.scope(?:/[^/ \t]+)?)? *$"
+            ))
+            .unwrap(),
+        )
+    })
+}
 
 fn parse_line(line: &str) -> Option<&str> {
     // unwrap is OK since if regex matches then the groups must exist
     #[allow(clippy::unwrap_used)]
-    LINE_REGEX
+    line_regex()
         .captures(line)
-        .and_then(|captures| CONTAINER_REGEX.captures(captures.get(1).unwrap().as_str()))
+        .and_then(|captures| container_regex().captures(captures.get(1).unwrap().as_str()))
         .map(|captures| captures.get(1).unwrap().as_str())
 }
 

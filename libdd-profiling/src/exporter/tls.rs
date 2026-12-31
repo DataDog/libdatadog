@@ -18,6 +18,11 @@
 //! safe to create before `fork()`. Security.framework work is deferred to
 //! each child's first TLS handshake.
 //!
+//! The cached configuration is held in a `OnceBox`, not a `LazyLock`: on Linux
+//! building it loads the root certificates, which is slow enough for a `fork()`
+//! to land in the middle of it, and a `LazyLock` would then leave the child
+//! blocked on it forever. With `OnceBox` the child builds its own.
+//!
 //! [`ProfileExporter`]: super::ProfileExporter
 
 /// Wraps a [`rustls::ClientConfig`] that has been pre-configured with the
@@ -87,15 +92,18 @@ impl TlsConfig {
     }
 }
 
-static TLS_CONFIG: std::sync::LazyLock<Result<TlsConfig, String>> =
-    std::sync::LazyLock::new(|| {
-        TlsConfig::new().map_err(|err| format!("failed to initialize TLS configuration: {err}"))
-    });
+static TLS_CONFIG: once_cell::race::OnceBox<Result<TlsConfig, String>> =
+    once_cell::race::OnceBox::new();
 
 pub(crate) fn cached_tls_config() -> anyhow::Result<TlsConfig> {
     TLS_CONFIG
-        .as_ref()
-        .map(Clone::clone)
+        .get_or_init(|| {
+            Box::new(
+                TlsConfig::new()
+                    .map_err(|err| format!("failed to initialize TLS configuration: {err}")),
+            )
+        })
+        .clone()
         .map_err(|err| anyhow::anyhow!("{err}"))
 }
 

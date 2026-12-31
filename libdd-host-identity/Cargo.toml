@@ -27,6 +27,8 @@ features = [
 http = { workspace = true, features = ["std"] }
 libdd-regex = { version = "1.0.0", path = "../libdd-regex" }
 libdd-env = { version = "1.0.0", path = "../libdd-env" }
+# `race::OnceBox` caches the entity headers without a lock that a `fork()` could strand.
+once_cell = { workspace = true, features = ["alloc"] }
 
 [dev-dependencies]
 indexmap = { workspace = true, default-features = true }

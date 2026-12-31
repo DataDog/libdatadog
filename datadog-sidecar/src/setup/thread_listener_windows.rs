@@ -65,6 +65,10 @@ impl MasterListener {
     }
 
     /// Shutdown the master listener thread.
+    ///
+    /// Waits at most `LISTENER_JOIN_TIMEOUT` (10 seconds) for the thread to exit. A thread still
+    /// running after that is detached with its code kept loaded, and an error is returned, so that
+    /// a stuck listener cannot block the host's shutdown forever.
     pub fn shutdown() -> io::Result<()> {
         let listener_mutex = MASTER_LISTENER.get_or_init(|| Mutex::new(None));
         let mut listener_guard = listener_mutex
@@ -77,9 +81,10 @@ impl MasterListener {
             }
 
             if let Some(handle) = master.thread_handle.take() {
-                handle
-                    .join()
-                    .map_err(|_| io::Error::other("Failed to join listener thread"))?;
+                super::listener_shutdown::join_within(
+                    handle,
+                    super::listener_shutdown::LISTENER_JOIN_TIMEOUT,
+                )?;
             }
 
             info!("Master listener thread shut down successfully");
