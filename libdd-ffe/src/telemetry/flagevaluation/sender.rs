@@ -1,7 +1,7 @@
 // Copyright 2026-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
-use super::{FfeFlagEvaluationBatch, encode_flag_evaluation_payloads};
+use super::{FfeFlagEvaluationBatch, FfeFlagEvaluationBatchV2, encode_flag_evaluation_payloads_v2};
 use http::Method;
 use http::header::HeaderValue;
 use http::uri::PathAndQuery;
@@ -103,7 +103,17 @@ pub async fn send_flag_evaluation_batch<C: HttpClientCapability + SleepCapabilit
     batch: FfeFlagEvaluationBatch,
     config: &FlagEvaluationEvpSendConfig,
 ) -> Option<super::FlagEvaluationEvpPayloadBuildResult> {
-    let result = match encode_flag_evaluation_payloads(batch, config.payload_size_limit) {
+    send_flag_evaluation_batch_v2(client, endpoint, batch.into(), config).await
+}
+
+/// POST an environment-aware flag evaluation batch through the Agent EVP proxy.
+pub async fn send_flag_evaluation_batch_v2<C: HttpClientCapability + SleepCapability>(
+    client: &C,
+    endpoint: &Endpoint,
+    batch: FfeFlagEvaluationBatchV2,
+    config: &FlagEvaluationEvpSendConfig,
+) -> Option<super::FlagEvaluationEvpPayloadBuildResult> {
+    let result = match encode_flag_evaluation_payloads_v2(batch, config.payload_size_limit) {
         Ok(result) => result,
         Err(e) => {
             tracing::debug!("ffe flagevaluation sender failed to encode batch payload: {e:?}");
@@ -207,7 +217,7 @@ mod tests {
 
     use super::super::{
         AllocationKey, ContextDD, EvalError, FfeFlagEvaluationEvent, FlagEvalEventContext, FlagKey,
-        MAX_EVENTS_PER_POST, TargetingRuleKey, VariantKey,
+        MAX_EVENTS_PER_POST, TargetingRuleKey, VariantKey, encode_flag_evaluation_payloads,
     };
 
     use crate::test_logging::{captured_logs, start_log_capture};
