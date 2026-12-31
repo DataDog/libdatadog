@@ -139,6 +139,13 @@ impl LocalLimiter {
         update.is_ok()
     }
 
+    /// Raise the outstanding debt to at least the outstanding debt of
+    /// `other`.
+    pub fn absorb_debt(&self, other: &LocalLimiter) {
+        self.deadline
+            .fetch_max(other.deadline.load(Ordering::Relaxed), Ordering::Relaxed);
+    }
+
     /// Return the outstanding virtual-time debt as a fraction of `granularity`.
     pub fn rate(&self, granularity: Duration) -> f64 {
         let Some(granularity) = duration_nanos(granularity) else {
@@ -368,6 +375,23 @@ mod tests {
         assert!(!limiter.admit(once_per_fifty_seconds, 1000 + 49 * TIME_PER_SECOND));
         assert!(!limiter.admit(once_per_fifty_seconds, 1000 + 100 * TIME_PER_SECOND - 1));
         assert!(limiter.admit(once_per_fifty_seconds, 1000 + 100 * TIME_PER_SECOND));
+    }
+
+    #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
+    #[test]
+    fn a_limiter_that_absorbs_the_debt_of_another_waits_for_the_larger_debt() {
+        let once_per_hundred_seconds = rate_admission(0.01).unwrap();
+        let indebted = LocalLimiter::default();
+        let idle = LocalLimiter::default();
+        assert!(indebted.admit(once_per_hundred_seconds, 1000));
+
+        idle.absorb_debt(&indebted);
+        indebted.absorb_debt(&LocalLimiter::default());
+
+        for limiter in [&idle, &indebted] {
+            assert!(!limiter.admit(once_per_hundred_seconds, 1000 + 100 * TIME_PER_SECOND - 1));
+        }
+        assert!(idle.admit(once_per_hundred_seconds, 1000 + 100 * TIME_PER_SECOND));
     }
 
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]

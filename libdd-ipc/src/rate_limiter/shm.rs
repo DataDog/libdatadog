@@ -509,6 +509,20 @@ impl<Inner: ShmSafe> ShmLimiter<Inner> {
             .unwrap_or(0.0)
     }
 
+    /// Raise the outstanding debt of this slot to at least the outstanding
+    /// debt of `other`, with the semantics of
+    /// [`LocalLimiter::absorb_debt`].
+    ///
+    /// Returns false, and changes nothing, when either slot lies outside
+    /// the mapping.
+    pub fn absorb_debt(&self, other: &ShmLimiter<Inner>) -> bool {
+        self.with_limiter(|limiter| {
+            other.with_limiter(|other_limiter| limiter.limiter.absorb_debt(&other_limiter.limiter))
+        })
+        .flatten()
+        .is_some()
+    }
+
     /// # Safety
     /// Callers MUST NOT do any other operations on this instance if dropping was successful.
     pub unsafe fn drop_if_rc_1(&mut self) -> bool {
@@ -699,6 +713,40 @@ mod tests {
         assert!(!limiter.inc_at_rate(0.0), "a zero rate admits nothing");
         assert!(limiter.inc_at_rate(0.5));
         drop(limiter);
+        limiters.unlink();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_slot_that_absorbs_the_debt_of_another_slot_waits_for_that_debt() {
+        let path = CString::new(format!("/ddlimiters-absorb-{}", std::process::id())).unwrap();
+        let mut limiters = ShmLimiterMemory::<()>::create(path).unwrap();
+        let indebted = limiters.alloc().unwrap();
+        let idle = limiters.alloc().unwrap();
+        assert!(indebted.inc_at_rate(0.01));
+
+        assert!(idle.absorb_debt(&indebted));
+
+        assert!(!idle.inc_at_rate(0.01));
+        drop((indebted, idle));
+        limiters.unlink();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_slot_outside_the_mapping_neither_absorbs_nor_lends_debt() {
+        let path = CString::new(format!("/ddlimiters-absorbout-{}", std::process::id())).unwrap();
+        let mut limiters = ShmLimiterMemory::<()>::create(path).unwrap();
+        let indebted = limiters.alloc().unwrap();
+        let idle = limiters.alloc().unwrap();
+        assert!(indebted.inc_at_rate(0.01));
+        let outside = ShmLimiter::owning(1, arena(&limiters));
+
+        assert!(!outside.absorb_debt(&indebted));
+        assert!(!idle.absorb_debt(&outside));
+
+        assert!(idle.inc_at_rate(0.01));
+        drop((indebted, idle, outside));
         limiters.unlink();
     }
 
