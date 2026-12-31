@@ -475,7 +475,7 @@ mod tests {
         );
         let file = Arc::new(StoredShmFile {
             handle: Mutex::new(Some(handle)),
-            limiter: Mutex::new(None),
+            limiter: Mutex::default(),
             refcount: FileRefcountData::new(1, path.clone()),
         });
         let weak = Arc::downgrade(&file);

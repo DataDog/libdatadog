@@ -1,7 +1,9 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache
 // License Version 2.0. This product includes software developed at Datadog (https://www.datadoghq.com/). Copyright 2021-Present Datadog, Inc.
 
+mod live_debugging_limiter;
 pub(crate) mod publication;
+use live_debugging_limiter::LiveDebuggingLimiter;
 pub use publication::CdnRegistration;
 use publication::{PublicationStore, publish_directory};
 
@@ -197,7 +199,7 @@ struct ConfigFileStorage<N: NotifyTarget + 'static> {
 
 struct StoredShmFile {
     handle: Mutex<Option<NamedShmHandle>>, // just an option to use the handle under lock
-    limiter: Mutex<Option<ShmLimiter<()>>>,
+    limiter: Mutex<LiveDebuggingLimiter>,
     refcount: FileRefcountData,
 }
 
@@ -208,16 +210,22 @@ impl RefcountedFile for StoredShmFile {
 }
 
 impl<N: NotifyTarget + 'static> ConfigFileStorage<N> {
-    /// No limiter means no rate limiting: either the segment could not be created, which is
-    /// already reported where it happened, or no slot is available right now. The latter is
-    /// retried on the next update of the file.
-    fn alloc_live_debugging_limiter(&self, path: &RemoteConfigPath) -> Option<ShmLimiter<()>> {
+    /// Allocate a rate limiter slot for the live debugging config at `path`.
+    ///
+    /// No slot is returned when the segment could not be created, which is already reported where
+    /// it happened, or when no slot is available right now, which is logged with
+    /// `unavailable_consequence`.
+    fn alloc_live_debugging_limiter(
+        &self,
+        path: &RemoteConfigPath,
+        unavailable_consequence: &str,
+    ) -> Option<ShmLimiter<()>> {
         let limiter = self.limiter.as_ref()?;
         let allocated = limiter.lock_or_panic().alloc();
         if allocated.is_none() {
             warn!(
                 "No rate limiter slot available for live debugging config {path}; \
-                 not rate limited (will retry on the next update)"
+                 {unavailable_consequence}"
             );
         }
         allocated
@@ -233,15 +241,13 @@ impl<N: NotifyTarget + 'static> FileStorage for ConfigFileStorage<N> {
         path: Arc<RemoteConfigPath>,
         file: Vec<u8>,
     ) -> anyhow::Result<Arc<StoredShmFile>> {
-        Ok(Arc::new(StoredShmFile {
-            handle: Mutex::new(Some(store_shm(version, &path, file)?)),
-            limiter: Mutex::new(if path.product() == RemoteConfigProduct::LiveDebugging {
-                self.alloc_live_debugging_limiter(&path)
-            } else {
-                None
-            }),
+        let stored = Arc::new(StoredShmFile {
+            handle: Mutex::new(None),
+            limiter: Mutex::default(),
             refcount: FileRefcountData::new(version, path),
-        }))
+        });
+        self.update(&stored, version, file)?;
+        Ok(stored)
     }
 
     fn update(
@@ -250,13 +256,18 @@ impl<N: NotifyTarget + 'static> FileStorage for ConfigFileStorage<N> {
         version: u64,
         contents: Vec<u8>,
     ) -> anyhow::Result<()> {
-        *file.handle.lock_or_panic() = Some(store_shm(version, &file.refcount.path, contents)?);
-        // Retry a slot allocation which failed when the file was first stored.
-        if file.refcount.path.product() == RemoteConfigProduct::LiveDebugging {
-            let mut limiter = file.limiter.lock_or_panic();
-            if limiter.is_none() {
-                *limiter = self.alloc_live_debugging_limiter(&file.refcount.path);
-            }
+        let path = &file.refcount.path;
+        let is_live_debugging = path.product() == RemoteConfigProduct::LiveDebugging;
+        let snapshot_rate = is_live_debugging
+            .then(|| live_debugging_limiter::snapshot_rate(path, &contents))
+            .flatten();
+        *file.handle.lock_or_panic() = Some(store_shm(version, path, contents)?);
+        if is_live_debugging {
+            file.limiter
+                .lock_or_panic()
+                .apply_version(snapshot_rate, |consequence| {
+                    self.alloc_live_debugging_limiter(path, consequence)
+                });
         }
         Ok(())
     }
@@ -342,7 +353,7 @@ impl<N: NotifyTarget + 'static> MultiTargetHandlers<N, Self, NativeCapabilities>
                 serialized.extend_from_slice(path);
             }
             serialized.push(b':');
-            if let Some(ref limiter) = *file.limiter.lock_or_panic() {
+            if let Some(limiter) = file.limiter.lock_or_panic().slot() {
                 serialized.extend_from_slice(limiter.index().to_string().as_bytes());
             } else {
                 serialized.push(b'0');
@@ -1517,6 +1528,55 @@ mod tests {
         } else {
             unreachable!("expected RemoteConfigUpdate::Add for the LiveDebugger config");
         }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_live_debugging_config_update_that_raises_the_snapshot_rate_gets_a_new_limiter_slot() {
+        let arena_path =
+            CString::new(format!("/ddlimiters-rc-raise-{}", std::process::id())).unwrap();
+        let arena = Arc::new(Mutex::new(
+            ShmLimiterMemory::<()>::create(arena_path).unwrap(),
+        ));
+        let invariants = ConfigInvariants {
+            language: "php".to_string(),
+            tracer_version: "test".to_string(),
+            // The file scheme disables background fetching for this storage test.
+            endpoint: libdd_types::Endpoint::from_slice(&format!(
+                "file:///rc-rate-raise-{}",
+                std::process::id()
+            )),
+            agentless: None,
+        };
+        let shm = ShmRemoteConfigs::<NotifyDummy>::new(
+            invariants,
+            Box::new(|| {}),
+            Duration::from_secs(60),
+            Some(arena.clone()),
+        );
+        let storage = &shm.0.storage.storage;
+        let path =
+            Arc::new(RemoteConfigPath::parse("employee/LIVE_DEBUGGING/rate-raise/config").unwrap());
+        let config = |rate: f64| {
+            format!(
+                r#"{{"id": "rate-raise", "type": "SERVICE_CONFIGURATION",
+                     "sampling": {{"snapshotsPerSecond": {rate}}}}}"#
+            )
+            .into_bytes()
+        };
+        let slot_index =
+            |file: &StoredShmFile| file.limiter.lock_or_panic().slot().unwrap().index();
+
+        let file = storage.store(1, path, config(0.01)).unwrap();
+        let lower_rate_slot = slot_index(&file);
+        storage.update(&file, 2, config(0.02)).unwrap();
+        let raised_rate_slot = slot_index(&file);
+        storage.update(&file, 3, config(0.01)).unwrap();
+
+        assert_ne!(raised_rate_slot, lower_rate_slot);
+        assert_eq!(slot_index(&file), raised_rate_slot);
+        drop(file);
+        arena.lock_or_panic().unlink();
     }
 
     /// Identical config files and limiter indices still refer to a new arena after restart.
