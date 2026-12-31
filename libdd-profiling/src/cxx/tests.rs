@@ -291,6 +291,16 @@ fn test_profile_timestamped_sample_operations() {
 }
 
 #[test]
+fn test_profile_serialize_ends_at_next_profile_start() {
+    let mut profile = create_test_profile();
+
+    let first = profile.serialize().unwrap();
+    let second = profile.serialize().unwrap();
+
+    assert_eq!(first.inner.end, second.inner.start);
+}
+
+#[test]
 fn test_status_and_result_accessors() {
     let status = ffi::Status::err(errors::Operation::AddSample, "boom");
     assert!(!status.ok());
