@@ -3420,7 +3420,7 @@ dependencies = [
  "serde",
  "serde_json",
  "strum",
- "target-triple",
+ "target-tuple",
  "tempfile",
  "thiserror 2.0.17",
  "tokio",
@@ -6174,10 +6174,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b1dd07eb858a2067e2f3c7155d54e929265c264e6f37efe3ee7a8d1b5a1dd0ba"
 
 [[package]]
-name = "target-triple"
-version = "0.1.4"
+name = "target-tuple"
+version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1ac9aa371f599d22256307c24a9d748c041e548cbf599f35d890f9d365361790"
+checksum = "876fef147edbcbddc8ac5cbbba92c7b86519e314e86638596c09673b2ed01e7f"
 
 [[package]]
 name = "tempfile"

@@ -278,7 +278,7 @@ impl ProfileExporter {
 
         // Add runtime platform tag (last, no trailing comma)
         {
-            let t = tag!("runtime_platform", target_triple::TARGET);
+            let t = tag!("runtime_platform", target_tuple::TARGET);
             // Using try_reserve_exact since this is the last tag
             tags.try_reserve_exact(t.as_ref().len())?;
             tags.push_str(t.as_ref());
