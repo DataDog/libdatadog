@@ -1906,7 +1906,8 @@ fn collapse_multi_values(s: &str) -> String {
 
 /// What we substitute for a SQL value when we fail to obfuscate it *inside a JSON document*, such
 /// as a database query plan.
-pub const SQL_OBFUSCATION_FAILURE_REPLACEMENT: &str = "Failed to obfuscate SQL string.";
+pub const SQL_OBFUSCATION_FAILURE_REPLACEMENT: &str =
+    "Datadog-agent failed to obfuscate SQL string. Enable agent debug logs for more info.";
 
 /// What we write in place of a SQL span resource, `sql.query` tag, or stats group resource we
 /// failed to obfuscate.

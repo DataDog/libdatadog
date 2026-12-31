@@ -254,10 +254,11 @@ impl JsonObfuscator {
     /// Obfuscates a JSON string, passing the value of every key in
     /// [`JsonObfuscatorConfig::transform_keys`] through `transform`.
     ///
-    /// `transform` receives the unescaped string value and returns its replacement, borrowed from
-    /// its argument, borrowed from elsewhere (a `&'static str` works), or owned. The replacement
-    /// is JSON-escaped before it is written. A value whose transform returns `Err` is written as
-    /// `"?"` and the error is reported; the pass continues.
+    /// `transform` receives a string unescaped, a number or boolean as written, and an empty string
+    /// for `null`. It returns the replacement, borrowed from its argument, borrowed from elsewhere
+    /// (a `&'static str` works), or owned. The replacement is JSON-escaped before it is written. A
+    /// value whose transform returns `Err` is written as `"?"` and the error is reported; the pass
+    /// continues.
     ///
     /// This allocates an output string per call and retains nothing. Use [`Self::obfuscate_into`]
     /// on a hot path.
@@ -639,9 +640,8 @@ where
             return;
         };
 
-        // A literal arrives here as it was written. A string is unescaped before it is
-        // transformed; anything else - a number, `true`, a string `serde_json` will not accept -
-        // is passed on verbatim.
+        // A literal arrives here as it was written, and `unescape` turns it into the text to
+        // transform.
         //
         // `literal` is built from `char_indices` offsets of `input`, so it is in bounds and on
         // character boundaries; `unwrap_or_default` only keeps that assumption from panicking.
@@ -705,29 +705,77 @@ enum Unescaped<'a> {
     Buffered,
 }
 
-/// Unescapes the JSON string literal `literal` (quotes included) for the transform callback.
+/// Decodes the JSON literal `literal` (a string has its quotes) for the transform callback.
 ///
-/// A literal with no escape sequence is the common case and is returned as a slice of itself,
-/// leaving `buffer` untouched. Anything else goes through `serde_json`, into `buffer`. A literal
-/// that is not a string, or that `serde_json` rejects, is returned verbatim, quotes and all.
+/// As in the Datadog Agent, a string is unescaped, `null` is an empty string, and any other literal
+/// is returned verbatim. Only a string with an escape sequence, the uncommon case, uses `buffer`.
 fn unescape<'a>(literal: &'a str, buffer: &mut String) -> Unescaped<'a> {
     let unquoted = literal.strip_prefix('"').and_then(|s| s.strip_suffix('"'));
     match unquoted {
         Some(s) if !s.contains('\\') => Unescaped::Borrowed(s),
-        Some(_) => {
+        Some(s) => {
             buffer.clear();
-            // `serde_json` cannot append to a `&mut String`, so the escaped case - the uncommon
-            // one - allocates a string that is then copied into the reusable buffer.
-            match serde_json::from_str::<String>(literal) {
-                Ok(s) => {
-                    buffer.push_str(&s);
-                    Unescaped::Buffered
-                }
-                Err(_) => Unescaped::Borrowed(literal),
-            }
+            unescape_into(s, buffer);
+            Unescaped::Buffered
         }
+        None if literal == "null" => Unescaped::Borrowed(""),
         None => Unescaped::Borrowed(literal),
     }
+}
+
+/// Appends the unescaped form of `s`, the inside of a string literal the scanner accepted.
+///
+/// This never fails: a surrogate without its other half becomes U+FFFD, as in Go's `encoding/json`.
+/// `serde_json` rejects such a string, and passing it on still quoted would make a SQL transform
+/// read the whole query as one quoted identifier and keep its literals.
+fn unescape_into(s: &str, buffer: &mut String) {
+    let mut rest = s;
+    while let Some((plain, escaped)) = rest.split_once('\\') {
+        buffer.push_str(plain);
+        let mut chars = escaped.chars();
+        let unescaped = match chars.next() {
+            Some('b') => '\x08',
+            Some('f') => '\x0c',
+            Some('n') => '\n',
+            Some('r') => '\r',
+            Some('t') => '\t',
+            Some('u') => {
+                let (c, after) = unescape_unicode(chars.as_str());
+                buffer.push(c);
+                rest = after;
+                continue;
+            }
+            // `"`, `\` and `/` stand for themselves. The scanner accepts nothing else.
+            Some(c) => c,
+            None => return,
+        };
+        buffer.push(unescaped);
+        rest = chars.as_str();
+    }
+    buffer.push_str(rest);
+}
+
+/// Decodes the `\u` escape whose hex digits start `s`, together with the low surrogate escape after
+/// it if there is one. Returns the character and the rest of `s`.
+fn unescape_unicode(s: &str) -> (char, &str) {
+    let Some((high, after)) = split_hex4(s) else {
+        return (char::REPLACEMENT_CHARACTER, "");
+    };
+    if let Some(c) = char::from_u32(u32::from(high)) {
+        return (c, after);
+    }
+    if let Some((low, after_pair)) = after.strip_prefix("\\u").and_then(split_hex4)
+        && let Some(Ok(c)) = char::decode_utf16([high, low]).next()
+    {
+        return (c, after_pair);
+    }
+    (char::REPLACEMENT_CHARACTER, after)
+}
+
+/// Splits four hex digits off the front of `s`.
+fn split_hex4(s: &str) -> Option<(u16, &str)> {
+    let (digits, rest) = s.split_at_checked(4)?;
+    Some((u16::from_str_radix(digits, 16).ok()?, rest))
 }
 
 #[cfg(test)]
@@ -1073,30 +1121,33 @@ mod tests {
         assert_eq!(out, r#"{"query":"kept"}"#);
     }
 
-    /// A transform value that cannot be unquoted reaches the callback verbatim, quotes included.
     #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
-    fn test_unquotable_transform_value_is_passed_through_verbatim() {
-        // A number: not a quoted string, so there is nothing to unquote.
-        let seen = Cell::new(String::new());
-        let JsonObfuscationOutcome { report, .. } =
-            obf_keys(&[], &["query"]).obfuscate_with(r#"{"query":42}"#, |v| {
-                seen.set(v.to_owned());
+    fn test_transform_value_is_decoded_like_the_agent() {
+        let obfuscator = obf_keys(&[], &["query"]);
+        for (literal, expected) in [
+            ("42", "42"),
+            ("-1.5e3", "-1.5e3"),
+            ("true", "true"),
+            ("null", ""),
+            (r#""null""#, "null"),
+            (r#""a\/b\"\\\b\f\n\r\t""#, "a/b\"\\\u{8}\u{c}\n\r\t"),
+            (r#""\u0041\u00e9""#, "A\u{e9}"),
+            (r#""\ud83d\ude00""#, "\u{1f600}"),
+            (r#""x\ud800y""#, "x\u{fffd}y"),
+            (r#""\udc00""#, "\u{fffd}"),
+            (r#""\ud800\ud83d\ude00""#, "\u{fffd}\u{1f600}"),
+            (r#""\ud800\n""#, "\u{fffd}\n"),
+            (r#""\ud800\u0041""#, "\u{fffd}A"),
+        ] {
+            let mut seen = Vec::new();
+            let outcome = obfuscator.obfuscate_with(&format!(r#"{{"query":{literal}}}"#), |v| {
+                seen.push(v.to_owned());
                 Ok::<_, SqlObfuscationError>(Cow::Borrowed("kept"))
             });
-        assert!(report.is_clean());
-        assert_eq!(seen.into_inner(), "42");
-
-        // A string the scanner accepts but `serde_json` rejects - here a lone surrogate - also
-        // reaches the callback verbatim, quotes included.
-        let seen = Cell::new(String::new());
-        let JsonObfuscationOutcome { report, .. } =
-            obf_keys(&[], &["query"]).obfuscate_with(r#"{"query":"\ud800"}"#, |v| {
-                seen.set(v.to_owned());
-                Ok::<_, SqlObfuscationError>(Cow::Borrowed("kept"))
-            });
-        assert!(report.is_clean());
-        assert_eq!(seen.into_inner(), r#""\ud800""#);
+            assert!(outcome.report.is_clean());
+            assert_eq!(seen, [expected], "literal: {literal}");
+        }
     }
 
     /// The callback can return a borrow of its argument, a `&'static str`, or an owned string.
