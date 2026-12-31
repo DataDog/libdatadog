@@ -60,7 +60,7 @@ pico-args.workspace = true
 # Only reads/writes tar archives; no extended-attribute handling needed.
 tar.workspace = true
 tools = { path = "../tools" }
-toml = { workspace = true, features = ["parse"] }
+toml = { workspace = true, features = ["parse", "serde"] }
 serde.workspace = true
 libdd-regex = { path = "../libdd-regex" }
 
