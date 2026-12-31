@@ -38,6 +38,11 @@ const DELAYS_NEWER_VERSION_CONSEQUENCE: &str =
 /// version stored late leaves no debt that delays the newer version.
 /// Tracers that still apply an older version use the slot of that
 /// version until they apply the update.
+///
+/// A new version also takes the debt of the slot of each stored older
+/// version whose lowest rate is not below its own rate. A tracer that
+/// skips a version thus keeps the debt of the version it applied, though
+/// a raise moved the skipped version to another slot.
 #[derive(Clone, Default)]
 pub(super) struct LiveDebuggingLimiters {
     /// The stored versions of each config.
@@ -140,7 +145,8 @@ impl LiveDebuggingLimiters {
     /// It gets a new slot when no other version is stored, and when a
     /// slot can be allocated and its rate is above the lowest rate of
     /// that slot or below the rate of a newer version that uses that
-    /// slot.
+    /// slot. Its slot takes the debt of the slots of stored older versions
+    /// whose lowest rate is not below its rate.
     ///
     /// # Arguments
     ///
@@ -198,6 +204,17 @@ impl LiveDebuggingLimiters {
             }
             None => LimiterSlot::new(allocate(NO_SLOT_CONSEQUENCE)?, snapshot_rate),
         };
+        for (older_version, older) in versions.range(..version) {
+            let older_lowest_rate = *older.slot.lowest_snapshot_rate.lock_or_panic();
+            let takes_debt =
+                !Arc::ptr_eq(&older.slot, &slot) && !is_above(snapshot_rate, older_lowest_rate);
+            if takes_debt && !slot.limiter.absorb_debt(&older.slot.limiter) {
+                warn!(
+                    "Failed carrying the rate limiter debt of live debugging config {path} \
+                     version {older_version} to version {version}"
+                );
+            }
+        }
         let limiter = Arc::new(VersionLimiter {
             slot: slot.clone(),
             registry: self.registry.clone(),
@@ -317,6 +334,34 @@ mod tests {
 
         assert!(!same_slot(&raised_rate_slot, &lower_rate_slot));
         assert!(raised_rate_slot.limiter().inc_at_rate(0.02));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_lowered_rate_on_the_slot_of_a_raise_keeps_the_debt_of_the_slot_before_the_raise() {
+        let mut arena = Arena::create("ld-skip");
+        let before_raise = arena.slot(1, Some(0.02)).unwrap();
+        let raised = arena.slot(2, Some(0.04)).unwrap();
+        assert!(before_raise.limiter().inc_at_rate(0.02));
+
+        let lowered = arena.slot(3, Some(0.01)).unwrap();
+
+        assert!(same_slot(&lowered, &raised));
+        assert!(!lowered.limiter().inc_at_rate(0.01));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_rate_above_the_lowest_rate_of_an_older_slot_leaves_the_debt_of_that_slot() {
+        let mut arena = Arena::create("ld-keepraise");
+        let before_raise = arena.slot(1, Some(0.01)).unwrap();
+        let raised = arena.slot(2, Some(0.04)).unwrap();
+        assert!(before_raise.limiter().inc_at_rate(0.01));
+
+        let lowered = arena.slot(3, Some(0.02)).unwrap();
+
+        assert!(same_slot(&lowered, &raised));
+        assert!(lowered.limiter().inc_at_rate(0.02));
     }
 
     #[test]
@@ -464,6 +509,20 @@ mod tests {
         assert!(same_slot(&newer_slot, &first_slot));
         assert!(!same_slot(&late_slot, &first_slot));
         assert!(same_slot(&unchanged_slot, &newer_slot));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_late_version_on_a_new_slot_keeps_the_debt_of_the_older_slot() {
+        let mut arena = Arena::create("ld-latedebt");
+        let first_slot = arena.slot(1, Some(0.04)).unwrap();
+        let _newer_slot = arena.slot(3, Some(0.02)).unwrap();
+        assert!(first_slot.limiter().inc_at_rate(0.04));
+
+        let late_slot = arena.slot(2, Some(0.01)).unwrap();
+
+        assert!(!same_slot(&late_slot, &first_slot));
+        assert!(!late_slot.limiter().inc_at_rate(0.01));
     }
 
     #[test]
