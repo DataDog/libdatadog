@@ -49,6 +49,12 @@ static DISTRUSTED_SPKIS: LazyLock<HashSet<&'static [u8]>> = LazyLock::new(|| {
     HashSet::from_iter(DISTRUSTED_SPKI_BYTES.iter().map(AsRef::as_ref))
 });
 
+/// Forces [`DISTRUSTED_SPKIS`], which is otherwise built by the first certificate verification.
+/// See [`crate::prepare_for_fork`].
+pub(super) fn force_lazy_statics() {
+    LazyLock::force(&DISTRUSTED_SPKIS);
+}
+
 /// A [`ServerCertVerifier`] that rejects any certificate chain containing a
 /// known-compromised public key before delegating to the wrapped verifier.
 ///

@@ -103,6 +103,9 @@ impl MasterListener {
     /// Counterpart of the Unix entry point, and a no-op here.
     pub fn reap_bound_files_at_exit() {}
 
+    /// No-op on Windows, which does not support fork; kept for API compatibility with Unix.
+    pub fn before_fork() {}
+
     /// No-op on Windows; kept for API compatibility with Unix.
     ///
     /// # Safety

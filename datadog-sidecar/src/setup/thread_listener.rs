@@ -313,6 +313,32 @@ impl MasterListener {
         }
     }
 
+    /// Prepare this process for `fork()`; the parent-side counterpart of
+    /// [`Self::clear_inherited_state`].
+    ///
+    /// The listener thread builds process-wide state lazily, on first request: the
+    /// `libdd-networking` statics (e.g. the HTTP connector and its root certificates), the
+    /// `libdd-host-identity` entity headers, the sidecar's [`Config`] and its log filter and
+    /// writer. A fork during one of those initializers leaves the child holding
+    /// its `Once`, with no thread to finish it, so a promoted child blocks forever. This forces
+    /// that state now, so the child inherits it complete.
+    ///
+    /// A no-op unless this process runs the master listener.
+    pub fn before_fork() {
+        if Self::is_active() {
+            libdd_networking::prepare_for_fork();
+            // The listener's agent requests also build the entity headers lazily; consuming the
+            // whole iterator forces CONTAINER_ID, ENTITY_ID and DD_EXTERNAL_ENV.
+            let _ = libdd_host_identity::entity_id::get_entity_headers().count();
+            // The listener thread reads ENV_CONFIG lazily (at startup and per request); the
+            // Config passed to MasterListener::start is ignored by run_listener.
+            let _ = Config::get();
+            // Session configuration builds the log filter and writer lazily, on the listener
+            // thread.
+            crate::log::force_lazy_statics();
+        }
+    }
+
     /// Clear inherited sidecar state after fork.
     ///
     /// # Safety

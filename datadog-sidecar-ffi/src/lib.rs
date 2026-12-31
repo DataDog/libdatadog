@@ -394,6 +394,27 @@ pub extern "C" fn ddog_sidecar_is_master_listener_active() -> bool {
     MasterListener::is_active()
 }
 
+/// Call in the parent right before `fork()`. The parent-side counterpart of
+/// `ddog_sidecar_clear_inherited_listener`.
+///
+/// If this process runs the master listener, initializes now the state its thread otherwise
+/// builds lazily while serving a request (such as the `libdd-networking` HTTP connector and its
+/// root certificates), waiting for any initialization that thread already started. Otherwise a
+/// fork landing mid-initialization leaves the child blocked forever the first time it needs
+/// that state, e.g. once it promotes itself to master. On Linux, initialization can include
+/// synchronous certificate I/O; neither it nor waiting for another thread has a timeout. A
+/// no-op when this process runs no master listener.
+///
+/// Call it before every fork whose child may clear and restart the listener, including forks
+/// done by native extensions of the host language; a fork that skips it can still inherit a
+/// half-initialized value. Do not register this as a `pthread_atfork` prepare handler: it
+/// takes the listener's mutex and can build or wait for the connector, which is not
+/// async-signal-safe.
+#[unsafe(no_mangle)]
+pub extern "C" fn ddog_sidecar_before_fork() {
+    MasterListener::before_fork();
+}
+
 /// # Safety
 /// On Unix, call in the child after fork, before starting threads. Inherited sidecar
 /// tasks and references to their state must not be used afterward.

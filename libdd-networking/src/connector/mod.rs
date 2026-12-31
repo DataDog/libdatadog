@@ -70,6 +70,47 @@ pub enum Connector {
 #[cfg(feature = "http-client")]
 static DEFAULT_CONNECTOR: LazyLock<Connector> = LazyLock::new(Connector::new);
 
+/// Forces every lazily initialized, process-wide static of this module. See
+/// [`crate::prepare_for_fork`].
+pub(crate) fn force_lazy_statics() {
+    // Also covers the one-time crypto provider installation: building the connector builds the
+    // TLS configuration.
+    #[cfg(feature = "http-client")]
+    if crypto_provider_ready() {
+        LazyLock::force(&DEFAULT_CONNECTOR);
+    }
+
+    // Otherwise only forced by the first certificate verification, i.e. mid-request.
+    #[cfg(any(
+        all(feature = "tls-core", not(feature = "use_webpki_roots")),
+        feature = "tls-distrust"
+    ))]
+    certificate_distrust::force_lazy_statics();
+}
+
+/// Whether the default connector can be built now. With `tls-core` and without `https` or
+/// `fips`, the host installs the crypto provider; building the connector before that would
+/// cache a plain-HTTP connector, or panic and poison it when rustls cannot pick a provider
+/// from its crate features. Under `https` and `fips` the connector builds from rustls's crate
+/// features, so it is always forceable. Stricter than `https::require_crypto_provider`, which
+/// skips its check under `fips`.
+#[cfg(all(
+    feature = "http-client",
+    any(not(feature = "tls-core"), feature = "https", feature = "fips")
+))]
+fn crypto_provider_ready() -> bool {
+    true
+}
+
+#[cfg(all(
+    feature = "http-client",
+    feature = "tls-core",
+    not(any(feature = "https", feature = "fips"))
+))]
+fn crypto_provider_ready() -> bool {
+    rustls::crypto::CryptoProvider::get_default().is_some()
+}
+
 #[cfg(feature = "http-client")]
 impl Default for Connector {
     fn default() -> Self {

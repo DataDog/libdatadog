@@ -24,6 +24,8 @@ fn a_forked_worker_can_start_its_own_listener() {
     let parent_arena = ShmLimiterMemory::<()>::open(&parent_path).unwrap();
 
     for promote in [false, true] {
+        // What the tracer calls before forking: forces the state the listener thread builds lazily.
+        MasterListener::before_fork();
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
         if pid == 0 {
@@ -39,6 +41,9 @@ fn a_forked_worker_can_start_its_own_listener() {
                     .set_read_timeout(Some(Duration::from_secs(5)))
                     .unwrap();
                 blocking::ping(&mut child).unwrap();
+                // Smoke check: the promoted child can build the default connector; the race
+                // itself is covered by libdd-networking/tests/prepare_for_fork.rs.
+                drop(libdd_networking::connector::Connector::default());
 
                 let child_path = shm_limiter_path();
                 assert_ne!(child_path, parent_path);
