@@ -23,3 +23,5 @@ syn = { workspace = true, features = [
     "proc-macro",
 ] }
 heck.workspace = true
+
+[lints]

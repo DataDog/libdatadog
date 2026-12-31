@@ -110,3 +110,5 @@ unexpected_cfgs = { level = "warn", check-cfg = [
     'cfg(tokio_unstable,windows_seh_wrapper)',
     'cfg(feature, values("logging"))',
 ] }
+
+[lints]

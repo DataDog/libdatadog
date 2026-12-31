@@ -43,3 +43,5 @@ libdd-otel-thread-ctx = { path = "../libdd-otel-thread-ctx", features = [
 
 [build-dependencies]
 build_common = { path = "../build-common" }
+
+[lints]

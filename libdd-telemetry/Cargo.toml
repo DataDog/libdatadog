@@ -125,3 +125,5 @@ tokio = { workspace = true, features = ["sync", "io-util", "rt-multi-thread"] }
 libdd-capabilities-impl = { path = "../libdd-capabilities-impl" }
 httpmock.workspace = true
 serde_json = { workspace = true, features = ["std"] }
+
+[lints]

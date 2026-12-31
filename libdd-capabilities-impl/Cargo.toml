@@ -35,3 +35,5 @@ tokio = { workspace = true, features = ["fs", "macros", "rt", "time"] }
 default = ["https"]
 https = ["libdd-networking/https"]
 fips = ["libdd-networking/fips"]
+
+[lints]

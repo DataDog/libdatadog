@@ -22,3 +22,5 @@ futures = { workspace = true, features = ["std"] }
 [lints.clippy]
 std_instead_of_alloc = "warn"
 std_instead_of_core = "warn"
+
+[lints]

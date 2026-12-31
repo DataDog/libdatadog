@@ -12,3 +12,5 @@ description = "Shared environment-variable parsing conventions for libdatadog cr
 
 [lib]
 bench = false
+
+[lints]

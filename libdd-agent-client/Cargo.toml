@@ -36,3 +36,5 @@ tracing.workspace = true
 httpmock.workspace = true
 rustls = { workspace = true, features = ["ring"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
+
+[lints]

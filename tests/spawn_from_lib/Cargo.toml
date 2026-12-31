@@ -19,3 +19,5 @@ prefer-dynamic = []
 anyhow = { workspace = true, default-features = true }
 spawn_worker = { path = "../../spawn_worker" }
 tempfile.workspace = true
+
+[lints]

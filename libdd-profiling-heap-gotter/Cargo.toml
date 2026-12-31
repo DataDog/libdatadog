@@ -32,3 +32,5 @@ libc.workspace = true
 libdd-profiling-heap-sampler = { version = "1.1.4", path = "../libdd-profiling-heap-sampler" }
 # Only sync #[serial] is used; `logging`/`async` defaults are unneeded.
 serial_test.workspace = true
+
+[lints]

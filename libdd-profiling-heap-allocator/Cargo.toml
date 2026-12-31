@@ -32,3 +32,5 @@ libc.workspace = true
 [[bench]]
 name = "sampler_overhead"
 harness = false
+
+[lints]

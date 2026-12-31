@@ -89,3 +89,5 @@ tempfile.workspace = true
 
 [build-dependencies]
 cxx-build = { workspace = true, optional = true }
+
+[lints]

@@ -34,3 +34,5 @@ bench = false
 name = "ddsketch_bench"
 harness = false
 path = "benches/ddsketch_bench.rs"
+
+[lints]

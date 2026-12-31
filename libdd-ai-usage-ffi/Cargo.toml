@@ -28,3 +28,5 @@ serde_json = { workspace = true, features = ["std"] }
 [dev-dependencies]
 # Regenerates the checked-in header to check that it is current.
 cbindgen = { workspace = true }
+
+[lints]

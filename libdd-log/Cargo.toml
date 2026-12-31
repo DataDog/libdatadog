@@ -18,3 +18,5 @@ chrono = { workspace = true, features = ["clock", "std"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+
+[lints]

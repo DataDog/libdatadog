@@ -35,3 +35,5 @@ stats-obfuscation = ["dep:anyhow", "dep:libdd-trace-stats", "libdd-trace-stats/s
 
 [package.metadata.cargo-machete]
 ignored = ["libdd-regex"]
+
+[lints]

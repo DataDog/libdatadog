@@ -30,3 +30,5 @@ bolero = { workspace = true, features = ["std"] }
 
 [lib]
 bench = false
+
+[lints]

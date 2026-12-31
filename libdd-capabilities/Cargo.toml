@@ -21,3 +21,5 @@ anyhow = { workspace = true, default-features = true }
 thiserror = { workspace = true, default-features = true }
 futures-channel = { workspace = true, features = ["std"] }
 futures-util = { workspace = true, features = ["alloc"] }
+
+[lints]

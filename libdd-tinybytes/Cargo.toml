@@ -27,3 +27,5 @@ bytes_string = []
 # Implements `libdd_trace_model::TraceText` for `BytesString`.
 trace-model = ["bytes_string", "dep:libdd-trace-model"]
 serialization = ["serde"]
+
+[lints]

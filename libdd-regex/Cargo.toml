@@ -27,3 +27,5 @@ regex-lite = ["dep:regex-lite"]
 # Consumers that handle user-provided regexes can enable this feature to force
 # the full `regex` crate, overriding `regex-lite` when both are active.
 require-regex-full = ["full"]
+
+[lints]

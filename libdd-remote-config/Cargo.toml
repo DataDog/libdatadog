@@ -104,3 +104,5 @@ libc.workspace = true
 
 [lib]
 bench = false
+
+[lints]

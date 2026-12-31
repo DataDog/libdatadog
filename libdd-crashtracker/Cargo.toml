@@ -104,3 +104,5 @@ cxx-build = { workspace = true, optional = true }
 [lints.clippy]
 std_instead_of_alloc = "warn"
 std_instead_of_core = "warn"
+
+[lints]

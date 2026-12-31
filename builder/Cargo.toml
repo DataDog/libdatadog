@@ -69,3 +69,5 @@ name = "release"
 path = "src/bin/release.rs"
 test = false
 bench = false
+
+[lints]

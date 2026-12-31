@@ -39,3 +39,5 @@ regex-lite = ["libdd-regex/regex-lite"]
 
 [lib]
 bench = false
+
+[lints]

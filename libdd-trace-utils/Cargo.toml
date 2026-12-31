@@ -132,3 +132,5 @@ compression = ["zstd"]
 zstd = ["dep:zstd", "dep:zrip"]
 # FIPS mode uses the FIPS-compliant cryptographic provider (Unix only)
 fips = ["libdd-networking?/fips"]
+
+[lints]

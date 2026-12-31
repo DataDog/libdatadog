@@ -38,3 +38,5 @@ default = []
 # Enable stubbing of the cgroup path so end-to-end tests can inject a fake
 # /proc/self/cgroup (php uses this for their e2e tests).
 cgroup_testing = []
+
+[lints]

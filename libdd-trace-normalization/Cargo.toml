@@ -32,3 +32,5 @@ criterion.workspace = true
 name = "normalization_utils"
 harness = false
 path = "benches/normalization_utils.rs"
+
+[lints]

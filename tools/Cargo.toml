@@ -84,3 +84,5 @@ required-features = ["cli"]
 name = "add_junit_file_attributes"
 bench = false
 required-features = ["cli"]
+
+[lints]

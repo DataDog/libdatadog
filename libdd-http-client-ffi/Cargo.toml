@@ -40,3 +40,5 @@ url = { workspace = true, features = ["std"] }
 [dev-dependencies]
 httpmock.workspace = true
 tempfile.workspace = true
+
+[lints]
