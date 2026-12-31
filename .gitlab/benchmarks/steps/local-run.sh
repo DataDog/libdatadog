@@ -20,5 +20,6 @@ export CI_PIPELINE_ID=$CI_JOB_ID
 export UPSTREAM_REPO_URL=$LOCAL_REPO_URL
 
 ./steps/run-benchmarks.sh "$@"
-./steps/analyze-results.sh "$@"
+./steps/analyze-results.sh convert
+./steps/analyze-results.sh report
 ./steps/post-pr-comment.sh

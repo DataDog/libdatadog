@@ -28,7 +28,8 @@ build-benchmark-ci-images:
 
 # The benchmark suite is sharded across parallel jobs to reduce wall-clock time. Each shard runs
 # both candidate and baseline for its assigned crates on the same runner (so the comparison stays
-# noise-controlled), then benchmarks_combine merges the shards' results into a single PR comment.
+# noise-controlled) and converts its raw results to JSON, then benchmarks_combine runs one unified
+# comparison and analysis across all shards to post a single PR comment.
 benchmarks:
   stage: benchmarks
   parallel: 3
@@ -191,7 +192,7 @@ benchmarks:
       VERBOSE="true" source "${SCRIPT_DIR}/config-benchmark-env.sh"
       checkout_source_with_submodules "${UPSTREAM_REPO_URL}" "${BASELINE_PATH}" "${BASELINE_IDENTIFIER}"
     - "${STEPS_DIR}/run-benchmarks.sh"
-    - "${STEPS_DIR}/analyze-results.sh"
+    - "${STEPS_DIR}/analyze-results.sh convert"
     - "${STEPS_DIR}/upload-results-to-s3.sh || :"
     - "${STEPS_DIR}/upload-results-to-benchmarking-api.sh || :"
     # Fail loudly if the run produced no candidate results (e.g. a step exited 0 without actually
@@ -252,9 +253,9 @@ benchmarks:
     # baseline runs its own copy of that script, so a flag added there would apply to only one side.
     RUSTFLAGS: "-C llvm-args=-align-all-functions=6"
 
-# Merges the parallel benchmark shards and posts a single PR comment. Each shard already uploaded its
-# own results to S3 / the Benchmarking API with correct per-run metadata; this job only assembles the
-# combined comment (pr-commenter uses --on-duplicate=replace, so exactly one job may comment).
+# Runs one unified comparison and analysis across all shards' converted JSONs and posts a single
+# PR comment. Each shard already uploaded its own results to S3 / the Benchmarking API with correct
+# per-run metadata (pr-commenter uses --on-duplicate=replace, so exactly one job may comment).
 benchmarks_combine:
   stage: benchmarks
   tags: ["arch:amd64"]
@@ -267,17 +268,16 @@ benchmarks_combine:
   rules: *benchmark_run_rules
   script:
     - |
-      if ! ls -d "${CI_PROJECT_DIR}"/reports-*/ >/dev/null 2>&1; then
+      set -euo pipefail
+      shopt -s nullglob
+      shard_dirs=("${CI_PROJECT_DIR}"/reports-*/)
+      if (( ${#shard_dirs[@]} == 0 )); then
         echo "No shard reports produced -> nothing to combine."
         exit 0
       fi
-    - |
-      # Assemble the files post-pr-comment.sh reads by concatenating each shard's markdown.
       export ARTIFACTS_DIR="${CI_PROJECT_DIR}/reports"
-      mkdir -p "${ARTIFACTS_DIR}/candidate" "${ARTIFACTS_DIR}/baseline"
-      cat "${CI_PROJECT_DIR}"/reports-*/comparison-baseline-vs-candidate.md > "${ARTIFACTS_DIR}/comparison-baseline-vs-candidate.md" 2>/dev/null || :
-      cat "${CI_PROJECT_DIR}"/reports-*/candidate/analysis-candidate.md     > "${ARTIFACTS_DIR}/candidate/analysis-candidate.md"     2>/dev/null || :
-      cat "${CI_PROJECT_DIR}"/reports-*/baseline/analysis-baseline.md       > "${ARTIFACTS_DIR}/baseline/analysis-baseline.md"       2>/dev/null || :
+      mkdir -p "${ARTIFACTS_DIR}"
+      "${CI_PROJECT_DIR}/.gitlab/benchmarks/steps/analyze-results.sh" report "${shard_dirs[@]}"
       "${CI_PROJECT_DIR}/.gitlab/benchmarks/steps/post-pr-comment.sh" || :
   artifacts:
     name: "reports-combined"
