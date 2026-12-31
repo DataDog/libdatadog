@@ -103,8 +103,8 @@ impl LiveDebuggingLimiters {
         }
         let older_slot = versions
             .range(..version)
-            .next_back()
-            .and_then(|(_, limiter)| Some(limiter.upgrade()?.slot.clone()));
+            .rev()
+            .find_map(|(_, limiter)| Some(limiter.upgrade()?.slot.clone()));
         let slot = match older_slot {
             Some(older_slot) => {
                 let mut lowest_rate = older_slot.lowest_snapshot_rate.lock_or_panic();
