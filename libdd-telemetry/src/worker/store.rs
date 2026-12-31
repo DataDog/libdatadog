@@ -75,8 +75,9 @@ mod queuehashmap {
             Some(&mut self.items[idx - self.popped].1)
         }
 
+        /// Item at the absolute index `idx`, or `None` if it was popped or never inserted.
         pub fn get_idx(&self, idx: usize) -> Option<&(K, V)> {
-            self.items.get(idx - self.popped)
+            self.items.get(idx.checked_sub(self.popped)?)
         }
 
         pub fn get_mut_or_insert(&mut self, key: K, default: V) -> (&mut V, bool) {
@@ -182,7 +183,8 @@ impl Keyed<DependencyKey> for Dependency {
 /// * Tries to keep a list of items that haven't been sent to datadog yet
 /// * Deduplicates items, to make sure we don't send the item twice
 pub struct Store<T, K = T> {
-    // unflushed and set contain indices into
+    // Indices into `items` of the entries not yet sent. Invariant: every index refers to an item
+    // still stored in `items`, and appears at most once, so `unflushed.len() <= items.len()`.
     unflushed: VecDeque<usize>,
     items: QueueHashMap<K, T>,
     max_items: usize,
@@ -216,11 +218,22 @@ where
             }
             return;
         }
-        if self.items.len() == self.max_items {
-            self.items.pop_front();
+        if self.items.len() >= self.max_items {
+            let oldest = self.items.iter_idx().next();
+            if let Some(evicted) = oldest {
+                self.items.pop_front();
+                // The evicted item is gone, so it can't be sent anymore: drop it from the
+                // pending queue too. It's the oldest stored index, so it's at the front unless
+                // it was already flushed or re-queued by a refresh; only then is this a scan.
+                if let Some(pos) = self.unflushed.iter().position(|&i| i == evicted) {
+                    self.unflushed.remove(pos);
+                }
+            }
         }
         let (idx, _) = self.items.insert(key, item);
-        if self.unflushed.len() == self.max_items {
+        // Unreachable while the invariant holds (pending entries are a subset of stored ones),
+        // kept as a cheap guard on the bound.
+        if self.unflushed.len() >= self.max_items {
             self.unflushed.pop_front();
         }
         self.unflushed.push_back(idx);
@@ -349,6 +362,104 @@ mod tests {
         assert_eq!(
             store.unflushed().collect::<Vec<_>>(),
             &[&Keyish("requests", 2)]
+        );
+    }
+
+    /// Simulates a successful flush the way the worker does it: send what is pending, then drop
+    /// exactly that many entries from the pending queue.
+    fn flush(store: &mut Store<Keyish, &'static str>) -> Vec<Keyish> {
+        let sent: Vec<_> = store.unflushed().cloned().collect();
+        store.removed_flushed(sent.len());
+        sent
+    }
+
+    #[cfg_attr(miri, ignore = "pure store/flush logic; no unsafe in path")]
+    #[test]
+    fn refreshed_item_evicted_before_flush_leaves_no_stale_pending_entry() {
+        let mut store: Store<Keyish, &'static str> = Store::new(2);
+        store.insert(Keyish("a", 0));
+        store.insert(Keyish("b", 0));
+        assert_eq!(flush(&mut store), [Keyish("a", 0), Keyish("b", 0)]);
+
+        // Refresh "a" so it is re-queued, then evict it with a new item before the next flush.
+        store.insert(Keyish("a", 1));
+        store.insert(Keyish("c", 0));
+        assert_eq!(store.len_stored(), 2);
+
+        let pending: Vec<_> = store.unflushed().cloned().collect();
+        assert_eq!(
+            pending.len(),
+            store.len_unflushed(),
+            "len_unflushed must match the items unflushed() yields"
+        );
+        assert_eq!(
+            pending,
+            [Keyish("c", 0)],
+            "evicted item is no longer pending"
+        );
+
+        assert_eq!(flush(&mut store), [Keyish("c", 0)]);
+        assert_eq!(
+            store.len_unflushed(),
+            0,
+            "a flush cycle leaves nothing pending"
+        );
+        assert!(!store.flush_not_empty());
+        assert!(
+            flush(&mut store).is_empty(),
+            "a delivered item must not be sent again"
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "pure store/flush logic; no unsafe in path")]
+    #[test]
+    fn pending_queue_never_exceeds_max_items_with_refreshes() {
+        const MAX: usize = 2;
+        const NAMES: [&str; 64] = [
+            "n00", "n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09", "n10", "n11",
+            "n12", "n13", "n14", "n15", "n16", "n17", "n18", "n19", "n20", "n21", "n22", "n23",
+            "n24", "n25", "n26", "n27", "n28", "n29", "n30", "n31", "n32", "n33", "n34", "n35",
+            "n36", "n37", "n38", "n39", "n40", "n41", "n42", "n43", "n44", "n45", "n46", "n47",
+            "n48", "n49", "n50", "n51", "n52", "n53", "n54", "n55", "n56", "n57", "n58", "n59",
+            "n60", "n61", "n62", "n63",
+        ];
+        let mut store: Store<Keyish, &'static str> = Store::new(MAX);
+        let check = |store: &Store<Keyish, &'static str>, step: &str| {
+            assert!(
+                store.len_unflushed() <= MAX,
+                "{step}: {} pending entries exceed max_items {MAX}",
+                store.len_unflushed()
+            );
+            assert!(store.len_stored() <= MAX, "{step}: store exceeds max_items");
+        };
+
+        store.insert(Keyish("a", 0));
+        store.insert(Keyish("b", 0));
+        flush(&mut store);
+        // Refresh then evict "a", then refresh "b" (which was flushed and is not pending).
+        store.insert(Keyish("a", 1));
+        check(&store, "refresh a");
+        store.insert(Keyish("c", 0));
+        check(&store, "insert c");
+        store.insert(Keyish("b", 1));
+        check(&store, "refresh b");
+
+        for (i, name) in NAMES.iter().enumerate() {
+            store.insert(Keyish(name, 0));
+            check(&store, &format!("insert {name}"));
+            // Keep refreshing whatever is stored so the refresh path stays exercised.
+            if i % 3 == 0 {
+                store.insert(Keyish(name, 1));
+                check(&store, &format!("refresh {name}"));
+            }
+        }
+
+        let pending = flush(&mut store);
+        assert!(pending.len() <= MAX);
+        assert_eq!(
+            store.len_unflushed(),
+            0,
+            "a flush cycle leaves nothing pending"
         );
     }
 
