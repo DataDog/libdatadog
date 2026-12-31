@@ -8,6 +8,8 @@ include:
 # the jobs that consume the image, and root globals shadow the template's globals, so without this
 # the build would push to the pinned consumer reference.
 build-benchmark-ci-images:
+  rules:
+    - when: never
   stage: benchmarks
   variables:
     BASE_CI_IMAGE_SUFFIX: "libdatadog-${CI_PIPELINE_ID}"
@@ -40,7 +42,8 @@ benchmarks:
       optional: true
   image:
     name: $BASE_CI_IMAGE
-  rules: *benchmark_run_rules
+  rules:
+    - when: always
   timeout: 80m
   retry:
     max: 2
@@ -264,7 +267,8 @@ benchmarks_combine:
       optional: true
   image:
     name: $BASE_CI_IMAGE
-  rules: *benchmark_run_rules
+  rules:
+    - when: never
   script:
     - |
       if ! ls -d "${CI_PROJECT_DIR}"/reports-*/ >/dev/null 2>&1; then
