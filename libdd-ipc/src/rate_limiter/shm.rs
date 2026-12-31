@@ -692,12 +692,14 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_fresh_slot_admits_its_first_hit_at_a_fractional_rate() {
-        let path = CString::new("/ddlimiters-fractional".to_string()).unwrap();
+        let path = CString::new(format!("/ddlimiters-fractional-{}", std::process::id())).unwrap();
         let mut limiters = ShmLimiterMemory::<()>::create(path).unwrap();
         let limiter = limiters.alloc().unwrap();
 
         assert!(!limiter.inc_at_rate(0.0), "a zero rate admits nothing");
         assert!(limiter.inc_at_rate(0.5));
+        drop(limiter);
+        limiters.unlink();
     }
 
     /// An index that never came from the allocator is refused rather than dereferenced - and
