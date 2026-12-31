@@ -8,6 +8,7 @@ use libdd_live_debugger::LiveDebuggingData;
 use libdd_remote_config::{RemoteConfigContent, RemoteConfigPath};
 use libdd_types::MutexExt;
 use std::collections::{BTreeMap, HashMap};
+use std::ops::Bound::{Excluded, Unbounded};
 use std::sync::{Arc, Mutex, Weak};
 use tracing::warn;
 
@@ -18,15 +19,20 @@ const NO_SLOT_CONSEQUENCE: &str = "not rate limited (will retry on the next upda
 const RAISED_RATE_CONSEQUENCE: &str =
     "the raised snapshot rate waits for the debt of the lower rate (will retry on the next update)";
 
+/// The consequence of a failed slot allocation for a version whose snapshot rate is below the rate
+/// of a newer version that uses the slot it would share.
+const DELAYS_NEWER_VERSION_CONSEQUENCE: &str =
+    "its lower snapshot rate delays newer versions on the slot (will retry on the next update)";
+
 /// The rate limiters of the stored versions of live debugging configs.
 ///
 /// A slot keeps all debt, and the debt left at a low rate lasts up to the cost of one admission
 /// at that rate. A new version shares the slot of the newest stored older version of its config,
-/// and its debt, unless its snapshot rate is above the lowest rate of that slot. A version that
-/// raises the rate gets a new slot, so that the raised rate applies without waiting for that debt.
-/// A version never shares the slot of a newer version, so an older version that is stored late
-/// leaves no debt in the slot of a raised rate. Tracers that still apply an older version use the
-/// slot of that version until they apply the update.
+/// and its debt. It gets a new slot instead when its snapshot rate is above the lowest rate of
+/// that slot, so that a raised rate applies without waiting for that debt. It also gets a new slot
+/// when its rate is below the rate of a newer version that uses that slot, so that an older
+/// version stored late leaves no debt that delays the newer version. Tracers that still apply an
+/// older version use the slot of that version until they apply the update.
 #[derive(Clone, Default)]
 pub(super) struct LiveDebuggingLimiters {
     /// The limiters of the stored versions of each config.
@@ -43,6 +49,9 @@ type VersionLimiters = BTreeMap<u64, Weak<VersionLimiter>>;
 pub(super) struct VersionLimiter {
     /// The slot that the version uses.
     slot: Arc<LimiterSlot>,
+    /// The snapshot rate of the version, in snapshots per second, absent for a version that has
+    /// none or that does not parse.
+    snapshot_rate: Option<f64>,
 }
 
 impl VersionLimiter {
@@ -76,8 +85,9 @@ impl LiveDebuggingLimiters {
     /// `snapshot_rate`, or `None` when no slot can be allocated.
     ///
     /// A version that is already stored keeps its limiter. Another version shares the slot of the
-    /// newest stored older version, and gets a new slot when no older version is stored, or when
-    /// its rate is above the lowest rate of that slot and a slot can be allocated.
+    /// newest stored older version. It gets a new slot when no older version is stored, and when a
+    /// slot can be allocated and its rate is above the lowest rate of that slot or below the rate
+    /// of a newer version that uses that slot.
     ///
     /// # Arguments
     ///
@@ -108,29 +118,46 @@ impl LiveDebuggingLimiters {
         let slot = match older_slot {
             Some(older_slot) => {
                 let mut lowest_rate = older_slot.lowest_snapshot_rate.lock_or_panic();
-                if raises(snapshot_rate, *lowest_rate) {
-                    match allocate(RAISED_RATE_CONSEQUENCE) {
-                        Some(limiter) => LimiterSlot::new(limiter, snapshot_rate),
-                        None => older_slot.clone(),
-                    }
+                let raises_rate = is_above(snapshot_rate, *lowest_rate);
+                let delays_newer_version = versions
+                    .range((Excluded(version), Unbounded))
+                    .filter_map(|(_, limiter)| limiter.upgrade())
+                    .any(|newer| {
+                        Arc::ptr_eq(&newer.slot, &older_slot)
+                            && is_above(newer.snapshot_rate, snapshot_rate)
+                    });
+                let new_slot = if raises_rate {
+                    allocate(RAISED_RATE_CONSEQUENCE)
+                } else if delays_newer_version {
+                    allocate(DELAYS_NEWER_VERSION_CONSEQUENCE)
                 } else {
-                    *lowest_rate = snapshot_rate.or(*lowest_rate);
-                    older_slot.clone()
+                    None
+                };
+                match new_slot {
+                    Some(limiter) => LimiterSlot::new(limiter, snapshot_rate),
+                    None => {
+                        if !raises_rate {
+                            *lowest_rate = snapshot_rate.or(*lowest_rate);
+                        }
+                        older_slot.clone()
+                    }
                 }
             }
             None => LimiterSlot::new(allocate(NO_SLOT_CONSEQUENCE)?, snapshot_rate),
         };
-        let limiter = Arc::new(VersionLimiter { slot });
+        let limiter = Arc::new(VersionLimiter {
+            slot,
+            snapshot_rate,
+        });
         versions.insert(version, Arc::downgrade(&limiter));
         Some(limiter)
     }
 }
 
-/// Return whether `snapshot_rate` is above `lowest_rate`, when both are known.
-fn raises(snapshot_rate: Option<f64>, lowest_rate: Option<f64>) -> bool {
-    snapshot_rate
-        .zip(lowest_rate)
-        .is_some_and(|(rate, lowest_rate)| rate > lowest_rate)
+/// Return whether `rate` is above `other_rate`, when both are known.
+fn is_above(rate: Option<f64>, other_rate: Option<f64>) -> bool {
+    rate.zip(other_rate)
+        .is_some_and(|(rate, other_rate)| rate > other_rate)
 }
 
 /// Return the snapshot rate of the live debugging config `contents` stored at `path`.
@@ -339,6 +366,49 @@ mod tests {
 
         assert!(same_slot(&newest_slot, &first_slot));
         assert!(!same_slot(&late_slot, &first_slot));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_late_version_below_the_rate_of_a_newer_version_on_the_older_slot_gets_a_new_slot() {
+        let mut arena = Arena::create("ld-delay");
+        let first_slot = arena.slot(1, Some(0.04)).unwrap();
+        let newer_slot = arena.slot(3, Some(0.02)).unwrap();
+
+        let late_slot = arena.slot(2, Some(0.01)).unwrap();
+        let unchanged_slot = arena.slot(4, Some(0.02)).unwrap();
+
+        assert!(same_slot(&newer_slot, &first_slot));
+        assert!(!same_slot(&late_slot, &first_slot));
+        assert!(same_slot(&unchanged_slot, &newer_slot));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_late_version_at_the_rate_of_the_newer_versions_on_the_older_slot_shares_it() {
+        let mut arena = Arena::create("ld-equal");
+        let first_slot = arena.slot(1, Some(0.04)).unwrap();
+        let newer_slot = arena.slot(3, Some(0.02)).unwrap();
+
+        let late_slot = arena.slot(2, Some(0.02)).unwrap();
+
+        assert!(same_slot(&late_slot, &first_slot));
+        assert!(same_slot(&late_slot, &newer_slot));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_late_version_below_the_rate_of_a_newer_version_shares_the_slot_when_none_is_available() {
+        let mut arena = Arena::create("ld-delayfull");
+        let first_slot = arena.slot(1, Some(0.04)).unwrap();
+        let newer_slot = arena.slot(3, Some(0.02)).unwrap();
+
+        let late_slot = arena.slot_without_free_slots(2, Some(0.01)).unwrap();
+        let raised_slot = arena.slot(4, Some(0.02)).unwrap();
+
+        assert!(same_slot(&newer_slot, &first_slot));
+        assert!(same_slot(&late_slot, &first_slot));
+        assert!(!same_slot(&raised_slot, &first_slot));
     }
 
     #[test]
