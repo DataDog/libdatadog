@@ -194,3 +194,56 @@ pub enum LiveDebuggingData {
     Probe(Probe),
     ServiceConfiguration(ServiceConfiguration),
 }
+
+impl LiveDebuggingData {
+    /// Return the snapshot rate limit, in snapshots per second, of a log probe or of the service
+    /// configuration. Other probes have no snapshot rate limit.
+    pub fn sampling_snapshots_per_second(&self) -> Option<f64> {
+        match self {
+            LiveDebuggingData::Probe(Probe {
+                probe: ProbeType::Log(log),
+                ..
+            }) => Some(log.sampling_snapshots_per_second),
+            LiveDebuggingData::Probe(_) => None,
+            LiveDebuggingData::ServiceConfiguration(config) => {
+                Some(config.sampling_snapshots_per_second)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::parse_json;
+
+    fn sampling_snapshots_per_second(json: &str) -> Option<f64> {
+        parse_json(json).unwrap().sampling_snapshots_per_second()
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
+    #[test]
+    fn log_probes_and_the_service_configuration_have_a_snapshot_rate_limit() {
+        assert_eq!(
+            sampling_snapshots_per_second(
+                r#"{"id": "log", "type": "LOG_PROBE", "where": {"methodName": "f"},
+                    "segments": [], "sampling": {"snapshotsPerSecond": 0.5}}"#
+            ),
+            Some(0.5)
+        );
+        assert_eq!(
+            sampling_snapshots_per_second(r#"{"id": "service", "type": "SERVICE_CONFIGURATION"}"#),
+            Some(5000.0)
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
+    #[test]
+    fn span_probes_have_no_snapshot_rate_limit() {
+        assert_eq!(
+            sampling_snapshots_per_second(
+                r#"{"id": "span", "type": "SPAN_PROBE", "where": {"methodName": "f"}}"#
+            ),
+            None
+        );
+    }
+}
