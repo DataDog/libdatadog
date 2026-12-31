@@ -244,6 +244,7 @@ impl FromStr for DbmsKind {
             "mysql" => Self::Mysql,
             "postgresql" => Self::Postgresql,
             "oracle" => Self::Oracle,
+            "db2" | "ibm_db2" => Self::Db2,
             _ => return Err(UnknownDBMSError),
         };
         Ok(res)
@@ -302,7 +303,14 @@ pub struct SqlConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::JsonObfuscatorConfig;
+    use super::{DbmsKind, JsonObfuscatorConfig};
+
+    #[test]
+    fn test_db2_from_str() {
+        for name in ["db2", "ibm_db2", "IBM_DB2"] {
+            assert_eq!(name.parse().ok(), Some(DbmsKind::Db2), "{name}");
+        }
+    }
 
     /// Accept `/info` and obfuscation-config field names, ignoring unknown fields.
     #[cfg_attr(miri, ignore = "pure serde config parsing; no unsafe in path")]
