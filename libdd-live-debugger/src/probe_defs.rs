@@ -185,9 +185,22 @@ pub struct ServiceConfiguration {
     pub sampling_snapshots_per_second: u32,
 }
 
+/// A probe definition which identifies its probe but cannot be installed, because the rest of the
+/// definition is invalid.
+#[derive(Debug)]
+pub struct InvalidProbe {
+    /// The id of the probe.
+    pub id: String,
+    /// The version of the probe definition.
+    pub version: u64,
+    /// The reason the definition is invalid.
+    pub error: String,
+}
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum LiveDebuggingData {
     Probe(Probe),
     ServiceConfiguration(ServiceConfiguration),
+    InvalidProbe(InvalidProbe),
 }

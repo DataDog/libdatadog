@@ -351,11 +351,34 @@ impl<'a> From<&'a libdd_live_debugger::ServiceConfiguration> for ServiceConfigur
     }
 }
 
+/// A probe definition which identifies its probe but cannot be installed, because the rest of the
+/// definition is invalid.
+#[repr(C)]
+pub struct InvalidProbe<'a> {
+    /// The id of the probe.
+    pub id: CharSlice<'a>,
+    /// The version of the probe definition.
+    pub version: u64,
+    /// The reason the definition is invalid.
+    pub error: CharSlice<'a>,
+}
+
+impl<'a> From<&'a libdd_live_debugger::InvalidProbe> for InvalidProbe<'a> {
+    fn from(from: &'a libdd_live_debugger::InvalidProbe) -> Self {
+        InvalidProbe {
+            id: from.id.as_str().into(),
+            version: from.version,
+            error: from.error.as_str().into(),
+        }
+    }
+}
+
 #[repr(C)]
 pub enum LiveDebuggingData<'a> {
     None,
     Probe(Probe<'a>),
     ServiceConfiguration(ServiceConfiguration<'a>),
+    InvalidProbe(InvalidProbe<'a>),
 }
 
 impl<'a> From<&'a libdd_live_debugger::LiveDebuggingData> for LiveDebuggingData<'a> {
@@ -366,6 +389,9 @@ impl<'a> From<&'a libdd_live_debugger::LiveDebuggingData> for LiveDebuggingData<
             }
             libdd_live_debugger::LiveDebuggingData::ServiceConfiguration(config) => {
                 LiveDebuggingData::ServiceConfiguration(config.into())
+            }
+            libdd_live_debugger::LiveDebuggingData::InvalidProbe(probe) => {
+                LiveDebuggingData::InvalidProbe(probe.into())
             }
         }
     }
@@ -378,9 +404,10 @@ pub extern "C" fn ddog_capture_defaults() -> CaptureConfiguration {
 
 #[cfg(test)]
 mod tests {
-    use super::Probe;
+    use super::{InvalidProbe, LiveDebuggingData as FfiLiveDebuggingData, Probe};
     use libdd_live_debugger::debugger_defs::ProbeMetadata;
     use libdd_live_debugger::{LiveDebuggingData, parse_json};
+    use libdd_types_ffi::slice::AsBytes;
 
     #[test]
     fn test_line_probe_metadata_location() {
@@ -418,5 +445,19 @@ mod tests {
             serde_json::to_value(&metadata.location).unwrap(),
             serde_json::json!({ "method": "bar", "type": "Foo" })
         );
+    }
+
+    #[test]
+    fn test_invalid_probe_definition_converts_to_invalid_probe() {
+        let json = r#"{ "id": "probe-without-target", "version": 4, "type": "LOG_PROBE" }"#;
+        let parsed = parse_json(json).unwrap();
+        let ffi_data: FfiLiveDebuggingData = (&parsed).into();
+        let FfiLiveDebuggingData::InvalidProbe(InvalidProbe { id, version, error }) = ffi_data
+        else {
+            unreachable!();
+        };
+        assert_eq!(id.to_utf8_lossy(), "probe-without-target");
+        assert_eq!(version, 4);
+        assert_eq!(error.to_utf8_lossy(), "Missing where for Probe");
     }
 }

@@ -176,6 +176,7 @@ pub enum ProbeStatus {
 pub struct DiagnosticsError<'a> {
     pub r#type: Cow<'a, str>,
     pub message: Cow<'a, str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub stacktrace: Option<Cow<'a, str>>,
 }
 

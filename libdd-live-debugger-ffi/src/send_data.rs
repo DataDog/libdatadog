@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use std::collections::hash_map;
 use std::mem::transmute;
 // Alias to prevent cbindgen panic
-use crate::data::Probe;
+use crate::data::{InvalidProbe, Probe};
 use libdd_live_debugger::debugger_defs::{
     Capture as DebuggerCaptureAlias, Capture, Captures, DebuggerData, DebuggerPayload, Diagnostics,
     DiagnosticsError, Entry, Fields, ProbeMetadata, ProbeMetadataLocation, ProbeStatus, Snapshot,
@@ -515,6 +515,10 @@ pub extern "C" fn ddog_serialize_debugger_payload(
 #[unsafe(no_mangle)]
 pub extern "C" fn ddog_drop_debugger_payload(_: Box<DebuggerPayload>) {}
 
+/// The exception type of the diagnostics of a probe whose definition is invalid.
+const INVALID_PROBE_EXCEPTION_TYPE: &str = "INVALID_PROBE_DEFINITION";
+
+/// Creates the diagnostics payload reporting the status of a probe.
 pub fn ddog_debugger_diagnostics_create_unboxed<'a>(
     probe: &'a Probe,
     service: Cow<'a, str>,
@@ -533,8 +537,8 @@ pub fn ddog_debugger_diagnostics_create_unboxed<'a>(
             diagnostics.exception = Some(DiagnosticsError {
                 r#type: probe.status_exception.to_utf8_lossy(),
                 message: probe.status_msg.to_utf8_lossy(),
-                stacktrace: if !probe.status_exception.is_empty() {
-                    Some(probe.status_exception.to_utf8_lossy())
+                stacktrace: if !probe.status_stacktrace.is_empty() {
+                    Some(probe.status_stacktrace.to_utf8_lossy())
                 } else {
                     None
                 },
@@ -543,37 +547,75 @@ pub fn ddog_debugger_diagnostics_create_unboxed<'a>(
         ProbeStatus::Warning => diagnostics.details = Some(probe.status_msg.to_utf8_lossy()),
         _ => {}
     }
+    let message = if !probe.diagnostic_msg.is_empty() {
+        Some(probe.diagnostic_msg.to_utf8_lossy())
+    } else {
+        None
+    };
+    diagnostics_payload(diagnostics, message, service, timestamp)
+}
+
+/// Creates the diagnostics payload reporting the ERROR status of a probe whose definition is
+/// invalid.
+pub fn ddog_invalid_probe_diagnostics_create_unboxed<'a>(
+    probe: &'a InvalidProbe,
+    service: Cow<'a, str>,
+    runtime_id: Cow<'a, str>,
+    timestamp: u64,
+) -> DebuggerPayload<'a> {
+    let diagnostics = Diagnostics {
+        probe_id: probe.id.to_utf8_lossy(),
+        probe_version: probe.version,
+        status: ProbeStatus::Error,
+        runtime_id,
+        exception: Some(DiagnosticsError {
+            r#type: Cow::Borrowed(INVALID_PROBE_EXCEPTION_TYPE),
+            message: probe.error.to_utf8_lossy(),
+            stacktrace: None,
+        }),
+        ..Default::default()
+    };
+    diagnostics_payload(diagnostics, None, service, timestamp)
+}
+
+/// Wraps diagnostics into a payload. Without an explicit `message`, the payload message describes
+/// the status of the diagnostics.
+fn diagnostics_payload<'a>(
+    diagnostics: Diagnostics<'a>,
+    message: Option<Cow<'a, str>>,
+    service: Cow<'a, str>,
+    timestamp: u64,
+) -> DebuggerPayload<'a> {
+    let message = message.unwrap_or_else(|| {
+        Cow::Owned(match diagnostics.status {
+            ProbeStatus::Received => {
+                format!("Received definition for probe {}", diagnostics.probe_id)
+            }
+            ProbeStatus::Installed | ProbeStatus::Emitting => {
+                format!("Instrumented probe {}", diagnostics.probe_id)
+            }
+            ProbeStatus::Blocked => {
+                format!("Instrumentation denied for probe {}", diagnostics.probe_id)
+            }
+            #[allow(clippy::unwrap_used)]
+            ProbeStatus::Error => format!(
+                "Encountered error while instrumenting probe {}: {}",
+                diagnostics.probe_id,
+                diagnostics.exception.as_ref().unwrap().message
+            ),
+            #[allow(clippy::unwrap_used)]
+            ProbeStatus::Warning => format!(
+                "Probe {} warning: {}",
+                diagnostics.probe_id,
+                diagnostics.details.as_ref().unwrap()
+            ),
+        })
+    });
     DebuggerPayload {
         service,
         ddsource: Cow::Borrowed("dd_debugger"),
         timestamp,
-        message: Some(if !probe.diagnostic_msg.is_empty() {
-            probe.diagnostic_msg.to_utf8_lossy()
-        } else {
-            Cow::Owned(match probe.status {
-                ProbeStatus::Received => {
-                    format!("Received definition for probe {}", diagnostics.probe_id)
-                }
-                ProbeStatus::Installed | ProbeStatus::Emitting => {
-                    format!("Instrumented probe {}", diagnostics.probe_id)
-                }
-                ProbeStatus::Blocked => {
-                    format!("Instrumentation denied for probe {}", diagnostics.probe_id)
-                }
-                #[allow(clippy::unwrap_used)]
-                ProbeStatus::Error => format!(
-                    "Encountered error while instrumenting probe {}: {}",
-                    diagnostics.probe_id,
-                    diagnostics.exception.as_ref().unwrap().message
-                ),
-                #[allow(clippy::unwrap_used)]
-                ProbeStatus::Warning => format!(
-                    "Probe {} warning: {}",
-                    diagnostics.probe_id,
-                    diagnostics.details.as_ref().unwrap()
-                ),
-            })
-        }),
+        message: Some(message),
         debugger: DebuggerData::Diagnostics(diagnostics),
         process_tags: None,
     }
@@ -603,4 +645,116 @@ pub extern "C" fn ddog_debugger_diagnostics_set_parent_id<'a>(
         unreachable!();
     };
     diagnostics.parent_id = Some(parent_id.to_utf8_lossy());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ddog_debugger_diagnostics_create_unboxed, ddog_invalid_probe_diagnostics_create_unboxed,
+    };
+    use crate::data::{InvalidProbe, Probe};
+    use libdd_live_debugger::debugger_defs::{DebuggerData, DebuggerPayload, ProbeStatus};
+    use libdd_live_debugger::{LiveDebuggingData, parse_json};
+    use std::borrow::Cow;
+
+    fn error_diagnostics_exception(stacktrace: &'static str) -> serde_json::Value {
+        let json = r#"{
+  "id": "method-probe",
+  "type": "LOG_PROBE",
+  "where": { "typeName": "Foo", "methodName": "bar" },
+  "segments": []
+}"#;
+        let LiveDebuggingData::Probe(probe) = parse_json(json).unwrap() else {
+            unreachable!();
+        };
+        let mut ffi_probe: Probe = (&probe).into();
+        ffi_probe.status = ProbeStatus::Error;
+        ffi_probe.status_msg = "Method does not exist on the given class".into();
+        ffi_probe.status_exception = "METHOD_NOT_FOUND".into();
+        ffi_probe.status_stacktrace = stacktrace.into();
+        let payload = ddog_debugger_diagnostics_create_unboxed(
+            &ffi_probe,
+            Cow::Borrowed("service"),
+            Cow::Borrowed("runtime-id"),
+            1,
+        );
+        let mut payload = serde_json::to_value(&payload).unwrap();
+        payload["debugger"]["diagnostics"]["exception"].take()
+    }
+
+    #[test]
+    fn test_error_diagnostics_carry_the_probe_stacktrace() {
+        assert_eq!(
+            error_diagnostics_exception("at bar()"),
+            serde_json::json!({
+                "type": "METHOD_NOT_FOUND",
+                "message": "Method does not exist on the given class",
+                "stacktrace": "at bar()"
+            })
+        );
+    }
+
+    #[test]
+    fn test_error_diagnostics_without_probe_stacktrace_have_no_stacktrace() {
+        assert_eq!(
+            error_diagnostics_exception(""),
+            serde_json::json!({
+                "type": "METHOD_NOT_FOUND",
+                "message": "Method does not exist on the given class"
+            })
+        );
+    }
+
+    fn invalid_probe_diagnostics_json() -> Vec<u8> {
+        let probe = libdd_live_debugger::InvalidProbe {
+            id: "probe-id".to_string(),
+            version: 2,
+            error: "Missing where for Probe".to_string(),
+        };
+        let ffi_probe: InvalidProbe = (&probe).into();
+        let payload = ddog_invalid_probe_diagnostics_create_unboxed(
+            &ffi_probe,
+            Cow::Borrowed("service"),
+            Cow::Borrowed("runtime-id"),
+            1,
+        );
+        serde_json::to_vec(&payload).unwrap()
+    }
+
+    #[test]
+    fn test_invalid_probe_diagnostics_report_error_status() {
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&invalid_probe_diagnostics_json()).unwrap(),
+            serde_json::json!({
+                "service": "service",
+                "ddsource": "dd_debugger",
+                "timestamp": 1,
+                "message": "Encountered error while instrumenting probe probe-id: Missing where for Probe",
+                "debugger": {
+                    "diagnostics": {
+                        "probeId": "probe-id",
+                        "runtimeId": "runtime-id",
+                        "probeVersion": 2,
+                        "status": "ERROR",
+                        "exception": {
+                            "type": "INVALID_PROBE_DEFINITION",
+                            "message": "Missing where for Probe"
+                        }
+                    }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn test_error_diagnostics_without_stacktrace_parse_back_into_a_debugger_payload() {
+        let json = invalid_probe_diagnostics_json();
+        let payload: DebuggerPayload = serde_json::from_slice(&json).unwrap();
+        let DebuggerData::Diagnostics(diagnostics) = payload.debugger else {
+            unreachable!();
+        };
+        let exception = diagnostics.exception.unwrap();
+        assert_eq!(exception.r#type, "INVALID_PROBE_DEFINITION");
+        assert_eq!(exception.stacktrace, None);
+    }
 }

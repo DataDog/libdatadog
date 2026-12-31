@@ -16,6 +16,8 @@ pub struct DebuggerDiagnosticsBookkeeper {
 
 struct LastProbeStatus {
     status: ProbeStatus,
+    /// The version of the probe definition that `status` was reported for.
+    probe_version: u64,
     last_update: Instant,
 }
 
@@ -65,6 +67,7 @@ impl DebuggerDiagnosticsBookkeeper {
                     diagnostics.probe_id.to_string(),
                     LastProbeStatus {
                         status: diagnostics.status,
+                        probe_version: diagnostics.probe_version,
                         last_update: Instant::now(),
                     },
                 );
@@ -76,7 +79,13 @@ impl DebuggerDiagnosticsBookkeeper {
                 .as_ref()
                 .unwrap_or(&diagnostics.runtime_id);
             if let Some(buffer) = buffers.get_mut(runtime_id.as_ref()) {
-                if let Some(status) = buffer.active_probes.get_mut(diagnostics.probe_id.as_ref()) {
+                // Another version of the probe starts its statuses over, so that the statuses of
+                // a previous version do not suppress those of the current one.
+                if let Some(status) = buffer
+                    .active_probes
+                    .get_mut(diagnostics.probe_id.as_ref())
+                    .filter(|status| status.probe_version == diagnostics.probe_version)
+                {
                     // This is a bit confusing now, but clippy requested me to collapse this:
                     // Essentially, we shall send if the last emitted/error/installed/etc. is older
                     // than MAX_TIME_BEFORE_FALLBACK. If it's installed, we also
@@ -154,6 +163,15 @@ mod tests {
         runtime_id: &'a str,
         status: ProbeStatus,
     ) -> DebuggerPayload<'a> {
+        create_versioned_payload(probe_id, runtime_id, 0, status)
+    }
+
+    fn create_versioned_payload<'a>(
+        probe_id: &'a str,
+        runtime_id: &'a str,
+        probe_version: u64,
+        status: ProbeStatus,
+    ) -> DebuggerPayload<'a> {
         DebuggerPayload {
             service: Default::default(),
             ddsource: Default::default(),
@@ -162,7 +180,7 @@ mod tests {
                 probe_id: Cow::Borrowed(probe_id),
                 runtime_id: Cow::Borrowed(runtime_id),
                 parent_id: None,
-                probe_version: 0,
+                probe_version,
                 status,
                 exception: None,
                 details: None,
@@ -197,5 +215,21 @@ mod tests {
         // But not back
         assert!(!bookkeeper.add_payload(&create_payload("1", "2", ProbeStatus::Received)));
         assert!(!bookkeeper.add_payload(&create_payload("1", "2", ProbeStatus::Installed)));
+    }
+
+    #[cfg_attr(miri, ignore = "pure bookkeeper state machine; no unsafe in path")]
+    #[cfg_attr(all(miri, target_os = "macos"), ignore)]
+    #[tokio::test]
+    async fn test_bookkeeper_sends_every_status_of_a_new_probe_version() {
+        let bookkeeper = DebuggerDiagnosticsBookkeeper::start();
+        let add = |version, status| {
+            bookkeeper.add_payload(&create_versioned_payload("1", "2", version, status))
+        };
+        assert!(add(1, ProbeStatus::Error));
+
+        assert!(add(2, ProbeStatus::Received));
+        assert!(add(2, ProbeStatus::Installed));
+        // Within a version, the statuses still do not move back.
+        assert!(!add(2, ProbeStatus::Received));
     }
 }
