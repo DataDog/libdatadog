@@ -1,6 +1,8 @@
 // Copyright 2023-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+mod default_mode;
+
 use crate::obfuscation_config::{DbmsKind, SqlConfig, SqlObfuscationMode};
 
 const fn is_whitespace(b: u8) -> bool {
@@ -170,6 +172,25 @@ fn number_prefix_base(bytes: &[u8], pos: usize) -> Option<u32> {
     is_number_byte(bytes, pos + 2, base).then_some(base)
 }
 
+/// Returns the index just past the Oracle quoted string (`q'[it's]'`) whose opening quote is at
+/// `quote`, or `None` when it never closes. Only its closing delimiter followed by a quote ends it.
+fn find_oracle_quote_end(s: &str, quote: usize) -> Option<usize> {
+    let mut chars = s.get(quote + 1..)?.chars();
+    let closing = match chars.next()? {
+        '[' => ']',
+        '{' => '}',
+        '(' => ')',
+        '<' => '>',
+        c => c,
+    };
+    let body = chars.as_str();
+    let terminator = format!("{closing}'");
+    let end = body.find(&terminator)? + terminator.len();
+    Some(s.len() - body.len() + end)
+}
+
+/// The tokenizer of the go-sqllexer modes (`ObfuscateOnly`, `ObfuscateAndNormalize` and
+/// `NormalizeOnly`). It accepts any input.
 struct Tokenizer<'a> {
     s: &'a str,
     bytes: &'a [u8],
@@ -181,9 +202,6 @@ struct Tokenizer<'a> {
     before_as_len: Option<usize>,
     // After SAVEPOINT keyword, next token should become ?
     pending_savepoint: bool,
-    // True when the last emitted non-space char was a standalone placeholder '?'
-    // (as opposed to '?' from replace_digits inside an identifier name)
-    last_was_placeholder: bool,
     // When keep_json_path=true, set after -> or ->> to keep next literal as-is
     pending_json_path: bool,
     // True when the last emitted operator was a standalone = (assignment/comparison)
@@ -202,7 +220,6 @@ impl<'a> Tokenizer<'a> {
             config,
             before_as_len: None,
             pending_savepoint: false,
-            last_was_placeholder: false,
             pending_json_path: false,
             last_was_assign: false,
         }
@@ -230,31 +247,12 @@ impl<'a> Tokenizer<'a> {
         )
     }
 
-    #[allow(deprecated)]
-    const fn is_unspecified_obfuscate_mode(&self) -> bool {
-        matches!(
-            self.config.obfuscation_mode,
-            SqlObfuscationMode::Unspecified
-        )
-    }
-
     const fn last_char(&self) -> Option<u8> {
         self.result.as_bytes().last().copied()
     }
 
-    fn last_nonspace_char(&self) -> Option<u8> {
-        self.result
-            .as_bytes()
-            .iter()
-            .rev()
-            .find(|&&b| b != b' ')
-            .copied()
-    }
-
     /// Push a space if result doesn't already end with one (and result is non-empty).
     /// Does NOT add space after `.` (qualifier separator).
-    /// When actually pushing a space, resets `last_was_placeholder` — equivalent to Go's
-    /// `groupingFilter.Reset()` on any non-comma, non-paren, non-FilteredGroupable token.
     fn space(&mut self) {
         if !self.result.is_empty()
             && self.last_char() != Some(b' ')
@@ -279,20 +277,7 @@ impl<'a> Tokenizer<'a> {
             && !(self.last_char() == Some(b'(')
                 && (self.config.remove_space_between_parentheses || self.is_obfuscate_only()))
         {
-            // Reset last_was_placeholder when transitioning past a non-placeholder token
-            // (e.g., operator or identifier). When last non-space char is '?', preserve
-            // the group state so that commas stripped after a literal don't break grouping.
-            if self.last_nonspace_char() != Some(b'?') {
-                self.last_was_placeholder = false;
-            }
             self.result.push(' ');
-        } else if self.last_char() == Some(b' ')
-            && !matches!(self.last_nonspace_char(), Some(b'?' | b'('))
-        {
-            // Result already ends in space (e.g. after an operator like '!') and we still need
-            // to reset placeholder state. Do NOT reset after '(' — Go's groupingFilter lets
-            // last_was_placeholder persist through '(' tokens.
-            self.last_was_placeholder = false;
         }
     }
 
@@ -300,27 +285,11 @@ impl<'a> Tokenizer<'a> {
     fn emit(&mut self, token: &str) {
         self.space();
         self.result.push_str(token);
-        self.last_was_placeholder = false;
         self.last_was_assign = false;
     }
 
-    /// Emit a single char token, adding a space before if needed.
-    fn emit_char(&mut self, c: char) {
-        self.space();
-        self.result.push(c);
-        self.last_was_placeholder = c == '?';
-        self.last_was_assign = false;
-    }
-
-    /// Emit a literal-replacement '?' with consecutive-duplicate suppression.
-    /// In legacy mode, Go's groupingFilter suppresses consecutive `FilteredGroupable` tokens
-    /// (groupFilter > 1). If `last_was_placeholder` is already true, suppress this one.
     fn emit_placeholder(&mut self) {
-        if self.is_unspecified_obfuscate_mode() && self.last_was_placeholder {
-            // Suppress consecutive placeholder (Go groupFilter > 1 rule)
-            return;
-        }
-        self.emit_char('?');
+        self.emit("?");
     }
 
     fn skip_whitespace(&mut self) {
@@ -376,50 +345,25 @@ impl<'a> Tokenizer<'a> {
 
     /// Whether an Oracle quoted string, `q'[it's]'` or `nq'[it's]'` in any case, starts here.
     ///
-    /// The default mode also reads them when the DBMS is unknown, as the Agent does. go-sqllexer
-    /// reads them only for Oracle.
+    /// Like go-sqllexer, only for an Oracle DBMS.
     fn at_oracle_quoted_string(&self) -> bool {
-        let enabled = match self.dbms {
-            DbmsKind::Oracle => true,
-            DbmsKind::Generic => self.is_unspecified_obfuscate_mode(),
-            _ => false,
-        };
         // Only look at a fixed prefix: searching for the quote would be quadratic.
         match &self.bytes[self.pos..] {
             [b'q' | b'Q', b'\'', delimiter, ..]
             | [b'n' | b'N', b'q' | b'Q', b'\'', delimiter, ..] => {
-                enabled && !matches!(delimiter, b' ' | b'\t' | b'\n' | b'\r')
+                self.dbms == DbmsKind::Oracle && !matches!(delimiter, b' ' | b'\t' | b'\n' | b'\r')
             }
             _ => false,
         }
     }
 
-    /// Handle the string found by [`Self::at_oracle_quoted_string`]. Only its closing delimiter
-    /// followed by a quote ends it. One that never closes is an error in the default mode, and runs
-    /// to the end of the input in the others.
-    fn handle_oracle_quoted_string(&mut self) -> Result<(), SqlObfuscationError> {
+    /// Handle the string found by [`Self::at_oracle_quoted_string`]. One that never closes runs to
+    /// the end of the input.
+    fn handle_oracle_quoted_string(&mut self) {
         let start = self.pos;
-        let mut chars = self.s[start..].chars();
-        chars.find(|&c| c == '\''); // skip the prefix and the opening quote
-        let closing = match chars.next() {
-            Some('[') => ']',
-            Some('{') => '}',
-            Some('(') => ')',
-            Some('<') => '>',
-            Some(c) => c,
-            None => '\'',
-        };
-        let body = chars.as_str();
-        let terminator = format!("{closing}'");
-        self.pos = match body.find(&terminator) {
-            Some(i) => self.s.len() - body.len() + i + terminator.len(),
-            None if self.is_unspecified_obfuscate_mode() => {
-                return Err(SqlObfuscationError::UnterminatedString);
-            }
-            None => self.s.len(),
-        };
+        let quote = start + self.s[start..].find('\'').unwrap_or_default();
+        self.pos = find_oracle_quote_end(self.s, quote).unwrap_or(self.s.len());
         self.emit_quoted_string(start);
-        Ok(())
     }
 
     /// Emit the quoted string `s[str_start..self.pos]`: '?', or as sent when it must be kept.
@@ -486,7 +430,7 @@ impl<'a> Tokenizer<'a> {
         }
 
         // Handle AS keyword for alias stripping
-        // Alias stripping applies in legacy mode and normalize modes, but NOT in obfuscate_only
+        // Alias stripping does NOT apply in obfuscate_only
         // (go-sqllexer obfuscator does not strip aliases)
         if !self.config.keep_sql_alias
             && !self.is_normalize_only()
@@ -502,9 +446,6 @@ impl<'a> Tokenizer<'a> {
             self.space();
             self.result.push_str(ident);
             self.before_as_len = Some(before_len);
-            // Go's groupingFilter resets when it sees AS (non-groupable, non-paren, non-comma).
-            // Reset last_was_placeholder so the comma after `alias` is not stripped.
-            self.last_was_placeholder = false;
             return;
         }
 
@@ -659,23 +600,6 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
-    /// A `$` that is not a positional parameter in the default (`Unspecified`) mode, which mirrors
-    /// the Agent's legacy tokenizer: every such `$` opens a dollar-quoted string whose tag runs up
-    /// to the next `$`, and one that never closes (e.g. in a truncated query) is an error.
-    /// Otherwise the string is emitted as [`Self::emit_dollar_quoted`] says, unless it is an alias
-    /// after `AS`, which is dropped.
-    fn legacy_dollar_quote(&mut self) -> Result<(), SqlObfuscationError> {
-        let start = self.pos;
-        let Some((inner_start, inner_end, outer_end)) = find_dollar_quote_end(self.s, start) else {
-            return Err(SqlObfuscationError::UnterminatedDollarQuote);
-        };
-        self.pos = outer_end;
-        if !self.maybe_consume_alias_next() {
-            self.emit_dollar_quoted(start, inner_start, inner_end);
-        }
-        Ok(())
-    }
-
     /// A `$` that is not a positional parameter in the go-sqllexer modes (`ObfuscateOnly`,
     /// `ObfuscateAndNormalize` and `NormalizeOnly`), matching go-sqllexer v0.2.7.
     ///
@@ -727,20 +651,15 @@ impl<'a> Tokenizer<'a> {
     /// `s[inner_start..inner_end]`. It becomes `?`, or is kept as sent in `NormalizeOnly`, except
     /// that with `dollar_quoted_func`, or in `NormalizeOnly`, the body of a `$func$` string
     /// (case-sensitive) is obfuscated as SQL with the same configuration (see
-    /// [`DOLLAR_QUOTED_FUNC_TAG`]). A body that fails to obfuscate becomes `?`, as does one that
-    /// obfuscates to nothing in the default mode, as in the Agent's legacy tokenizer.
+    /// [`DOLLAR_QUOTED_FUNC_TAG`]).
     fn emit_dollar_quoted(&mut self, start: usize, inner_start: usize, inner_end: usize) {
         let s = self.s;
         let normalize_only = self.is_normalize_only();
         if &s[start..inner_start] == DOLLAR_QUOTED_FUNC_TAG
             && (normalize_only || self.config.dollar_quoted_func)
         {
-            match obfuscate_sql_inner(&s[inner_start..inner_end], self.config, self.dbms) {
-                Ok(body) if !(body.is_empty() && self.is_unspecified_obfuscate_mode()) => {
-                    self.emit_dollar_quoted_func(&body);
-                }
-                _ => self.emit_placeholder(),
-            }
+            let body = obfuscate_sqllexer_mode(&s[inner_start..inner_end], self.config, self.dbms);
+            self.emit_dollar_quoted_func(&body);
         } else if normalize_only {
             self.emit(&s[start..self.pos]);
         } else {
@@ -753,12 +672,11 @@ impl<'a> Tokenizer<'a> {
         self.result.push_str(DOLLAR_QUOTED_FUNC_TAG);
         self.result.push_str(body);
         self.result.push_str(DOLLAR_QUOTED_FUNC_TAG);
-        self.last_was_placeholder = false;
         self.last_was_assign = false;
     }
 
     #[allow(clippy::too_many_lines, reason = "FIXME: split this function")]
-    fn process(&mut self) -> Result<(), SqlObfuscationError> {
+    fn process(&mut self) {
         while !self.at_end() {
             let b = self.bytes[self.pos];
 
@@ -848,48 +766,23 @@ impl<'a> Tokenizer<'a> {
                 // Semicolon
                 b';' => {
                     self.pos += 1;
-                    // In old tokenizer mode (obfuscation_mode=""), Go ALWAYS strips semicolons.
-                    // Go's discardFilter marks ';' as filterable-groupable, so the next '?'
-                    // gets grouped/dropped. Set last_was_placeholder to replicate this.
-                    if self.is_obfuscate_only()
-                        || (!self.is_unspecified_obfuscate_mode()
-                            && self.config.keep_trailing_semicolon)
-                    {
+                    if self.is_obfuscate_only() || self.config.keep_trailing_semicolon {
                         if self.maybe_consume_alias_next() {
                             continue;
                         }
                         self.result.push(';');
-                    } else if self.is_unspecified_obfuscate_mode() {
-                        // Mark as "filterable groupable" so next ? is grouped (Go behavior)
-                        self.last_was_placeholder = true;
                     }
                 }
 
                 // Opening paren
                 b'(' => {
-                    if self.before_as_len.is_some() && !self.is_unspecified_obfuscate_mode() {
-                        // In obfuscate_and_normalize mode: keep AS before ( (CTE body)
-                        self.before_as_len = None;
-                    } else if self.before_as_len.is_some() {
-                        // Legacy mode: Go discards the token immediately after AS, including '('.
-                        // Strip AS from result and skip '(' (matching Go's discardFilter behavior).
-                        self.maybe_consume_alias_next();
-                        self.pos += 1;
-                        self.skip_whitespace();
-                        continue; // skip emitting '('
-                    }
+                    // Keep AS before ( (CTE body)
+                    self.before_as_len = None;
                     self.pending_savepoint = false;
                     self.space();
                     self.result.push('(');
                     self.pos += 1;
-                    // In old-tokenizer mode (obfuscation_mode=""), Go always adds a space after '('
-                    // regardless of remove_space_between_parentheses. Only suppress in new modes.
-                    let add_space = if self.is_unspecified_obfuscate_mode() {
-                        !self.is_obfuscate_only()
-                    } else {
-                        !self.config.remove_space_between_parentheses && !self.is_obfuscate_only()
-                    };
-                    if add_space {
+                    if !self.config.remove_space_between_parentheses && !self.is_obfuscate_only() {
                         self.skip_whitespace();
                         self.result.push(' ');
                     }
@@ -900,13 +793,7 @@ impl<'a> Tokenizer<'a> {
                     if self.maybe_consume_alias_next() {
                         continue;
                     }
-                    // In old-tokenizer mode, Go always adds spaces before ')'
-                    let add_close_space = if self.is_unspecified_obfuscate_mode() {
-                        !self.is_obfuscate_only()
-                    } else {
-                        !self.config.remove_space_between_parentheses && !self.is_obfuscate_only()
-                    };
-                    if add_close_space {
+                    if !self.config.remove_space_between_parentheses && !self.is_obfuscate_only() {
                         // Add space before ) if needed (not after '(' or already spaced)
                         if !matches!(self.last_char(), Some(b'(' | b' ') | None) {
                             self.result.push(' ');
@@ -914,9 +801,6 @@ impl<'a> Tokenizer<'a> {
                     }
                     self.result.push(')');
                     self.pos += 1;
-                    // NOTE: do NOT clear last_was_placeholder here.
-                    // Go's groupingFilter doesn't reset on ')' either, which means
-                    // a comma after `? )` (CTE body ending with a placeholder) is stripped.
                 }
 
                 // Comma
@@ -925,17 +809,6 @@ impl<'a> Tokenizer<'a> {
                         continue;
                     }
                     self.pos += 1;
-                    // Go behavior: commas that follow a standalone placeholder ? are stripped
-                    // Go's groupingFilter comma stripping: when groupFilter > 0 and token == ',',
-                    // discard it. This only applies in legacy mode (obfuscation_mode == "").
-                    // go-sqllexer modes (obfuscate_only, etc.) do NOT strip commas.
-                    if self.last_was_placeholder && self.is_unspecified_obfuscate_mode() {
-                        // Remove any trailing space too
-                        while self.last_char() == Some(b' ') {
-                            self.result.pop();
-                        }
-                        continue;
-                    }
                     // Remove any trailing space before comma (input may have `token ,`)
                     if self.last_char() == Some(b' ') {
                         self.result.pop();
@@ -1028,13 +901,9 @@ impl<'a> Tokenizer<'a> {
                             self.emit_placeholder();
                             self.handle_dot_after_quoted_ident();
                         }
-                    } else if (self.config.keep_identifier_quotation
-                        && !self.is_unspecified_obfuscate_mode())
-                        || self.is_obfuscate_only()
-                    {
+                    } else if self.config.keep_identifier_quotation || self.is_obfuscate_only() {
                         // Keep original double-quote syntax (go-sqllexer obfuscate_only keeps
-                        // quotes) In old tokenizer mode,
-                        // keep_identifier_quotation is ignored (like Go).
+                        // quotes)
                         let quoted = format!("\"{ident}\"");
                         if self.maybe_consume_alias_next() {
                             // consumed
@@ -1150,12 +1019,7 @@ impl<'a> Tokenizer<'a> {
                             if self.maybe_consume_alias_next() {
                                 continue;
                             }
-                            // In old-tokenizer mode (obfuscation_mode=Unspecified), Go always
-                            // replaces positional parameters regardless
-                            // of keep_positional_parameter.
-                            // Only respect keep_positional_parameter in new lexer modes.
-                            let keep = (self.config.keep_positional_parameter
-                                && !self.is_unspecified_obfuscate_mode())
+                            let keep = self.config.keep_positional_parameter
                                 || self.is_normalize_only()
                                 || self.is_obfuscate_only();
                             if keep {
@@ -1185,9 +1049,7 @@ impl<'a> Tokenizer<'a> {
                             }
                             self.emit(token);
                         }
-                        // Anything else: a dollar-quoted string, or in the go-sqllexer modes,
-                        // possibly a `$identifier` or a lone `$`.
-                        _ if self.is_unspecified_obfuscate_mode() => self.legacy_dollar_quote()?,
+                        // Anything else: a dollar-quoted string, a `$identifier` or a lone `$`.
                         _ => self.sqllexer_dollar(),
                     }
                 }
@@ -1217,7 +1079,7 @@ impl<'a> Tokenizer<'a> {
 
                 // Oracle quoted string: q'[...]' or nq'[...]'
                 b'q' | b'Q' | b'n' | b'N' if self.at_oracle_quoted_string() => {
-                    self.handle_oracle_quoted_string()?;
+                    self.handle_oracle_quoted_string();
                 }
 
                 // % bind param: %s, %d, %b, %i, %(name)s
@@ -1477,14 +1339,10 @@ impl<'a> Tokenizer<'a> {
                         if self.maybe_consume_alias_next() {
                             continue;
                         }
-                        // Go's old tokenizer keeps @ prefix and only applies replace_digits.
-                        // In new modes (obfuscation_mode!=""), respect replace_bind_parameter.
                         if self.config.replace_digits && token.chars().any(|c| c.is_ascii_digit()) {
                             let replaced = apply_replace_digits(&token);
                             self.emit(&replaced);
-                        } else if self.config.replace_bind_parameter
-                            && !self.is_unspecified_obfuscate_mode()
-                        {
+                        } else if self.config.replace_bind_parameter {
                             self.emit_placeholder();
                         } else {
                             self.emit(&token);
@@ -1524,7 +1382,6 @@ impl<'a> Tokenizer<'a> {
                             self.space();
                             self.result.push('@');
                             self.pos += 1;
-                            self.last_was_placeholder = false;
                             self.result.push(' ');
                         }
                     } else if self.peek(1) == Some(b'>') {
@@ -1543,7 +1400,6 @@ impl<'a> Tokenizer<'a> {
                         self.space();
                         self.result.push('@');
                         self.pos += 1;
-                        self.last_was_placeholder = false;
                         self.result.push(' ');
                     }
                 }
@@ -1559,7 +1415,6 @@ impl<'a> Tokenizer<'a> {
                             self.space();
                             self.result.push_str("::");
                             self.pos += 2;
-                            self.last_was_placeholder = false;
                             self.result.push(' ');
                         }
                         Some(b'=') => {
@@ -1570,7 +1425,6 @@ impl<'a> Tokenizer<'a> {
                             self.space();
                             self.result.push_str(":=");
                             self.pos += 2;
-                            self.last_was_placeholder = false;
                             self.result.push(' ');
                         }
                         Some(b)
@@ -1644,7 +1498,6 @@ impl<'a> Tokenizer<'a> {
                                 self.space();
                                 self.result.push(':');
                                 self.pos += 1;
-                                self.last_was_placeholder = false;
                                 self.result.push(' ');
                             }
                         }
@@ -1656,7 +1509,6 @@ impl<'a> Tokenizer<'a> {
                             self.space();
                             self.result.push(':');
                             self.pos += 1;
-                            self.last_was_placeholder = false;
                             self.result.push(' ');
                         }
                     }
@@ -1727,7 +1579,6 @@ impl<'a> Tokenizer<'a> {
                             self.space();
                             self.result.push_str("-.");
                             self.pos += 2;
-                            self.last_was_placeholder = false;
                             self.result.push(' ');
                             // Handle the off-leak: the char at pos was advanced past by Go's peek.
                             // It becomes the first byte of the next token in Go's model.
@@ -1770,7 +1621,6 @@ impl<'a> Tokenizer<'a> {
                             self.space();
                             self.result.push('-');
                             self.pos += 1;
-                            self.last_was_placeholder = false;
                             self.result.push(' ');
                         }
                     }
@@ -1786,7 +1636,6 @@ impl<'a> Tokenizer<'a> {
                     self.space();
                     self.result.push('+');
                     self.pos += 1;
-                    self.last_was_placeholder = false;
                     self.result.push(' ');
                 }
 
@@ -1813,12 +1662,7 @@ impl<'a> Tokenizer<'a> {
                             self.result.push(' ');
                         }
                         _ => {
-                            // Raw ? in input:
-                            // - For postgresql: treat as JSONB operator (not FilteredGroupable).
-                            //   Don't set last_was_placeholder, so consecutive literals aren't
-                            //   suppressed.
-                            // - For other dbms: treat as bind parameter (FilteredGroupable). Use
-                            //   emit_placeholder so consecutive ?s are suppressed in legacy mode.
+                            // Raw ? in input: a JSONB operator for postgresql, or a bind parameter.
                             if self.maybe_consume_alias_next() {
                                 continue;
                             }
@@ -1826,7 +1670,6 @@ impl<'a> Tokenizer<'a> {
                                 self.space();
                                 self.result.push('?');
                                 self.last_was_assign = false;
-                                // last_was_placeholder intentionally NOT set to true for PG JSONB ?
                             } else {
                                 self.emit_placeholder();
                             }
@@ -1870,7 +1713,6 @@ impl<'a> Tokenizer<'a> {
                             self.space();
                             self.result.push('<');
                             self.pos += 1;
-                            self.last_was_placeholder = false;
                         }
                     }
                     self.result.push(' ');
@@ -1888,7 +1730,6 @@ impl<'a> Tokenizer<'a> {
                         self.space();
                         self.result.push('>');
                         self.pos += 1;
-                        self.last_was_placeholder = false;
                     }
                     self.result.push(' ');
                 }
@@ -1901,7 +1742,6 @@ impl<'a> Tokenizer<'a> {
                     self.space();
                     self.result.push('=');
                     self.pos += 1;
-                    self.last_was_placeholder = false;
                     self.result.push(' ');
                     self.last_was_assign = true;
                 }
@@ -1926,7 +1766,6 @@ impl<'a> Tokenizer<'a> {
                         self.space();
                         self.result.push('!');
                         self.pos += 1;
-                        self.last_was_placeholder = false;
                     }
                     self.result.push(' ');
                 }
@@ -1940,7 +1779,6 @@ impl<'a> Tokenizer<'a> {
                     self.space();
                     self.result.push('|');
                     self.pos += 1;
-                    self.last_was_placeholder = false;
                     self.result.push(' ');
                 }
 
@@ -1952,7 +1790,6 @@ impl<'a> Tokenizer<'a> {
                     self.space();
                     self.result.push('&');
                     self.pos += 1;
-                    self.last_was_placeholder = false;
                     self.result.push(' ');
                 }
 
@@ -1968,7 +1805,6 @@ impl<'a> Tokenizer<'a> {
                         self.space();
                         self.result.push('~');
                         self.pos += 1;
-                        self.last_was_placeholder = false;
                     }
                     self.result.push(' ');
                 }
@@ -1979,7 +1815,6 @@ impl<'a> Tokenizer<'a> {
                     self.space();
                     self.result.push('^');
                     self.pos += 1;
-                    self.last_was_placeholder = false;
                     self.result.push(' ');
                 }
 
@@ -1991,7 +1826,6 @@ impl<'a> Tokenizer<'a> {
                     self.space();
                     self.result.push('*');
                     self.pos += 1;
-                    self.last_was_placeholder = false;
                     self.result.push(' ');
                 }
 
@@ -2003,7 +1837,6 @@ impl<'a> Tokenizer<'a> {
                     self.space();
                     self.result.push('/');
                     self.pos += 1;
-                    self.last_was_placeholder = false;
                     self.result.push(' ');
                 }
 
@@ -2063,7 +1896,6 @@ impl<'a> Tokenizer<'a> {
                 }
             }
         }
-        Ok(())
     }
 
     fn finalize(mut self) -> String {
@@ -2116,8 +1948,8 @@ const fn try_match_pure_group(bytes: &[u8], open: u8, close: u8, i: usize) -> Op
 }
 
 /// Collapse `( ?, ?, ..., ? )` into `( ? )`, `[ ?, ?, ..., ? ]` into `[ ? ]`,
-/// multi-row `VALUES ( ? ) , ( ? ) , ...` into `VALUES ( ? )`, and `LIMIT ?, ?` into `LIMIT ?`.
-fn collapse_grouped_values(s: &str, obfuscation_mode: SqlObfuscationMode) -> String {
+/// multi-row `VALUES ( ? ) , ( ? ) , ...` into `VALUES ( ? )`.
+fn collapse_grouped_values(s: &str) -> String {
     let bytes = s.as_bytes();
     let n = bytes.len();
     let mut result = String::with_capacity(n);
@@ -2151,16 +1983,7 @@ fn collapse_grouped_values(s: &str, obfuscation_mode: SqlObfuscationMode) -> Str
         }
     }
 
-    let result = collapse_multi_values(&result);
-    #[allow(deprecated)]
-    if matches!(obfuscation_mode, SqlObfuscationMode::Unspecified) {
-        // FIXME: this being only collapsed on the deprecated mode is unintuitive but follows the
-        // weird behavior of the agent's obfuscator Collapse `LIMIT ?, ?` → `LIMIT ?`
-        // (MySQL/SQLite LIMIT offset, count syntax)
-        collapse_limit_two_args(&result)
-    } else {
-        result
-    }
+    collapse_multi_values(&result)
 }
 
 /// Collapse `VALUES ( ? ) , ( ? ) , ...` → `VALUES ( ? )`.
@@ -2217,47 +2040,6 @@ fn collapse_multi_values(s: &str) -> String {
     result
 }
 
-/// Collapse `LIMIT ?, ?` → `LIMIT ?`
-fn collapse_limit_two_args(s: &str) -> String {
-    const PREFIX: &[u8] = b"LIMIT ?";
-
-    // Scan for "LIMIT ?, ?" pattern (all ASCII keywords, UTF-8 safe via char iteration)
-    let mut result = String::with_capacity(s.len());
-    let mut remaining = s;
-
-    while !remaining.is_empty() {
-        // Check for LIMIT (case-insensitive) + " ?, ?" or " ? ?"
-        if remaining.len() >= 9 {
-            let rb = remaining.as_bytes();
-            if rb[..PREFIX.len()].eq_ignore_ascii_case(PREFIX) {
-                // Check " ?, ?" or " ? ?"
-                let skip =
-                    if remaining.len() >= 10 && rb[7] == b',' && rb[8] == b' ' && rb[9] == b'?' {
-                        Some(10) // "LIMIT ?, ?"
-                    } else if rb[7] == b' ' && rb[8] == b'?' {
-                        Some(9) // "LIMIT ? ?" (comma already stripped)
-                    } else {
-                        None
-                    };
-                if let Some(skip_len) = skip {
-                    // Word boundary: previous char in result should be space or start
-                    let prev_ok = result.is_empty()
-                        || matches!(result.as_bytes().last(), Some(b' ' | b'(' | b'\n'));
-                    if prev_ok {
-                        result.push_str(&remaining[..7]); // "LIMIT ?"
-                        remaining = &remaining[skip_len..];
-                        continue;
-                    }
-                }
-            }
-        }
-        let c = remaining.chars().next().unwrap_or(' ');
-        result.push(c);
-        remaining = &remaining[c.len_utf8()..];
-    }
-    result
-}
-
 /// What we substitute for a SQL value when we fail to obfuscate it *inside a JSON document*, such
 /// as a database query plan.
 pub const SQL_OBFUSCATION_FAILURE_REPLACEMENT: &str = "Failed to obfuscate SQL string.";
@@ -2279,19 +2061,47 @@ pub enum SqlObfuscationError {
     /// other modes replace an unterminated dollar-quoted string instead, as go-sqllexer does.
     #[error("unexpected EOF in dollar-quoted string")]
     UnterminatedDollarQuote,
-    /// In the default (`Unspecified`) mode, an Oracle quoted string (`q'[...]'`) has no closing
+    /// In the default (`Unspecified`) mode, a quoted string or identifier has no closing
     /// delimiter, for example because the query was truncated.
-    // TODO: return this for other unterminated quoted strings too, as the Agent does.
     #[error("unexpected EOF in string")]
     UnterminatedString,
+    /// In the default (`Unspecified`) mode, a `/*` comment has no closing `*/`.
+    #[error("unexpected EOF in comment")]
+    UnterminatedComment,
+    /// In the default (`Unspecified`) mode, a `{` that doesn't open the query has no closing `}`.
+    #[error("unexpected EOF in escape sequence")]
+    UnterminatedEscapeSequence,
+    /// In the default (`Unspecified`) mode, a `%(name)` variable has no format character, such as
+    /// the `s` of `%(name)s`, or no closing parenthesis.
+    #[error("invalid character after variable identifier")]
+    InvalidVariable,
+    /// In the default (`Unspecified`) mode, a `:` is followed by something that can't be the name
+    /// of a bind variable.
+    #[error("bind variables should start with letters or digits")]
+    InvalidBindVariable,
+    /// In the default (`Unspecified`) mode, a bracketed alias (`AS [alias]`) holds something other
+    /// than identifiers.
+    #[error("expected identifier in bracketed alias")]
+    InvalidBracketedAlias,
+    /// In the default (`Unspecified`) mode, a character can't start a token, or a `!` is followed
+    /// by a character that can't follow it or by the end of the query.
+    #[error("unexpected character: it can't start a token, or can't follow a `!`")]
+    UnexpectedCharacter,
+    /// In the default (`Unspecified`) mode, a backslash in a quoted string may or may not escape
+    /// the next character, and choosing wrong could show the contents of a string.
+    #[error("ambiguous backslash in string")]
+    AmbiguousBackslash,
 }
 
 /// Obfuscates a SQL string using a proper tokenizer.
 ///
+/// `dbms` selects the SQL dialect in every mode, including the default (`Unspecified`) one.
+///
 /// # Errors
 ///
 /// Returns [`SqlObfuscationError::EmptyResult`] when obfuscation leaves nothing behind, and another
-/// [`SqlObfuscationError`] when the default mode can't read the query. A failed query must never be
+/// [`SqlObfuscationError`] when the default mode can't read the query, for example because it was
+/// truncated inside a string. The other modes never fail that way. A failed query must never be
 /// forwarded as sent: callers replace it with a marker for their context, either
 /// [`SQL_NON_PARSABLE_REPLACEMENT`] for a span or stats resource (see [`obfuscate_sql_resource`])
 /// or [`SQL_OBFUSCATION_FAILURE_REPLACEMENT`] for a value inside a JSON document.
@@ -2300,37 +2110,29 @@ pub fn obfuscate_sql(
     config: &SqlConfig,
     dbms: DbmsKind,
 ) -> Result<String, SqlObfuscationError> {
-    let obfuscated = obfuscate_sql_inner(s, config, dbms)?;
+    #[allow(deprecated)]
+    if config.obfuscation_mode == SqlObfuscationMode::Unspecified {
+        return default_mode::obfuscate(s, config, dbms);
+    }
+    let obfuscated = obfuscate_sqllexer_mode(s, config, dbms);
     if obfuscated.is_empty() {
         return Err(SqlObfuscationError::EmptyResult);
     }
     Ok(obfuscated)
 }
 
-/// Same as `obfuscate_sql`, but an empty result is not an error. Also obfuscates `$func$` bodies.
-fn obfuscate_sql_inner(
-    s: &str,
-    config: &SqlConfig,
-    dbms: DbmsKind,
-) -> Result<String, SqlObfuscationError> {
-    if s.is_empty() {
-        return Ok(String::new());
-    }
+/// Obfuscates a SQL string, or a `$func$` body, in one of the go-sqllexer modes (`ObfuscateOnly`,
+/// `ObfuscateAndNormalize` and `NormalizeOnly`). The result can be empty.
+fn obfuscate_sqllexer_mode(s: &str, config: &SqlConfig, dbms: DbmsKind) -> String {
     let mut tokenizer = Tokenizer::new(s, config, dbms);
-    tokenizer.process()?;
+    tokenizer.process();
     let raw = tokenizer.finalize();
-    // collapse_grouped_values applies in legacy mode and obfuscate_and_normalize mode.
     // In obfuscate_only and normalize_only modes, values are NOT collapsed.
-    #[allow(deprecated)]
-    let should_collapse = matches!(
-        config.obfuscation_mode,
-        SqlObfuscationMode::Unspecified | SqlObfuscationMode::ObfuscateAndNormalize
-    );
-    Ok(if should_collapse {
-        collapse_grouped_values(&raw, config.obfuscation_mode)
+    if config.obfuscation_mode == SqlObfuscationMode::ObfuscateAndNormalize {
+        collapse_grouped_values(&raw)
     } else {
         raw
-    })
+    }
 }
 
 /// Obfuscates a non-empty SQL span or stats-group resource, applying our failure policy.
@@ -2340,9 +2142,17 @@ fn obfuscate_sql_inner(
 /// (whitespace, a lone comment) is discarded instead of reaching the backend as sent. Callers that
 /// want to report the failure instead call [`obfuscate_sql`] directly.
 ///
+/// In the default (`Unspecified`) mode `dbms` is ignored, as the Agent ignores a span's `db.type`
+/// there: only its go-sqllexer modes use it. Call [`obfuscate_sql`] to apply a dialect in any mode.
+///
 /// Callers are expected to skip an exactly empty resource, which we leave untouched.
 #[must_use]
+#[allow(deprecated)]
 pub fn obfuscate_sql_resource(s: &str, config: &SqlConfig, dbms: DbmsKind) -> String {
+    let dbms = match config.obfuscation_mode {
+        SqlObfuscationMode::Unspecified => DbmsKind::Generic,
+        _ => dbms,
+    };
     obfuscate_sql(s, config, dbms).unwrap_or_else(|_| SQL_NON_PARSABLE_REPLACEMENT.to_owned())
 }
 
@@ -2835,6 +2645,148 @@ mod tests {
         );
     }
 
+    /// A span's `db.type` must not change its resource in the default mode, as in the Agent.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_resource_ignores_dbms_in_default_mode() {
+        for (dbms, input, expected) in [
+            (
+                DbmsKind::Mssql,
+                "SELECT * FROM #temp WHERE id = 42",
+                "SELECT * FROM",
+            ),
+            (
+                DbmsKind::Mssql,
+                "SELECT *\nFROM #temp\nWHERE id = 1",
+                "SELECT * FROM WHERE id = ?",
+            ),
+            (
+                DbmsKind::Mssql,
+                "SELECT [my col] FROM [t] WHERE id = 42",
+                "SELECT [ my col ] FROM [ t ] WHERE id = ?",
+            ),
+            (
+                DbmsKind::Mssql,
+                "SELECT $action FROM t WHERE id = 42",
+                super::SQL_NON_PARSABLE_REPLACEMENT,
+            ),
+            (DbmsKind::Mssql, "SELECT $tag$secret$tag$", "SELECT ?"),
+            (
+                DbmsKind::Mssql,
+                "SELECT ARRAY['secret']",
+                "SELECT ARRAY [ ? ]",
+            ),
+            (DbmsKind::Mssql, "SELECT 1 # secret", "SELECT ?"),
+            (
+                DbmsKind::Postgresql,
+                "SELECT doc #>> '{a,b}' FROM t WHERE id = 42",
+                "SELECT doc",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT doc #> '{a,b}' FROM t",
+                "SELECT doc",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT doc #- '{a,b}' FROM t",
+                "SELECT doc",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT * FROM t WHERE d ? 'k' AND e = 42",
+                "SELECT * FROM t WHERE d ? AND e = ?",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT a FROM foo WHERE value<@name",
+                "SELECT a FROM foo WHERE value < @name",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "SELECT * FROM t WHERE id IN (?, ?, ?)",
+                "SELECT * FROM t WHERE id IN ( ? )",
+            ),
+            (
+                DbmsKind::Postgresql,
+                "INSERT INTO t (a, b) VALUES (?, ?), (?, ?)",
+                "INSERT INTO t ( a, b ) VALUES ( ? )",
+            ),
+            (DbmsKind::Postgresql, "SELECT 1 # secret", "SELECT ?"),
+        ] {
+            for dbms in [dbms, DbmsKind::Generic] {
+                assert_eq!(
+                    super::obfuscate_sql_resource(input, &SqlConfig::default(), dbms),
+                    expected,
+                    "input: {input:?}, dbms: {dbms:?}"
+                );
+            }
+        }
+    }
+
+    /// Without the dialect, a quote in a bracketed name or after a `#` can swap the inside and the
+    /// outside of later strings. That leaves an unterminated string, which must be an error.
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_ignored_dbms_does_not_leak() {
+        for (dbms, input) in [
+            (
+                DbmsKind::Mssql,
+                "SELECT [o'brien] FROM t WHERE x = 'secret'",
+            ),
+            (DbmsKind::Mssql, "SELECT [a\"b] FROM t WHERE y = \"secret\""),
+            (DbmsKind::Postgresql, "SELECT d #> '{a,\nsecret}' FROM t"),
+        ] {
+            assert_eq!(
+                super::obfuscate_sql_resource(input, &SqlConfig::default(), dbms),
+                super::SQL_NON_PARSABLE_REPLACEMENT,
+                "input: {input:?}, dbms: {dbms:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_oracle_quotes_apply_to_every_db_type() {
+        for dbms in [
+            DbmsKind::Mssql,
+            DbmsKind::Postgresql,
+            DbmsKind::Mysql,
+            DbmsKind::Oracle,
+            DbmsKind::Generic,
+        ] {
+            assert_eq!(
+                super::obfuscate_sql_resource(
+                    "SELECT q'[it's secret]' FROM t",
+                    &SqlConfig::default(),
+                    dbms
+                ),
+                "SELECT ? FROM t",
+                "dbms: {dbms:?}"
+            );
+        }
+    }
+
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn test_default_mode_hash_is_a_comment() {
+        for (input, expected) in [
+            ("SELECT data #>> '{a}' FROM t WHERE id = 42", "SELECT data"),
+            ("SELECT * FROM #tmp WHERE id = 1", "SELECT * FROM"),
+            ("SELECT a # b FROM t", "SELECT a"),
+            (
+                "SELECT * FROM t WHERE a <@5",
+                "SELECT * FROM t WHERE a < @5",
+            ),
+        ] {
+            assert_eq!(
+                obfuscate_sql_string(input).as_deref(),
+                Ok(expected),
+                "input: {input:?}"
+            );
+        }
+    }
+
     /// Obfuscates `SELECT {literal}` and compares the result with `SELECT {expected}`.
     #[track_caller]
     fn assert_select(
@@ -2973,35 +2925,42 @@ mod tests {
         let config = SqlConfig::default();
         let empty = Err(SqlObfuscationError::EmptyResult);
         for (query, generic, mssql, postgresql) in [
-            ("#", empty, None, None),
-            (" #", empty, None, None),
-            ("# comment only", empty, None, None),
-            ("#>", empty, None, Some(Ok("#>"))),
-            ("#>>", empty, None, Some(Ok("#>>"))),
-            ("#-", empty, None, Some(Ok("#-"))),
-            ("#temp", empty, Some(Ok("#temp")), None),
-            ("##global", empty, Some(Ok("##global")), None),
-            ("# c\nSELECT 1", Ok("SELECT ?"), None, None),
-            ("--", empty, Some(empty), Some(empty)),
-            ("-- c", empty, Some(empty), Some(empty)),
-            ("/* c */", empty, Some(empty), Some(empty)),
+            ("#", empty, Ok("#"), Ok("#")),
+            (" #", empty, Ok("#"), Ok("#")),
+            (
+                "# comment only",
+                empty,
+                Ok("# comment only"),
+                Ok("# comment only"),
+            ),
+            ("#>", empty, Ok("# >"), Ok("#>")),
+            ("#>>", empty, Ok("# > >"), Ok("#>>")),
+            ("#-", empty, Ok("# -"), Ok("#-")),
+            ("#temp", empty, Ok("#temp"), Ok("# temp")),
+            ("##global", empty, Ok("##global"), Ok("# # global")),
+            (
+                "# c\nSELECT 1",
+                Ok("SELECT ?"),
+                Ok("# c SELECT ?"),
+                Ok("# c SELECT ?"),
+            ),
+            ("--", empty, empty, empty),
+            ("-- c", empty, empty, empty),
+            ("/* c */", empty, empty, empty),
         ] {
             for (dbms, expected) in [
-                (DbmsKind::Generic, Some(generic)),
-                (DbmsKind::Mysql, Some(generic)),
+                (DbmsKind::Generic, generic),
+                (DbmsKind::Mysql, generic),
                 (DbmsKind::Mssql, mssql),
                 (DbmsKind::Postgresql, postgresql),
             ] {
-                let got = obfuscate_sql(query, &config, dbms);
-                // TODO: `None` is output that differs from the Agent, where `#` does not start a
-                // comment in these dialects. It must only not panic.
-                if let Some(expected) = expected {
-                    assert_eq!(
-                        got.as_deref().map_err(|err| *err),
-                        expected,
-                        "query: {query:?}, dbms: {dbms:?}"
-                    );
-                }
+                assert_eq!(
+                    obfuscate_sql(query, &config, dbms)
+                        .as_deref()
+                        .map_err(|err| *err),
+                    expected,
+                    "query: {query:?}, dbms: {dbms:?}"
+                );
             }
         }
     }
@@ -3232,23 +3191,23 @@ mod tests {
         ),
         (
             "INSERT INTO \"VALUE\" (\"col1\",\"col2\",\"col3\") VALUES (\'blah\',12983,X'ff')",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? X ? )",
         ),
         (
             "INSERT INTO \"VALUE\" (\"col1\", \"col2\", \"col3\") VALUES (\'blah\',12983,X'ff')",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (\'blah\',12983,X'ff')",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (12983,X'ff',\'blah\')",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (X'ff',\'blah\',12983)",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES ('a',\'b\',1)",
@@ -3276,11 +3235,11 @@ mod tests {
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (X'ff',\'罿潯罿潯罿潯罿潯罿潯\',12983)",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( X ? )",
         ),
         (
             "INSERT INTO VALUE (col1,col2,col3) VALUES (X'ff',\'罿\',12983)",
-            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( ? )",
+            "INSERT INTO VALUE ( col1, col2, col3 ) VALUES ( X ? )",
         ),
         // AS resets groupFilter: comma after alias IS kept (verified against Go)
         (
@@ -3329,11 +3288,11 @@ mod tests {
         ),
         (
             "SELECT COUNT(*) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > x'ff'",
-            "SELECT COUNT ( * ) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > ?",
+            "SELECT COUNT ( * ) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > x ?",
         ),
         (
             "SELECT COUNT(*) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > X'ff'",
-            "SELECT COUNT ( * ) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > ?",
+            "SELECT COUNT ( * ) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > X ?",
         ),
         (
             "SELECT COUNT(*) FROM TABLE_1 JOIN table_2 ON TABLE_1.foo = table_2.bar where col1 > 0xff",
@@ -3724,11 +3683,6 @@ mod tests {
     fn test_q41() {
         let config = SqlConfig::default();
         let input = "SELECT * FROM public.table ( array [ ROW ( array [ 'magic', 'foo',";
-        // First check raw (pre-collapse) output
-        let mut tok = super::Tokenizer::new(input, &config, DbmsKind::Generic);
-        tok.process().unwrap();
-        let raw = tok.finalize();
-        eprintln!("RAW: {raw:?}");
         let got = obfuscate_sql(input, &config, DbmsKind::Generic);
         let expected = "SELECT * FROM public.table ( array [ ROW ( array [ ?";
         assert_eq!(got.as_deref(), Ok(expected), "q41: {got:?}");
@@ -5645,9 +5599,7 @@ mod tests {
         assert!(errors.is_empty(), "{errors}");
     }
 
-    // Test that collapse_limit_two_args handles LIMIT case-insensitively.
-    // In the deprecated mode, the grouping filter is inactive, so
-    // collapse_limit_two_args is the sole mechanism for both cases.
+    // `LIMIT offset, count` becomes `LIMIT ?`, in any case.
     #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
     #[test]
     fn test_collapse_limit_case_insensitive() {

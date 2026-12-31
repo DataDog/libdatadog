@@ -1197,8 +1197,8 @@ mod tests {
     #[cfg_attr(miri, ignore = "pure json scanner logic; no unsafe in path")]
     #[test]
     fn test_caller_supplied_sql_failure_replacement() {
-        let input = r#"{"query":"","tab":"\t"}"#;
-        let obfuscator = obf_keys(&[], &["query", "tab"]);
+        let input = r#"{"query":"","tab":"\t","cut":"SELECT 'a"}"#;
+        let obfuscator = obf_keys(&[], &["query", "tab", "cut"]);
         let config = SqlConfig::default();
         let mut logged = Vec::new();
 
@@ -1219,14 +1219,15 @@ mod tests {
         assert_eq!(
             out,
             format!(
-                r#"{{"query":"{SQL_OBFUSCATION_FAILURE_REPLACEMENT}","tab":"{SQL_OBFUSCATION_FAILURE_REPLACEMENT}"}}"#
+                r#"{{"query":"{SQL_OBFUSCATION_FAILURE_REPLACEMENT}","tab":"{SQL_OBFUSCATION_FAILURE_REPLACEMENT}","cut":"{SQL_OBFUSCATION_FAILURE_REPLACEMENT}"}}"#
             )
         );
         assert_eq!(
             logged,
             vec![
                 SqlObfuscationError::EmptyResult,
-                SqlObfuscationError::EmptyResult
+                SqlObfuscationError::EmptyResult,
+                SqlObfuscationError::UnterminatedString
             ]
         );
     }

@@ -274,6 +274,10 @@ pub enum SqlObfuscationMode {
     ObfuscateAndNormalize,
 }
 
+/// How SQL is obfuscated.
+///
+/// In the default (`Unspecified`) mode only `replace_digits`, `keep_sql_alias` and
+/// `dollar_quoted_func` have an effect, as in the Agent.
 #[derive(Clone, Serialize, Deserialize, Default, Debug, PartialEq, Eq)]
 #[allow(
     clippy::struct_excessive_bools,
