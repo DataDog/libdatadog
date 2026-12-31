@@ -187,6 +187,11 @@ fn is_letter_or_digit(c: char) -> bool {
     is_letter(c) || c.is_ascii_digit()
 }
 
+/// Whether `c` continues an identifier.
+fn is_identifier_char(c: char) -> bool {
+    is_letter_or_digit(c) || matches!(c, '.' | '*' | '$')
+}
+
 struct Tokenizer<'a> {
     s: &'a str,
     config: &'a SqlConfig,
@@ -458,7 +463,7 @@ impl<'a> Tokenizer<'a> {
 
     fn scan_identifier(&mut self) -> Result<Token<'a>, SqlObfuscationError> {
         self.advance();
-        self.advance_while(|c| is_letter_or_digit(c) || matches!(c, '.' | '*' | '$'));
+        self.advance_while(is_identifier_char);
         let word = &self.s[self.start..self.pos];
         if self.last == Some('\'') && self.is_oracle_quote_prefix(word) {
             let end = find_oracle_quote_end(self.s, self.pos)
@@ -685,7 +690,7 @@ impl<'a> Tokenizer<'a> {
         if opens_query || self.curlys > 0 {
             if opens_query {
                 let word = self.s[self.pos..].trim_start();
-                let word = word.split(|c: char| !c.is_alphanumeric()).next();
+                let word = word.split(|c| !is_identifier_char(c)).next();
                 self.in_call = word.is_some_and(|word| word.eq_ignore_ascii_case("call"));
             }
             self.curlys += 1;
@@ -693,6 +698,7 @@ impl<'a> Tokenizer<'a> {
         }
         // Unlike the Agent, a `}` in a string or a comment doesn't end the sequence, or the rest of
         // it would be read as SQL. Read what can start one as anywhere else.
+        let start = self.start;
         loop {
             match self.last {
                 None => return Err(SqlObfuscationError::UnterminatedEscapeSequence),
@@ -701,6 +707,8 @@ impl<'a> Tokenizer<'a> {
                 Some('{') => return Err(SqlObfuscationError::UnexpectedCharacter),
                 Some('}') => {
                     self.advance();
+                    // `scan` moved it to the last token inside the braces.
+                    self.start = start;
                     return Ok(Kind::Literal);
                 }
                 Some(c) if is_letter(c) || "'\"`$-/".contains(c) => {
@@ -757,6 +765,7 @@ impl GroupingFilter {
 #[cfg(test)]
 mod tests {
     use super::super::{SqlObfuscationError as Error, obfuscate_sql};
+    use super::Tokenizer;
     use crate::obfuscation_config::{DbmsKind, SqlConfig};
 
     #[track_caller]
@@ -1160,6 +1169,19 @@ mod tests {
         );
     }
 
+    #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
+    #[test]
+    fn escape_sequence_token_spans_its_braces() {
+        let sequence = "{fn f('a', b)}";
+        let query = format!("SELECT {sequence} FROM t");
+        let config = SqlConfig::default();
+        let mut tokenizer = Tokenizer::new(&query, false, &config, DbmsKind::Generic);
+        for expected in ["SELECT", sequence, "FROM"] {
+            let token = tokenizer.scan().unwrap().unwrap();
+            assert_eq!(token.text.as_deref(), Some(expected));
+        }
+    }
+
     /// A query can be a JSON document, where a double-quoted string is a value.
     #[cfg_attr(miri, ignore = "pure sql string obfuscation; no unsafe in path")]
     #[test]
@@ -1184,7 +1206,16 @@ mod tests {
                         "{call f({fn g(\"hunter2\")})}",
                         Ok("{ call f ( { fn g ( ? ) } ) }"),
                     ),
+                    ("{call}", Ok("{ call }")),
+                    // Only the whole word `call` makes it a call.
                     ("{caller \"a\"}", Ok("{ caller ? }")),
+                    ("{call_a \"b\"}", Ok("{ call_a ? }")),
+                    ("{call$a \"b\"}", Ok("{ call$a ? }")),
+                    ("{call#a \"b\"}", Ok("{ call#a ? }")),
+                    ("{call@a \"b\"}", Ok("{ call@a ? }")),
+                    ("{call.a \"b\"}", Ok("{ call.a ? }")),
+                    ("{call*a \"b\"}", Ok("{ call*a ? }")),
+                    ("{call1 \"b\"}", Ok("{ call1 ? }")),
                     ("{a} \"b\"", Ok("{ a } b")),
                 ],
             );
