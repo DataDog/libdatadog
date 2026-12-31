@@ -17,6 +17,7 @@
 #![cfg_attr(not(test), deny(clippy::unimplemented))]
 
 use std::collections::{HashMap, VecDeque};
+use std::ops::RangeInclusive;
 
 use prost::Message;
 
@@ -34,6 +35,25 @@ pub mod pb;
 /// The default sketch has a 1% relative accuracy, and only accepts positive points
 ///
 /// See <https://github.com/DataDog/sketches-go> for the reference implementation
+///
+/// # Valid mappings
+///
+/// A sketch's logarithmic mapping puts a value `x` in the bin with index
+/// `floor(ln(x) / ln(gamma) + index_offset)`. Its `gamma` and `index_offset` describe a valid
+/// mapping when:
+///
+/// - `gamma` is greater than 1, and both are finite;
+/// - every bin index fits in an `i32`: the bin of `f64::MAX` is at most `i32::MAX`, and some
+///   positive values have a bin of at least `i32::MIN`;
+/// - those indices span fewer than `i32::MAX`.
+///
+/// The lowest value the mapping indexes is the larger of `f64::MIN_POSITIVE * gamma` and a
+/// value a little above the lowest one whose bin is `i32::MIN`. The sketch counts positive
+/// values below it as zero.
+///
+/// In practice, a mapping is invalid when its relative accuracy, `(gamma - 1) / (gamma + 1)`,
+/// is finer than about 3.3e-7, or when `index_offset` moves its indices close to `i32::MAX` or
+/// `i32::MIN`. The default mapping, and those the DSM and AI-usage producers use, are valid.
 #[derive(Debug, Default, Clone)]
 pub struct DDSketch {
     store: LowCollapsingDenseStore, // Store the weight of each bin
@@ -69,19 +89,26 @@ impl DDSketch {
     }
 
     /// Add `count` point with value `point` to the sketch
-    /// `count` and `point` must be positive
+    /// `count` and `point` must be positive or zero, and finite. A zero `count` leaves the
+    /// sketch unchanged.
     #[inline]
     pub fn add_with_count(
         &mut self,
         point: f64,
         count: f64,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        if count.is_nan() || count.is_infinite() {
+        // Rejects NaN, infinite and negative counts; `-0.0` counts as zero.
+        if !is_valid_count(count) {
             return Err("count is invalid".into());
         }
         if point < 0.0 || point.is_nan() || point.is_infinite() {
             return Err("point is invalid".into());
-        } else if point < self.mapping.min_indexable_value {
+        }
+        if count == 0.0 {
+            // Binning no point must not stretch or collapse the store.
+            return Ok(());
+        }
+        if point < self.mapping.min_indexable_value {
             self.zero_count += count;
         } else {
             let index = self.mapping.index(point);
@@ -91,7 +118,9 @@ impl DDSketch {
     }
 
     /// A sketch whose logarithmic mapping has the given `gamma` and `index_offset` rather than
-    /// the default ones, or `None` if they do not describe a mapping.
+    /// the default ones.
+    ///
+    /// `None` if they do not describe a [valid mapping](DDSketch#valid-mappings).
     ///
     /// Bins only line up between sketches whose mappings agree on both, so a producer whose
     /// consumer expects a particular mapping has to build its sketches with that mapping.
@@ -120,12 +149,7 @@ impl DDSketch {
             return Err("count must be positive and finite".into());
         }
         // An index the mapping could never produce could make the store span past `i32`.
-        let lowest = self.bin_index(self.mapping.min_indexable_value);
-        let highest = self.bin_index(f64::MAX);
-        if !lowest
-            .zip(highest)
-            .is_some_and(|(lo, hi)| (lo..=hi).contains(&index))
-        {
+        if !self.mapping.index_bounds().contains(&index) {
             return Err("index is outside the sketch's mapping".into());
         }
         *self.store.bin_mut(index) += count;
@@ -160,29 +184,88 @@ impl DDSketch {
         self.into_pb().encode_to_vec()
     }
 
-    /// Reconstruct a sketch from its protobuf. `None` if mapping missing/invalid.
+    /// Reconstruct a sketch from its protobuf.
+    ///
+    /// `None` if the mapping is missing, is not a [valid mapping](DDSketch#valid-mappings), or
+    /// interpolates its logarithm (only the exact one, `Interpolation::None`, is supported), if a
+    /// count is negative or not finite (the
+    /// counts [`Self::add_with_count`] rejects), if a positive bin lies outside the indices the
+    /// mapping produces (those [`Self::bin_index`] can return), or if a negative bin has a
+    /// non-zero count, as the sketch only holds positive or zero values.
+    ///
+    /// Positive counts may be encoded contiguously, sparsely, or both; a bin in both encodings
+    /// counts the sum of the two. A store spanning more bins than the sketch holds has its
+    /// lowest bins collapsed into the lowest kept one, as adding its points would.
     pub fn from_pb(sketch: pb::DdSketch) -> Option<DDSketch> {
         let mapping_pb = sketch.mapping?;
-        let mapping = LogMapping::new(mapping_pb.gamma, mapping_pb.index_offset)?;
-        let store = match sketch.positive_values {
-            Some(s) => LowCollapsingDenseStore {
-                bins: s.contiguous_bin_counts.into(),
-                offset: s.contiguous_bin_index_offset,
-                max_size: LowCollapsingDenseStore::default().max_size,
-            },
-            None => LowCollapsingDenseStore::default(),
-        };
-        Some(DDSketch {
-            store,
+        // Compared as the raw value, as `interpolation()` reads unknown values as `None`.
+        if mapping_pb.interpolation != i32::from(pb::index_mapping::Interpolation::None) {
+            return None;
+        }
+        if !is_valid_count(sketch.zero_count) {
+            return None;
+        }
+        let mut decoded = DDSketch {
+            store: LowCollapsingDenseStore::default(),
             zero_count: sketch.zero_count,
-            mapping,
-        })
+            mapping: LogMapping::new(mapping_pb.gamma, mapping_pb.index_offset)?,
+        };
+        if let Some(s) = sketch.negative_values {
+            let mut counts = s.bin_counts.values().chain(&s.contiguous_bin_counts);
+            if counts.any(|&count| count != 0.0) {
+                return None;
+            }
+        }
+        if let Some(s) = sketch.positive_values {
+            if !s
+                .contiguous_bin_counts
+                .iter()
+                .all(|&count| is_valid_count(count))
+            {
+                return None;
+            }
+            // The indices `bin_index` can return.
+            let bounds = decoded.mapping.index_bounds();
+            if let Some(last) = s.contiguous_bin_counts.len().checked_sub(1) {
+                let first = s.contiguous_bin_index_offset;
+                let last = first.checked_add(i32::try_from(last).ok()?)?;
+                if !bounds.contains(&first) || !bounds.contains(&last) {
+                    return None;
+                }
+            }
+            decoded.store = LowCollapsingDenseStore::from_contiguous(
+                s.contiguous_bin_counts,
+                s.contiguous_bin_index_offset,
+            )?;
+            if !s.bin_counts.is_empty() {
+                for (index, count) in s.bin_counts {
+                    if !bounds.contains(&index) || !is_valid_count(count) {
+                        return None;
+                    }
+                    // An empty bin would stretch the store, and one far above its bins would
+                    // collapse them.
+                    if count != 0.0 {
+                        *decoded.store.bin_mut(index) += count;
+                    }
+                }
+            }
+        }
+        Some(decoded)
     }
 
-    /// Decode a sketch from serialized protobuf bytes; `None` on decode/mapping failure.
+    /// Decode a sketch from serialized protobuf bytes.
+    ///
+    /// `None` if the bytes are not a DDSketch protobuf, or if [`Self::from_pb`] rejects it.
     pub fn from_encoded(bytes: &[u8]) -> Option<DDSketch> {
         Self::from_pb(pb::DdSketch::decode(bytes).ok()?)
     }
+}
+
+/// Whether `count` is a weight the sketch can hold: positive or zero, and finite. `-0.0` counts
+/// as zero.
+#[inline]
+fn is_valid_count(count: f64) -> bool {
+    (0.0..f64::INFINITY).contains(&count)
 }
 
 /// A store mapping the bin indexes to their respective weights
@@ -215,6 +298,31 @@ impl LowCollapsingDenseStore {
         })
     }
 
+    /// A default-sized store holding the contiguous `bins` whose first bin has index `offset`.
+    ///
+    /// Bins past `max_size` are collapsed into the lowest kept bin, as adding them one by one
+    /// would, so the store never holds more than `max_size` bins. `None` if the last bin's
+    /// index, `offset + bins.len() - 1`, would not fit in an `i32`.
+    fn from_contiguous(bins: Vec<f64>, offset: i32) -> Option<Self> {
+        if let Some(last) = bins.len().checked_sub(1) {
+            offset.checked_add(i32::try_from(last).ok()?)?;
+        }
+        let mut store = Self {
+            bins: bins.into(),
+            offset,
+            ..Self::default()
+        };
+        // `max_size` is non-negative, as `Self::new` checks.
+        let max_size = usize::try_from(store.max_size).ok()?;
+        let excess = store.bins.len().saturating_sub(max_size);
+        if excess > 0 {
+            // Collapsing moves the offset up by `excess` to the lowest kept bin, which is at most
+            // the last bin's index, so it fits in an `i32`.
+            store.collapse_low_bins(i32::try_from(excess).ok()?);
+        }
+        Some(store)
+    }
+
     /// Return an iterator over the bins
     /// The iterator yields pairs `(bin_index, count)`
     fn bins(&self) -> impl Iterator<Item = (i32, f64)> + '_ {
@@ -232,8 +340,8 @@ impl LowCollapsingDenseStore {
         // `bin_index.wrapping_sub(self.offset) as u32` is the true difference
         // `bin_index - offset` taken modulo 2^32, so `idx < bins.len()` holds exactly when that
         // difference is in `[0, bins.len())`, provided the store's last bin index
-        // `offset + bins.len() - 1` fits in an `i32`, which the rest of the store already relies
-        // on (e.g. `offset + bins.len() as i32` in `bin_idx_to_store_idx`):
+        // `offset + bins.len() - 1` fits in an `i32`, which `bin_idx_to_store_idx` and
+        // `from_contiguous` maintain (and `bins()` relies on):
         // - difference non-negative (at most `2^32 - 1`): `idx` is the difference itself;
         // - difference negative: it is at least `i32::MIN - offset >= bins.len() - 2^32`, so `idx`
         //   (difference + 2^32) is at least `bins.len()` and we take the slow path. The
@@ -253,6 +361,11 @@ impl LowCollapsingDenseStore {
     }
 
     /// Return the `store_index` of the bin at index `bin_index`
+    ///
+    /// `bin_index`, and every bin the store holds, is an index of `LogMapping::index_bounds`,
+    /// which spans fewer than `i32::MAX` indices, so their differences fit in an `i32`. The
+    /// store's last bin index, `offset + bins.len() - 1`, only ever becomes `bin_index` or stays
+    /// where it was.
     fn bin_idx_to_store_idx(&mut self, bin_index: i32) -> usize {
         if self.bins.is_empty() {
             // If the bins are empty, start them at the index
@@ -261,59 +374,67 @@ impl LowCollapsingDenseStore {
             return 0;
         }
 
+        // `bins.len()` is at most `max_size`, an `i32`, so the cast is lossless.
+        let len = self.bins.len() as i32;
+
         // General case
         // Bucket lower than the stored range
         if bin_index < self.offset {
-            let additional_low_bins = self.offset - bin_index;
-            debug_assert!(additional_low_bins >= 0);
+            // Extend down as far as `max_size` allows; the rest is counted in the lowest bin.
+            let additional_low_bins = (self.offset - bin_index).min(self.max_size - len);
+            // `additional_low_bins` is non-negative, so the cast to `usize` is lossless.
+            let additional_low_bins_usize = additional_low_bins as usize;
 
-            let additional_low_bins = std::cmp::min(
-                additional_low_bins as usize,
-                self.max_size as usize - self.bins.len(),
-            );
-
-            self.bins.reserve(additional_low_bins);
-            for _ in 0..additional_low_bins {
+            self.bins.reserve(additional_low_bins_usize);
+            for _ in 0..additional_low_bins_usize {
                 self.bins.push_front(0.0);
             }
 
-            self.offset -= additional_low_bins as i32;
+            self.offset -= additional_low_bins;
             0
         }
-        // Bucket higher than the stored range
-        else if self.offset + self.bins.len() as i32 <= bin_index {
+        // Bucket higher than the stored range. Compared as a difference, which fits in an `i32`
+        // even when the store's last bin is `i32::MAX`.
+        else if bin_index - self.offset >= len {
             let bin_range_size = bin_index - self.offset + 1; // Number of bucket to store
 
             if bin_range_size > self.max_size {
                 self.collapse_low_bins(bin_range_size - self.max_size);
             }
-            debug_assert!(self.bins.len() as i32 <= self.max_size);
+            debug_assert!(self.bins.len() <= self.max_size as usize);
 
-            let store_index = bin_index - self.offset;
-            let new_len = store_index as usize + 1;
+            // The offset now lies in `(bin_index - max_size, bin_index]`, so `store_index` is in
+            // `[0, max_size)`, and the cast to `usize` is lossless.
+            let store_index = (bin_index - self.offset) as usize;
+            let new_len = store_index + 1;
             if new_len > self.bins.len() {
                 self.bins.resize(new_len, 0.0);
             }
-            store_index as usize
+            store_index
         }
         // Bucket within the stored range
         else {
+            // `0 <= bin_index - offset < len`, so the cast to `usize` is lossless.
             (bin_index - self.offset) as usize
         }
     }
 
-    /// Collapse the `bin_number` lowest bins
+    /// Collapse the `bin_number` lowest bins, which may be more bins than the store holds.
+    ///
+    /// `offset + bin_number` must be an index of the store's mapping.
     fn collapse_low_bins(&mut self, bin_number: i32) {
-        let mut count = 0.0;
-        for _ in 0..bin_number {
-            count += self.bins.pop_front().unwrap_or(0.0);
-        }
+        // Only the bins the store holds have a count; popping past them changes nothing, so
+        // the loop is bounded by `bins.len()` rather than by `bin_number`.
+        let popped = usize::try_from(bin_number)
+            .unwrap_or(0)
+            .min(self.bins.len());
+        let count = self.bins.drain(..popped).fold(0.0, |sum, bin| sum + bin);
         if let Some(lowest_bin) = self.bins.front_mut() {
             *lowest_bin += count;
         } else {
             self.bins.push_front(count);
         }
-        self.offset += bin_number;
+        self.offset = self.offset.saturating_add(bin_number);
     }
 }
 
@@ -339,17 +460,43 @@ impl LogMapping {
             return None;
         }
         let multiplier = Self::multiplier_from_gamma(gamma);
-        Some(Self {
+        // So that index <= i32::MAX: `index` would saturate higher indices into a single bin,
+        // so this is checked in `f64`, before the cast.
+        let highest_index = (f64::MAX.ln() * multiplier + offset).floor();
+        if highest_index.is_nan() || highest_index > f64::from(i32::MAX) {
+            return None;
+        }
+        let min_indexable_value = max(
+            // So that the value representing the lowest bucket is >= std::f64::MIN_POSITIVE
+            f64::MIN_POSITIVE * gamma,
+            // Minimum value so that index >= i32::MIN
+            ((i32::MIN as f64 - offset) / multiplier + 1.0).exp(),
+        )?;
+        // An infinite minimum (an infinite `gamma`, or an offset so low that even `f64::MAX` has
+        // an index below `i32::MIN`) would leave no value with a bin.
+        if !min_indexable_value.is_finite() {
+            return None;
+        }
+        let mapping = Self {
             gamma,
             multiplier,
-            min_indexable_value: max(
-                // So that the value representing the lowest bucket is >= std::f64::MIN_POSITIVE
-                f64::MIN_POSITIVE * gamma,
-                // Minimum value so that index >= i32::MIN
-                ((i32::MIN as f64 - offset) / multiplier + 1.0).exp(),
-            )?,
+            min_indexable_value,
             index_offset: offset,
-        })
+        };
+        // So that differences between indices, and the store's range sizes, fit in an `i32`.
+        let bounds = mapping.index_bounds();
+        if bounds.end().checked_sub(*bounds.start())? == i32::MAX {
+            return None;
+        }
+        Some(mapping)
+    }
+
+    /// The indices of the values the mapping indexes, from `min_indexable_value` to `f64::MAX`.
+    ///
+    /// `new` checks that every index fits in an `i32`, and that they span fewer than `i32::MAX`
+    /// indices.
+    fn index_bounds(&self) -> RangeInclusive<i32> {
+        self.index(self.min_indexable_value)..=self.index(f64::MAX)
     }
 
     /// Returns the multiplier used to convert ln to base-gamma logarithm
@@ -369,9 +516,13 @@ impl LogMapping {
     }
 
     /// Returns the value representing the bucket at `index`
+    ///
+    /// The representative of the bucket holding `f64::MAX` can lie past it, and would overflow to
+    /// infinity; it is clamped to `f64::MAX`, which is closer to every value in that bucket.
     fn value(&self, index: i32) -> f64 {
-        ((index as f64 - self.index_offset) / self.multiplier).exp()
-            * (1.0 + self.relative_accuracy())
+        (((index as f64 - self.index_offset) / self.multiplier).exp()
+            * (1.0 + self.relative_accuracy()))
+        .min(f64::MAX)
     }
 }
 
@@ -498,6 +649,36 @@ mod test {
         assert_within!(sketch.count(), 21.0, f64::EPSILON);
     }
 
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
+    #[test]
+    fn add_with_count_rejects_negative_counts() {
+        let mut sketch = DDSketch::default();
+        assert!(sketch.add(1.0).is_ok());
+        let before = sketch.clone().into_pb();
+        for point in [0.0, 1.0, 1e100] {
+            assert!(sketch.add_with_count(point, -5.0).is_err(), "{point}");
+            assert!(sketch.add_with_count(point, -f64::MIN_POSITIVE).is_err());
+        }
+        assert_eq!(sketch.into_pb(), before);
+    }
+
+    /// A zero count adds no point, so it must not move the store's range either.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
+    #[test]
+    fn add_with_count_of_zero_leaves_the_sketch_unchanged() {
+        let mut sketch = DDSketch::default();
+        assert!(sketch.add(1.0).is_ok());
+        let before = sketch.clone().into_pb();
+        for point in [0.0, 1e-300, 1.0, 1e100, f64::MAX] {
+            assert!(sketch.add_with_count(point, 0.0).is_ok(), "{point}");
+            assert!(sketch.add_with_count(point, -0.0).is_ok(), "{point}");
+        }
+        // The point is still validated.
+        assert!(sketch.add_with_count(-1.0, 0.0).is_err());
+        assert!(sketch.add_with_count(f64::NAN, 0.0).is_err());
+        assert_eq!(sketch.into_pb(), before);
+    }
+
     #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
     #[test]
     fn a_custom_mapping_is_what_the_protobuf_reports() {
@@ -509,6 +690,54 @@ mod test {
 
         assert!(DDSketch::with_log_mapping(1.0, 0.0).is_none());
         assert!(DDSketch::with_log_mapping(0.5, 0.0).is_none());
+    }
+
+    /// A mapping whose highest values have indices past `i32::MAX` would saturate them into one
+    /// bin that reports a value far from theirs.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure mapping arithmetic")]
+    #[test]
+    fn mappings_whose_indices_exceed_i32_are_rejected() {
+        assert!(DDSketch::with_log_mapping(1.0000002, 0.0).is_none());
+        assert!(DDSketch::with_log_mapping(1.015625, f64::from(i32::MAX)).is_none());
+
+        // The mappings libdatadog's producers use still describe sketches.
+        for sketch in [
+            DDSketch::default(),
+            DDSketch::with_log_mapping(1.015625, 1.8761281912861705).unwrap(),
+            DDSketch::with_log_mapping(1.015625, 1338.0).unwrap(),
+        ] {
+            assert!(sketch.bin_index(f64::MAX).is_some());
+        }
+    }
+
+    /// A mapping no finite value has a bin in would count every point as zero.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure mapping arithmetic")]
+    #[test]
+    fn mappings_that_index_no_value_are_rejected() {
+        assert!(DDSketch::with_log_mapping(f64::INFINITY, 0.0).is_none());
+        assert!(DDSketch::with_log_mapping(1.015625, f64::NEG_INFINITY).is_none());
+        // Even `f64::MAX` would have an index below `i32::MIN`.
+        assert!(DDSketch::with_log_mapping(1.015625, -1e10).is_none());
+    }
+
+    /// The value representing the top bin can lie past `f64::MAX`; it has to stay finite.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure mapping arithmetic")]
+    #[test]
+    fn bin_values_stay_finite_near_f64_max() {
+        let gamma = 1.015625;
+        let relative_accuracy = 1.0 - 2.0 / (1.0 + gamma);
+        let mut sketch = DDSketch::with_log_mapping(gamma, 1338.0).unwrap();
+        assert!(sketch.add(f64::MAX).is_ok());
+        let (value, _) = sketch
+            .ordered_bins()
+            .into_iter()
+            .find(|&(_, count)| count > 0.0)
+            .unwrap();
+        assert!(value.is_finite(), "{value}");
+        assert!(
+            (f64::MAX - value) / f64::MAX <= relative_accuracy,
+            "{value:e}"
+        );
     }
 
     /// Counting a point into the bin `bin_index` names has to leave the sketch exactly as
@@ -569,6 +798,52 @@ mod test {
         assert_eq!(sketch.count(), 2.0);
     }
 
+    /// The store computes bin ranges in `i32`, so a mapping's indices have to span fewer than
+    /// `i32::MAX`. Finer mappings are rejected; the store holds the extreme values of the widest
+    /// accepted ones, and of one whose top bin is `i32::MAX`, whichever end it sees first.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
+    #[test]
+    fn mappings_span_fewer_than_i32_max_indices() {
+        // About 1.06 times `i32::MAX` indices from `f64::MIN_POSITIVE` to `f64::MAX`.
+        assert!(DDSketch::with_log_mapping(1.0000005, 0.0).is_none());
+
+        let gamma: f64 = 1.015625;
+        let to_top = f64::from(i32::MAX) - f64::MAX.ln() / gamma.ln() + 0.5;
+        for (gamma, offset) in [(1.0000007, 0.0), (gamma, to_top)] {
+            let sketch = DDSketch::with_log_mapping(gamma, offset).unwrap();
+            // The lowest value these mappings index.
+            let lowest = f64::MIN_POSITIVE * gamma;
+            let span = i64::from(sketch.bin_index(f64::MAX).unwrap())
+                - i64::from(sketch.bin_index(lowest).unwrap());
+            assert!(span < i64::from(i32::MAX));
+            if offset == to_top {
+                assert_eq!(sketch.bin_index(f64::MAX), Some(i32::MAX));
+            } else {
+                assert!(span > i64::from(i32::MAX) / 10 * 9, "{span}");
+            }
+
+            for points in [[lowest, 1.0, f64::MAX], [f64::MAX, 1.0, lowest]] {
+                let mut sketch = sketch.clone();
+                for point in points {
+                    assert!(sketch.add(point).is_ok());
+                }
+                assert_eq!(sketch.count(), 3.0);
+                let store = sketch.into_pb().positive_values.unwrap();
+                assert_eq!(store.contiguous_bin_counts.len(), 2048);
+                // The top bin is kept.
+                assert_eq!(
+                    i64::from(store.contiguous_bin_index_offset) + 2047,
+                    i64::from(
+                        DDSketch::with_log_mapping(gamma, offset)
+                            .unwrap()
+                            .bin_index(f64::MAX)
+                            .unwrap()
+                    )
+                );
+            }
+        }
+    }
+
     #[cfg_attr(miri, ignore = "no unsafe in path; pure sketch binning logic")]
     #[test]
     fn test_sketch_count_add() {
@@ -602,6 +877,249 @@ mod test {
         let decoded = DDSketch::from_pb(sketch.into_pb()).expect("decodes");
         assert_within!(decoded.count(), expected_count, f64::EPSILON);
         assert_eq!(decoded.ordered_bins().len(), expected_bins);
+    }
+
+    /// A protobuf can carry more contiguous bins than the store holds; decoding has to collapse
+    /// the lowest ones like the store would, or the next point below the range overflows it.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_collapses_stores_longer_than_max_size() {
+        let mut pb = DDSketch::default().into_pb();
+        let store = pb.positive_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![1.0; 2049];
+        store.contiguous_bin_index_offset = 10_000;
+        let mut sketch = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+        assert_eq!(sketch.count(), 2049.0);
+
+        // Bin 1.0 falls into lies below the decoded range.
+        assert!(sketch.bin_index(1.0).unwrap() < 10_000);
+        assert!(sketch.add(1.0).is_ok());
+        assert_eq!(sketch.count(), 2050.0);
+        let store = sketch.into_pb().positive_values.unwrap();
+        // The top bin is kept where it was, and the lowest kept bin holds the collapsed bin, its
+        // own count and the added point.
+        assert_eq!(store.contiguous_bin_counts.len(), 2048);
+        assert_eq!(store.contiguous_bin_index_offset, 10_001);
+        assert_eq!(store.contiguous_bin_counts[0], 3.0);
+    }
+
+    fn pb_with_contiguous_bins(offset: i32, len: usize) -> pb::DdSketch {
+        pb_of_sketch_with_contiguous_bins(DDSketch::default(), offset, len)
+    }
+
+    fn pb_of_sketch_with_contiguous_bins(
+        sketch: DDSketch,
+        offset: i32,
+        len: usize,
+    ) -> pb::DdSketch {
+        let mut pb = sketch.into_pb();
+        let store = pb.positive_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![1.0; len];
+        store.contiguous_bin_index_offset = offset;
+        pb
+    }
+
+    /// Bins the mapping could never produce would make the store's indices overflow `i32`.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_bins_outside_the_mapping() {
+        // The second bin's index would be past `i32::MAX`.
+        assert!(DDSketch::from_pb(pb_with_contiguous_bins(i32::MAX, 2)).is_none());
+        // Adding a point to it would make the store span more than `i32::MAX` bins.
+        assert!(DDSketch::from_pb(pb_with_contiguous_bins(i32::MIN + 1, 1)).is_none());
+
+        // The bins up to the mapping's highest index are kept, not one past it.
+        let sketch = DDSketch::default();
+        let highest = sketch.bin_index(f64::MAX).unwrap();
+        assert!(DDSketch::from_pb(pb_with_contiguous_bins(highest, 2)).is_none());
+        assert!(DDSketch::from_pb(pb_with_contiguous_bins(highest, 1)).is_some());
+
+        // The bins down to the mapping's lowest index are kept, not one below it. This mapping's
+        // lowest indexable value is `f64::MIN_POSITIVE * gamma`, so its bin is the lowest one.
+        let gamma = 1.015625;
+        let sketch = DDSketch::with_log_mapping(gamma, 1338.0).unwrap();
+        let lowest = sketch.bin_index(f64::MIN_POSITIVE * gamma).unwrap();
+        assert!(sketch.bin_index(f64::MIN_POSITIVE).is_none());
+        let at_lowest = pb_of_sketch_with_contiguous_bins(sketch.clone(), lowest, 1);
+        assert!(DDSketch::from_pb(at_lowest).is_some());
+        let below_lowest = pb_of_sketch_with_contiguous_bins(sketch, lowest - 1, 1);
+        assert!(DDSketch::from_pb(below_lowest).is_none());
+    }
+
+    /// The protobuf may carry counts sparsely; they count as much as contiguous ones.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_keeps_sparse_bin_counts() {
+        let mut pb = DDSketch::default().into_pb();
+        pb.positive_values
+            .as_mut()
+            .unwrap()
+            .bin_counts
+            .insert(100, 30.0);
+        let decoded = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+        assert_eq!(decoded.count(), 30.0);
+        let store = decoded.into_pb().positive_values.unwrap();
+        assert_eq!(store.contiguous_bin_index_offset, 100);
+        assert_eq!(store.contiguous_bin_counts, [30.0]);
+    }
+
+    /// A bin in both encodings counts the sum of both.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_sums_sparse_and_contiguous_counts() {
+        let mut pb = pb_with_contiguous_bins(99, 3);
+        let store = pb.positive_values.as_mut().unwrap();
+        store.bin_counts.insert(100, 30.0);
+        store.bin_counts.insert(105, 2.0);
+        let decoded = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+        assert_eq!(decoded.count(), 35.0);
+        let store = decoded.into_pb().positive_values.unwrap();
+        assert_eq!(store.contiguous_bin_index_offset, 99);
+        assert_eq!(
+            store.contiguous_bin_counts,
+            [1.0, 31.0, 1.0, 0.0, 0.0, 0.0, 2.0]
+        );
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_sparse_bins_outside_the_mapping() {
+        let sketch = DDSketch::default();
+        let highest = sketch.bin_index(f64::MAX).unwrap();
+        for index in [highest + 1, i32::MAX, i32::MIN] {
+            let mut pb = DDSketch::default().into_pb();
+            pb.positive_values
+                .as_mut()
+                .unwrap()
+                .bin_counts
+                .insert(index, 1.0);
+            assert!(DDSketch::from_pb(pb).is_none(), "{index}");
+        }
+    }
+
+    /// The sketch only holds positive or zero values, so it cannot represent negative ones.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_negative_values() {
+        let mut sparse = DDSketch::default().into_pb();
+        sparse
+            .negative_values
+            .as_mut()
+            .unwrap()
+            .bin_counts
+            .insert(100, 1.0);
+        assert!(DDSketch::from_encoded(&sparse.encode_to_vec()).is_none());
+
+        let mut contiguous = DDSketch::default().into_pb();
+        let store = contiguous.negative_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![0.0, 1.0];
+        store.contiguous_bin_index_offset = 100;
+        assert!(DDSketch::from_encoded(&contiguous.encode_to_vec()).is_none());
+
+        // Empty negative bins are as good as none.
+        let mut empty = DDSketch::default().into_pb();
+        let store = empty.negative_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![0.0];
+        store.bin_counts.insert(100, 0.0);
+        assert!(DDSketch::from_encoded(&empty.encode_to_vec()).is_some());
+    }
+
+    /// Decoded counts have to be weights `add_with_count` would accept, wherever they are encoded.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_invalid_counts() {
+        for count in [-1.0, f64::NAN, f64::INFINITY] {
+            let mut zero = DDSketch::default().into_pb();
+            zero.zero_count = count;
+            assert!(
+                DDSketch::from_encoded(&zero.encode_to_vec()).is_none(),
+                "{count}"
+            );
+
+            let mut contiguous = pb_with_contiguous_bins(100, 2);
+            contiguous
+                .positive_values
+                .as_mut()
+                .unwrap()
+                .contiguous_bin_counts[1] = count;
+            assert!(
+                DDSketch::from_encoded(&contiguous.encode_to_vec()).is_none(),
+                "{count}"
+            );
+
+            let mut sparse = DDSketch::default().into_pb();
+            sparse
+                .positive_values
+                .as_mut()
+                .unwrap()
+                .bin_counts
+                .insert(100, count);
+            assert!(
+                DDSketch::from_encoded(&sparse.encode_to_vec()).is_none(),
+                "{count}"
+            );
+        }
+
+        // `-0.0` is a zero count.
+        let mut zero = DDSketch::default().into_pb();
+        zero.zero_count = -0.0;
+        assert!(DDSketch::from_encoded(&zero.encode_to_vec()).is_some());
+    }
+
+    /// An interpolated mapping bins values differently from the exact one the sketch computes, so
+    /// its bins would decode to the wrong values.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_rejects_interpolated_mappings() {
+        use pb::index_mapping::Interpolation;
+        for interpolation in [
+            i32::from(Interpolation::Linear),
+            i32::from(Interpolation::Quadratic),
+            i32::from(Interpolation::Cubic),
+            // Not a known interpolation either.
+            42,
+        ] {
+            let mut pb = pb_with_contiguous_bins(100, 1);
+            pb.mapping.as_mut().unwrap().interpolation = interpolation;
+            assert!(
+                DDSketch::from_encoded(&pb.encode_to_vec()).is_none(),
+                "{interpolation}"
+            );
+        }
+        assert!(DDSketch::from_encoded(&pb_with_contiguous_bins(100, 1).encode_to_vec()).is_some());
+    }
+
+    /// An empty sparse bin far above the stored bins must not collapse them.
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_ignores_empty_sparse_bins() {
+        let far = 40_000;
+        assert!(far <= DDSketch::default().bin_index(f64::MAX).unwrap());
+        let mut pb = pb_with_contiguous_bins(100, 1);
+        let store = pb.positive_values.as_mut().unwrap();
+        store.contiguous_bin_counts = vec![5.0];
+        store.bin_counts.insert(far, 0.0);
+        let decoded = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+        let store = decoded.into_pb().positive_values.unwrap();
+        assert_eq!(store.contiguous_bin_index_offset, 100);
+        assert_eq!(store.contiguous_bin_counts, [5.0]);
+    }
+
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
+    #[test]
+    fn decode_round_trips_an_encoded_sketch() {
+        for mut sketch in [
+            DDSketch::default(),
+            DDSketch::with_log_mapping(1.015625, 1.8761281912861705).unwrap(),
+            DDSketch::with_log_mapping(1.015625, 1338.0).unwrap(),
+        ] {
+            for &p in &[0.0_f64, 1e-300, 0.1, 2.0, 10.0, 25.0, 10000.0, f64::MAX] {
+                assert!(sketch.add(p).is_ok());
+            }
+            let pb = sketch.into_pb();
+            let decoded = DDSketch::from_encoded(&pb.encode_to_vec()).unwrap();
+            assert_eq!(decoded.into_pb(), pb);
+        }
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure protobuf logic")]
