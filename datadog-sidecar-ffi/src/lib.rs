@@ -1801,7 +1801,8 @@ pub unsafe extern "C" fn ddog_send_traces_to_sidecar(
     unsafe {
         let size: usize = traces.iter().map(|trace| trace.len()).sum();
 
-        // Check connection to the sidecar
+        // Another call may have found the connection broken without reconnecting.
+        parameters.transport.ensure_alive();
         if parameters.transport.is_closed() {
             tracing::info!(
                 "Skipping flushing traces of size {} as connection to sidecar failed",
@@ -1890,7 +1891,8 @@ pub unsafe extern "C" fn ddog_send_traces_to_sidecar_v1(
     payload.dedup();
     let size: usize = payload.chunks.iter().map(|c| c.spans.len()).sum();
 
-    // Check connection to the sidecar
+    // Another call may have found the connection broken without reconnecting.
+    parameters.transport.ensure_alive();
     if parameters.transport.is_closed() {
         tracing::info!(
             "Skipping flushing traces of size {} as connection to sidecar failed",
@@ -2226,6 +2228,55 @@ mod tests {
         unsafe { ddog_send_traces_to_sidecar_v1(builder(), &mut parameters, &metadata) };
         let sent = sent_length();
         assert!(sent < 1 << 10, "V1: {sent} bytes sent for one span");
+    }
+
+    /// A `set_*` call which finds the connection broken leaves the reconnect to the next call.
+    #[test]
+    #[cfg(unix)]
+    #[cfg_attr(miri, ignore)]
+    fn trace_payload_after_a_broken_connection_goes_to_the_new_one() {
+        use crate::span::{ddog_new_chunk, ddog_new_span, ddog_set_span_name, ddog_v1_new_builder};
+        use libdd_ipc::SeqpacketConn;
+
+        let mut builder = ddog_v1_new_builder();
+        // Safety: `chunk` and `span` were just returned and nothing was pushed since.
+        let chunk = unsafe { &mut *ddog_new_chunk(&mut builder, 0, 1) };
+        let span = unsafe { &mut *ddog_new_span(chunk) };
+        ddog_set_span_name(span, CharSlice::from("op"));
+
+        let (conn, _peer) = SeqpacketConn::socketpair().unwrap();
+        let (replacement, new_peer) = SeqpacketConn::socketpair().unwrap();
+        let replacement = std::cell::Cell::new(Some(replacement));
+        let mut transport = Box::new(SidecarTransport::from(conn));
+        transport.reconnect_fn = Some(Box::new(move || {
+            replacement
+                .take()
+                .map(|conn| Box::new(SidecarTransport::from(conn)))
+        }));
+        transport.inner.channel.0.mark_closed();
+        let mut parameters = SenderParameters {
+            tracer_headers_tags: TracerHeaderTags {
+                lang: CharSlice::from("php"),
+                lang_version: CharSlice::empty(),
+                lang_interpreter: CharSlice::empty(),
+                lang_vendor: CharSlice::empty(),
+                tracer_version: CharSlice::empty(),
+                container_id: CharSlice::empty(),
+                client_computed_top_level: false,
+                client_computed_stats: false,
+            },
+            transport,
+            limit: 1 << 20,
+            n_requests: 1,
+            buffer_size: 2 << 20,
+            url: CharSlice::empty(),
+        };
+        let metadata = TracerMetadataV1 {
+            runtime_id: CharSlice::empty(),
+        };
+        // Safety: `parameters` is live and exclusively borrowed; the builder is consumed.
+        unsafe { ddog_send_traces_to_sidecar_v1(builder, &mut parameters, &metadata) };
+        assert!(new_peer.try_recv_raw(&mut vec![0; 1 << 16]).is_ok());
     }
 
     #[test]

@@ -107,7 +107,7 @@ impl SidecarTransport {
             return false;
         }
         RECONNECT_IN_PROGRESS.with(|in_progress| in_progress.set(true));
-        const RECONNECTING: &str = "The sidecar transport is closed. Reconnecting... The sidecar crashed, or handed its clients over to a fresh one as it ran out of descriptors: check its logs, and the core dump locations for a crash.";
+        const RECONNECTING: &str = "The sidecar transport is closed. Reconnecting... The sidecar stopped acknowledging messages, crashed, or handed its clients over to a fresh one as it ran out of descriptors: check its logs, and the core dump locations for a crash.";
         if self.reconnect_warning.inc(1, RECONNECT_WARNING_INTERVAL) {
             warn!("{RECONNECTING}");
         } else {
