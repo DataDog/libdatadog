@@ -184,15 +184,12 @@ impl super::Backend for ReqwestBackend {
             .headers()
             .iter()
             .map(|(name, value)| {
-                let v = value.to_str().map_err(|_| {
-                    HttpClientError::IoError(format!(
-                        "response header '{}' contains non-UTF-8 value",
-                        name
-                    ))
-                })?;
-                Ok((name.as_str().to_string(), v.to_string()))
+                (
+                    name.as_str().to_string(),
+                    crate::response::decode_header_value(value.as_bytes()),
+                )
             })
-            .collect::<Result<Vec<_>, HttpClientError>>()?;
+            .collect();
 
         let body_bytes = response.bytes().await.map_err(map_reqwest_error)?;
 
