@@ -3,7 +3,7 @@
 
 mod live_debugging_limiter;
 pub(crate) mod publication;
-use live_debugging_limiter::{LimiterSlot, LiveDebuggingLimiters};
+use live_debugging_limiter::{LiveDebuggingLimiters, VersionLimiter};
 pub use publication::CdnRegistration;
 use publication::{PublicationStore, publish_directory};
 
@@ -209,7 +209,7 @@ struct StoredContents {
     handle: Option<NamedShmHandle>, // just an option to use the handle under lock
     /// The rate limiter slot of a live debugging config, absent for other products and while no
     /// slot could be allocated.
-    limiter: Option<Arc<LimiterSlot>>,
+    limiter: Option<Arc<VersionLimiter>>,
 }
 
 impl StoredShmFile {
@@ -279,7 +279,7 @@ impl<N: NotifyTarget + 'static> ConfigFileStorage<N> {
             .flatten();
         let handle = store_shm(version, path, contents)?;
         let limiter = if is_live_debugging {
-            self.live_debugging_limiters.slot_for_version(
+            self.live_debugging_limiters.limiter_for_version(
                 path,
                 version,
                 snapshot_rate,
