@@ -4,14 +4,14 @@
 use super::pausable_worker::{PausableWorker, tokio_spawn_fn};
 use super::{
     BlockingRuntime, BoxedWorker, SharedRuntime, SharedRuntimeError, WorkerEntry, WorkerHandle,
+    shutdown_workers,
 };
 use crate::worker::Worker;
-use futures::stream::{FuturesUnordered, StreamExt};
 use libdd_types::MutexExt;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tracing::{debug, error};
+use tracing::debug;
 
 /// Non-fork-safe [`SharedRuntime`] implementation.
 ///
@@ -96,23 +96,7 @@ impl SharedRuntime for BasicRuntime {
 
     async fn shutdown_async(&self) {
         debug!("Shutting down all workers on BasicRuntime");
-        let workers = {
-            let mut workers_lock = self.workers.lock_or_panic();
-            std::mem::take(&mut *workers_lock)
-        };
-
-        let futures: FuturesUnordered<_> = workers
-            .into_iter()
-            .map(|mut worker_entry| async move {
-                if let Err(e) = worker_entry.worker.pause().await {
-                    error!("Worker failed to shutdown: {:?}", e);
-                    return;
-                }
-                worker_entry.worker.shutdown().await;
-            })
-            .collect();
-
-        futures.collect::<()>().await;
+        shutdown_workers(&self.workers).await;
     }
 }
 
@@ -127,6 +111,7 @@ mod tests {
     use super::*;
     use crate::shared_runtime::BlockOnTimeoutError;
     use async_trait::async_trait;
+    use std::sync::Weak;
     use std::sync::mpsc::{Receiver, Sender, channel};
     use std::time::Duration;
     use tokio::time::sleep;
@@ -357,6 +342,49 @@ mod tests {
                 .expect("worker did not run after caller dropped its runtime clone"),
             0
         );
+    }
+
+    /// Spawns `child` on `runtime` from its shutdown hook.
+    #[derive(Debug)]
+    struct SpawnOnShutdownWorker {
+        runtime: Weak<BasicRuntime>,
+        child: Option<TestWorker>,
+    }
+
+    #[async_trait]
+    impl Worker for SpawnOnShutdownWorker {
+        async fn run(&mut self) {}
+
+        async fn trigger(&mut self) {
+            sleep(Duration::from_millis(100)).await;
+        }
+
+        async fn shutdown(&mut self) {
+            if let (Some(runtime), Some(child)) = (self.runtime.upgrade(), self.child.take()) {
+                let _handle = runtime.spawn_worker(child, false).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn shutdown_async_shuts_down_worker_spawned_during_shutdown() {
+        let rt = new_outer_runtime();
+        let shared_runtime = Arc::new(BasicRuntime::from_handle(rt.clone()));
+        let (child, child_receiver) = make_test_worker();
+        let parent = SpawnOnShutdownWorker {
+            runtime: Arc::downgrade(&shared_runtime),
+            child: Some(child),
+        };
+        let _handle = shared_runtime.spawn_worker(parent, false).unwrap();
+
+        rt.block_on(shared_runtime.shutdown_async());
+
+        let shutdowns = child_receiver.try_iter().filter(|v| *v == -1).count();
+        assert_eq!(
+            shutdowns, 1,
+            "child spawned during shutdown was not shut down"
+        );
+        assert_eq!(shared_runtime.workers.lock_or_panic().len(), 0);
     }
 
     // `WorkerHandle::flush` runs the worker flush and its token resolves.

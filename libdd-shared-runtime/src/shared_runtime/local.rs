@@ -2,16 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::worker::Worker;
-use futures::stream::{FuturesUnordered, StreamExt};
 use libdd_capabilities::maybe_send::MaybeSync;
 use libdd_types::MutexExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use tracing::{debug, error};
+use tracing::debug;
 
 use super::{
     BoxedWorker, SharedRuntime, SharedRuntimeError, WorkerEntry, WorkerHandle,
-    pausable_worker::PausableWorker,
+    pausable_worker::PausableWorker, shutdown_workers,
 };
 
 /// Single-threaded local executor runtime for wasm32.
@@ -77,22 +76,6 @@ impl SharedRuntime for LocalRuntime {
 
     async fn shutdown_async(&self) {
         debug!("Shutting down all workers on LocalRuntime");
-        let workers = {
-            let mut workers_lock = self.workers.lock_or_panic();
-            std::mem::take(&mut *workers_lock)
-        };
-
-        let futures: FuturesUnordered<_> = workers
-            .into_iter()
-            .map(|mut worker_entry| async move {
-                if let Err(e) = worker_entry.worker.pause().await {
-                    error!("Worker failed to shutdown: {:?}", e);
-                    return;
-                }
-                worker_entry.worker.shutdown().await;
-            })
-            .collect();
-
-        futures.collect::<()>().await;
+        shutdown_workers(&self.workers).await;
     }
 }
