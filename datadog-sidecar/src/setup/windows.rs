@@ -46,7 +46,7 @@ impl NamedPipeLiaison {
                 PIPE_PATH,
                 prefix.as_ref(),
                 primary_sidecar_identifier(),
-                crate::sidecar_version!()
+                crate::sidecar_endpoint_version!()
             ),
         }
     }

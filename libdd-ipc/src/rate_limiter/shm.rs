@@ -52,6 +52,9 @@ unsafe impl ShmSafe for AtomicU64 {}
 // SAFETY: an array has no bytes of its own beyond its elements', so it inherits both properties
 // from `T`.
 unsafe impl<T: ShmSafe, const N: usize> ShmSafe for [T; N] {}
+// SAFETY: `#[repr(transparent)]` over its `AtomicU64` deadline, so it inherits both properties
+// from `AtomicU64`.
+unsafe impl ShmSafe for LocalLimiter {}
 
 #[repr(C)]
 #[derive(Default)]

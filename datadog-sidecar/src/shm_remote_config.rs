@@ -7,12 +7,13 @@ use publication::{PublicationStore, publish_directory};
 
 use crate::service::{DynamicInstrumentationConfigState, InstanceId};
 use crate::shm_path::keyed_shm_path;
+use crate::tracer::{ProbeLimiterData, ProbeLimiterMemory};
 use base64::Engine;
 use base64::prelude::BASE64_URL_SAFE_NO_PAD;
 use libdd_capabilities_impl::{HttpClientCapability, NativeCapabilities};
 use libdd_ipc::one_way_shared_memory::{OneWayShmReader, OneWayShmWriter, open_named_shm};
 use libdd_ipc::platform::{FileBackedHandle, NamedShmHandle};
-use libdd_ipc::rate_limiter::{ShmLimiter, ShmLimiterMemory};
+use libdd_ipc::rate_limiter::ShmLimiter;
 use libdd_live_debugger::LiveDebuggingData;
 use libdd_remote_config::config::dynamic::{Configs, parse_json};
 use libdd_remote_config::fetch::{
@@ -185,7 +186,7 @@ struct TargetInfo {
 #[derive(Clone)]
 struct ConfigFileStorage<N: NotifyTarget + 'static> {
     invariants: RemoteConfigInvariants,
-    limiter: Option<Arc<Mutex<ShmLimiterMemory<()>>>>,
+    limiter: Option<Arc<Mutex<ProbeLimiterMemory>>>,
     /// All writers
     writers: Arc<Mutex<HashMap<Arc<Target>, RemoteConfigWriter>>>,
     targets: Arc<Mutex<HashMap<Arc<Target>, TargetInfo>>>,
@@ -197,7 +198,7 @@ struct ConfigFileStorage<N: NotifyTarget + 'static> {
 
 struct StoredShmFile {
     handle: Mutex<Option<NamedShmHandle>>, // just an option to use the handle under lock
-    limiter: Mutex<Option<ShmLimiter<()>>>,
+    limiter: Mutex<Option<ShmLimiter<ProbeLimiterData>>>,
     refcount: FileRefcountData,
 }
 
@@ -211,9 +212,12 @@ impl<N: NotifyTarget + 'static> ConfigFileStorage<N> {
     /// No limiter means no rate limiting: either the segment could not be created, which is
     /// already reported where it happened, or no slot is available right now. The latter is
     /// retried on the next update of the file.
-    fn alloc_live_debugging_limiter(&self, path: &RemoteConfigPath) -> Option<ShmLimiter<()>> {
+    fn alloc_live_debugging_limiter(
+        &self,
+        path: &RemoteConfigPath,
+    ) -> Option<ShmLimiter<ProbeLimiterData>> {
         let limiter = self.limiter.as_ref()?;
-        let allocated = limiter.lock_or_panic().alloc();
+        let allocated = limiter.lock_or_panic().alloc_with(ProbeLimiterData::reset);
         if allocated.is_none() {
             warn!(
                 "No rate limiter slot available for live debugging config {path}; \
@@ -267,18 +271,11 @@ fn store_shm(
     path: &RemoteConfigPath,
     file: Vec<u8>,
 ) -> anyhow::Result<NamedShmHandle> {
-    let name = format!("ddrc{}-{}", crate::shm_namespace(), version,);
-    // as much signal as possible to be collision free
-    let hashed_path = BASE64_URL_SAFE_NO_PAD.encode(Sha224::digest(path.to_string()));
-    #[cfg(target_os = "macos")]
-    let sliced_path = &hashed_path[..30usize.saturating_sub(name.len()).min(hashed_path.len())];
-    #[cfg(not(target_os = "macos"))]
-    let sliced_path = &hashed_path;
-    let name = format!("/{name}-{sliced_path}");
+    let name = stored_file_shm_name(version, path)?;
     let len = file.len();
     #[cfg(windows)]
     let len = len + 4;
-    let mut handle = NamedShmHandle::create(CString::new(name)?, len)?.map()?;
+    let mut handle = NamedShmHandle::create(name, len)?.map()?;
 
     #[allow(unused_mut)]
     let mut target_slice = handle.as_slice_mut();
@@ -289,6 +286,34 @@ fn store_shm(
     target_slice.copy_from_slice(file.as_slice());
 
     Ok(handle.into())
+}
+
+/// Builds the shared memory name of version `version` of the config file at `path`:
+/// `/ddrc<namespace>-<version>-<hash of path>`.
+#[cfg(not(target_os = "macos"))]
+fn stored_file_shm_name(version: u64, path: &RemoteConfigPath) -> anyhow::Result<CString> {
+    // as much signal as possible to be collision free
+    let hashed_path = BASE64_URL_SAFE_NO_PAD.encode(Sha224::digest(path.to_string()));
+    Ok(CString::new(format!(
+        "/ddrc{}-{version}-{hashed_path}",
+        crate::shm_namespace()
+    ))?)
+}
+
+/// Builds the shared memory name of version `version` of the config file at `path`:
+/// `/ddrc<namespace>-<hash of version and path>`, cut to the length macOS allows. The hash covers
+/// the version, as a decimal version of 20 digits would leave no room in the name for a hash of
+/// the path.
+#[cfg(target_os = "macos")]
+fn stored_file_shm_name(version: u64, path: &RemoteConfigPath) -> anyhow::Result<CString> {
+    let hash = Sha224::new()
+        .chain_update(version.to_ne_bytes())
+        .chain_update(path.to_string())
+        .finalize();
+    Ok(crate::shm_path::shm_path(
+        "ddrc",
+        &format!("-{}", BASE64_URL_SAFE_NO_PAD.encode(hash)),
+    ))
 }
 
 fn dynamic_instrumentation_is_enabled(apm_config: Option<bool>, info: &TargetInfo) -> bool {
@@ -503,7 +528,7 @@ impl<N: NotifyTarget + 'static> ShmRemoteConfigs<N> {
         invariants: ConfigInvariants,
         on_dead: Box<dyn Fn() + Sync + Send>,
         interval: Duration,
-        limiter: Option<Arc<Mutex<ShmLimiterMemory<()>>>>,
+        limiter: Option<Arc<Mutex<ProbeLimiterMemory>>>,
     ) -> Self {
         Self::with_publications(
             invariants,
@@ -518,7 +543,7 @@ impl<N: NotifyTarget + 'static> ShmRemoteConfigs<N> {
         invariants: ConfigInvariants,
         on_dead: Box<dyn Fn() + Sync + Send>,
         interval: Duration,
-        limiter: Option<Arc<Mutex<ShmLimiterMemory<()>>>>,
+        limiter: Option<Arc<Mutex<ProbeLimiterMemory>>>,
         publications: PublicationStore,
     ) -> Self {
         let storage = ConfigFileStorage {
@@ -1516,6 +1541,73 @@ mod tests {
             }
         } else {
             unreachable!("expected RemoteConfigUpdate::Add for the LiveDebugger config");
+        }
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_recycled_live_debugging_limiter_slot_starts_with_a_fresh_evaluation_error_budget() {
+        let arena = ProbeLimiterMemory::create(
+            CString::new(format!("/ddtestpl-{}", std::process::id())).unwrap(),
+        )
+        .unwrap();
+        let storage = ConfigFileStorage::<NotifyDummy> {
+            invariants: ConfigInvariants {
+                language: "php".to_string(),
+                tracer_version: "1.0.0".to_string(),
+                endpoint: libdd_types::Endpoint::from_slice("http://localhost:8126"),
+                agentless: None,
+            }
+            .into(),
+            limiter: Some(Arc::new(Mutex::new(arena))),
+            writers: Default::default(),
+            targets: Default::default(),
+            on_dead: Default::default(),
+            publications: PublicationStore::default(),
+            _phantom: PhantomData,
+        };
+        let path = Arc::new(
+            RemoteConfigPath::parse(&format!(
+                "employee/LIVE_DEBUGGING/recycled-{}/config",
+                std::process::id()
+            ))
+            .unwrap(),
+        );
+        let slot_index =
+            |file: &StoredShmFile| file.limiter.lock_or_panic().as_ref().unwrap().index();
+        let evaluation_error_admitted = |file: &StoredShmFile| {
+            file.limiter
+                .lock_or_panic()
+                .as_ref()
+                .and_then(|slot| {
+                    slot.with_data(|data| data.evaluation_errors.inc(1, Duration::from_secs(300)))
+                })
+                .unwrap()
+        };
+
+        let first = storage.store(1, path.clone(), b"{}".to_vec()).unwrap();
+        assert!(evaluation_error_admitted(&first));
+        assert!(!evaluation_error_admitted(&first));
+        let first_index = slot_index(&first);
+        drop(first);
+
+        let second = storage.store(2, path, b"{}".to_vec()).unwrap();
+        assert_eq!(
+            slot_index(&second),
+            first_index,
+            "the freed slot is the next one allocated"
+        );
+        assert!(evaluation_error_admitted(&second));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore = "pure shm name derivation; no unsafe in path")]
+    fn each_version_of_a_stored_file_gets_a_name_that_fits_macos_names() {
+        let path = RemoteConfigPath::parse("employee/LIVE_DEBUGGING/a-probe/config").unwrap();
+        let name = stored_file_shm_name(u64::MAX, &path).unwrap();
+        assert_ne!(name, stored_file_shm_name(u64::MAX - 1, &path).unwrap());
+        if cfg!(target_os = "macos") {
+            assert!(name.as_bytes().len() <= 31, "{name:?}");
         }
     }
 

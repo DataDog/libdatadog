@@ -20,6 +20,7 @@ pub mod config;
 #[cfg(unix)]
 pub mod crashtracker;
 mod dump;
+mod endpoint_version;
 pub mod entry;
 mod fd_limits;
 #[cfg(feature = "tracing")]
@@ -57,3 +58,19 @@ macro_rules! sidecar_version {
     };
 }
 pub(crate) use sidecar_version;
+
+/// The version that the names of the sidecar's IPC endpoints carry.
+///
+/// A client reuses a running sidecar only if both have the same endpoint version. Builds can
+/// share a sidecar version, so the endpoint version adds the slot layout version of the probe
+/// limiter arena, whose slots clients open at the indices that the sidecar publishes.
+macro_rules! sidecar_endpoint_version {
+    () => {
+        concat!(
+            crate::sidecar_version!(),
+            "+pl",
+            crate::tracer::probe_limiter_layout_version!()
+        )
+    };
+}
+pub(crate) use sidecar_endpoint_version;
