@@ -6,7 +6,6 @@
 use libdd_ipc::rate_limiter::ShmLimiter;
 use libdd_live_debugger::LiveDebuggingData;
 use libdd_remote_config::{RemoteConfigContent, RemoteConfigPath};
-use std::borrow::Cow;
 use tracing::warn;
 
 /// The consequence of a failed slot allocation for a config file that has no slot.
@@ -15,9 +14,6 @@ const NO_SLOT_CONSEQUENCE: &str = "not rate limited (will retry on the next upda
 /// The consequence of a failed slot allocation for a version that raises the snapshot rate.
 const RAISED_RATE_CONSEQUENCE: &str =
     "the raised snapshot rate waits for the debt of the lower rate (will retry on the next update)";
-
-/// The longest error text that a log entry includes in full, in bytes.
-const MAX_LOGGED_ERROR_BYTES: usize = 2000;
 
 /// The rate limiter slot of a live debugging config file, with the lowest snapshot rate at
 /// which tracers used the slot.
@@ -80,32 +76,18 @@ impl LiveDebuggingLimiter {
 pub(super) fn snapshot_rate(path: &RemoteConfigPath, contents: &[u8]) -> Option<f64> {
     match LiveDebuggingData::parse(contents) {
         Ok(data) => data.sampling_snapshots_per_second(),
-        Err(error) => {
-            warn!(
-                "Failed parsing live debugging config {path}; its rate limiter slot is kept: {}",
-                loggable_error(&error.to_string())
-            );
+        Err(_) => {
+            // The parse error can quote probe expressions, whose literals may be customer data,
+            // so the sidecar log names the config alone.
+            warn!("Failed parsing live debugging config {path}; its rate limiter slot is kept");
             None
         }
     }
 }
 
-/// Return `error`, or its first and last 1000 bytes around a marker when it is longer than
-/// `MAX_LOGGED_ERROR_BYTES`.
-fn loggable_error(error: &str) -> Cow<'_, str> {
-    if error.len() <= MAX_LOGGED_ERROR_BYTES {
-        return Cow::Borrowed(error);
-    }
-    let kept_bytes = MAX_LOGGED_ERROR_BYTES / 2;
-    let head = &error[..error.floor_char_boundary(kept_bytes)];
-    let tail = &error[error.ceil_char_boundary(error.len() - kept_bytes)..];
-    let omitted_bytes = error.len() - head.len() - tail.len();
-    Cow::Owned(format!("{head}[{omitted_bytes} bytes omitted]{tail}"))
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{LiveDebuggingLimiter, loggable_error, snapshot_rate};
+    use super::{LiveDebuggingLimiter, snapshot_rate};
     use libdd_ipc::rate_limiter::{ShmLimiter, ShmLimiterMemory};
     use libdd_remote_config::RemoteConfigPath;
     use std::ffi::CString;
@@ -243,27 +225,46 @@ mod tests {
         assert_eq!(snapshot_rate(&path, b"not json"), None);
     }
 
-    #[cfg_attr(miri, ignore = "pure string slicing; no unsafe in path")]
+    #[cfg(feature = "tracing")]
+    #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
     #[test]
-    fn loggable_error_keeps_the_first_and_last_1000_bytes_of_a_long_error() {
-        let short_error = "e".repeat(2000);
-        assert_eq!(loggable_error(&short_error), short_error);
+    fn a_parse_failure_is_logged_with_the_config_path_alone() {
+        use libdd_live_debugger::LiveDebuggingData;
+        use libdd_remote_config::RemoteConfigContent;
+        use std::sync::{Arc, Mutex};
 
-        let long_error = format!("{}{}{}", "a".repeat(1000), "b".repeat(5), "c".repeat(1000));
-        assert_eq!(
-            loggable_error(&long_error),
-            format!("{}[5 bytes omitted]{}", "a".repeat(1000), "c".repeat(1000))
-        );
-    }
+        #[derive(Clone, Default)]
+        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
 
-    #[cfg_attr(miri, ignore = "pure string slicing; no unsafe in path")]
-    #[test]
-    fn loggable_error_cuts_a_long_error_at_character_boundaries() {
-        let long_error = format!("{}é{}é{}", "a".repeat(999), "b".repeat(10), "c".repeat(999));
+        impl std::io::Write for CapturedLog {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
 
-        assert_eq!(
-            loggable_error(&long_error),
-            format!("{}[14 bytes omitted]{}", "a".repeat(999), "c".repeat(999))
-        );
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let path = RemoteConfigPath::parse("employee/LIVE_DEBUGGING/quoted/config").unwrap();
+        let contents = br#"{"id": "quoted", "type": "LOG_PROBE", "where": {"methodName": "f"},
+                            "segments": [], "when": {"dsl": "x", "json": "customer-1234"}}"#;
+        let parse_error = LiveDebuggingData::parse(contents).unwrap_err().to_string();
+        assert!(parse_error.contains("customer-1234"), "{parse_error}");
+        let log = CapturedLog::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer({
+                let log = log.clone();
+                move || log.clone()
+            })
+            .finish();
+
+        let rate = tracing::subscriber::with_default(subscriber, || snapshot_rate(&path, contents));
+
+        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(rate, None);
+        assert!(logged.contains(&path.to_string()), "{logged}");
+        assert!(!logged.contains("customer-1234"), "{logged}");
     }
 }
