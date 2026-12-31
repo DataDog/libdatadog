@@ -38,7 +38,7 @@ pub(crate) fn read_span_events<T: DeserializableTraceData>(
         DecodeError::InvalidType("Unable to get array len for span events".to_owned())
     })?;
 
-    let mut vec: Vec<SpanEvent<T>> = Vec::with_capacity(len as usize);
+    let mut vec: Vec<SpanEvent<T>> = Vec::with_capacity(buf.capped_capacity_u32(len));
     for _ in 0..len {
         vec.push(decode_span_event(buf)?);
     }
@@ -90,8 +90,7 @@ fn read_attributes_map<T: DeserializableTraceData>(
     let len = rmp::decode::read_map_len(buf.as_mut_slice())
         .map_err(|_| DecodeError::InvalidType("Unable to get map len for attributes".to_owned()))?;
 
-    #[allow(clippy::expect_used)]
-    let mut map = HashMap::with_capacity(len.try_into().expect("Unable to cast map len to usize"));
+    let mut map = HashMap::with_capacity(buf.capped_capacity_u32(len));
     for _ in 0..len {
         let key = buf.read_string()?;
         let value = decode_attribute_any(buf)?;
@@ -207,7 +206,7 @@ fn read_attributes_array<T: DeserializableTraceData>(
         )
     })?;
 
-    let mut vec: Vec<AttributeArrayValue<T>> = Vec::with_capacity(len as usize);
+    let mut vec: Vec<AttributeArrayValue<T>> = Vec::with_capacity(buf.capped_capacity_u32(len));
     if len > 0 {
         let first = decode_attribute_array(buf, None)?;
         let array_type = (&first).into();
