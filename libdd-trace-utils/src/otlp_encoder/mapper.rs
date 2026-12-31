@@ -14,6 +14,7 @@ use crate::span::trace_utils::SDK_OTLP_EXPORT_KEY;
 use crate::span::v04::{Span, SpanEvent, SpanLink};
 use crate::span::{SPAN_LINK_FLAGS_SET_SENTINEL, TraceData};
 use hashbrown::HashMap;
+use libdd_trace_normalization::normalize_utils::normalized_duration;
 use libdd_trace_semantics::Concept;
 use std::borrow::Borrow;
 
@@ -618,6 +619,18 @@ pub(super) fn build_resource(
     )
 }
 
+/// OTLP `(start_time_unix_nano, end_time_unix_nano)` for a span.
+///
+/// OTLP timestamps are unsigned, so a negative timestamp maps to 0. The duration goes through
+/// [`normalized_duration`], so the end never precedes the start.
+pub(super) fn otlp_span_times(start: i64, duration: i64) -> (u64, u64) {
+    let end = start + normalized_duration(start, duration);
+    (
+        u64::try_from(start).unwrap_or(0),
+        u64::try_from(end).unwrap_or(0),
+    )
+}
+
 fn map_span<T: TraceData>(
     span: &Span<T>,
     resource_service: &str,
@@ -651,6 +664,7 @@ fn map_span<T: TraceData>(
         .unwrap_or_default();
     let links = span.span_links.iter().map(map_span_link).collect();
     let (events, dropped_events_count) = map_span_events(&span.span_events);
+    let (start_time_unix_nano, end_time_unix_nano) = otlp_span_times(span.start, span.duration);
     ProtoSpan {
         trace_id: trace_id_128.to_be_bytes().to_vec(),
         span_id: span.span_id.to_be_bytes().to_vec(),
@@ -659,9 +673,8 @@ fn map_span<T: TraceData>(
         flags,
         name: span.resource.borrow().to_string(),
         kind: span_kind(span),
-        // OTLP timestamps are unsigned; clamp negatives to 0 so the `as u64` cast can't wrap.
-        start_time_unix_nano: span.start.max(0) as u64,
-        end_time_unix_nano: (span.start + span.duration).max(0) as u64,
+        start_time_unix_nano,
+        end_time_unix_nano,
         attributes,
         dropped_attributes_count: u32::try_from(dropped_attributes_count).unwrap_or(u32::MAX),
         events,
@@ -1073,6 +1086,36 @@ mod tests {
             s.end_time_unix_nano, 0,
             "negative start+duration must clamp to 0, not wrap"
         );
+    }
+
+    #[test]
+    fn end_time_never_precedes_start_time() {
+        // (start, duration, expected (start, end)): a negative duration or an overflowing end
+        // counts as a zero duration.
+        let resource_info = OtlpResourceInfo::default();
+        for (start, duration, expected) in [
+            (1_000, -100, (1_000, 1_000)),
+            (
+                i64::MAX - 10,
+                100,
+                (i64::MAX as u64 - 10, i64::MAX as u64 - 10),
+            ),
+        ] {
+            let span: Span<BytesData> = Span {
+                trace_id: 1,
+                span_id: 1,
+                start,
+                duration,
+                ..Default::default()
+            };
+            let req = map_traces_to_otlp(&[vec![span]], &resource_info, false);
+            let s = &req.resource_spans[0].scope_spans[0].spans[0];
+            assert_eq!(
+                (s.start_time_unix_nano, s.end_time_unix_nano),
+                expected,
+                "start {start}, duration {duration}"
+            );
+        }
     }
 
     #[test]

@@ -491,6 +491,9 @@ pub(super) struct GroupedStats {
 
 impl GroupedStats {
     /// Update the stats of a GroupedStats by inserting a span.
+    ///
+    /// `duration` comes from `SpanConcentrator::add_span` already normalized (see
+    /// `normalized_duration`), so it is never negative and the `as u64` casts below are lossless.
     fn insert(&mut self, duration: i64, is_error: bool, is_top_level: bool) {
         self.hits += 1;
         self.duration += duration as u64;

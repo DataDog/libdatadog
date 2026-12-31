@@ -11,6 +11,7 @@ use tracing::{debug, warn};
 use web_time::{SystemTime, UNIX_EPOCH};
 
 use libdd_trace_model::{Attributes, Span, TraceChunk};
+use libdd_trace_normalization::normalize_utils::normalized_duration;
 use libdd_trace_protobuf::pb;
 use libdd_trace_utils::span::{is_measured, is_partial_snapshot, is_top_level, v1::SpanKind};
 
@@ -376,8 +377,14 @@ impl SpanConcentrator {
         else {
             return;
         };
-        let mut bucket_timestamp =
-            align_timestamp((span.start() + span.duration()) as u64, self.bucket_size);
+        // Normalize the duration once, as the Agent does, so the arithmetic below and in the
+        // aggregation can't overflow or count a negative duration.
+        let duration = normalized_duration(span.start(), span.duration());
+        // A span ending before the epoch lands in the oldest bucket below.
+        let mut bucket_timestamp = align_timestamp(
+            u64::try_from(span.start() + duration).unwrap_or(0),
+            self.bucket_size,
+        );
         // If the span is to old we aggregate it in the latest bucket instead of
         // creating a new one
         if bucket_timestamp < self.oldest_timestamp {
@@ -420,7 +427,7 @@ impl SpanConcentrator {
         if target_bucket.obfuscated {
             agg_key.truncate(self.big_resource);
         }
-        target_bucket.insert(agg_key, span.duration(), span.is_error(), is_top_level);
+        target_bucket.insert(agg_key, duration, span.is_error(), is_top_level);
     }
 
     #[cfg(feature = "stats-obfuscation")]

@@ -32,7 +32,9 @@ use crate::telemetry::{SendPayloadTelemetry, TelemetryClient};
 use crate::trace_exporter::agent_response::{
     AgentResponsePayloadVersion, DATADOG_RATES_PAYLOAD_VERSION,
 };
-use crate::trace_exporter::error::{RequestError, ShutdownError, TraceExporterError};
+use crate::trace_exporter::error::{
+    BuilderErrorKind, RequestError, ShutdownError, TraceExporterError,
+};
 use crate::trace_exporter::stats::StatsComputationConfig;
 use crate::{
     agent_info::{self, schema::AgentInfo},
@@ -138,17 +140,40 @@ pub enum TraceExporterOutputFormat {
     V1,
 }
 
-impl TraceExporterOutputFormat {
-    /// Add the agent trace endpoint path to the URL.
-    fn add_path(&self, url: &Uri) -> Uri {
-        add_path(
-            url,
-            match self {
-                TraceExporterOutputFormat::V04 => V04_TRACES_ENDPOINT,
-                TraceExporterOutputFormat::V05 => V05_TRACES_ENDPOINT,
-                TraceExporterOutputFormat::V1 => V1_TRACES_ENDPOINT,
-            },
-        )
+/// The agent trace endpoint for each output format, built once from the agent URL so the send
+/// path neither rebuilds nor re-validates it.
+#[derive(Debug)]
+struct TraceEndpoints {
+    v04: Endpoint,
+    v05: Endpoint,
+    v1: Endpoint,
+}
+
+impl TraceEndpoints {
+    /// Derive the trace endpoints from the agent `base` endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BuilderErrorKind::InvalidUri`] if the agent URL cannot carry a path.
+    fn new(base: &Endpoint) -> Result<Self, TraceExporterError> {
+        let with_path = |path: &str| -> Result<Endpoint, TraceExporterError> {
+            let mut endpoint = base.clone();
+            endpoint.set_url(add_path(base.url(), path)?);
+            Ok(endpoint)
+        };
+        Ok(Self {
+            v04: with_path(V04_TRACES_ENDPOINT)?,
+            v05: with_path(V05_TRACES_ENDPOINT)?,
+            v1: with_path(V1_TRACES_ENDPOINT)?,
+        })
+    }
+
+    fn get(&self, format: TraceExporterOutputFormat) -> &Endpoint {
+        match format {
+            TraceExporterOutputFormat::V04 => &self.v04,
+            TraceExporterOutputFormat::V05 => &self.v05,
+            TraceExporterOutputFormat::V1 => &self.v1,
+        }
     }
 }
 
@@ -158,11 +183,16 @@ impl TraceExporterOutputFormat {
 ///
 /// * `url` - The URL to which the path is to be added.
 /// * `path` - The path to be added to the URL.
-fn add_path(url: &Uri, path: &str) -> Uri {
-    let p_and_q = url.path_and_query();
-
-    #[allow(clippy::unwrap_used)]
-    let new_p_and_q = match p_and_q {
+///
+/// # Errors
+///
+/// Returns [`BuilderErrorKind::InvalidUri`] when the resulting path is invalid or when `url`
+/// cannot be rebuilt with a path, e.g. a scheme-less `host:port`.
+fn add_path(url: &Uri, path: &str) -> Result<Uri, TraceExporterError> {
+    let invalid_uri = |e: &dyn std::fmt::Display| {
+        TraceExporterError::Builder(BuilderErrorKind::InvalidUri(format!("{url}: {e}")))
+    };
+    let new_p_and_q = match url.path_and_query() {
         Some(pq) => {
             let p = pq.path();
             let mut p = p.strip_suffix('/').unwrap_or(p).to_owned();
@@ -172,13 +202,10 @@ fn add_path(url: &Uri, path: &str) -> Uri {
         }
         None => PathAndQuery::from_str(path),
     }
-    // TODO: Properly handle non-OK states to prevent possible panics (APMSP-18190).
-    .unwrap();
+    .map_err(|e| invalid_uri(&e))?;
     let mut parts = url.clone().into_parts();
     parts.path_and_query = Some(new_p_and_q);
-    // TODO: Properly handle non-OK states to prevent possible panics (APMSP-18190).
-    #[allow(clippy::unwrap_used)]
-    Uri::from_parts(parts).unwrap()
+    Uri::from_parts(parts).map_err(|e| invalid_uri(&e))
 }
 
 pub use libdd_trace_utils::tracer_metadata::TracerMetadata;
@@ -245,6 +272,7 @@ pub struct TraceExporter<
     R: SharedRuntime,
 > {
     endpoint: Endpoint,
+    trace_endpoints: TraceEndpoints,
     metadata: TracerMetadata,
     input_format: TraceExporterInputFormat,
     output_format: TraceExporterOutputFormat,
@@ -1072,8 +1100,9 @@ mod tests {
         ));
         assert_eq!(
             exporter
-                .effective_output_format()
-                .add_path(exporter.endpoint.url())
+                .trace_endpoints
+                .get(exporter.effective_output_format())
+                .url()
                 .to_string(),
             "http://127.0.0.1:8126/v1.0/traces"
         );

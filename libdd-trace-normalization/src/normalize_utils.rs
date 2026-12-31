@@ -153,6 +153,16 @@ pub fn normalize_span_start_duration(start: &mut i64, duration: &mut i64) {
     }
 }
 
+/// The duration the Datadog Agent normalizer keeps for a span: 0 if `duration` is negative or so
+/// large that `start + duration` overflows, `duration` otherwise.
+///
+/// The result is never negative, and `start + normalized_duration(start, duration)` never
+/// overflows. Code that does arithmetic on a span's start and duration (stats aggregation, OTLP
+/// timestamps) should apply this once where the span comes in.
+pub fn normalized_duration(start: i64, duration: i64) -> i64 {
+    fixed_duration(start, duration).unwrap_or(duration)
+}
+
 /// Returns 0 if `duration` is invalid: negative, or so large that `start + duration` overflows.
 /// Returns `None` if it is valid.
 pub(crate) fn fixed_duration(start: i64, duration: i64) -> Option<i64> {
@@ -465,6 +475,15 @@ mod tests {
         let mut duration = 1;
         normalize_span_start_duration(&mut start, &mut duration);
         assert_eq!(duration, 0);
+    }
+
+    #[cfg_attr(miri, ignore = "pure i64 arithmetic; no unsafe in path")]
+    #[test]
+    fn test_normalized_duration() {
+        assert_eq!(normalized_duration(1_000, 500), 500);
+        assert_eq!(normalized_duration(1_000, -1), 0);
+        assert_eq!(normalized_duration(i64::MAX - 10, 100), 0);
+        assert_eq!(normalized_duration(i64::MAX - 10, 10), 10);
     }
 
     #[duplicate_item(

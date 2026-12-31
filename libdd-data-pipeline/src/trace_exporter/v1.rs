@@ -408,11 +408,10 @@ impl<
         // them into the pool (if any) instead of dropping them outright.
         **traces = std::mem::take(&mut out_payload.chunks);
 
-        let mut endpoint = self.endpoint.clone();
-        endpoint.set_url(effective_format.add_path(self.endpoint.url()));
+        let endpoint = self.trace_endpoints.get(effective_format);
 
         let result = self
-            .send_traces_with_telemetry(&endpoint, mp_payload, headers, counts)
+            .send_traces_with_telemetry(endpoint, mp_payload, headers, counts)
             .await;
 
         // The agent does not return a `Datadog-Agent-State` header on 404, so without this hook
