@@ -55,16 +55,6 @@ impl ffi::Status {
         }
     }
 
-    pub(crate) fn from_result<E>(operation: Operation, result: std::result::Result<(), E>) -> Self
-    where
-        E: std::fmt::Display,
-    {
-        match result {
-            Ok(()) => Self::ok_for(operation),
-            Err(err) => Self::err(operation, err),
-        }
-    }
-
     pub fn ok(&self) -> bool {
         self.success
     }

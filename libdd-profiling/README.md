@@ -50,13 +50,18 @@ Profiles and profile dictionaries are quiet by default and store the first error
 Error policies are scoped to the owning `Profile` or `ProfileDictionary`.
 Available policies are `StoreFirstPerOperation`, `StoreEveryOccurrence`, `PrintImmediately`, and `PrintOncePerOperation`.
 
-Exporter APIs send serialized profiles and return `Status`, which exposes `ok()`, `operation_name()`, `message()`, and `check_and_print()`:
+`ProfileDictionary::get_str(id)` reads an interned string back as a `rust::Str` that borrows the dictionary's storage and stays valid until the dictionary is dropped.
+A null/default id returns the empty string; any other id must come from the same dictionary, since ids are not validated.
+
+Exporter APIs send serialized profiles and return `ExportStatus`, which holds a `Status` (exposing `ok()`, `operation_name()`, `message()`, and `check_and_print()`) and the `http_code` of the response.
+`http_code` is 0 when no HTTP response was received, so a failed `status` with a non-zero `http_code` is a rejected upload, and one with `http_code` 0 could not be sent:
 
 ```cpp
 auto encoded_result = profile->serialize();
 if (!encoded_result->check_and_print()) return false;
 auto encoded = encoded_result->take_value();
-if (!exporter->send_encoded_profile(std::move(encoded), ...).check_and_print()) return false;
+auto result = exporter->send_encoded_profile(std::move(encoded), ...);
+if (!result.status.check_and_print()) return false;
 ```
 
 The existing release builder packages the C ABI artifacts. CXX consumers should use the cargo-built CXX bridge artifacts produced with the `cxx` feature.

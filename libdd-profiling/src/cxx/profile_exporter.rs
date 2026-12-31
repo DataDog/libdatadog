@@ -184,7 +184,7 @@ impl ProfileExporter {
         )
     }
 
-    /// Sends a previously serialized profile to Datadog.
+    /// Sends a previously serialized profile to Datadog and returns the HTTP status code.
     #[allow(clippy::boxed_local)]
     pub fn send_encoded_profile(
         &mut self,
@@ -194,8 +194,8 @@ impl ProfileExporter {
         process_tags: &[u8],
         internal_metadata: &[u8],
         info: &[u8],
-    ) -> ffi::Status {
-        ffi::Status::from_result(
+    ) -> ffi::ExportStatus {
+        ffi::ExportStatus::from_send_result(
             Operation::SendEncodedProfile,
             self.send_encoded_profile_impl(
                 encoded,
@@ -209,7 +209,8 @@ impl ProfileExporter {
         )
     }
 
-    /// Sends a previously serialized profile to Datadog with cancellation support.
+    /// Sends a previously serialized profile to Datadog with cancellation support and returns
+    /// the HTTP status code.
     #[allow(clippy::boxed_local, clippy::too_many_arguments)]
     pub fn send_encoded_profile_with_cancellation(
         &mut self,
@@ -220,8 +221,8 @@ impl ProfileExporter {
         internal_metadata: &[u8],
         info: &[u8],
         cancel: &CancellationToken,
-    ) -> ffi::Status {
-        ffi::Status::from_result(
+    ) -> ffi::ExportStatus {
+        ffi::ExportStatus::from_send_result(
             Operation::SendEncodedProfileWithCancellation,
             self.send_encoded_profile_impl(
                 encoded,
@@ -245,7 +246,7 @@ impl ProfileExporter {
         internal_metadata: &[u8],
         info: &[u8],
         cancel: Option<&tokio_util::sync::CancellationToken>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<reqwest::StatusCode> {
         let args = prepare_export_args(
             files_to_compress,
             additional_tags,
@@ -262,7 +263,7 @@ impl ProfileExporter {
         encoded: internal::EncodedProfile,
         args: PreparedExportArgs<'_>,
         cancel: Option<&tokio_util::sync::CancellationToken>,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<reqwest::StatusCode> {
         let files: Vec<_> = args
             .files
             .iter()
@@ -271,7 +272,7 @@ impl ProfileExporter {
                 bytes: data,
             })
             .collect();
-        let status = self.inner.send_blocking(
+        self.inner.send_blocking(
             encoded,
             &files,
             &args.additional_tags,
@@ -279,13 +280,30 @@ impl ProfileExporter {
             args.info,
             args.process_tags.as_deref(),
             cancel,
-        )?;
+        )
+    }
+}
 
-        anyhow::ensure!(
-            status.is_success(),
-            "Failed to export profile: HTTP {status}",
-        );
-
-        Ok(())
+impl ffi::ExportStatus {
+    /// Builds the bridge result of an upload. Errors returned before any HTTP response
+    /// (invalid arguments, connection failures, cancellation) report `http_code` 0.
+    fn from_send_result(operation: Operation, result: anyhow::Result<reqwest::StatusCode>) -> Self {
+        match result {
+            Ok(status) if status.is_success() => Self {
+                status: ffi::Status::ok_for(operation),
+                http_code: status.as_u16(),
+            },
+            Ok(status) => Self {
+                status: ffi::Status::err(
+                    operation,
+                    format!("Failed to export profile: HTTP {status}"),
+                ),
+                http_code: status.as_u16(),
+            },
+            Err(err) => Self {
+                status: ffi::Status::err(operation, err),
+                http_code: 0,
+            },
+        }
     }
 }
