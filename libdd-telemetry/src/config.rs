@@ -21,6 +21,19 @@ const DEFAULT_HEARTBEAT_INTERVAL: u64 = 60; // seconds
 const DEFAULT_HEARTBEAT_EXTENDED_INTERVAL: u64 =
     DEFAULT_HEARTBEAT_INTERVAL * DEFAULT_HEARTBEAT_INTERVAL * 24;
 
+/// The heartbeat interval rule: a zero interval selects `default`, any other interval is kept.
+///
+/// A zero interval would leave the worker's deadlines permanently overdue, making it send
+/// heartbeats nonstop. Small positive intervals are legitimate (tracer tests use sub-second
+/// heartbeats) and are not rejected.
+const fn heartbeat_interval_or_default(interval: Duration, default: Duration) -> Duration {
+    if interval.is_zero() {
+        default
+    } else {
+        interval
+    }
+}
+
 /// Partial endpoint configuration applied through [`Config::set_endpoint`].
 ///
 /// A `None` (or, for `timeout_ms`, `0`) field leaves the corresponding endpoint
@@ -46,7 +59,11 @@ pub struct Config {
     pub(crate) endpoint: Option<Endpoint>,
     /// Enables debug logging
     pub telemetry_debug_logging_enabled: bool,
+    /// Interval between heartbeats. Zero selects the default (60 seconds); see
+    /// [`Config::set_heartbeat_interval`].
     pub telemetry_heartbeat_interval: Duration,
+    /// Interval between extended heartbeats. Zero selects the default (24 hours); see
+    /// [`Config::set_extended_heartbeat_interval`].
     pub telemetry_extended_heartbeat_interval: Duration,
     pub direct_submission_enabled: bool,
     /// Prevents LifecycleAction::Stop from terminating the worker (except if the WorkerHandle is
@@ -359,16 +376,41 @@ impl Config {
         this
     }
 
-    /// Sets the interval between heartbeats.
+    /// Sets the interval between heartbeats. A zero interval selects the default (60 seconds).
+    ///
+    /// The same rule applies to a zero written directly to
+    /// [`Config::telemetry_heartbeat_interval`]: the worker builder resolves it when it builds
+    /// the worker.
     pub fn set_heartbeat_interval(&mut self, interval: Duration) -> &mut Self {
-        self.telemetry_heartbeat_interval = interval;
+        self.telemetry_heartbeat_interval = heartbeat_interval_or_default(
+            interval,
+            Duration::from_secs(DEFAULT_HEARTBEAT_INTERVAL),
+        );
         self
     }
 
-    /// Sets the interval between extended heartbeats.
+    /// Sets the interval between extended heartbeats. A zero interval selects the default
+    /// (24 hours).
+    ///
+    /// The same rule applies to a zero written directly to
+    /// [`Config::telemetry_extended_heartbeat_interval`]: the worker builder resolves it when it
+    /// builds the worker.
     pub fn set_extended_heartbeat_interval(&mut self, interval: Duration) -> &mut Self {
-        self.telemetry_extended_heartbeat_interval = interval;
+        self.telemetry_extended_heartbeat_interval = heartbeat_interval_or_default(
+            interval,
+            Duration::from_secs(DEFAULT_HEARTBEAT_EXTENDED_INTERVAL),
+        );
         self
+    }
+
+    /// Applies the zero-means-default rule of [`Config::set_heartbeat_interval`] and
+    /// [`Config::set_extended_heartbeat_interval`] to the public interval fields, which callers
+    /// may have assigned directly.
+    pub(crate) fn resolve_heartbeat_intervals(&mut self) {
+        let heartbeat = self.telemetry_heartbeat_interval;
+        let extended_heartbeat = self.telemetry_extended_heartbeat_interval;
+        self.set_heartbeat_interval(heartbeat)
+            .set_extended_heartbeat_interval(extended_heartbeat);
     }
 
     /// Sets the maximum number of endpoints serialized into one payload.
@@ -661,6 +703,26 @@ mod tests {
         );
         assert_eq!(cfg.endpoints_message_limit, 3);
         assert!(cfg.telemetry_debug_logging_enabled);
+    }
+
+    #[cfg_attr(miri, ignore = "pure config setters; no unsafe in path")]
+    #[test]
+    fn zero_heartbeat_intervals_select_the_defaults() {
+        let default = Config::default();
+        let mut cfg = Config::default();
+        cfg.set_heartbeat_interval(Duration::from_secs(1))
+            .set_extended_heartbeat_interval(Duration::from_secs(2));
+        cfg.set_heartbeat_interval(Duration::ZERO)
+            .set_extended_heartbeat_interval(Duration::ZERO);
+
+        assert_eq!(
+            cfg.telemetry_heartbeat_interval,
+            default.telemetry_heartbeat_interval
+        );
+        assert_eq!(
+            cfg.telemetry_extended_heartbeat_interval,
+            default.telemetry_extended_heartbeat_interval
+        );
     }
 
     #[test]
