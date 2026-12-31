@@ -18,6 +18,8 @@ extern crate std;
 pub mod collections;
 pub mod error;
 pub mod link;
+#[cfg(all(not(target_os = "android"), any(test, feature = "alloc")))]
+pub mod profile;
 #[cfg(not(target_os = "android"))]
 pub mod tables;
 

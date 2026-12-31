@@ -12,7 +12,7 @@
 //!
 //! # Kinds of table
 //!
-//! Two types share the [`Intern`] and [`Resolve`] traits, and report every
+//! Three types share the [`Intern`] and [`Resolve`] traits, and report every
 //! failure, creating or using a table, as the same [`Error`]. What differs is
 //! what each guarantees:
 //!
@@ -20,10 +20,13 @@
 //! |---|---|---|---|---|
 //! | `MapSharedTable` | any number | children forked later share it | thread and process | Unix |
 //! | [`ThreadTable`] | any number | a child gets a copy | thread | everywhere |
+//! | `LocalStringTable`, `LocalStackTable`, `LocalTable` | one at a time, not `Sync` | a child gets a copy | none | with `alloc` |
 //!
 //! `MapSharedTable` and [`ThreadTable`] are built from the same pieces,
 //! described below. They differ in whether the reservation is a shared
-//! mapping (`MAP_SHARED`) and whether there is a process lock.
+//! mapping (`MAP_SHARED`) and whether there is a process lock. A
+//! `LocalStringTable` keeps its strings in ordinary heap allocations
+//! instead, for a table a single owner uses and drops.
 //!
 //! The record type chooses how its values are stored, through its
 //! [`Storage`]:
@@ -99,6 +102,8 @@
 //!   unlinked file in the caller's directory. Either being held gives [`Error::Busy`]. A
 //!   [`ThreadTable`] takes only the thread lock, so a hit that needs the writer lock costs far
 //!   less.
+//!
+//! A `LocalStringTable` has no locks: its caller serializes use.
 //!
 //! # Processes and recovery
 //!
@@ -281,6 +286,8 @@ macro_rules! table_methods {
     };
 }
 
+#[cfg(any(test, feature = "alloc"))]
+mod local;
 #[cfg(unix)]
 mod map_shared;
 mod os;
@@ -298,6 +305,11 @@ mod thread_tests;
 mod traits;
 
 pub use crate::collections::regions::{BLOCK_BYTES, INDEX_BITS, MAX_INDICES};
+#[cfg(any(test, feature = "alloc"))]
+pub use local::{
+    LocalFunctionTable, LocalLocationTable, LocalMappingTable, LocalStackTable, LocalStringTable,
+    LocalTable,
+};
 #[cfg(unix)]
 pub use map_shared::{
     MapSharedFunctionTable, MapSharedLocationTable, MapSharedMappingTable, MapSharedStackTable,
