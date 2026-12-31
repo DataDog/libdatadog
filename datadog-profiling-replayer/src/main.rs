@@ -165,7 +165,8 @@ fn main() -> anyhow::Result<()> {
 
     let mut outprof =
         libdd_profiling::internal::Profile::try_new(&replayer.sample_types, replayer.period)?
-            .with_start_time(replayer.start_time)?;
+            .with_start_time(replayer.start_time)?
+            .with_end_time(replayer.end_time)?;
     for (slot, value_type) in replayer.custom_type_mappings.iter().copied() {
         outprof.set_custom_sample_type(slot, value_type)?;
     }
@@ -228,8 +229,7 @@ fn main() -> anyhow::Result<()> {
 
     if let Some(file) = output {
         println!("Writing out pprof to file {file}");
-        let encoded = outprof
-            .serialize_into_compressed_pprof(Some(replayer.start_time), Some(replayer.duration))?;
+        let encoded = outprof.serialize_into_compressed_pprof()?;
         if let Some(s) = &mut sysinfo {
             s.measure_memory("After serializing");
         }

@@ -290,7 +290,7 @@ pub fn bench_add_sample_vs_add2(c: &mut Criterion) {
                         labels_api.as_slice(),
                     )
                 },
-                |profile| black_box(profile.serialize_into_compressed_pprof(None, None)).unwrap(),
+                |profile| black_box(profile.serialize_into_compressed_pprof()).unwrap(),
                 BatchSize::SmallInput,
             )
         },

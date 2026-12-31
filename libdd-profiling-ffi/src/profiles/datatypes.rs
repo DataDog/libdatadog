@@ -13,7 +13,6 @@ use libdd_types_ffi::utils::handle_panic_error;
 use libdd_types_ffi::{Error, Handle, Timespec, ToInner, wrap_with_ffi_result};
 use std::num::NonZeroI64;
 use std::str::Utf8Error;
-use std::time::SystemTime;
 
 /// Represents a profile. Do not access its member for any reason, only use
 /// the C API functions on this struct.
@@ -961,9 +960,10 @@ pub unsafe extern "C" fn ddog_prof_EncodedProfile_bytes<'a>(
 /// # Arguments
 /// * `profile` - a reference to the profile being serialized.
 /// * `start_time` - optional start time for the serialized profile. If None/null is passed, the
-///   time of profile creation will be used.
-/// * `end_time` - optional end time of the profile. If None/null is passed, the current time will
-///   be used.
+///   time the profile was created or last reset is used, computed as the current time minus the
+///   monotonic time elapsed since then.
+/// * `end_time` - optional end time of the profile. If None/null is passed, the profile ends at the
+///   time it is rotated for serialization.
 ///
 /// # Safety
 /// The `profile` must point to a valid profile object.
@@ -981,9 +981,10 @@ pub unsafe extern "C" fn ddog_prof_Profile_serialize(
             if let Some(start_time) = start_time {
                 old_profile.set_start_time(start_time.into())?;
             }
-
-            let end_time = end_time.map(SystemTime::from);
-            old_profile.serialize_into_compressed_pprof(end_time, None)
+            if let Some(end_time) = end_time {
+                old_profile.set_end_time(end_time.into())?;
+            }
+            old_profile.serialize_into_compressed_pprof()
         })()
         .context("ddog_prof_Profile_serialize failed")
         .into()
@@ -1083,6 +1084,7 @@ mod tests {
     use libdd_profiling::profiles::datatypes::{
         Function2 as DictionaryFunction2, FunctionId2, Mapping2 as DictionaryMapping2, MappingId2,
     };
+    use std::time::SystemTime;
 
     #[test]
     fn encoded_profile_from_bytes_owns_copy_and_preserves_metadata() {
