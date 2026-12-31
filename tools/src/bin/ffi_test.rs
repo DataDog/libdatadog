@@ -118,6 +118,7 @@ const FFI_FEATURES: &[&str] = &[
     "ffe",
     "http-client",
     "otel-thread-ctx",
+    "remote-config",
     "trace-semantics",
 ];
 

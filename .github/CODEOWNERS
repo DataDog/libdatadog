@@ -39,6 +39,7 @@ libdd-ipc*/                          @DataDog/libdatadog-php
 libdd-live-debugger*/                @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 datadog-profiling-replayer           @DataDog/libdatadog-profiling
 libdd-remote-config                  @DataDog/libdatadog-php @DataDog/remote-config @DataDog/apm-common-components-core-reviewers
+libdd-remote-config-ffi/             @DataDog/debugger-dotnet @DataDog/apm-common-components-core-reviewers
 datadog-sidecar                      @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 datadog-sidecar-ffi                  @DataDog/libdatadog-php @DataDog/apm-common-components-core-reviewers
 datadog-sidecar-macros               @DataDog/libdatadog-php
@@ -240,6 +241,7 @@ libdd-live-debugger/Cargo.toml               @DataDog/libdatadog-php @DataDog/li
 spawn_worker/Cargo.toml                      @DataDog/libdatadog-php @DataDog/libdatadog-release @DataDog/apm-common-components-core-reviewers
 tests/spawn_from_lib/Cargo.toml              @DataDog/libdatadog-php @DataDog/libdatadog-release @DataDog/apm-common-components-core-reviewers
 
+libdd-remote-config-ffi/Cargo.toml           @DataDog/debugger-dotnet @DataDog/libdatadog-release @DataDog/apm-common-components-core-reviewers
 libdd-remote-config/CHANGELOG.md             @DataDog/libdatadog-php @DataDog/remote-config @DataDog/libdatadog-release @DataDog/apm-common-components-core-reviewers
 libdd-remote-config/Cargo.toml               @DataDog/libdatadog-php @DataDog/remote-config @DataDog/libdatadog-release @DataDog/apm-common-components-core-reviewers
 

@@ -24,6 +24,7 @@ pub struct Selection {
     pub shared_runtime: bool,
     pub otel_thread_ctx: bool,
     pub http_client: bool,
+    pub remote_config: bool,
     pub trace_semantics: bool,
     /// Return panics at the FFI boundary as errors instead of aborting the process. A
     /// `builder` default; projects opting out of those defaults must ask for it explicitly.
@@ -50,6 +51,7 @@ impl Selection {
             shared_runtime: cfg!(feature = "shared-runtime"),
             otel_thread_ctx: cfg!(feature = "otel-thread-ctx"),
             http_client: cfg!(feature = "http-client"),
+            remote_config: cfg!(feature = "remote-config"),
             trace_semantics: cfg!(feature = "trace-semantics"),
             catch_panic: cfg!(feature = "catch_panic"),
         }
@@ -119,6 +121,9 @@ pub fn profiling_features(selection: &Selection) -> Vec<String> {
     if selection.http_client {
         features.push("http-client-ffi");
     }
+    if selection.remote_config {
+        features.push("remote-config-ffi");
+    }
     if selection.trace_semantics {
         features.push("trace-semantics-ffi");
     }
@@ -150,6 +155,7 @@ mod tests {
         |s| s.shared_runtime = true,
         |s| s.otel_thread_ctx = true,
         |s| s.http_client = true,
+        |s| s.remote_config = true,
         |s| s.trace_semantics = true,
     ];
 
@@ -215,6 +221,7 @@ mod tests {
             shared_runtime: true,
             otel_thread_ctx: true,
             http_client: true,
+            remote_config: true,
             trace_semantics: true,
             catch_panic: true,
         };
@@ -242,6 +249,7 @@ mod tests {
                 "shared-runtime",
                 "otel-thread-ctx-ffi",
                 "http-client-ffi",
+                "remote-config-ffi",
                 "trace-semantics-ffi",
             ]
         );
