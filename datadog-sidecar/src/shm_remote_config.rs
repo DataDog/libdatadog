@@ -3,7 +3,7 @@
 
 mod live_debugging_limiter;
 pub(crate) mod publication;
-use live_debugging_limiter::LiveDebuggingLimiters;
+use live_debugging_limiter::{LimiterSlot, LiveDebuggingLimiters};
 pub use publication::CdnRegistration;
 use publication::{PublicationStore, publish_directory};
 
@@ -209,7 +209,7 @@ struct StoredContents {
     handle: Option<NamedShmHandle>, // just an option to use the handle under lock
     /// The rate limiter slot of a live debugging config, absent for other products and while no
     /// slot could be allocated.
-    limiter: Option<Arc<ShmLimiter<()>>>,
+    limiter: Option<Arc<LimiterSlot>>,
 }
 
 impl StoredShmFile {
@@ -223,7 +223,7 @@ impl StoredShmFile {
         directory.extend_from_slice(shm_path);
         directory.push(b':');
         if let Some(limiter) = &contents.limiter {
-            directory.extend_from_slice(limiter.index().to_string().as_bytes());
+            directory.extend_from_slice(limiter.limiter().index().to_string().as_bytes());
         } else {
             directory.push(b'0');
         }
@@ -279,10 +279,12 @@ impl<N: NotifyTarget + 'static> ConfigFileStorage<N> {
             .flatten();
         let handle = store_shm(version, path, contents)?;
         let limiter = if is_live_debugging {
-            self.live_debugging_limiters
-                .slot_for_version(path, snapshot_rate, |consequence| {
-                    self.alloc_live_debugging_limiter(path, consequence)
-                })
+            self.live_debugging_limiters.slot_for_version(
+                path,
+                version,
+                snapshot_rate,
+                |consequence| self.alloc_live_debugging_limiter(path, consequence),
+            )
         } else {
             None
         };
@@ -1607,6 +1609,7 @@ mod tests {
             .limiter
             .as_ref()
             .unwrap()
+            .limiter()
             .index()
     }
 
@@ -1662,6 +1665,30 @@ mod tests {
         assert_eq!(slot_index(&lowered), slot_index(&first));
         assert_ne!(slot_index(&raised), slot_index(&first));
         drop((first, unchanged, lowered, raised));
+        arena.lock_or_panic().unlink();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_stored_live_debugging_config_version_shares_the_limiter_slot_of_an_older_version_only() {
+        let arena = limiter_arena("rc-order");
+        let shm = storage_with_limiter_arena(arena.clone());
+        let storage = &shm.0.storage.storage;
+        let path = live_debugging_path("rate-order");
+
+        let raised = storage
+            .store(2, path.clone(), live_debugging_config(0.02))
+            .unwrap();
+        let late = storage
+            .store(1, path.clone(), live_debugging_config(0.01))
+            .unwrap();
+        let raised_slot = slot_index(&raised);
+        drop(raised);
+        let lowered = storage.store(3, path, live_debugging_config(0.01)).unwrap();
+
+        assert_ne!(slot_index(&late), raised_slot);
+        assert_eq!(slot_index(&lowered), slot_index(&late));
+        drop((late, lowered));
         arena.lock_or_panic().unlink();
     }
 
