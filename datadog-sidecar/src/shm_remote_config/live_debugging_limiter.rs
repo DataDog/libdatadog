@@ -40,12 +40,32 @@ const DELAYS_NEWER_VERSION_CONSEQUENCE: &str =
 /// version until they apply the update.
 #[derive(Clone, Default)]
 pub(super) struct LiveDebuggingLimiters {
-    /// The limiters of the stored versions of each config.
-    versions: Arc<Mutex<HashMap<Arc<RemoteConfigPath>, VersionLimiters>>>,
+    /// The stored versions of each config.
+    registry: Arc<Registry>,
 }
 
-/// The limiters of the stored versions of a live debugging config, by version.
-type VersionLimiters = BTreeMap<u64, Weak<VersionLimiter>>;
+/// The stored versions of each live debugging config.
+type Registry = Mutex<HashMap<Arc<RemoteConfigPath>, StoredVersions>>;
+
+/// The stored versions of a live debugging config, by version.
+type StoredVersions = BTreeMap<u64, StoredVersion>;
+
+/// The registry entry of a stored version of a live debugging config.
+///
+/// The entry holds the slot and the snapshot rate of the version, so
+/// that a lookup under the registry lock reads them without upgrading
+/// `limiter`. Releasing the last reference to a `VersionLimiter` takes
+/// that lock.
+struct StoredVersion {
+    /// The limiter of the version, which removes this entry when the
+    /// stored version releases it.
+    limiter: Weak<VersionLimiter>,
+    /// The slot that the version uses.
+    slot: Arc<LimiterSlot>,
+    /// The snapshot rate of the version, in snapshots per second, absent
+    /// for a version that has none or that does not parse.
+    snapshot_rate: Option<f64>,
+}
 
 /// The rate limiter of a stored version of a live debugging config.
 ///
@@ -54,15 +74,40 @@ type VersionLimiters = BTreeMap<u64, Weak<VersionLimiter>>;
 pub(super) struct VersionLimiter {
     /// The slot that the version uses.
     slot: Arc<LimiterSlot>,
-    /// The snapshot rate of the version, in snapshots per second, absent for a version that has
-    /// none or that does not parse.
-    snapshot_rate: Option<f64>,
+    /// The registry that holds the entry of the version.
+    registry: Arc<Registry>,
+    /// The path of the config.
+    path: Arc<RemoteConfigPath>,
+    /// The version of the config.
+    version: u64,
 }
 
 impl VersionLimiter {
     /// Return the allocated slot.
     pub(super) fn limiter(&self) -> &ShmLimiter<()> {
         &self.slot.limiter
+    }
+}
+
+impl Drop for VersionLimiter {
+    /// Remove the registry entry of the version, and the entry of its
+    /// config when no other version is stored.
+    ///
+    /// A store of the same version that replaced the entry before this
+    /// drop took the lock keeps its entry.
+    fn drop(&mut self) {
+        let mut configs = self.registry.lock_or_panic();
+        if let Some(versions) = configs.get_mut(&self.path) {
+            if versions
+                .get(&self.version)
+                .is_some_and(|stored| stored.limiter.strong_count() == 0)
+            {
+                versions.remove(&self.version);
+            }
+            if versions.is_empty() {
+                configs.remove(&self.path);
+            }
+        }
     }
 }
 
@@ -110,31 +155,30 @@ impl LiveDebuggingLimiters {
         snapshot_rate: Option<f64>,
         allocate: impl FnOnce(&'static str) -> Option<ShmLimiter<()>>,
     ) -> Option<Arc<VersionLimiter>> {
-        let mut configs = self.versions.lock_or_panic();
-        configs.retain(|_, versions| {
-            versions.retain(|_, limiter| limiter.strong_count() > 0);
-            !versions.is_empty()
-        });
-        let versions = configs.entry(path.clone()).or_default();
-        if let Some(limiter) = versions.get(&version).and_then(Weak::upgrade) {
+        let mut configs = self.registry.lock_or_panic();
+        let no_versions = StoredVersions::new();
+        let versions = configs.get(path).unwrap_or(&no_versions);
+        if let Some(limiter) = versions
+            .get(&version)
+            .and_then(|stored| stored.limiter.upgrade())
+        {
             return Some(limiter);
         }
         let slot_to_share = versions
             .range(..version)
             .rev()
             .chain(versions.range((Excluded(version), Unbounded)))
-            .find_map(|(_, limiter)| Some(limiter.upgrade()?.slot.clone()));
+            .next()
+            .map(|(_, stored)| stored.slot.clone());
         let slot = match slot_to_share {
             Some(slot_to_share) => {
                 let mut lowest_rate = slot_to_share.lowest_snapshot_rate.lock_or_panic();
                 let raises_rate = is_above(snapshot_rate, *lowest_rate);
-                let delays_newer_version = versions
-                    .range((Excluded(version), Unbounded))
-                    .filter_map(|(_, limiter)| limiter.upgrade())
-                    .any(|newer| {
-                        Arc::ptr_eq(&newer.slot, &slot_to_share)
-                            && is_above(newer.snapshot_rate, snapshot_rate)
-                    });
+                let mut newer_versions = versions.range((Excluded(version), Unbounded));
+                let delays_newer_version = newer_versions.any(|(_, newer)| {
+                    Arc::ptr_eq(&newer.slot, &slot_to_share)
+                        && is_above(newer.snapshot_rate, snapshot_rate)
+                });
                 let new_slot = if raises_rate {
                     allocate(RAISED_RATE_CONSEQUENCE)
                 } else if delays_newer_version {
@@ -155,10 +199,19 @@ impl LiveDebuggingLimiters {
             None => LimiterSlot::new(allocate(NO_SLOT_CONSEQUENCE)?, snapshot_rate),
         };
         let limiter = Arc::new(VersionLimiter {
-            slot,
-            snapshot_rate,
+            slot: slot.clone(),
+            registry: self.registry.clone(),
+            path: path.clone(),
+            version,
         });
-        versions.insert(version, Arc::downgrade(&limiter));
+        configs.entry(path.clone()).or_default().insert(
+            version,
+            StoredVersion {
+                limiter: Arc::downgrade(&limiter),
+                slot,
+                snapshot_rate,
+            },
+        );
         Some(limiter)
     }
 }
@@ -230,10 +283,16 @@ mod tests {
         }
 
         fn stored_versions(&self) -> Vec<u64> {
-            self.limiters.versions.lock().unwrap()[&self.path]
-                .keys()
-                .copied()
-                .collect()
+            self.limiters
+                .registry
+                .lock()
+                .unwrap()
+                .get(&self.path)
+                .map_or_else(Vec::new, |versions| versions.keys().copied().collect())
+        }
+
+        fn has_stored_configs(&self) -> bool {
+            !self.limiters.registry.lock().unwrap().is_empty()
         }
     }
 
@@ -441,14 +500,34 @@ mod tests {
         let mut arena = Arena::create("ld-prune");
         let first = arena.slot(1, Some(0.01)).unwrap();
         let second = arena.slot(2, Some(0.01)).unwrap();
+
         drop(first);
-        let third = arena.slot(3, Some(0.01)).unwrap();
+
+        assert_eq!(arena.stored_versions(), vec![2]);
+        assert!(same_slot(&arena.slot(3, Some(0.01)).unwrap(), &second));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_config_whose_versions_are_all_released_leaves_the_registry() {
+        let mut arena = Arena::create("ld-empty");
+        let first = arena.slot(1, Some(0.01)).unwrap();
+        let second = arena.slot(2, Some(0.02)).unwrap();
+
+        drop(first);
         drop(second);
 
-        let fourth = arena.slot(4, Some(0.01)).unwrap();
+        assert!(!arena.has_stored_configs());
+    }
 
-        assert!(same_slot(&fourth, &third));
-        assert_eq!(arena.stored_versions(), vec![3, 4]);
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_config_without_an_available_slot_leaves_no_registry_entry() {
+        let arena = Arena::create("ld-noentry");
+
+        assert!(arena.slot_without_free_slots(1, Some(0.01)).is_none());
+
+        assert!(!arena.has_stored_configs());
     }
 
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
