@@ -3,7 +3,7 @@
 
 use crate::fetch::{
     ConfigApplyState, ConfigClientState, ConfigFetcher, ConfigFetcherState, ConfigInvariants,
-    ConfigProductCapabilities, FileStorage, random_uuid_string,
+    ConfigProductCapabilities, FileHasher, FileStorage, hash_file, random_uuid_string,
 };
 use crate::file_change_tracker::{Change, ChangeTracker, FilePath, UpdatedFiles};
 use crate::{RemoteConfigCapabilities, RemoteConfigPath, RemoteConfigProduct, Target};
@@ -40,12 +40,24 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> SingleFetcher<S,
         options: ConfigOptions,
         http_client: C,
     ) -> anyhow::Result<Self> {
+        Self::new_with_file_hasher(sink, target, runtime_id, options, http_client, hash_file).await
+    }
+
+    async fn new_with_file_hasher(
+        sink: S,
+        target: Target,
+        runtime_id: String,
+        options: ConfigOptions,
+        http_client: C,
+        file_hasher: FileHasher,
+    ) -> anyhow::Result<Self> {
         Ok(SingleFetcher {
             fetcher: ConfigFetcher::new(
                 sink,
-                Arc::new(ConfigFetcherState::with_client(
+                Arc::new(ConfigFetcherState::with_file_hasher(
                     options.invariants,
                     http_client,
+                    file_hasher,
                 )),
             )
             .await?,
@@ -114,7 +126,11 @@ impl<S: FileStorage, C: HttpClientCapability + SleepCapability> SingleFetcher<S,
         if let Some(endpoint) = endpoint {
             invariants.endpoint = endpoint;
         }
-        let mut state = ConfigFetcherState::with_client(invariants, previous.http_client.clone());
+        let mut state = ConfigFetcherState::with_file_hasher(
+            invariants,
+            previous.http_client.clone(),
+            previous.file_hasher,
+        );
         state.expire_unused_files = previous.expire_unused_files;
         state.target_files_by_path = Mutex::new(std::mem::take(
             &mut *previous.target_files_by_path.lock_or_panic(),
@@ -208,9 +224,30 @@ where
         options: ConfigOptions,
         http_client: C,
     ) -> anyhow::Result<Self> {
+        Self::new_with_file_hasher(sink, target, runtime_id, options, http_client, hash_file).await
+    }
+
+    /// Creates a fetcher that hashes files received from an agent with the supplied host function.
+    /// A hashing error rejects the affected file and is reported on the next poll.
+    pub async fn new_with_file_hasher(
+        sink: S,
+        target: Target,
+        runtime_id: String,
+        options: ConfigOptions,
+        http_client: C,
+        file_hasher: FileHasher,
+    ) -> anyhow::Result<Self> {
         Ok(SingleChangesFetcher {
             changes: ChangeTracker::default(),
-            fetcher: SingleFetcher::new(sink, target, runtime_id, options, http_client).await?,
+            fetcher: SingleFetcher::new_with_file_hasher(
+                sink,
+                target,
+                runtime_id,
+                options,
+                http_client,
+                file_hasher,
+            )
+            .await?,
         })
     }
 
@@ -290,9 +327,100 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fetch::FileHashAlgorithm;
     use crate::fetch::test_server::RemoteConfigServer;
     use crate::file_storage::SimpleFileStorage;
+    use base64::{Engine, engine::general_purpose::STANDARD};
     use libdd_capabilities_impl::NativeCapabilities;
+    use libdd_networking::http_common;
+    use serde_json::json;
+
+    #[tokio::test]
+    #[cfg_attr(miri, ignore)]
+    async fn uses_the_supplied_file_hasher_after_rebinding() {
+        const ACCEPTED_PATH: &str = "employee/APM_TRACING/rebind/accepted";
+        const REJECTED_PATH: &str = "employee/APM_TRACING/rebind/rejected";
+        const SHA256: &str = "3bfc269594ef649228e9a74bab00f042efc91d5acc6fbee31a382e80d42388fe";
+        const SHA512: &str = concat!(
+            "00a43ddeb17a20d4e119888d6bf3bcdbde790417a8f967c85732a96a2bfe047b",
+            "42a5eadca274207395cc143ceef9cad60766c923d07fc1c8311c2737a9a25377",
+        );
+
+        fn hash_file(algorithm: FileHashAlgorithm, contents: &[u8]) -> Result<String, String> {
+            match algorithm {
+                FileHashAlgorithm::Sha256 => {
+                    assert_eq!(contents, b"v1");
+                    Err("host hash rejected".to_owned())
+                }
+                FileHashAlgorithm::Sha512 => {
+                    assert_eq!(contents, b"v2");
+                    Ok(SHA512.to_owned())
+                }
+            }
+        }
+
+        let server = RemoteConfigServer::spawn();
+        let new_server = RemoteConfigServer::spawn();
+        let target = Target::new(
+            "service".to_string(),
+            "env".to_string(),
+            "1.2.3".to_string(),
+            Vec::new(),
+            Vec::new(),
+        );
+        let targets = json!({
+            "signed": {
+                "version": 1,
+                "custom": { "opaque_backend_state": "" },
+                "targets": {
+                    (ACCEPTED_PATH): { "custom": { "v": 1 }, "hashes": { "sha512": SHA512 }, "length": 2 },
+                    (REJECTED_PATH): { "custom": { "v": 1 }, "hashes": { "sha256": SHA256 }, "length": 2 },
+                },
+            },
+        });
+        let response = json!({
+            "targets": STANDARD.encode(targets.to_string()),
+            "client_configs": [ACCEPTED_PATH, REJECTED_PATH],
+            "target_files": [
+                { "path": ACCEPTED_PATH, "raw": STANDARD.encode(b"v2") },
+                { "path": REJECTED_PATH, "raw": STANDARD.encode(b"v1") },
+            ],
+        });
+        *new_server.next_response.lock().unwrap() = Some(http::Response::new(
+            http_common::Body::from(response.to_string()),
+        ));
+        let mut fetcher = SingleChangesFetcher::new_with_file_hasher(
+            SimpleFileStorage::default(),
+            target.clone(),
+            "runtime-id".to_string(),
+            server.dummy_options(),
+            NativeCapabilities::new_periodic(),
+            hash_file,
+        )
+        .await
+        .unwrap();
+        fetcher.fetcher = fetcher
+            .fetcher
+            .rebind(target, Some(new_server.dummy_options().invariants.endpoint))
+            .await
+            .unwrap();
+
+        let changes = fetcher.fetch_changes::<Vec<u8>>().await.unwrap();
+        let [Change::Add(file)] = changes.as_slice() else {
+            panic!("expected one applied file, got {}", changes.len());
+        };
+        assert_eq!(file.path().as_str(), ACCEPTED_PATH);
+        assert_eq!(file.contents().as_slice(), b"v2");
+        fetcher.fetch_changes::<Vec<u8>>().await.unwrap();
+        let request = new_server.last_request.lock().unwrap();
+        let client = request.as_ref().unwrap().client.as_ref().unwrap();
+        assert_eq!(
+            client.state.as_ref().unwrap().error,
+            format!(
+                "Failed hashing remote config file at path {REJECTED_PATH}: host hash rejected"
+            ),
+        );
+    }
 
     #[tokio::test]
     #[cfg_attr(miri, ignore)]
