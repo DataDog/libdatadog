@@ -1670,7 +1670,7 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn a_stored_live_debugging_config_version_shares_the_limiter_slot_of_an_older_version_only() {
+    fn a_late_live_debugging_config_version_below_the_newer_rate_gets_its_own_limiter_slot() {
         let arena = limiter_arena("rc-order");
         let shm = storage_with_limiter_arena(arena.clone());
         let storage = &shm.0.storage.storage;
