@@ -497,9 +497,34 @@ impl<Inner: ShmSafe> ShmLimiter<Inner> {
             .unwrap_or(false)
     }
 
+    /// Try to consume one admission at `admissions_per_second`, which may be fractional, with
+    /// the semantics of [`LocalLimiter::inc_at_rate`].
+    pub fn inc_at_rate(&self, admissions_per_second: f64) -> bool {
+        self.with_limiter(|limiter| limiter.limiter.inc_at_rate(admissions_per_second))
+            .unwrap_or(false)
+    }
+
     pub fn rate(&self, granularity: Duration) -> f64 {
         self.with_limiter(|limiter| limiter.limiter.rate(granularity))
             .unwrap_or(0.0)
+    }
+
+    /// Raise the outstanding debt of this slot to at least the outstanding
+    /// debt of `other`, up to the largest debt that `admissions_per_second`
+    /// allows, with the semantics of [`LocalLimiter::absorb_debt`].
+    ///
+    /// Returns false, and changes nothing, when either slot lies outside
+    /// the mapping.
+    pub fn absorb_debt(&self, other: &ShmLimiter<Inner>, admissions_per_second: f64) -> bool {
+        self.with_limiter(|limiter| {
+            other.with_limiter(|other_limiter| {
+                limiter
+                    .limiter
+                    .absorb_debt(&other_limiter.limiter, admissions_per_second)
+            })
+        })
+        .flatten()
+        .unwrap_or(false)
     }
 
     /// # Safety
@@ -680,6 +705,53 @@ mod tests {
         assert_eq!(allocated.index(), acquired.index());
         assert!(allocated.inc(1, Duration::from_secs(60 * 60)));
         assert!(!acquired.inc(1, Duration::from_secs(7 * 60 * 60)));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_fresh_slot_admits_its_first_hit_at_a_fractional_rate() {
+        let path = CString::new(format!("/ddlimiters-fractional-{}", std::process::id())).unwrap();
+        let mut limiters = ShmLimiterMemory::<()>::create(path).unwrap();
+        let limiter = limiters.alloc().unwrap();
+
+        assert!(!limiter.inc_at_rate(0.0), "a zero rate admits nothing");
+        assert!(limiter.inc_at_rate(0.5));
+        drop(limiter);
+        limiters.unlink();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_slot_that_absorbs_the_debt_of_another_slot_waits_for_that_debt() {
+        let path = CString::new(format!("/ddlimiters-absorb-{}", std::process::id())).unwrap();
+        let mut limiters = ShmLimiterMemory::<()>::create(path).unwrap();
+        let indebted = limiters.alloc().unwrap();
+        let idle = limiters.alloc().unwrap();
+        assert!(indebted.inc_at_rate(0.01));
+
+        assert!(idle.absorb_debt(&indebted, 0.01));
+
+        assert!(!idle.inc_at_rate(0.01));
+        drop((indebted, idle));
+        limiters.unlink();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_slot_outside_the_mapping_neither_absorbs_nor_lends_debt() {
+        let path = CString::new(format!("/ddlimiters-absorbout-{}", std::process::id())).unwrap();
+        let mut limiters = ShmLimiterMemory::<()>::create(path).unwrap();
+        let indebted = limiters.alloc().unwrap();
+        let idle = limiters.alloc().unwrap();
+        assert!(indebted.inc_at_rate(0.01));
+        let outside = ShmLimiter::owning(1, arena(&limiters));
+
+        assert!(!outside.absorb_debt(&indebted, 0.01));
+        assert!(!idle.absorb_debt(&outside, 0.01));
+
+        assert!(idle.inc_at_rate(0.01));
+        drop((indebted, idle, outside));
+        limiters.unlink();
     }
 
     /// An index that never came from the allocator is refused rather than dereferenced - and

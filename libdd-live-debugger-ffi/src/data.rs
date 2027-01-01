@@ -70,7 +70,9 @@ pub struct LogProbe<'a> {
     pub when: &'a ProbeCondition,
     pub capture: &'a CaptureConfiguration,
     pub capture_snapshot: bool,
-    pub sampling_snapshots_per_second: u32,
+    /// The probe's snapshot rate limit, in snapshots per second. A fractional rate below 1
+    /// allows one snapshot per `1 / rate` seconds.
+    pub sampling_snapshots_per_second: f64,
     pub capture_expressions: *const CaptureExpression<'a>,
     pub capture_expressions_num: usize,
 }
@@ -337,7 +339,8 @@ pub struct ServiceConfiguration<'a> {
     pub id: CharSlice<'a>,
     pub allow: FilterList<'a>,
     pub deny: FilterList<'a>,
-    pub sampling_snapshots_per_second: u32,
+    /// The service's snapshot rate limit, in snapshots per second, which may be fractional.
+    pub sampling_snapshots_per_second: f64,
 }
 
 impl<'a> From<&'a libdd_live_debugger::ServiceConfiguration> for ServiceConfiguration<'a> {
