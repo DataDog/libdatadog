@@ -20,32 +20,24 @@ use tracing::warn;
 pub(super) struct LimiterHandoff {
     /// The probe rate limiter slots of the connected sidecar.
     limiters: ShmLimiterMemory<()>,
-    /// The slot index and snapshot rate of each applied config.
+    /// The slot and snapshot rate of each applied config.
     applied: HashMap<RemoteConfigPath, AppliedLimiter>,
     /// The slot and snapshot rate of each config removed in the current
     /// update cycle.
-    released: HashMap<RemoteConfigPath, ReleasedLimiter>,
+    released: HashMap<RemoteConfigPath, AppliedLimiter>,
 }
 
-/// The rate limiter slot of an applied revision of a config.
+/// The rate limiter slot of a revision of a config that the tracer
+/// applied.
+///
+/// The handle keeps the slot allocated until the handoff, so that the
+/// sidecar cannot give the slot to another probe while the tracer and the
+/// sidecar release their own references.
 struct AppliedLimiter {
-    /// The index of the slot.
-    index: u32,
+    /// The slot of the revision.
+    limiter: ShmLimiter<()>,
     /// The snapshot rate of the revision, in snapshots per second, absent
     /// for a revision that has none.
-    snapshot_rate: Option<f64>,
-}
-
-/// The rate limiter slot of a revision that the tracer removed and has
-/// not yet replaced.
-///
-/// The handle keeps the slot allocated until the replacement takes its
-/// debt, though the tracer released its own reference with the removal.
-struct ReleasedLimiter {
-    /// The slot of the removed revision.
-    limiter: ShmLimiter<()>,
-    /// The snapshot rate of the removed revision, in snapshots per
-    /// second, absent for a revision that has none.
     snapshot_rate: Option<f64>,
 }
 
@@ -71,6 +63,9 @@ impl LimiterHandoff {
         limiter_index: u32,
         snapshot_rate: Option<f64>,
     ) {
+        let limiter = (limiter_index != 0)
+            .then(|| self.limiters.get(limiter_index))
+            .flatten();
         if let Some(released) = self.released.remove(path) {
             let takes_debt = limiter_index != 0
                 && limiter_index != released.limiter.index()
@@ -78,9 +73,8 @@ impl LimiterHandoff {
                     .zip(released.snapshot_rate)
                     .is_some_and(|(rate, released_rate)| rate <= released_rate);
             if takes_debt
-                && !self
-                    .limiters
-                    .get(limiter_index)
+                && !limiter
+                    .as_ref()
                     .is_some_and(|limiter| limiter.absorb_debt(&released.limiter))
             {
                 warn!(
@@ -89,34 +83,27 @@ impl LimiterHandoff {
                 );
             }
         }
-        if limiter_index == 0 {
-            self.applied.remove(path);
-        } else {
-            self.applied.insert(
-                path.clone(),
-                AppliedLimiter {
-                    index: limiter_index,
-                    snapshot_rate,
-                },
-            );
+        match limiter {
+            Some(limiter) => {
+                self.applied.insert(
+                    path.clone(),
+                    AppliedLimiter {
+                        limiter,
+                        snapshot_rate,
+                    },
+                );
+            }
+            None => {
+                self.applied.remove(path);
+            }
         }
     }
 
     /// Record that the tracer removes the applied revision of the config
     /// at `path`, keeping its slot until the end of the update cycle.
-    ///
-    /// A slot that is no longer allocated has no debt to hand off.
     pub(super) fn release(&mut self, path: &RemoteConfigPath) {
-        if let Some(applied) = self.applied.remove(path)
-            && let Some(limiter) = self.limiters.get(applied.index)
-        {
-            self.released.insert(
-                path.clone(),
-                ReleasedLimiter {
-                    limiter,
-                    snapshot_rate: applied.snapshot_rate,
-                },
-            );
+        if let Some(applied) = self.applied.remove(path) {
+            self.released.insert(path.clone(), applied);
         }
     }
 
@@ -126,8 +113,8 @@ impl LimiterHandoff {
         self.released.clear();
     }
 
-    /// Forget the slots of the applied revisions, whose indices name
-    /// slots of a replaced arena.
+    /// Forget the slots of the applied revisions, which belong to a
+    /// replaced arena.
     pub(super) fn forget_applied(&mut self) {
         self.applied.clear();
         self.released.clear();
@@ -255,8 +242,8 @@ mod tests {
         let applied = arena.slot();
         let index = applied.index();
         arena.handoff.apply(&arena.path, index, Some(0.02));
-        arena.handoff.release(&arena.path);
         drop(applied);
+        arena.handoff.release(&arena.path);
         assert!(arena.memory.get(index).is_some());
 
         arena.handoff.end_update_cycle();
@@ -266,19 +253,16 @@ mod tests {
 
     #[test]
     #[cfg_attr(miri, ignore)]
-    fn a_removed_slot_is_kept_until_its_replacement_takes_its_debt() {
+    fn an_applied_slot_is_kept_until_its_replacement_takes_its_debt() {
         let mut arena = Arena::create("handoff-keep");
         let applied = arena.slot();
         let index = applied.index();
         arena.handoff.apply(&arena.path, index, Some(0.02));
         assert!(applied.inc_at_rate(0.02));
-        arena.handoff.release(&arena.path);
         drop(applied);
         let replacement = arena.slot();
 
-        arena
-            .handoff
-            .apply(&arena.path, replacement.index(), Some(0.01));
+        arena.switch(&replacement, Some(0.01));
 
         assert_ne!(replacement.index(), index);
         assert!(!replacement.inc_at_rate(0.01));
