@@ -28,16 +28,18 @@ const DELAYS_NEWER_VERSION_CONSEQUENCE: &str =
 ///
 /// A slot keeps all debt, and the debt left at a low rate lasts up to
 /// the cost of one admission at that rate. A new version shares the slot
-/// of the newest stored older version of its config, and its debt. When
-/// no older version is stored, as for a released version that the agent
-/// sends again, the new version shares the slot of the oldest stored
-/// newer version. It gets a new slot instead when its snapshot rate is
-/// above the lowest rate of that slot, so that a raised rate applies
-/// without waiting for that debt. It also gets a new slot when its rate
-/// is below the rate of a newer version that uses that slot, so that a
-/// version stored late leaves no debt that delays the newer version.
-/// Tracers that still apply an older version use the slot of that
-/// version until they apply the update.
+/// of the newest stored older version of its config, and its debt. A
+/// version can share a slot when its snapshot rate is not above the
+/// lowest rate of the slot, so that a raised rate applies without waiting
+/// for that debt. Its rate must also be at least the rate of each newer
+/// version that uses the slot, so that a version stored late leaves no
+/// debt that delays the newer versions. When the version cannot share
+/// the slot of the newest older version, or no older version is stored,
+/// it shares the slot of the oldest stored newer version under the same
+/// conditions, as for a released version that the agent sends again. It
+/// gets a new slot when it can share neither slot. Tracers that still
+/// apply an older version use the slot of that version until they apply
+/// the update.
 ///
 /// A new version with a snapshot rate also takes the debt of the slot of
 /// each stored older version whose lowest rate is known and not below
@@ -72,6 +74,28 @@ struct StoredVersion {
     /// The snapshot rate of the version, in snapshots per second, absent
     /// for a version that has none or that does not parse.
     snapshot_rate: Option<f64>,
+}
+
+/// The reason that a version cannot share a slot.
+#[derive(Clone, Copy)]
+enum SharingConflict {
+    /// The snapshot rate of the version is above the lowest rate of the
+    /// slot.
+    RaisesRate,
+    /// A newer version that uses the slot has a snapshot rate above the
+    /// rate of the version.
+    DelaysNewerVersion,
+}
+
+impl SharingConflict {
+    /// Return the consequence to report when no slot can be allocated to
+    /// avoid the conflict.
+    fn unavailable_consequence(self) -> &'static str {
+        match self {
+            SharingConflict::RaisesRate => RAISED_RATE_CONSEQUENCE,
+            SharingConflict::DelaysNewerVersion => DELAYS_NEWER_VERSION_CONSEQUENCE,
+        }
+    }
 }
 
 /// The rate limiter of a stored version of a live debugging config.
@@ -135,6 +159,35 @@ impl LimiterSlot {
             lowest_snapshot_rate: Mutex::new(snapshot_rate),
         })
     }
+
+    /// Return the reason that `version`, whose snapshot rate is
+    /// `snapshot_rate`, cannot share this slot with the stored `versions`
+    /// of its config, or `None` when it can.
+    fn sharing_conflict(
+        self: &Arc<Self>,
+        versions: &StoredVersions,
+        version: u64,
+        snapshot_rate: Option<f64>,
+    ) -> Option<SharingConflict> {
+        if is_above(snapshot_rate, *self.lowest_snapshot_rate.lock_or_panic()) {
+            return Some(SharingConflict::RaisesRate);
+        }
+        let mut newer_versions = versions.range((Excluded(version), Unbounded));
+        newer_versions
+            .any(|(_, newer)| {
+                Arc::ptr_eq(&newer.slot, self) && is_above(newer.snapshot_rate, snapshot_rate)
+            })
+            .then_some(SharingConflict::DelaysNewerVersion)
+    }
+
+    /// Record `snapshot_rate` as the rate of a version that uses the slot.
+    fn record_snapshot_rate(&self, snapshot_rate: Option<f64>) {
+        let mut lowest_rate = self.lowest_snapshot_rate.lock_or_panic();
+        *lowest_rate = match (*lowest_rate, snapshot_rate) {
+            (Some(lowest), Some(rate)) => Some(lowest.min(rate)),
+            (lowest, rate) => lowest.or(rate),
+        };
+    }
 }
 
 impl LiveDebuggingLimiters {
@@ -143,13 +196,14 @@ impl LiveDebuggingLimiters {
     ///
     /// A version that is already stored keeps its limiter. Another
     /// version shares the slot of the newest stored older version, or of
-    /// the oldest stored newer version when no older version is stored.
-    /// It gets a new slot when no other version is stored, and when a
-    /// slot can be allocated and its rate is above the lowest rate of
-    /// that slot or below the rate of a newer version that uses that
-    /// slot. When it has a snapshot rate, its slot takes the debt of the
-    /// slots of stored older versions whose lowest rate is known and not
-    /// below its rate.
+    /// the oldest stored newer version when it cannot share the older
+    /// slot or no older version is stored. It cannot share a slot when its
+    /// rate is above the lowest rate of that slot or below the rate of a
+    /// newer version that uses that slot. It gets a new slot when no other
+    /// version is stored, and when it can share neither slot and a slot
+    /// can be allocated. When it has a snapshot rate, its slot takes the
+    /// debt of the slots of stored older versions whose lowest rate is
+    /// known and not below its rate.
     ///
     /// # Arguments
     ///
@@ -173,40 +227,39 @@ impl LiveDebuggingLimiters {
         {
             return Some(limiter);
         }
-        let slot_to_share = versions
+        let older_slot = versions
             .range(..version)
-            .rev()
-            .chain(versions.range((Excluded(version), Unbounded)))
+            .next_back()
+            .map(|(_, older)| &older.slot);
+        let newer_slot = versions
+            .range((Excluded(version), Unbounded))
             .next()
-            .map(|(_, stored)| stored.slot.clone());
-        let slot = match slot_to_share {
-            Some(slot_to_share) => {
-                let mut lowest_rate = slot_to_share.lowest_snapshot_rate.lock_or_panic();
-                let raises_rate = is_above(snapshot_rate, *lowest_rate);
-                let mut newer_versions = versions.range((Excluded(version), Unbounded));
-                let delays_newer_version = newer_versions.any(|(_, newer)| {
-                    Arc::ptr_eq(&newer.slot, &slot_to_share)
-                        && is_above(newer.snapshot_rate, snapshot_rate)
-                });
-                let new_slot = if raises_rate {
-                    allocate(RAISED_RATE_CONSEQUENCE)
-                } else if delays_newer_version {
-                    allocate(DELAYS_NEWER_VERSION_CONSEQUENCE)
-                } else {
-                    None
-                };
-                match new_slot {
-                    Some(limiter) => LimiterSlot::new(limiter, snapshot_rate),
-                    None => {
-                        if !raises_rate {
-                            *lowest_rate = snapshot_rate.or(*lowest_rate);
-                        }
-                        slot_to_share.clone()
-                    }
+            .map(|(_, newer)| &newer.slot)
+            .filter(|newer| older_slot.is_none_or(|older| !Arc::ptr_eq(older, newer)));
+        let mut shareable_slot = None;
+        let mut first_conflict = None;
+        for candidate in older_slot.into_iter().chain(newer_slot) {
+            match candidate.sharing_conflict(versions, version, snapshot_rate) {
+                None => {
+                    shareable_slot = Some(candidate);
+                    break;
+                }
+                Some(conflict) => {
+                    first_conflict.get_or_insert((candidate, conflict));
                 }
             }
-            None => LimiterSlot::new(allocate(NO_SLOT_CONSEQUENCE)?, snapshot_rate),
+        }
+        let slot = match (shareable_slot, first_conflict) {
+            (Some(shared), _) => shared.clone(),
+            (None, Some((conflicted, conflict))) => {
+                match allocate(conflict.unavailable_consequence()) {
+                    Some(limiter) => LimiterSlot::new(limiter, snapshot_rate),
+                    None => conflicted.clone(),
+                }
+            }
+            (None, None) => LimiterSlot::new(allocate(NO_SLOT_CONSEQUENCE)?, snapshot_rate),
         };
+        slot.record_snapshot_rate(snapshot_rate);
         for (older_version, older) in versions.range(..version) {
             let older_lowest_rate = *older.slot.lowest_snapshot_rate.lock_or_panic();
             let takes_debt = !Arc::ptr_eq(&older.slot, &slot)
@@ -485,6 +538,22 @@ mod tests {
         let late_slot = arena.slot(1, Some(0.01)).unwrap();
 
         assert!(!same_slot(&late_slot, &newer_slot));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_replayed_version_that_raises_the_older_rate_shares_the_slot_of_a_newer_version() {
+        let mut arena = Arena::create("ld-replayraise");
+        let _first = arena.slot(1, Some(0.01)).unwrap();
+        let second = arena.slot(2, Some(0.02)).unwrap();
+        let third = arena.slot(3, Some(0.02)).unwrap();
+        assert!(third.limiter().inc_at_rate(0.02));
+        drop(second);
+
+        let replayed = arena.slot(2, Some(0.02)).unwrap();
+
+        assert!(same_slot(&replayed, &third));
+        assert!(!replayed.limiter().inc_at_rate(0.02));
     }
 
     #[test]
