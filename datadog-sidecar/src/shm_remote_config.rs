@@ -1,8 +1,10 @@
 // Unless explicitly stated otherwise all files in this repository are licensed under the Apache
 // License Version 2.0. This product includes software developed at Datadog (https://www.datadoghq.com/). Copyright 2021-Present Datadog, Inc.
 
+mod limiter_handoff;
 mod live_debugging_limiter;
 pub(crate) mod publication;
+use limiter_handoff::LimiterHandoff;
 use live_debugging_limiter::{LiveDebuggingLimiters, VersionLimiter};
 pub use publication::CdnRegistration;
 use publication::{PublicationStore, publish_directory};
@@ -704,6 +706,9 @@ pub struct RemoteConfigManager {
     /// Reapply every config after replacement: unchanged limiter indices refer to a new arena.
     reapply_all: bool,
     pub current_runtime_id: String,
+    /// The rate limiter debt handoff between the applied revisions of
+    /// each live debugging config.
+    limiter_handoff: LimiterHandoff,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -730,6 +735,20 @@ impl RemoteConfigManager {
         invariants: impl Into<RemoteConfigInvariants>,
         registry: Arc<ParserRegistry>,
     ) -> RemoteConfigManager {
+        Self::new_with_probe_limiters(
+            invariants,
+            registry,
+            ShmLimiterMemory::new_reader_with_path(crate::tracer::shm_limiter_path),
+        )
+    }
+
+    /// Return a manager that hands rate limiter debt over between the
+    /// probe rate limiter slots of `probe_limiters`.
+    fn new_with_probe_limiters(
+        invariants: impl Into<RemoteConfigInvariants>,
+        registry: Arc<ParserRegistry>,
+        probe_limiters: ShmLimiterMemory<()>,
+    ) -> RemoteConfigManager {
         RemoteConfigManager {
             invariants: invariants.into(),
             registry,
@@ -742,6 +761,7 @@ impl RemoteConfigManager {
             check_configs: vec![],
             reapply_all: false,
             current_runtime_id: "".to_string(),
+            limiter_handoff: LimiterHandoff::new(probe_limiters),
         }
     }
 
@@ -761,6 +781,7 @@ impl RemoteConfigManager {
         if let (Some(reader), Some(target)) = (&mut self.active_reader, &self.active_target) {
             reader.reconnect(path_for_remote_config(&self.invariants, target));
         }
+        self.limiter_handoff.reconnect();
     }
 
     /// The active directory's name in the connected sidecar's namespace.
@@ -838,6 +859,7 @@ impl RemoteConfigManager {
                     debug!("The remote config directory was replaced; re-applying all configs");
                     self.check_configs = self.active_configs.keys().cloned().collect();
                     self.reapply_all = true;
+                    self.limiter_handoff.forget_applied();
                 }
 
                 let expiry = Instant::now().checked_sub(Duration::from_secs(3666));
@@ -857,6 +879,7 @@ impl RemoteConfigManager {
             if self.reapply_all || !self.last_read_configs.contains(&config) {
                 trace!("Removing remote config file {config}");
                 if let Some(path) = self.active_configs.remove(&config) {
+                    self.limiter_handoff.release(&path);
                     return RemoteConfigUpdate::Remove(path);
                 }
             }
@@ -869,6 +892,13 @@ impl RemoteConfigManager {
                     Ok((parsed, limiter_index)) => {
                         trace!("Adding remote config file {}: {:?}", entry.key(), parsed);
                         entry.insert(parsed.path.clone());
+                        let snapshot_rate = parsed
+                            .data
+                            .as_ref()
+                            .and_then(|data| data.downcast::<LiveDebuggingData>())
+                            .and_then(LiveDebuggingData::sampling_snapshots_per_second);
+                        self.limiter_handoff
+                            .apply(&parsed.path, limiter_index, snapshot_rate);
                         return RemoteConfigUpdate::Add {
                             value: parsed,
                             limiter_index,
@@ -883,6 +913,7 @@ impl RemoteConfigManager {
             }
         }
 
+        self.limiter_handoff.end_update_cycle();
         RemoteConfigUpdate::None
     }
 
@@ -931,6 +962,7 @@ impl RemoteConfigManager {
         self.set_target(None);
         self.check_configs.clear();
         self.active_configs.clear();
+        self.limiter_handoff.forget_applied();
         self.reapply_all = false;
         // set_target() cached the active reader; discard it too.
         self.encountered_targets.clear();
@@ -1588,12 +1620,29 @@ mod tests {
         .into_bytes()
     }
 
+    fn limiter_arena_path(name: &str) -> CString {
+        CString::new(format!("/ddlimiters-{name}-{}", std::process::id())).unwrap()
+    }
+
     fn limiter_arena(name: &str) -> Arc<Mutex<ShmLimiterMemory<()>>> {
-        let arena_path =
-            CString::new(format!("/ddlimiters-{name}-{}", std::process::id())).unwrap();
         Arc::new(Mutex::new(
-            ShmLimiterMemory::<()>::create(arena_path).unwrap(),
+            ShmLimiterMemory::<()>::create(limiter_arena_path(name)).unwrap(),
         ))
+    }
+
+    fn publish_directory_entries(writer: &RemoteConfigWriter, files: &[&StoredShmFile]) {
+        let mut directory = b"runtime\n".to_vec();
+        for file in files {
+            file.write_directory_entry(&mut directory);
+        }
+        assert!(writer.write(&directory));
+    }
+
+    fn added_limiter_index(manager: &mut RemoteConfigManager) -> u32 {
+        match manager.fetch_update() {
+            RemoteConfigUpdate::Add { limiter_index, .. } => limiter_index,
+            update => panic!("expected an added config, got {update:?}"),
+        }
     }
 
     fn live_debugging_path(config_id: &str) -> Arc<RemoteConfigPath> {
@@ -1722,6 +1771,59 @@ mod tests {
         assert_eq!(limiter_index, slot_index(&file));
         assert_ne!(limiter_index, lower_rate_slot);
         drop(file);
+        arena.lock_or_panic().unlink();
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_tracer_that_skips_a_raised_revision_keeps_the_debt_of_the_revision_it_applied() {
+        let arena = limiter_arena("rc-handoff");
+        let shm = storage_with_limiter_arena(arena.clone());
+        let storage = &shm.0.storage.storage;
+        let path = live_debugging_path("rate-handoff");
+        let invariants: RemoteConfigInvariants = ConfigInvariants {
+            language: "php".to_string(),
+            tracer_version: "test".to_string(),
+            // The file scheme disables background fetching for this
+            // manager test.
+            endpoint: libdd_types::Endpoint::from_slice(&format!(
+                "file:///rc-handoff-{}",
+                std::process::id()
+            )),
+            agentless: None,
+        }
+        .into();
+        let writer = RemoteConfigWriter::new(&invariants, &DUMMY_TARGET).unwrap();
+        let mut manager = RemoteConfigManager::new_with_probe_limiters(
+            invariants,
+            Arc::new(default_registry().with::<LiveDebuggingData>().unwrap()),
+            ShmLimiterMemory::new_reader(limiter_arena_path("rc-handoff")),
+        );
+        manager.track_target(&DUMMY_TARGET);
+        let applied = storage
+            .store(1, path.clone(), live_debugging_config(0.02))
+            .unwrap();
+        publish_directory_entries(&writer, &[&applied]);
+        let applied_index = added_limiter_index(&mut manager);
+        assert!(matches!(manager.fetch_update(), RemoteConfigUpdate::None));
+        let raised = storage
+            .store(2, path.clone(), live_debugging_config(0.04))
+            .unwrap();
+        let lowered = storage.store(3, path, live_debugging_config(0.01)).unwrap();
+        let applied_slot = arena.lock_or_panic().get(applied_index).unwrap();
+        assert!(applied_slot.inc_at_rate(0.02));
+
+        publish_directory_entries(&writer, &[&lowered]);
+        assert!(matches!(
+            manager.fetch_update(),
+            RemoteConfigUpdate::Remove(_)
+        ));
+        let lowered_index = added_limiter_index(&mut manager);
+
+        assert_eq!(lowered_index, slot_index(&raised));
+        let lowered_slot = arena.lock_or_panic().get(lowered_index).unwrap();
+        assert!(!lowered_slot.inc_at_rate(0.01));
+        drop((applied_slot, lowered_slot, applied, raised, lowered));
         arena.lock_or_panic().unlink();
     }
 
