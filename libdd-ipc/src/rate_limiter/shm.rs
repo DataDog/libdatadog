@@ -510,17 +510,21 @@ impl<Inner: ShmSafe> ShmLimiter<Inner> {
     }
 
     /// Raise the outstanding debt of this slot to at least the outstanding
-    /// debt of `other`, with the semantics of
-    /// [`LocalLimiter::absorb_debt`].
+    /// debt of `other`, up to the largest debt that `admissions_per_second`
+    /// allows, with the semantics of [`LocalLimiter::absorb_debt`].
     ///
     /// Returns false, and changes nothing, when either slot lies outside
     /// the mapping.
-    pub fn absorb_debt(&self, other: &ShmLimiter<Inner>) -> bool {
+    pub fn absorb_debt(&self, other: &ShmLimiter<Inner>, admissions_per_second: f64) -> bool {
         self.with_limiter(|limiter| {
-            other.with_limiter(|other_limiter| limiter.limiter.absorb_debt(&other_limiter.limiter))
+            other.with_limiter(|other_limiter| {
+                limiter
+                    .limiter
+                    .absorb_debt(&other_limiter.limiter, admissions_per_second)
+            })
         })
         .flatten()
-        .is_some()
+        .unwrap_or(false)
     }
 
     /// # Safety
@@ -725,7 +729,7 @@ mod tests {
         let idle = limiters.alloc().unwrap();
         assert!(indebted.inc_at_rate(0.01));
 
-        assert!(idle.absorb_debt(&indebted));
+        assert!(idle.absorb_debt(&indebted, 0.01));
 
         assert!(!idle.inc_at_rate(0.01));
         drop((indebted, idle));
@@ -742,8 +746,8 @@ mod tests {
         assert!(indebted.inc_at_rate(0.01));
         let outside = ShmLimiter::owning(1, arena(&limiters));
 
-        assert!(!outside.absorb_debt(&indebted));
-        assert!(!idle.absorb_debt(&outside));
+        assert!(!outside.absorb_debt(&indebted, 0.01));
+        assert!(!idle.absorb_debt(&outside, 0.01));
 
         assert!(idle.inc_at_rate(0.01));
         drop((indebted, idle, outside));

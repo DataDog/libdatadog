@@ -16,7 +16,10 @@ use tracing::warn;
 /// of the new revision takes the debt of the slot of the applied
 /// revision, unless the new snapshot rate is above the applied rate or
 /// either rate is unknown. A raised rate thus applies without waiting for
-/// the debt of the lower rate.
+/// the debt of the lower rate. The new slot takes at most the largest
+/// debt that the new rate allows, because other tracers that apply the
+/// new revision share the slot, including tracers whose own handoff
+/// skipped the transfer.
 pub(super) struct LimiterHandoff {
     /// The probe rate limiter slots of the connected sidecar.
     limiters: ShmLimiterMemory<()>,
@@ -66,22 +69,21 @@ impl LimiterHandoff {
         let limiter = (limiter_index != 0)
             .then(|| self.limiters.get(limiter_index))
             .flatten();
-        if let Some(released) = self.released.remove(path) {
-            let takes_debt = limiter_index != 0
-                && limiter_index != released.limiter.index()
-                && snapshot_rate
-                    .zip(released.snapshot_rate)
-                    .is_some_and(|(rate, released_rate)| rate <= released_rate);
-            if takes_debt
-                && !limiter
-                    .as_ref()
-                    .is_some_and(|limiter| limiter.absorb_debt(&released.limiter))
-            {
-                warn!(
-                    "Failed carrying the rate limiter debt of live debugging config {path} to \
-                     rate limiter slot {limiter_index}"
-                );
-            }
+        if let Some(released) = self.released.remove(path)
+            && limiter_index != 0
+            && limiter_index != released.limiter.index()
+            && let Some(rate) = snapshot_rate
+            && released
+                .snapshot_rate
+                .is_some_and(|released_rate| rate <= released_rate)
+            && !limiter
+                .as_ref()
+                .is_some_and(|limiter| limiter.absorb_debt(&released.limiter, rate))
+        {
+            warn!(
+                "Failed carrying the rate limiter debt of live debugging config {path} to \
+                 rate limiter slot {limiter_index}"
+            );
         }
         match limiter {
             Some(limiter) => {
@@ -134,6 +136,7 @@ mod tests {
     use libdd_ipc::rate_limiter::{ShmLimiter, ShmLimiterMemory};
     use libdd_remote_config::RemoteConfigPath;
     use std::ffi::CString;
+    use std::time::Duration;
 
     struct Arena {
         memory: ShmLimiterMemory<()>,
@@ -266,6 +269,23 @@ mod tests {
 
         assert_ne!(replacement.index(), index);
         assert!(!replacement.inc_at_rate(0.01));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_handoff_takes_at_most_the_debt_that_the_new_rate_leaves() {
+        let mut arena = Arena::create("handoff-cap");
+        let applied = arena.slot();
+        let replacement = arena.slot();
+        arena
+            .handoff
+            .apply(&arena.path, applied.index(), Some(0.04));
+        assert!(applied.inc_at_rate(0.01));
+
+        arena.switch(&replacement, Some(0.02));
+
+        assert!(replacement.rate(Duration::from_secs(100)) <= 0.5);
+        assert!(replacement.rate(Duration::from_secs(100)) > 0.4);
     }
 
     #[test]

@@ -147,10 +147,28 @@ impl LocalLimiter {
     }
 
     /// Raise the outstanding debt to at least the outstanding debt of
-    /// `other`.
-    pub fn absorb_debt(&self, other: &LocalLimiter) {
+    /// `other`, up to the largest debt that `admissions_per_second`
+    /// allows.
+    ///
+    /// A rate that admits nothing has no debt to carry. Returns false when
+    /// the monotonic clock cannot be read.
+    pub fn absorb_debt(&self, other: &LocalLimiter, admissions_per_second: f64) -> bool {
+        let Some(admission) = rate_admission(admissions_per_second) else {
+            return true;
+        };
+        monotonic_now()
+            .map(|now| self.absorb_debt_at(other, admission, now))
+            .is_some()
+    }
+
+    /// Raise the outstanding debt at the time `now` to at least the
+    /// outstanding debt of `other`, up to the burst of `admission`.
+    fn absorb_debt_at(&self, other: &LocalLimiter, admission: Admission, now: u64) {
+        let capacity_ns = admission.burst.saturating_mul(admission.cost_ns);
+        let largest_deadline = now.saturating_add(capacity_ns);
+        let absorbed_deadline = other.deadline.load(Ordering::Relaxed).min(largest_deadline);
         self.deadline
-            .fetch_max(other.deadline.load(Ordering::Relaxed), Ordering::Relaxed);
+            .fetch_max(absorbed_deadline, Ordering::Relaxed);
     }
 
     /// Return the outstanding virtual-time debt as a fraction of `granularity`.
@@ -392,13 +410,43 @@ mod tests {
         let idle = LocalLimiter::default();
         assert!(indebted.admit(once_per_hundred_seconds, 1000));
 
-        idle.absorb_debt(&indebted);
-        indebted.absorb_debt(&LocalLimiter::default());
+        idle.absorb_debt_at(&indebted, once_per_hundred_seconds, 1000);
+        indebted.absorb_debt_at(&LocalLimiter::default(), once_per_hundred_seconds, 1000);
 
         for limiter in [&idle, &indebted] {
             assert!(!limiter.admit(once_per_hundred_seconds, 1000 + 100 * TIME_PER_SECOND - 1));
         }
         assert!(idle.admit(once_per_hundred_seconds, 1000 + 100 * TIME_PER_SECOND));
+    }
+
+    #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
+    #[test]
+    fn an_absorbed_debt_is_capped_at_the_largest_debt_of_the_absorbing_rate() {
+        let once_per_hundred_seconds = rate_admission(0.01).unwrap();
+        let once_per_fifty_seconds = rate_admission(0.02).unwrap();
+        let indebted = LocalLimiter::default();
+        let idle = LocalLimiter::default();
+        assert!(indebted.admit(once_per_hundred_seconds, 1000));
+
+        idle.absorb_debt_at(&indebted, once_per_fifty_seconds, 1000);
+
+        assert!(!idle.admit(once_per_fifty_seconds, 1000 + 50 * TIME_PER_SECOND - 1));
+        assert!(idle.admit(once_per_fifty_seconds, 1000 + 50 * TIME_PER_SECOND));
+    }
+
+    #[cfg_attr(miri, ignore = "reads the monotonic clock")]
+    #[test]
+    fn absorb_debt_reads_the_clock_and_carries_nothing_for_a_rate_that_admits_nothing() {
+        let indebted = LocalLimiter::default();
+        let absorbing = LocalLimiter::default();
+        let admitting_nothing = LocalLimiter::default();
+        assert!(indebted.inc_at_rate(0.01));
+
+        assert!(absorbing.absorb_debt(&indebted, 0.01));
+        assert!(admitting_nothing.absorb_debt(&indebted, 0.0));
+
+        assert!(!absorbing.inc_at_rate(0.01));
+        assert!(admitting_nothing.inc_at_rate(0.01));
     }
 
     #[cfg_attr(miri, ignore = "pure atomic admission algorithm; no unsafe in path")]
