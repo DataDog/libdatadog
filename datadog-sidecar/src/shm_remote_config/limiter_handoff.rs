@@ -156,8 +156,7 @@ mod tests {
 
     impl Arena {
         fn create(name: &str) -> Self {
-            let arena_path =
-                CString::new(format!("/ddlimiters-{name}-{}", std::process::id())).unwrap();
+            let arena_path = CString::new(format!("/ddlh-{name}-{}", std::process::id())).unwrap();
             let memory = ShmLimiterMemory::create(arena_path.clone()).unwrap();
             Arena {
                 memory,
