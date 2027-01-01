@@ -34,12 +34,13 @@ const DELAYS_NEWER_VERSION_CONSEQUENCE: &str =
 /// for that debt. Its rate must also be at least the rate of each newer
 /// version that uses the slot, so that a version stored late leaves no
 /// debt that delays the newer versions. When the version cannot share
-/// the slot of the newest older version, or no older version is stored,
-/// it shares the slot of the oldest stored newer version under the same
-/// conditions, as for a released version that the agent sends again. It
-/// gets a new slot when it can share neither slot. Tracers that still
-/// apply an older version use the slot of that version until they apply
-/// the update.
+/// the slot of the newest older version, it shares the first slot that
+/// it can share among the older versions from the newest, then among the
+/// newer versions from the oldest. A released version that the agent
+/// sends again thus finds the slot that a newer version still uses. It
+/// gets a new slot when it can share no stored version's slot. Tracers
+/// that still apply an older version use the slot of that version until
+/// they apply the update.
 #[derive(Clone, Default)]
 pub(super) struct LiveDebuggingLimiters {
     /// The stored versions of each config.
@@ -188,13 +189,14 @@ impl LiveDebuggingLimiters {
     /// `snapshot_rate`, or `None` when no slot can be allocated.
     ///
     /// A version that is already stored keeps its limiter. Another
-    /// version shares the slot of the newest stored older version, or of
-    /// the oldest stored newer version when it cannot share the older
-    /// slot or no older version is stored. It cannot share a slot when its
-    /// rate is above the lowest rate of that slot or below the rate of a
-    /// newer version that uses that slot. It gets a new slot when no other
-    /// version is stored, and when it can share neither slot and a slot
-    /// can be allocated.
+    /// version shares the first slot that it can share among the stored
+    /// older versions from the newest, then among the stored newer
+    /// versions from the oldest. It cannot share a slot when its rate is
+    /// above the lowest rate of that slot or below the rate of a newer
+    /// version that uses that slot. It gets a new slot when no other
+    /// version is stored, and when it can share no stored version's slot
+    /// and a slot can be allocated. The consequence reported for a failed
+    /// allocation is that of the conflict with the nearest slot.
     ///
     /// # Arguments
     ///
@@ -218,18 +220,14 @@ impl LiveDebuggingLimiters {
         {
             return Some(limiter);
         }
-        let older_slot = versions
+        let older_then_newer = versions
             .range(..version)
-            .next_back()
-            .map(|(_, older)| &older.slot);
-        let newer_slot = versions
-            .range((Excluded(version), Unbounded))
-            .next()
-            .map(|(_, newer)| &newer.slot)
-            .filter(|newer| older_slot.is_none_or(|older| !Arc::ptr_eq(older, newer)));
+            .rev()
+            .chain(versions.range((Excluded(version), Unbounded)));
         let mut shareable_slot = None;
         let mut first_conflict = None;
-        for candidate in older_slot.into_iter().chain(newer_slot) {
+        for (_, stored) in older_then_newer {
+            let candidate = &stored.slot;
             match candidate.sharing_conflict(versions, version, snapshot_rate) {
                 None => {
                     shareable_slot = Some(candidate);
@@ -474,6 +472,23 @@ mod tests {
         let late_slot = arena.slot(1, Some(0.01)).unwrap();
 
         assert!(!same_slot(&late_slot, &newer_slot));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_replayed_version_shares_the_slot_of_a_newer_version_beyond_a_late_one() {
+        let mut arena = Arena::create("ld-beyondlate");
+        let _first = arena.slot(1, Some(0.01)).unwrap();
+        let second = arena.slot(2, Some(0.02)).unwrap();
+        let fourth = arena.slot(4, Some(0.02)).unwrap();
+        let _late_third = arena.slot(3, Some(0.01)).unwrap();
+        assert!(fourth.limiter().inc_at_rate(0.02));
+        drop(second);
+
+        let replayed = arena.slot(2, Some(0.02)).unwrap();
+
+        assert!(same_slot(&replayed, &fourth));
+        assert!(!replayed.limiter().inc_at_rate(0.02));
     }
 
     #[test]
