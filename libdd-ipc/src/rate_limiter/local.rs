@@ -1,6 +1,8 @@
 // Copyright 2021-Present Datadog, Inc. https://www.datadoghq.com/
 // SPDX-License-Identifier: Apache-2.0
 
+#[cfg(test)]
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
@@ -19,11 +21,16 @@ pub struct LocalLimiter {
 
 const TIME_PER_SECOND: u64 = 1_000_000_000; // nanoseconds
 
-/// When set to a non-zero value, `now()` returns this instead of the real clock.
-/// This allows tests to control time deterministically, avoiding flakiness from
-/// wall-clock timing on CI machines.
 #[cfg(test)]
-static MOCK_NOW: AtomicU64 = AtomicU64::new(0);
+thread_local! {
+    /// When set to a non-zero value, `now()` returns this instead of the real clock.
+    /// This allows tests to control time deterministically, avoiding flakiness from
+    /// wall-clock timing on CI machines.
+    ///
+    /// The value is per thread, so that tests running concurrently on
+    /// other threads read the real clock.
+    static MOCK_NOW: Cell<u64> = const { Cell::new(0) };
+}
 
 /// Monotonic nanoseconds from a system-wide clock, comparable across processes.
 pub fn now() -> u64 {
@@ -33,7 +40,7 @@ pub fn now() -> u64 {
 fn monotonic_now() -> Option<u64> {
     #[cfg(test)]
     {
-        let mock = MOCK_NOW.load(Ordering::Relaxed);
+        let mock = MOCK_NOW.with(Cell::get);
         if mock != 0 {
             return Some(mock);
         }
@@ -232,11 +239,11 @@ mod tests {
     use core::time::Duration;
 
     fn set_mock_time(nanos: u64) {
-        MOCK_NOW.store(nanos, Ordering::Relaxed);
+        MOCK_NOW.with(|mock| mock.set(nanos));
     }
 
     fn advance_mock_time(nanos: u64) {
-        MOCK_NOW.fetch_add(nanos, Ordering::Relaxed);
+        MOCK_NOW.with(|mock| mock.set(mock.get() + nanos));
     }
 
     #[test]
