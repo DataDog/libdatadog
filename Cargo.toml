@@ -322,7 +322,7 @@ target-triple = { version = "0.1.4", default-features = false }
 tempfile = { version = "3.13", default-features = false, features = [
     "getrandom",
 ] }
-test-case = { version = "2.2", default-features = false }
+test-case = { version = "3.4", default-features = false }
 thin-vec = { version = "0.2", default-features = false }
 thiserror = { version = "2.0.3", default-features = false }
 thread_local = { version = "1.1", default-features = false }
