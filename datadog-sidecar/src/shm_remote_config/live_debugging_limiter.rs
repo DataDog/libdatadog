@@ -39,10 +39,12 @@ const DELAYS_NEWER_VERSION_CONSEQUENCE: &str =
 /// Tracers that still apply an older version use the slot of that
 /// version until they apply the update.
 ///
-/// A new version also takes the debt of the slot of each stored older
-/// version whose lowest rate is not below its own rate. A tracer that
-/// skips a version thus keeps the debt of the version it applied, though
-/// a raise moved the skipped version to another slot.
+/// A new version with a snapshot rate also takes the debt of the slot of
+/// each stored older version whose lowest rate is known and not below
+/// its own rate. A tracer that skips a version thus keeps the debt of the
+/// version it applied, though a raise moved the skipped version to
+/// another slot. The transfer requires known rates, so that a config
+/// that does not parse leaves the debt of the other slots unchanged.
 #[derive(Clone, Default)]
 pub(super) struct LiveDebuggingLimiters {
     /// The stored versions of each config.
@@ -145,8 +147,9 @@ impl LiveDebuggingLimiters {
     /// It gets a new slot when no other version is stored, and when a
     /// slot can be allocated and its rate is above the lowest rate of
     /// that slot or below the rate of a newer version that uses that
-    /// slot. Its slot takes the debt of the slots of stored older versions
-    /// whose lowest rate is not below its rate.
+    /// slot. When it has a snapshot rate, its slot takes the debt of the
+    /// slots of stored older versions whose lowest rate is known and not
+    /// below its rate.
     ///
     /// # Arguments
     ///
@@ -206,8 +209,10 @@ impl LiveDebuggingLimiters {
         };
         for (older_version, older) in versions.range(..version) {
             let older_lowest_rate = *older.slot.lowest_snapshot_rate.lock_or_panic();
-            let takes_debt =
-                !Arc::ptr_eq(&older.slot, &slot) && !is_above(snapshot_rate, older_lowest_rate);
+            let takes_debt = !Arc::ptr_eq(&older.slot, &slot)
+                && snapshot_rate
+                    .zip(older_lowest_rate)
+                    .is_some_and(|(rate, older_rate)| rate <= older_rate);
             if takes_debt && !slot.limiter.absorb_debt(&older.slot.limiter) {
                 warn!(
                     "Failed carrying the rate limiter debt of live debugging config {path} \
@@ -348,6 +353,20 @@ mod tests {
 
         assert!(same_slot(&lowered, &raised));
         assert!(!lowered.limiter().inc_at_rate(0.01));
+    }
+
+    #[test]
+    #[cfg_attr(miri, ignore)]
+    fn a_version_without_a_snapshot_rate_leaves_the_debt_of_older_slots() {
+        let mut arena = Arena::create("ld-nodebt");
+        let before_raise = arena.slot(1, Some(0.01)).unwrap();
+        let raised = arena.slot(2, Some(0.02)).unwrap();
+        assert!(before_raise.limiter().inc_at_rate(0.01));
+
+        let rateless = arena.slot(3, None).unwrap();
+
+        assert!(same_slot(&rateless, &raised));
+        assert!(raised.limiter().inc_at_rate(0.02));
     }
 
     #[test]
