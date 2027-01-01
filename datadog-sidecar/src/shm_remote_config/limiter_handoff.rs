@@ -147,7 +147,6 @@ mod tests {
     use libdd_ipc::rate_limiter::{ShmLimiter, ShmLimiterMemory};
     use libdd_remote_config::RemoteConfigPath;
     use std::ffi::CString;
-    use std::sync::{Arc, Mutex};
 
     struct Arena {
         memory: ShmLimiterMemory<()>,
@@ -307,39 +306,17 @@ mod tests {
     #[test]
     #[cfg_attr(miri, ignore)]
     fn a_replacement_slot_that_cannot_be_opened_is_logged() {
-        #[derive(Clone, Default)]
-        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-
-        impl std::io::Write for CapturedLog {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
+        use crate::shm_remote_config::log_capture::capture_log;
 
         let mut arena = Arena::create("handoff-unopened");
         let applied = arena.slot();
         arena
             .handoff
             .apply(&arena.path, applied.index(), Some(0.02));
-        let log = CapturedLog::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer({
-                let log = log.clone();
-                move || log.clone()
-            })
-            .finish();
+        arena.handoff.release(&arena.path);
 
-        tracing::subscriber::with_default(subscriber, || {
-            arena.handoff.release(&arena.path);
-            arena.handoff.apply(&arena.path, 1, Some(0.01));
-        });
+        let ((), logged) = capture_log(|| arena.handoff.apply(&arena.path, 1, Some(0.01)));
 
-        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert!(logged.contains("rate limiter slot 1"), "{logged}");
     }
 }

@@ -3,6 +3,8 @@
 
 mod limiter_handoff;
 mod live_debugging_limiter;
+#[cfg(all(test, feature = "tracing"))]
+mod log_capture;
 pub(crate) mod publication;
 use limiter_handoff::LimiterHandoff;
 use live_debugging_limiter::{LiveDebuggingLimiters, VersionLimiter};

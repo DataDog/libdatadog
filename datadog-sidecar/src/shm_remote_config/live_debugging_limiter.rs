@@ -612,47 +612,24 @@ mod tests {
             ),
             Some(0.25)
         );
-        assert_eq!(snapshot_rate(&path, b"not json"), None);
     }
 
     #[cfg(feature = "tracing")]
     #[cfg_attr(miri, ignore = "no unsafe in path; pure serde deserialization")]
     #[test]
     fn a_parse_failure_is_logged_with_the_config_path_alone() {
+        use crate::shm_remote_config::log_capture::capture_log;
         use libdd_live_debugger::LiveDebuggingData;
         use libdd_remote_config::RemoteConfigContent;
-        use std::sync::{Arc, Mutex};
-
-        #[derive(Clone, Default)]
-        struct CapturedLog(Arc<Mutex<Vec<u8>>>);
-
-        impl std::io::Write for CapturedLog {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
 
         let path = RemoteConfigPath::parse("employee/LIVE_DEBUGGING/quoted/config").unwrap();
         let contents = br#"{"id": "quoted", "type": "LOG_PROBE", "where": {"methodName": "f"},
                             "segments": [], "when": {"dsl": "x", "json": "customer-1234"}}"#;
         let parse_error = LiveDebuggingData::parse(contents).unwrap_err().to_string();
         assert!(parse_error.contains("customer-1234"), "{parse_error}");
-        let log = CapturedLog::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer({
-                let log = log.clone();
-                move || log.clone()
-            })
-            .finish();
 
-        let rate = tracing::subscriber::with_default(subscriber, || snapshot_rate(&path, contents));
+        let (rate, logged) = capture_log(|| snapshot_rate(&path, contents));
 
-        let logged = String::from_utf8(log.0.lock().unwrap().clone()).unwrap();
         assert_eq!(rate, None);
         assert!(logged.contains(&path.to_string()), "{logged}");
         assert!(!logged.contains("customer-1234"), "{logged}");
